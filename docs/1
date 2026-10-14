@@ -1,0 +1,55 @@
+就配置和行为来说，这些设计已经够用了，而且明显超出了第一版的需要。不过真正开始写代码时，还有一层设计没做，就是**内核内部的抽象**。前面讨论的都是"配置长什么样、行为是什么"，还没讨论"代码里的模块怎么划分"。
+
+我看了一下仓库，目前是一个空的 Rust 项目（edition 2024，`main.rs` 只有 3 行），所以下面按 Rust 来说。
+
+## 第一版建议的范围
+
+| 模块 | 做 | 先不做 |
+|---|---|---|
+| 入站 | socks5，只做 TCP CONNECT | UDP ASSOCIATE、认证、http、tun |
+| 路由 | `domain` / `domain-suffix` / `ip-cidr` 规则加 `final`；遇到第一条 IP 规则时才解析 | geosite/geoip、规则集、进程规则 |
+| 出站 | `direct`，加上一个 `socks5` 出站，用来模拟"代理" | vless/trojan、分组、provider |
+| DNS | `servers`（只支持 udp）、`rules`、`final`、按 (server, qname, qtype) 做缓存、`resolved_by`；direct 出站的 `reuse` | DNS 入站、fake-ip、DoH、`detour` |
+
+这样做出来的版本已经能验证设计里最核心的一点：路由判断时用的 IP，就是 direct 出站实际连接的 IP，并且不会重复解析。
+
+关于 socks5 出站：第一版不实现真实的代理协议，用它代替就够了。它和 vless 一样，是"把域名原样交给远端"的出站，`target: remote` 这条路径照样能测到。本地再随便起一个 socks5 服务器当上游就行。
+
+## 写代码前需要先定的内部抽象
+
+这是现有文档里没有覆盖的部分，大概只有 4 个：
+
+```rust
+// 1. 一个连接的信息，贯穿入站 → 路由 → 出站
+struct Metadata {
+    inbound: Tag,
+    dst: Destination,              // 域名 + 端口，或 IP + 端口
+    resolved: Option<Resolved>,    // 已经解析出的 IP，以及 resolved_by
+}
+
+// 2. 解析器：唯一入口，内部查分流表并读写缓存
+trait Resolver {
+    async fn resolve(&self, name: &str, purpose: Purpose) -> Result<Resolved>;
+}
+
+// 3. 出站：拿到 metadata，返回一条可读写的流
+trait Outbound {
+    async fn dial_tcp(&self, md: &mut Metadata) -> Result<BoxStream>;
+}
+
+// 4. 路由：给出出站的 tag，按需调用 Resolver 填好 md.resolved
+fn route(&self, md: &mut Metadata) -> Tag;
+```
+
+剩下的就是把它们串起来：入站接受连接，生成 `Metadata`，交给路由，然后 `dial`，最后用 `copy_bidirectional` 双向转发。
+
+需要提前注意的一点：**`Purpose` 要从第一天就带上**，尤其是 `dial` 这个 purpose 要附带出站的 tag。这是整个 DNS 设计的关键，后面再补进去会很痛苦。README 第 7 节的第 1 个待定问题（`purpose` 要不要简化）可以等原型跑起来、看到实际代码之后再决定。
+
+## 依赖选型（供参考）
+
+- 异步运行时：`tokio`
+- DNS 报文：`hickory-proto`，只用它来编码和解码报文。上游选择和缓存自己写，因为我们的缓存要按 server 分开存，`hickory-resolver` 自带的那套不合适。
+- 配置：`serde` 加一个 YAML 库。`serde_yaml` 已经停止维护，可以选它的社区分支，比如 `serde_yaml_ng`。
+- 日志：`tracing`
+
+需要的话，下一步我可以先把这 4 个抽象和模块目录搭起来，写出一个能编译的骨架，再一块一块往里填。

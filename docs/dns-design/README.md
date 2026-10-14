@@ -1,0 +1,402 @@
+# DNS 配置模型说明
+
+配置文件：[config.yaml](config.yaml)　流程图：[diagrams.md](diagrams.md)　provider 与 id：[providers.md](providers.md)　TUN 接管方式：[tun.md](tun.md)
+
+这份文档从零开始解释：一个连接在什么时候需要 DNS、mihomo 在这方面有什么问题、新配置是怎么解决的。先读第 1、2 节就能抓住要点，后面的内容是细节。
+
+---
+
+## 1. 一个连接在哪些时刻需要 DNS？
+
+以"浏览器打开 `a.com`"为例，整个过程中**最多**有 4 个时刻可能要把域名解析成 IP：
+
+```
+浏览器                         代理软件                                  外部网络
+  │                               │
+  │ ① "a.com 的 IP 是多少？"        │
+  │ ─────────────────────────────▶│  (DNS 入站)
+  │ ◀───────────────────────────── │  返回一个 IP（真的或假的）
+  │                               │
+  │ 连接这个 IP                    │
+  │ ─────────────────────────────▶│  路由：这个连接走哪个出站？
+  │                               │    ├ 规则只看域名 → 不需要 DNS
+  │                               │    └ 规则要看 IP（如 GEOIP）→ 需要解析   ← 时刻 ②
+  │                               │
+  │                               │  出站：
+  │                               │    ├ 直连 direct → 要知道连哪个 IP        ← 时刻 ③
+  │                               │    └ 代理 proxy  → 先要知道代理服务器的 IP  ← 时刻 ④
+  │                               │                    目标域名交给远端解析（本地不解析）
+```
+
+| 时刻 | 是谁在问 | 在配置里怎么控制 |
+|---|---|---|
+| ① | 客户端程序 | 分流表，`purpose: client` |
+| ② | 路由规则（需要 IP 才能判断） | 分流表，`purpose: route` |
+| ③ | 直连出站（要知道连哪个 IP） | 分流表，`purpose: dial` |
+| ④ | 代理出站（要知道代理服务器在哪） | 代理出站上的 `server-resolve` |
+
+**不是每个时刻都会发生。** 比如在 fake-ip 模式下，① 返回的是假 IP，并没有真正解析；路由如果在遇到 IP 规则之前就命中了，② 也不会发生；走代理时，目标域名由远端解析，③ 也不会发生。
+
+---
+
+## 2. mihomo 的问题出在哪？
+
+mihomo 为 ①② 和 ③ 各准备了一套 DNS 配置：
+
+- ①② 使用 `nameserver` + `nameserver-policy`
+- ③ 使用 `direct-nameserver`
+
+### 问题 A：同一个域名被解析两次
+
+在 mihomo 里，直连出站在 TCP 拨号时传的是**域名**，所以 ② 已经解析出来的 IP 会被丢掉，③ 一定会再解析一次（见 `.tmp/mihomo/adapter/outbound/direct.go` 和 `constant/metadata.go` 中的 `RemoteAddress()`）。
+
+如果两次用的是同一个 DNS 服务器，第二次通常能命中缓存，问题不大；如果用的是两个不同的服务器，就会真的发出两次查询。
+
+### 问题 B（更严重）：判断时用的 IP 和实际连接的 IP 不一样
+
+```
+② 路由解析 a.com（用 nameserver）       → 得到 1.1.1.1 → 命中 GEOIP,CN 规则 → 走直连
+③ 直连再解析 a.com（用 direct-nameserver）→ 得到 2.2.2.2 → 实际连的是 2.2.2.2
+```
+
+规则是基于 `1.1.1.1` 做出的判断，实际连接的却是 `2.2.2.2`。这次判断本身就不成立了。
+
+### 根本原因
+
+两套配置互相不知道对方的存在，而解析结果也没有记录"它是由哪个服务器解析出来的"。
+
+---
+
+## 3. 新设计的三个核心想法
+
+### 想法一：只保留一张分流表
+
+所有 DNS 服务器都写在 `dns.servers` 里，"哪个域名该问哪个服务器"只在 `dns.rules` 里写**一次**。不再存在两套可能互相冲突的配置。
+
+（唯一的例外是时刻 ④，见 4.6 节。）
+
+### 想法二：每次解析都带上"是谁在问"
+
+也就是第 1 节表格中的 `purpose`。这样分流表就能区分不同场景，例如：
+
+```yaml
+- match: { purpose: dial, outbound: direct }   # 直连出站在拨号时问
+  server: local
+```
+
+大多数情况下根本不需要按 `purpose` 区分，只写域名规则即可；只有确实需要区分场景时才用到它。
+
+### 想法三：解析结果附带"出自哪个服务器"
+
+每个连接都会记录：
+
+```
+ip          = 1.1.1.1
+resolved_by = remote      ← 这个 IP 是问 remote 得到的
+```
+
+到了直连出站时，它先算出"我这次应该问哪个服务器"：
+
+- 如果和 `resolved_by` 是**同一个** → 直接使用这个 IP，不再重新解析
+- 如果**不同** → 重新解析（这是你在配置里明确要求的，而不是意外发生的）
+
+这就是配置中的 `reuse: same-upstream`。
+
+---
+
+## 4. 配置逐段解释
+
+### 4.1 `dns.servers` —— 有哪些 DNS 服务器
+
+```yaml
+- tag: local
+  address: udp://223.5.5.5
+  detour: direct
+```
+
+- `tag`：服务器的名字，供其他地方引用
+- `address`：服务器地址
+- `detour`：**这条 DNS 查询本身**从哪个出站发出。国外 DoH 一般走 `proxy`，否则可能被干扰
+
+这里只是列出可用的服务器，并不决定由谁来用。
+
+**fake-ip 也是一种 server：**
+
+```yaml
+- tag: fake
+  type: fake-ip
+  inet4-range: 198.18.0.0/15
+  inet6-range: fc00::/18
+```
+
+它不真正解析，而是从地址池里挑一个假 IP 返回，并记下 `198.18.0.5 ↔ a.com`。客户端连接 `198.18.0.5` 时，代理软件就知道它其实想访问 `a.com`。
+
+- 地址池和映射表**全局只有一份**。连接不管从哪个入站进来，只要目标落在地址池里就去反查。
+- **fake 只回答 `purpose=client` 的查询。** 路由和直连拨号要的是真实 IP，如果拿到假 IP 就全乱了，所以在 `route` / `dial` 时，指向 fake 的规则会被自动跳过，继续往下匹配。
+
+> 注意：`remote` 的地址写的是 IP（`1.1.1.1`）。如果写成域名（如 `dns.google`），还得先解析这个域名，又会遇到 4.6 节"代理节点域名"那样的先有鸡还是先有蛋的问题。草稿暂时要求 DNS 服务器地址写成 IP。
+
+### 4.2 `dns.cache` —— 缓存
+
+缓存的 key 是 `(服务器, 域名, 记录类型)`。同一个域名问同一个服务器，第二次一定会命中缓存，所以"同一个服务器被问两次"不会产生额外的网络请求。
+
+### 4.3 `dns.rules` —— 分流表（核心）
+
+```yaml
+rules:
+  - match: { domain-set: [geosite:private, "+.lan", "+.local"] }  # 局域网域名 → local
+    server: local
+  - match: { inbound: tun-in, qtype: [A, AAAA] }   # tun-in 的客户端查询 → 假 IP
+    server: fake
+  - match: { domain-set: geosite:cn }          # 国内域名 → local
+    server: local
+  - match: { domain-set: geosite:geolocation-!cn }  # 国外域名 → remote
+    server: remote
+  - match: { purpose: dial, outbound: direct } # 直连拨号的其他域名 → local
+    server: local
+final: remote                                  # 兜底
+```
+
+从上往下匹配，**命中第一条就停止**。规则的顺序就是优先级（第 6 节会用到这一点）。
+
+- 第 1 条放在 fake 前面，局域网域名就不会拿到假 IP。这就是 mihomo `fake-ip-filter` 的作用，在这里只是规则顺序。
+- 第 2 条决定**哪些查询用假 IP**。上面的写法只对 `tun-in` 生效，从 `lan-dns` 进来的查询不命中，往下拿真实 IP。想对所有入站都用假 IP，去掉 `inbound` 即可。
+- 第 2 条在 `route` / `dial` 时自动跳过（见 4.1），不需要手写 `purpose: client`。
+
+### 4.4 `inbounds` —— 查询怎么进来
+
+**入站只负责把查询送进来，怎么回答全部由分流表决定。** 入站上没有 `mode`，也没有 fake-ip 设置。
+
+```yaml
+inbounds:
+  - tag: lan-dns          # 给局域网设备用的 DNS 端口
+    type: dns
+    listen: 0.0.0.0:53
+  - tag: tun-in
+    type: tun
+    system-dns: true      # 把系统 DNS 设成 TUN 网段里的地址
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+```
+
+DNS 查询进入 DNS 模块有三种方式：
+
+| 入口 | 处理 |
+|---|---|
+| 发给 `type: dns` 入站 | 必然是 DNS，直接交给 DNS 模块 |
+| 发给 TUN 自己的 DNS 地址（`system-dns`） | 必然是 DNS，直接交给 DNS 模块 |
+| 混在其他流量里、发往别处 53 端口的包（写死 `8.8.8.8` 的应用、socks5 UDP 里的 DNS） | 由路由规则决定要不要劫持（4.5 节的 `hijack-dns`） |
+
+一句话："发给我们自己的"自动处理，"发给别人的"交给规则。
+
+所谓 fake-ip 模式 / real-ip 模式，现在只是分流表的结果：查询命中了指向 `fake` 的规则，就是 fake-ip；否则就是 real-ip，真解析（`purpose = client`）并记下 `resolved_by`。不同入站想要不同行为，用 `inbound` 条件区分即可（见 4.3）。
+
+**为什么不把 fake-ip 放在入站上？** 入站一多就会出问题：局域网设备通过 `lan-dns` 拿到假 IP，随后的连接却可能从 tproxy 入站进来，反查必须查同一张表。地址池和映射表本来就是全局的，挂在某个入站下面在概念上是错的。
+
+**socks5 / http 入站不需要劫持。** 应用直接把域名交给我们（socks5h、HTTP CONNECT）。如果应用先在本地解析，它的查询走的是系统 DNS，根本不经过我们。
+
+TUN 地址与 fake-ip 地址池的关系、TUN 接管哪些 IP，见 [tun.md](tun.md)。
+
+### 4.5 `route` —— 路由
+
+```yaml
+rules:
+  - match: { port: 53 }                     # 发往别处 53 端口的流量
+    action: hijack-dns                      # 交给 DNS 模块
+  - match: { domain-set: geosite:cn }       # 只看域名
+    outbound: direct
+  - match: { domain-set: geosite:geolocation-!cn }
+    outbound: proxy
+  - match: { rule-set: my-mixed-list }      # 混合：既有域名又有 IP
+    outbound: proxy
+  - match: { ip-set: geoip:private }        # 看 IP，但不主动解析
+    outbound: direct
+    no-resolve: true
+  - match: { ip-set: geoip:cn }             # 看 IP
+    outbound: direct
+final: proxy
+```
+
+一条规则的结果是 `outbound`（交给某个出站），或者 `action`（特殊处理）。`hijack-dns` 把这条流量当作 DNS 查询交给 DNS 模块，对所有入站都生效。某个入站不想被劫持，就在 `match` 里加上 `inbound` 条件。这和 sing-box 的做法相同（`route/route.go` 中的 `RuleActionHijackDNS`）。mihomo 则是把 `dns-hijack` 写在 TUN 上，只对 TUN 生效。
+
+规则**从上往下按顺序匹配**。解析时机是**用到时再解析**：
+
+1. 遇到第一条需要 IP 的规则时，才去解析（`purpose = route`），结果记在连接上，后面的规则直接使用。
+2. 混合规则集：先比对其中的域名条目；没命中，且集合里有 IP 条目时，才触发解析。
+3. 如果在第一条 IP 规则之前就已经命中，就不会解析。
+
+**匹配结果与"一开始就解析"完全相同**，所以不存在顺序上的陷阱。只是对那些靠域名规则就能决定的连接，省掉了一次解析。之所以不在一开始就解析，是因为那样会：
+
+- 让 fake-ip 失去意义（本地每个域名都要查一遍）
+- 让每个连接都等待 DNS，DNS 一慢就全部变慢
+- 把本该走代理的域名也发给某个 DNS，造成泄露
+
+**`no-resolve: true`**：这条规则只用连接上**已有**的 IP 匹配（比如客户端直接访问 IP、或 real-ip 模式下已经带着 IP），不会为它专门发起解析。
+
+想知道某个连接"到底有没有解析、在哪里解析、问的是谁"，可以在日志或面板上展示，例如："在第 5 条规则处解析，使用 remote"。
+
+### 4.6 `outbounds` —— 出站
+
+**直连：**
+
+```yaml
+resolve:
+  server: policy          # 按分流表查（purpose=dial, outbound=direct）
+  reuse: same-upstream
+```
+
+| `reuse` 值 | 连接上已有 IP 时 | 适合的场景 |
+|---|---|---|
+| `same-upstream`（默认） | 是同一个服务器解析的就复用，否则重新解析 | 大多数情况 |
+| `always` | 有 IP 就复用 | 要求"判断时的 IP = 实际连接的 IP" |
+| `never` | 总是重新解析 | 与 mihomo 行为一致 |
+
+`server` 也可以直接写成某个服务器的 tag（例如 `local`），相当于 mihomo 的 `direct-nameserver`。
+
+**代理：**
+
+```yaml
+server: a.example.com
+server-resolve: local     # 节点自己的域名用哪个 DNS 解析
+target: remote            # 目标域名交给远端解析
+```
+
+`server-resolve` 对应时刻 ④：代理节点经常写成域名，连接它之前得先查出它的 IP。
+
+这一步**不能走代理**。假如用 `remote`（`detour: proxy`）去查 `a.example.com`：
+
+```
+要连 proxy-a → 需要 a.example.com 的 IP
+  → 问 remote，但 remote 的查询要通过 proxy-a 发出
+    → 要连 proxy-a → 需要 a.example.com 的 IP → ……（死循环）
+```
+
+所以 `server-resolve` 必须指向一个 `detour: direct` 的服务器。程序在加载配置时可以检查这一点，不满足就报错。
+
+这个设置写在出站上，而不放进分流表，是因为它和域名无关，只取决于"这是个代理节点"，写在节点旁边更直观。它对应 mihomo 的 `proxy-server-nameserver`。
+
+---
+
+## 5. 完整流程示例
+
+以下示例都使用 [config.yaml](config.yaml) 的默认配置。为了方便对照，分流表的 5 条规则简称为：
+
+```
+D1 局域网 → local    D2 tun-in → fake    D3 cn → local    D4 !cn → remote    D5 直连拨号 → local
+```
+
+### 例 1：从 tun-in 访问国内网站 `baidu.com`
+
+```
+① 客户端问 baidu.com（inbound=tun-in）
+   → D1 没命中，D2 命中 → fake → 返回假 IP 198.18.0.5（没有真正解析）
+② 路由：geosite:cn 命中 → direct（还没遇到 IP 规则，没有解析）
+③ 直连拨号：resolved_by 为空 → 查分流表（purpose=dial, outbound=direct）
+   → D2 跳过（fake 只回答 client）→ D3 命中 → local
+   → 问 local，得到真实 IP，发起连接
+```
+**共解析 1 次。**
+
+### 例 2：从 tun-in 访问国外网站 `google.com`
+
+```
+① D2 → 返回假 IP
+② 路由：geolocation-!cn 命中 → proxy
+④ 代理：用 local 解析 a.example.com（首次连接后走缓存）
+   把 "google.com" 原样发给远端，由远端解析
+```
+**目标域名本地解析 0 次。**
+
+### 例 3：从 tun-in 访问一个不在任何列表里的域名 `x.com`
+
+```
+① D2 → 返回假 IP
+② 路由：
+   域名规则都没命中
+   混合规则集 my-mixed-list：域名条目没命中 → 需要比对 IP 条目 → 触发解析
+     查分流表（purpose=route）→ D2 跳过，其他都没命中 → final: remote
+     得到 IP 5.5.5.5，记录 resolved_by=remote
+     IP 条目也没命中
+   geoip:private：用已有的 5.5.5.5 比对，没命中
+   geoip:cn：用已有的 5.5.5.5 比对，命中 → direct
+③ 直连拨号：查分流表（purpose=dial, outbound=direct）
+   → D5 命中 → local
+   local ≠ remote → 重新解析，得到 6.6.6.6
+```
+**共解析 2 次，并且判断用的 IP（5.5.5.5）和实际连接的 IP（6.6.6.6）不同。** 这正是 mihomo 中问题 B 的情况。区别在于，这里是配置明确要求的结果，并且可以修改：
+
+- 想让判断和连接一致 → 直连设置 `reuse: always`
+- 想让直连统一用国内 DNS，接受两次解析 → 保持现状
+
+### 例 4：你最初提到的场景
+
+> 域名 `a.com` 在 DNS 规则里配置为用 remote，但路由规则让它走直连
+
+假设 `a.com` 属于 `geosite:geolocation-!cn`，同时用户在路由中加了一条 `a.com → direct`。
+
+**局域网设备通过 `lan-dns` 查询（不命中 D2，即 real-ip）：**
+```
+① 客户端问 a.com（inbound=lan-dns）→ D2 不命中 → D4 → remote
+   → 得到 IP，记录 resolved_by=remote
+② 路由 → direct
+③ 直连拨号：查分流表（purpose=dial, outbound=direct, 域名=a.com）
+   → D4 先命中 → remote
+   remote == resolved_by → 复用，不再解析
+```
+**共解析 1 次，客户端拿到的 IP 就是实际连接的 IP。**
+
+---
+
+## 6. 常见需求怎么配
+
+### "直连一律用国内 DNS，不管域名是什么"
+
+把直连规则移到分流表**最前面**：
+
+```yaml
+rules:
+  - match: { purpose: dial, outbound: direct }   # ← 移到第一条
+    server: local
+  - match: { domain-set: geosite:cn }
+    server: local
+  ...
+```
+
+或者直接在出站里指定：`resolve: { server: local }`。
+
+代价是：例 4 会变成解析 2 次（remote 一次，local 一次）。
+
+### "路由判断用的 IP 必须就是实际连接的 IP"
+
+```yaml
+outbounds:
+  - tag: direct
+    resolve:
+      reuse: always
+```
+
+### "我就想要和 mihomo 一样的行为"
+
+```yaml
+outbounds:
+  - tag: direct
+    resolve:
+      server: local       # 相当于 direct-nameserver
+      reuse: never
+```
+
+### "不想在本地解析任何目标域名"
+
+使用 fake-ip，并且给所有 IP 规则加上 `no-resolve: true`（或者干脆不写 IP 规则）。走直连的连接仍然需要在拨号时解析一次，这是不可避免的。
+
+---
+
+## 7. 还没想清楚的问题
+
+1. **`purpose` 是否值得保留？**（倾向保留）用户手写时，实际只用到 `dial + outbound` 这一种组合，也许可以简化成 `match: { outbound: direct }`（隐含"拨号时"）。但内核内部必须区分 `client` 和其他 purpose，因为 fake 只回答 `client`（4.1）。所以这个概念要保留，只是用户很少需要手写。
+2. **`reuse` 的默认值应该是 `same-upstream` 还是 `always`？** `always` 最符合直觉，但直连有可能连到不是最优、甚至被污染的 IP。
+3. **real-ip 模式下，回答客户端之前要不要先跑一遍路由，预测这个域名会走哪个出站？** 对纯域名规则可以预测准确，遇到 IP 规则就又会变成"先有鸡还是先有蛋"的问题。
+4. **DNS 服务器地址允许写域名吗？** 允许的话，需要再加一个类似 `server-resolve` 的设置来解析它（对应 mihomo 的 `default-nameserver`）。
+5. **fake 应答查询 A/AAAA 以外的类型怎么办？** 4.3 的例子用 `qtype: [A, AAAA]` 限定。如果用户漏写，fake 收到 HTTPS、MX 等查询时，应该返回空结果，还是跳过继续往下匹配？倾向跳过，与 `route` / `dial` 时的处理一致。
+6. **路由规则的结果形式。** 目前是 `outbound:` 与 `action:` 二选一。以后还会有 `reject` 等动作，是否统一写成 `action:`（`outbound` 也算一种 action），等路由规则设计时再定。

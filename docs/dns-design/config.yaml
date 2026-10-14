@@ -1,0 +1,170 @@
+# DNS 配置模型草稿（仅用于讨论，字段名均可改）
+# 配套说明见同目录 README.md
+
+# ============================================================
+# 一、DNS：一套上游 + 一张分流表，所有场景共用
+# ============================================================
+dns:
+  # 1. 有哪些 DNS 服务器可用（只是列出来，不决定谁用谁）
+  servers:
+    - tag: local                # 国内 DNS，直连发出
+      address: udp://223.5.5.5
+      detour: direct            # 这条 DNS 查询本身从哪个出站发出去
+    - tag: remote               # 国外 DNS，走代理发出
+      address: https://1.1.1.1/dns-query
+      detour: proxy
+    - tag: fake                 # fake-ip 也只是一种 server：不真解析，从地址池里发假 IP
+      type: fake-ip             # 地址池和"假 IP ↔ 域名"映射表全局只有一份，与入站无关
+      inet4-range: 198.18.0.0/15
+      inet6-range: fc00::/18
+
+  # 2. 缓存：以 (服务器, 域名, 记录类型) 为 key
+  #    同一个域名问同一个服务器，第二次一定命中缓存
+  cache:
+    enabled: true
+    max-entries: 4096
+    optimistic: true            # 过期后先返回旧值，后台再刷新
+
+  # 3. 分流表：某个域名该问哪个服务器
+  #    从上往下匹配，命中第一条就停止
+  #    每次解析都会附带“是谁在问”（purpose），规则可以按它来区分
+  #      client = 客户端程序发来的 DNS 查询
+  #      route  = 路由规则需要 IP 才能判断
+  #      dial   = 出站准备连接，需要 IP（附带 outbound = 哪个出站）
+  #    每次解析也都附带 inbound（连接或查询从哪个入站进来）
+  rules:
+    - match: { domain-set: [geosite:private, "+.lan", "+.local"] }
+      server: local             # 局域网域名要真实 IP（相当于 mihomo 的 fake-ip-filter）
+    - match: { inbound: tun-in, qtype: [A, AAAA] }
+      server: fake              # tun-in 进来的查询用假 IP；lan-dns 进来的不命中，拿真实 IP
+                                # fake 只回答 purpose=client：route / dial 时这条自动跳过
+    - match: { domain-set: geosite:cn }
+      server: local
+    - match: { domain-set: geosite:geolocation-!cn }
+      server: remote
+    - match: { purpose: dial, outbound: direct }
+      server: local
+  final: remote                 # 都没命中时用这个
+
+# ============================================================
+# 二、入站
+# ============================================================
+# 入站只负责把流量（包括 DNS 查询）送进来；DNS 怎么回答全部由 dns.rules 决定。
+# DNS 查询进入 DNS 模块的三种方式：
+#   发给 type: dns 入站            → 必然是 DNS，直接交给 DNS 模块
+#   发给 TUN 自己的 DNS 地址       → 必然是 DNS，直接交给 DNS 模块（见 system-dns）
+#   混在其他流量里、发往别处的 53  → 由路由规则决定要不要劫持（见 route 的 hijack-dns）
+inbounds:
+  - tag: lan-dns                # 给局域网设备用的 DNS 端口，只是一个监听，没有 mode
+    type: dns
+    listen: 0.0.0.0:53
+
+  - tag: tun-in
+    type: tun
+    address: [172.19.0.1/30]    # TUN 网卡自己的地址，不写用默认值
+                                # 与 fake-ip 地址池无关，但不能重叠（重叠报错）
+                                # 接管哪些 IP 暂不设计，以后由 TUN 规则统一管理（见 tun.md）
+    system-dns: true            # 把系统 DNS 设置成 TUN 网段里的地址（默认 address 的下一个，172.19.0.2）
+                                # 发往这个地址的查询直接交给 DNS 模块
+    sniff: true                 # 从 TLS/HTTP 中嗅探出域名
+
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+# ============================================================
+# 三、路由：决定连接走哪个出站
+# ============================================================
+# 从上往下按顺序匹配。
+# 遇到第一条需要 IP 的规则时才自动解析（purpose=route），结果记在连接上，后续规则直接使用。
+# 在此之前就命中的连接不会触发解析。
+# 匹配结果与“一开始就解析”完全相同，只是省掉了不必要的解析。
+# 一条规则的结果是 outbound（交给某个出站），或者 action（特殊处理）。
+route:
+  rules:
+    # 任何入站里发往别处 53 端口的流量（写死 8.8.8.8 的应用、socks5 UDP 里的 DNS）
+    # 都交给 DNS 模块。不想劫持某个入站，就在 match 里加 inbound 条件
+    - match: { port: 53 }
+      action: hijack-dns
+
+    - match: { domain-set: geosite:cn }
+      outbound: direct
+    - match: { domain-set: geosite:geolocation-!cn }
+      outbound: proxy
+
+    # 混合规则集（同时包含域名和 IP）：
+    # 先比对域名条目，没命中且集合里有 IP 条目时才触发解析
+    - match: { rule-set: my-mixed-list }
+      outbound: proxy
+
+    # no-resolve：只用连接上已有的 IP 匹配，不主动触发解析
+    - match: { ip-set: geoip:private }
+      outbound: direct
+      no-resolve: true
+
+    - match: { ip-set: geoip:cn }   # 第一条需要 IP 的规则 → 在这里解析（若前面还没解析过）
+      outbound: direct
+  final: proxy
+
+# ============================================================
+# 四、出站
+# ============================================================
+outbounds:
+  - tag: direct
+    type: direct
+    resolve:
+      server: policy            # policy：按分流表查（purpose=dial, outbound=direct）
+                                # 也可以写具体的 tag，例如 local，强制使用
+      reuse: same-upstream      # 连接上已经有 IP 时怎么办：
+                                #   same-upstream：之前那个 IP 和这次要问的是同一个服务器 → 直接用
+                                #   always：有 IP 就直接用
+                                #   never：总是重新解析（mihomo 目前的 TCP 行为）
+
+  - tag: proxy-a
+    type: vless
+    server: a.example.com
+    server-resolve: local       # 节点自己的域名用哪个 DNS 解析
+                                # 必须是 detour: direct 的服务器，否则会死循环
+    target: remote              # remote：把目标域名原样发给远端，由远端解析
+                                # local：本地解析后把 IP 发给远端
+
+  # ---------- 分组：本身也是出站，只是“从几条路线里挑一条” ----------
+  # 分组的策略参数还没设计，这里只演示 members（详见 providers.md 第 6 节）
+  # members 的每一项：
+  #   字符串 = 点名一个手写条目（可以是分组）
+  #   映射   = 查询，在所有非分组出站中挑选
+  #            from：来源，可写多个；不写 = 所有来源；config = 手写的条目
+  #            name：名字正则    type：协议类型    not：从本项结果中排除
+  #            同一项内字段为“且”，字段内列表为“或”
+  # 从上往下展开，按 id 去重（先出现的保留），顺序即书写顺序
+  - tag: proxy
+    type: selector
+    members: [auto, proxy-a, direct]
+
+  - tag: auto
+    type: url-test
+    members:
+      - proxy-a
+      - { from: [sub1, sub2], name: "香港|HK" }
+      - { from: sub3, name: "日本", not: { name: "IPLC" } }
+
+# ============================================================
+# 五、provider：配置片段的来源
+# ============================================================
+# 定期拉取一份与主配置格式相同的片段，合并进 outbounds / inbounds。
+# 合并后的条目自动带上 provider 标记，id = provider/tag。详见 providers.md
+# provider 的名字不能叫 config（保留给“手写的条目”）
+providers:
+  - tag: sub1
+    url: https://example.com/sub
+    interval: 1h
+    format: auto                # 自家格式 / clash yaml / base64 链接，统一转成自家格式
+    allow: [outbounds]          # 允许提供哪些部分，默认只有 outbounds
+                                # inbounds 必须显式写出（会在本机开端口）
+    drop: { name: "剩余|过期|官网" }   # 加载时丢弃的条目（结构同 members 的查询）
+  - tag: sub2
+    url: https://example.com/sub2
+    interval: 1h
+  - tag: sub3
+    url: https://example.com/sub3
+    interval: 1h
