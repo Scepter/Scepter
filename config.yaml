@@ -1,0 +1,23 @@
+# spectra 原型配置示例
+# 运行：cargo run -- config.yaml
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: direct
+    type: direct
+  - tag: proxy
+    type: socks
+    server: 127.0.0.1:7890      # 换成你手上的上游 socks5 代理
+
+route:
+  rules:
+    - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"] }
+      outbound: direct
+    # 目标是域名时，走到这条才会解析（前面的规则命中就不解析）
+    - match: { ip-cidr: [127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] }
+      outbound: direct
+  final: proxy
