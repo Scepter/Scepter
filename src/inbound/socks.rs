@@ -4,28 +4,43 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 
 use crate::session::Metadata;
 use crate::socks5;
 use crate::tunnel::Tunnel;
 
-/// socks5 入站（只支持无认证、TCP CONNECT）。
-pub async fn serve(tag: String, listen: SocketAddr, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
+/// 监听端口。和 `serve` 分开，是为了让"端口被占用"这类错误在启动时就返回给调用方，
+/// 而不是等到后台任务里才出错。
+pub async fn bind(tag: &str, listen: SocketAddr) -> anyhow::Result<TcpListener> {
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("入站 {tag} 监听 {listen} 失败"))?;
     tracing::info!("入站 {tag} 监听 {listen}");
+    Ok(listener)
+}
 
+/// socks5 入站（只支持无认证、TCP CONNECT）。
+pub async fn serve(tag: String, listener: TcpListener, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
+    // 连接任务归属于这个入站，而不是直接用 tokio::spawn 放出去：
+    // 入站任务被取消时 conns 随之 drop，里面的连接也一起中止。Instance::stop 能停干净靠的就是这个。
+    let mut conns = JoinSet::new();
     loop {
-        let (stream, peer) = listener.accept().await?;
-        let tag = tag.clone();
-        let tunnel = tunnel.clone();
-        // 每条连接一个任务，互不影响
-        tokio::spawn(async move {
-            if let Err(e) = handle(stream, peer, tag, tunnel).await {
-                tracing::debug!("{peer} 连接结束: {e:#}");
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, peer) = accepted?;
+                let tag = tag.clone();
+                let tunnel = tunnel.clone();
+                // 每条连接一个任务，互不影响
+                conns.spawn(async move {
+                    if let Err(e) = handle(stream, peer, tag, tunnel).await {
+                        tracing::debug!("{peer} 连接结束: {e:#}");
+                    }
+                });
             }
-        });
+            // 回收已结束的连接任务，否则 JoinSet 会一直攒着它们的结果
+            Some(_) = conns.join_next() => {}
+        }
     }
 }
 

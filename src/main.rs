@@ -1,20 +1,8 @@
-mod config;
-mod dns;
-mod inbound;
-mod outbound;
-mod route;
-mod session;
-mod socks5;
-mod tunnel;
-
-use std::sync::Arc;
+//! 命令行外壳：负责日志、读配置文件、处理 Ctrl+C。内核逻辑都在 lib.rs 里。
+//! 这里不要加内核功能，App 等其他外壳用不到 main.rs。
 
 use anyhow::Context;
-use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
-
-use crate::config::{Config, InboundConfig};
-use crate::tunnel::Tunnel;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -27,25 +15,18 @@ async fn main() -> anyhow::Result<()> {
         .nth(1)
         .unwrap_or_else(|| "config.yaml".into());
     let text = std::fs::read_to_string(&path).with_context(|| format!("读取配置 {path} 失败"))?;
-    let config: Config = serde_yaml_ng::from_str(&text).context("配置格式错误")?;
+    let config = spectra::Config::parse(&text)?;
 
-    let tunnel = Arc::new(Tunnel::new(&config)?);
+    let mut instance = spectra::Instance::start(config).await?;
 
-    let mut inbounds = JoinSet::new();
-    for inbound in config.inbounds {
-        match inbound {
-            InboundConfig::Socks { tag, listen } => {
-                inbounds.spawn(inbound::socks::serve(tag, listen, tunnel.clone()));
-            }
+    // 内核出错或用户按 Ctrl+C，都先停干净再退出
+    let result = tokio::select! {
+        result = instance.wait() => result,
+        signal = tokio::signal::ctrl_c() => {
+            tracing::info!("收到 Ctrl+C，正在停止");
+            signal.map_err(Into::into)
         }
-    }
-    if inbounds.is_empty() {
-        anyhow::bail!("没有配置任何入站");
-    }
-
-    // 入站正常情况下一直运行；任何一个出错退出，整个程序就退出
-    while let Some(result) = inbounds.join_next().await {
-        result??;
-    }
-    Ok(())
+    };
+    instance.stop().await;
+    result
 }

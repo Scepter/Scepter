@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 
+use anyhow::Context;
 use ipnet::IpNet;
 use serde::Deserialize;
 
@@ -12,6 +13,13 @@ pub struct Config {
     pub inbounds: Vec<InboundConfig>,
     pub outbounds: Vec<OutboundConfig>,
     pub route: RouteConfig,
+}
+
+impl Config {
+    /// 从文本解析。只收文本、不读文件：配置从哪来（文件、App 传入、远程下载）是外壳的事。
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        serde_yaml_ng::from_str(text).context("配置格式错误")
+    }
 }
 
 /// `type` 字段决定是哪一种入站。
