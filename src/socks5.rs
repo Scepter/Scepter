@@ -34,22 +34,25 @@ pub async fn read_addr<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Address> {
             let mut ip = [0u8; 4];
             r.read_exact(&mut ip).await?;
             let port = r.read_u16().await?;
-            Address::Ip(SocketAddr::new(Ipv4Addr::from(ip).into(), port))
+            Address::from_ip(Ipv4Addr::from(ip).into(), port)
         }
         ATYP_IPV6 => {
             let mut ip = [0u8; 16];
             r.read_exact(&mut ip).await?;
             let port = r.read_u16().await?;
-            Address::Ip(SocketAddr::new(Ipv6Addr::from(ip).into(), port))
+            Address::from_ip(Ipv6Addr::from(ip).into(), port)
         }
         ATYP_DOMAIN => {
             let len = r.read_u8().await? as usize;
+            if len == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "域名为空"));
+            }
             let mut domain = vec![0u8; len];
             r.read_exact(&mut domain).await?;
             let domain = String::from_utf8(domain)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "域名不是合法的 UTF-8"))?;
             let port = r.read_u16().await?;
-            Address::Domain(domain, port)
+            Address::from_host(domain, port)
         }
         _ => {
             return Err(io::Error::new(

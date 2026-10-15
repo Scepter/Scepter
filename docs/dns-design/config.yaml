@@ -19,7 +19,7 @@ dns:
       inet6-range: fc00::/18
 
   # 2. 缓存：以 (服务器, 域名, 记录类型) 为 key
-  #    同一个域名问同一个服务器，第二次一定命中缓存
+  #    同一个域名问同一个服务器，缓存有效期内第二次直接命中缓存
   cache:
     enabled: true
     max-entries: 4096
@@ -78,7 +78,8 @@ inbounds:
 # 从上往下按顺序匹配。
 # 遇到第一条需要 IP 的规则时才自动解析（purpose=route），结果记在连接上，后续规则直接使用。
 # 在此之前就命中的连接不会触发解析。
-# 匹配结果与“一开始就解析”完全相同，只是省掉了不必要的解析。
+# 不带 no-resolve 的规则，匹配结果与“一开始就解析”完全相同，只是省掉了不必要的解析。
+# 带 no-resolve 的规则只看匹配到它时已有的 IP，结果会受前面规则是否触发过解析的影响（见 README 4.5）。
 # 一条规则的结果是 outbound（交给某个出站），或者 action（特殊处理）。
 route:
   rules:
@@ -124,7 +125,8 @@ outbounds:
     type: vless
     server: a.example.com
     server-resolve: local       # 节点自己的域名用哪个 DNS 解析
-                                # 必须是 detour: direct 的服务器，否则会死循环
+                                # 第一版要求是 detour: direct 的服务器，最简单的防成环办法
+                                # （完整的成环检查等做 detour 和分组时再设计，见 README 4.6）
     target: remote              # remote：把目标域名原样发给远端，由远端解析
                                 # local：本地解析后把 IP 发给远端
 

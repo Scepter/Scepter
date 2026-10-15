@@ -78,6 +78,12 @@ impl Socks {
         let mut head = [0u8; 3];
         stream.read_exact(&mut head).await?;
         socks5::read_addr(&mut stream).await?;
+        if head[0] != socks5::VERSION || head[2] != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("上游 socks5 回复头不合法: {head:?}"),
+            ));
+        }
         if head[1] != socks5::REPLY_SUCCEEDED {
             return Err(io::Error::other(format!(
                 "上游 socks5 拒绝连接，错误码 {}",

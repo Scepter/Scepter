@@ -11,14 +11,18 @@
 //! 域名编码成一串"长度 + 内容"，以 0 结尾：`www.example.com` → `3 www 7 example 3 com 0`。
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 /// 标志位：这是一个应答（QR）。
 const FLAG_RESPONSE: u16 = 0x8000;
+/// 标志位：应答被截断了（TC），完整结果要用 TCP 查。
+const FLAG_TRUNCATED: u16 = 0x0200;
 /// 标志位：请服务器帮我们递归查询（RD）。
 const FLAG_RECURSION_DESIRED: u16 = 0x0100;
 /// 类别：互联网（IN）。
 const CLASS_IN: u16 = 1;
+/// 记录类型：SOA。查不到记录时，服务器用它告诉我们这个"查不到"能缓存多久。
+const TYPE_SOA: u16 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RecordType {
@@ -67,68 +71,100 @@ pub fn id(buf: &[u8]) -> Option<u16> {
 pub struct Answer {
     /// 可能为空：域名不存在，或者没有这种类型的记录。
     pub ips: Vec<IpAddr>,
-    /// 这些记录里最小的 TTL（秒）。`ips` 为空时没有意义。
-    pub ttl: u32,
+    /// 这个结果能缓存多久（秒）。None = 不该缓存。
+    pub ttl: Option<u32>,
 }
 
-/// 从应答里取出 `rtype` 类型的 IP。
+/// 从应答里取出 `rtype` 类型的 IP。`domain` 是查询时的域名（已 normalize）。
 ///
-/// 不检查回答里的域名：递归服务器会把 CNAME 链和最终的 A/AAAA 一起返回，
+/// 先核对应答里的问题是不是我们问的那个，对不上就当作错误的包。
+/// 不检查回答记录的域名：递归服务器会把 CNAME 链和最终的 A/AAAA 一起返回，
 /// 这里直接收下所有对应类型的记录。
-pub fn decode_response(buf: &[u8], rtype: RecordType) -> io::Result<Answer> {
+pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Result<Answer> {
     let mut r = Reader { buf, pos: 0 };
     let _id = r.u16()?;
     let flags = r.u16()?;
     let questions = r.u16()?;
     let answers = r.u16()?;
-    r.take(4)?; // 授权数、附加数：用不到
+    let authorities = r.u16()?;
+    let _additionals = r.u16()?;
 
     if flags & FLAG_RESPONSE == 0 {
         return Err(invalid("不是应答报文"));
     }
+    if flags & FLAG_TRUNCATED != 0 {
+        // 完整的结果要用 TCP 重新查。还没做 TCP，先报错，也不缓存
+        return Err(io::Error::other("应答被截断（暂不支持用 TCP 重查）"));
+    }
+
+    // 问题部分：必须正好是我们问的那一个
+    if questions != 1 {
+        return Err(invalid("应答里的问题数不对"));
+    }
+    let name = r.read_name()?;
+    let qtype = r.u16()?;
+    let qclass = r.u16()?;
+    if !name.eq_ignore_ascii_case(domain) || qtype != rtype.code() || qclass != CLASS_IN {
+        return Err(invalid(format!("应答对应的问题是 {name}，不是 {domain}")));
+    }
+
     match flags & 0x000f {
-        0 => {}
-        // NXDOMAIN：域名不存在。不算错误，只是没有记录
-        3 => {
-            return Ok(Answer {
-                ips: vec![],
-                ttl: 0,
-            });
-        }
+        // 3 = NXDOMAIN：域名不存在。不算错误，只是没有记录
+        0 | 3 => {}
         code => return Err(io::Error::other(format!("服务器返回错误码 {code}"))),
     }
 
-    for _ in 0..questions {
-        r.skip_name()?;
-        r.take(4)?; // 类型、类别
-    }
-
+    // 回答部分。TTL 取所有记录（包括 CNAME）里最小的：别名过期了，结果也就不能再用
     let mut ips = Vec::new();
-    let mut ttl = u32::MAX;
+    let mut min_ttl = u32::MAX;
     for _ in 0..answers {
-        r.skip_name()?;
-        let record_type = r.u16()?;
-        let class = r.u16()?;
-        let record_ttl = r.u32()?;
-        let len = r.u16()? as usize;
-        let data = r.take(len)?;
-        if class != CLASS_IN || record_type != rtype.code() {
+        let record = r.record()?;
+        if record.class != CLASS_IN {
+            continue;
+        }
+        min_ttl = min_ttl.min(record.ttl);
+        if record.rtype != rtype.code() {
             continue; // 比如 CNAME
         }
-        let ip = match (rtype, data.len()) {
-            (RecordType::A, 4) => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(data).unwrap())),
-            (RecordType::Aaaa, 16) => {
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(data).unwrap()))
-            }
+        let ip = match (rtype, record.data.len()) {
+            (RecordType::A, 4) => IpAddr::from(<[u8; 4]>::try_from(record.data).unwrap()),
+            (RecordType::Aaaa, 16) => IpAddr::from(<[u8; 16]>::try_from(record.data).unwrap()),
             _ => return Err(invalid("记录长度不对")),
         };
         ips.push(ip);
-        ttl = ttl.min(record_ttl);
     }
-    if ips.is_empty() {
-        ttl = 0;
+    if !ips.is_empty() {
+        return Ok(Answer {
+            ips,
+            ttl: Some(min_ttl),
+        });
+    }
+
+    // 没有记录：能缓存多久由授权部分的 SOA 记录决定（RFC 2308），
+    // 取 SOA 记录本身的 TTL 和它数据里最后一个字段 MINIMUM 中较小的。没有 SOA 就不缓存
+    let mut ttl = None;
+    for _ in 0..authorities {
+        let record = r.record()?;
+        if record.class == CLASS_IN && record.rtype == TYPE_SOA && record.data.len() >= 4 {
+            let minimum =
+                u32::from_be_bytes(record.data[record.data.len() - 4..].try_into().unwrap());
+            ttl = Some(record.ttl.min(sanitize_ttl(minimum)));
+            break;
+        }
     }
     Ok(Answer { ips, ttl })
+}
+
+struct Record<'a> {
+    rtype: u16,
+    class: u16,
+    ttl: u32,
+    data: &'a [u8],
+}
+
+/// 最高位为 1 的 TTL 按 0 处理（RFC 2181 §8）。
+fn sanitize_ttl(ttl: u32) -> u32 {
+    if ttl > i32::MAX as u32 { 0 } else { ttl }
 }
 
 struct Reader<'a> {
@@ -156,6 +192,38 @@ impl<'a> Reader<'a> {
 
     fn u32(&mut self) -> io::Result<u32> {
         Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    /// 读一条资源记录：域名 | 类型 | 类别 | TTL | 数据长度 | 数据。
+    fn record(&mut self) -> io::Result<Record<'a>> {
+        self.skip_name()?;
+        let rtype = self.u16()?;
+        let class = self.u16()?;
+        let ttl = sanitize_ttl(self.u32()?);
+        let len = self.u16()? as usize;
+        let data = self.take(len)?;
+        Ok(Record {
+            rtype,
+            class,
+            ttl,
+            data,
+        })
+    }
+
+    /// 读出问题部分的域名。它紧跟在头部后面，前面没有可以指向的名字，所以不会有压缩指针。
+    fn read_name(&mut self) -> io::Result<String> {
+        let mut labels = Vec::new();
+        loop {
+            let len = self.u8()?;
+            if len == 0 {
+                break;
+            }
+            if len & 0xc0 != 0 {
+                return Err(invalid("问题里的域名格式不对"));
+            }
+            labels.push(String::from_utf8_lossy(self.take(len as usize)?).into_owned());
+        }
+        Ok(labels.join("."))
     }
 
     /// 跳过一个域名。我们不需要读出它，只要知道它在哪结束。
@@ -198,22 +266,54 @@ mod tests {
         assert!(encode_query(1, "a..b", RecordType::A).is_err());
     }
 
-    #[test]
-    fn decode() {
+    /// 在 `a.bc` 的 A 查询上改出一个应答。
+    fn response(answers: u8, authorities: u8) -> Vec<u8> {
         let mut resp = encode_query(0x1234, "a.bc", RecordType::A).unwrap();
         resp[2] = 0x81; // 应答 + RD
         resp[3] = 0x80; // RA
-        resp[7] = 2; // 两条回答
-        // 第一条：CNAME，名字用压缩指针指向问题里的域名（偏移 12）
-        resp.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 12]);
+        resp[7] = answers;
+        resp[9] = authorities;
+        resp
+    }
+
+    #[test]
+    fn decode() {
+        let mut resp = response(2, 0);
+        // 第一条：CNAME，TTL 10，名字用压缩指针指向问题里的域名（偏移 12）
+        resp.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 10, 0, 2, 0xc0, 12]);
         // 第二条：A 1.2.3.4，TTL 30
         resp.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 1, 2, 3, 4]);
 
-        let answer = decode_response(&resp, RecordType::A).unwrap();
+        let answer = decode_response(&resp, "a.bc", RecordType::A).unwrap();
         assert_eq!(answer.ips, vec![IpAddr::from([1, 2, 3, 4])]);
-        assert_eq!(answer.ttl, 30);
+        // 取整条链里最小的 TTL（CNAME 的 10）
+        assert_eq!(answer.ttl, Some(10));
 
+        // 问的不是这个域名 / 类型
+        assert!(decode_response(&resp, "x.bc", RecordType::A).is_err());
+        assert!(decode_response(&resp, "a.bc", RecordType::Aaaa).is_err());
         // 截断的报文
-        assert!(decode_response(&resp[..resp.len() - 2], RecordType::A).is_err());
+        assert!(decode_response(&resp[..resp.len() - 2], "a.bc", RecordType::A).is_err());
+
+        // TC 标志
+        resp[2] |= 0x02;
+        assert!(decode_response(&resp, "a.bc", RecordType::A).is_err());
+    }
+
+    #[test]
+    fn negative_ttl() {
+        // 没有 SOA：不缓存
+        let resp = response(0, 0);
+        let answer = decode_response(&resp, "a.bc", RecordType::A).unwrap();
+        assert!(answer.ips.is_empty());
+        assert_eq!(answer.ttl, None);
+
+        // SOA 记录 TTL 300，MINIMUM 60 → 60
+        let mut resp = response(0, 1);
+        resp.extend_from_slice(&[0xc0, 12, 0, 6, 0, 1, 0, 0, 1, 44, 0, 24]);
+        resp.extend_from_slice(&[0xc0, 12, 0xc0, 12]); // MNAME、RNAME
+        resp.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 60]);
+        let answer = decode_response(&resp, "a.bc", RecordType::A).unwrap();
+        assert_eq!(answer.ttl, Some(60));
     }
 }

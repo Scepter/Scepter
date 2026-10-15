@@ -144,6 +144,8 @@ sequenceDiagram
 
 ## 图 4：新设计 · real-ip
 
+> 注意：图里"反查得到 a.com 和 X"是理想情况。同一个 IP 可能被多个域名、多个客户端、不同服务器的查询得到，连接本身无法证明它对应哪一次查询，所以反查出的域名和来源只能当作提示，路由以目标 IP 为准。见 [tun.md](tun.md) 4.2 第 4 条。
+
 ```mermaid
 sequenceDiagram
     autonumber

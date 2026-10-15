@@ -1,16 +1,20 @@
 //! Tunnel：把入站、路由、出站串起来。入站只需要调用 `connect`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::time::Duration;
 
 use anyhow::bail;
 use tokio::net::TcpStream;
 
-use crate::config::Config;
+use crate::config::{Config, InboundConfig};
 use crate::dns::Dns;
 use crate::outbound::Outbound;
 use crate::route::Router;
 use crate::session::Metadata;
+
+/// 出站建立连接最多花多久。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Tunnel {
     router: Router,
@@ -30,6 +34,14 @@ impl Tunnel {
             }
         }
 
+        let mut inbounds = HashSet::new();
+        for c in &config.inbounds {
+            let InboundConfig::Socks { tag, .. } = c;
+            if !inbounds.insert(tag.as_str()) {
+                bail!("入站 tag `{tag}` 重复");
+            }
+        }
+
         let router = Router::new(&config.route);
         // 加载时就检查规则引用的出站存不存在，而不是等连接来了才报错
         for tag in router.outbound_tags() {
@@ -40,6 +52,12 @@ impl Tunnel {
         for tag in dns.outbound_tags() {
             if !outbounds.contains_key(tag) {
                 bail!("DNS 规则引用了不存在的出站 `{tag}`");
+            }
+        }
+
+        for tag in router.inbound_tags().chain(dns.inbound_tags()) {
+            if !inbounds.contains(tag) {
+                bail!("规则引用了不存在的入站 `{tag}`");
             }
         }
 
@@ -64,7 +82,12 @@ impl Tunnel {
             ),
             None => tracing::info!("[{}] {} => {} -> {tag}", m.inbound, m.source, m.dst),
         }
-        // new() 已检查过，这里一定存在
-        self.outbounds[tag].connect(meta, &self.dns).await
+        // new() 已检查过，这里一定存在。整个建立过程（解析、TCP 连接、代理握手）共用一个时限
+        let connect = self.outbounds[tag].connect(meta, &self.dns);
+        tokio::time::timeout(CONNECT_TIMEOUT, connect)
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, format!("连接 {} 超时", meta.dst))
+            })?
     }
 }

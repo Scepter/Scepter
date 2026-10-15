@@ -90,7 +90,7 @@ impl Server {
 /// 解析结果，记着它是问哪个服务器得到的（设计里的 `resolved_by`）。
 #[derive(Debug)]
 pub struct Resolved {
-    /// 至少有一个。IPv4 在前。
+    /// 至少有一个。IPv4 在前。路由规则只看第一个。
     pub ips: Vec<IpAddr>,
     pub server: Arc<Server>,
 }
@@ -186,6 +186,13 @@ impl Dns {
             .flat_map(|r| r.outbound.iter().map(String::as_str))
     }
 
+    /// 分流表里引用的入站 tag，加载配置时用来检查有没有写错。
+    pub fn inbound_tags(&self) -> impl Iterator<Item = &str> {
+        self.rules
+            .iter()
+            .flat_map(|r| r.inbound.iter().map(String::as_str))
+    }
+
     /// 查分流表：这个查询该问哪个服务器。只选，不解析。
     /// 直连出站要先知道"这次该问谁"，才能判断能不能复用路由时的结果。
     pub fn pick(&self, query: &Query) -> &Arc<Server> {
@@ -245,9 +252,11 @@ impl Dns {
         }
         let request = message::encode_query(random_id(), domain, rtype)?;
         let response = udp::exchange(server.addr, &request).await?;
-        let answer = message::decode_response(&response, rtype)?;
-        self.cache
-            .insert(&server.tag, domain, rtype, answer.ips.clone(), answer.ttl);
+        let answer = message::decode_response(&response, domain, rtype)?;
+        if let Some(ttl) = answer.ttl {
+            self.cache
+                .insert(&server.tag, domain, rtype, answer.ips.clone(), ttl);
+        }
         Ok(answer.ips)
     }
 }

@@ -7,11 +7,6 @@ use std::time::{Duration, Instant};
 
 use super::message::RecordType;
 
-/// 没有记录（域名不存在，或者没有这种类型的记录）时缓存多久。
-/// 标准做法是读应答里 SOA 记录给的时间，这里先用固定值。
-/// 不缓存的话，只有 IPv4 的域名每次都要再问一遍 AAAA。
-const NEGATIVE_TTL: u32 = 30;
-
 type Key = (String, String, RecordType);
 
 struct Entry {
@@ -48,7 +43,6 @@ impl Cache {
         ips: Vec<IpAddr>,
         ttl: u32,
     ) {
-        let ttl = if ips.is_empty() { NEGATIVE_TTL } else { ttl };
         if ttl == 0 {
             return;
         }

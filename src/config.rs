@@ -5,7 +5,8 @@ use std::net::SocketAddr;
 
 use anyhow::Context;
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -25,13 +26,13 @@ impl Config {
 
 /// `type` 字段决定是哪一种入站。
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum InboundConfig {
     Socks { tag: String, listen: SocketAddr },
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum OutboundConfig {
     Direct {
         tag: String,
@@ -84,7 +85,7 @@ pub enum Reuse {
     SameUpstream,
     /// 有就复用。
     Always,
-    /// 总是重新解析。
+    /// 总是重新解析（仍然会用 DNS 缓存）。
     Never,
 }
 
@@ -119,15 +120,15 @@ pub struct DnsRuleConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct DnsMatchConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub inbound: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub domain: Vec<String>,
     /// 是谁在问。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub purpose: Vec<PurposeConfig>,
     /// 哪个出站在拨号时问。写了它，就只会匹配 purpose=dial 的查询。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub outbound: Vec<String>,
 }
 
@@ -158,19 +159,77 @@ pub struct RuleConfig {
 }
 
 /// 同一条规则里，不同字段之间是"且"，同一字段的列表内是"或"。不写的字段不参与判断。
+/// 只有一个值时可以不写成列表：`port: 53` 和 `port: [53]` 一样。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct MatchConfig {
     /// 入站 tag。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub inbound: Vec<String>,
     /// 目标端口。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub port: Vec<u16>,
     /// `example.com` 只匹配它本身；`+.example.com` 匹配它本身和所有子域名。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub domain: Vec<String>,
     /// 需要 IP 才能判断：目标是域名时，走到这里才解析（惰性解析）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub ip_cidr: Vec<IpNet>,
+}
+
+/// 匹配条件既可以写一个值，也可以写列表。
+/// 先读成 YAML 值再分情况转换，这样写错时的报错能指出具体是哪个值不对。
+fn one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    if value.is_sequence() {
+        serde_yaml_ng::from_value(value).map_err(D::Error::custom)
+    } else {
+        serde_yaml_ng::from_value(value)
+            .map(|one| vec![one])
+            .map_err(D::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(extra: &str) -> anyhow::Result<Config> {
+        Config::parse(&format!(
+            "dns: {{ servers: [], final: x }}
+route: {{ final: x }}
+{extra}"
+        ))
+    }
+
+    #[test]
+    fn one_or_many() {
+        let m: DnsMatchConfig =
+            serde_yaml_ng::from_str("{ purpose: dial, outbound: [a, b] }").unwrap();
+        assert_eq!(m.purpose, vec![PurposeConfig::Dial]);
+        assert_eq!(m.outbound, vec!["a", "b"]);
+        assert!(serde_yaml_ng::from_str::<DnsMatchConfig>("{ purpose: dail }").is_err());
+    }
+
+    #[test]
+    fn unknown_fields() {
+        let socks_with_users =
+            "inbounds: [{ tag: s, type: socks, listen: '127.0.0.1:1080', users: [] }]
+outbounds: []";
+        assert!(parse(socks_with_users).is_err());
+        let direct_with_detour = "inbounds: []
+outbounds: [{ tag: d, type: direct, detour: x }]";
+        assert!(parse(direct_with_detour).is_err());
+        assert!(
+            parse(
+                "inbounds: []
+outbounds: [{ tag: d, type: direct }]"
+            )
+            .is_ok()
+        );
+    }
 }

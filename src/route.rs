@@ -44,6 +44,13 @@ impl Router {
             .chain([self.final_outbound.as_str()])
     }
 
+    /// 规则里引用的入站 tag，加载配置时用来检查有没有写错。
+    pub fn inbound_tags(&self) -> impl Iterator<Item = &str> {
+        self.rules
+            .iter()
+            .flat_map(|r| r.inbound.iter().map(String::as_str))
+    }
+
     /// 返回出站 tag。可能会往 `meta.resolved` 里写入解析结果。
     pub async fn route(&self, meta: &mut Metadata, dns: &Dns) -> &str {
         for rule in &self.rules {

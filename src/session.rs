@@ -18,14 +18,29 @@ impl Address {
     /// 解析 `host:port` 形式的字符串，例如 `1.2.3.4:80`、`[::1]:80`、`example.com:443`。
     pub fn parse(s: &str) -> anyhow::Result<Self> {
         if let Ok(addr) = s.parse::<SocketAddr>() {
-            return Ok(Address::Ip(addr));
+            return Ok(Address::from_ip(addr.ip(), addr.port()));
         }
         let (host, port) = s.rsplit_once(':').context("缺少端口，应为 host:port")?;
         let port = port.parse().context("端口不合法")?;
         if host.is_empty() {
             bail!("缺少主机名");
         }
-        Ok(Address::Domain(host.to_string(), port))
+        Ok(Address::from_host(host.to_string(), port))
+    }
+
+    /// IP 地址统一用它构造：把 IPv4 映射的 IPv6（`::ffff:1.2.3.4`）还原成 IPv4，
+    /// 否则 IPv4 的 ip-cidr 规则匹配不上。
+    pub fn from_ip(ip: IpAddr, port: u16) -> Self {
+        Address::Ip(SocketAddr::new(ip.to_canonical(), port))
+    }
+
+    /// 主机名。有的客户端会把 IP 当成域名发过来（比如 socks5 里地址类型写域名、内容是 "1.2.3.4"），
+    /// 这种情况按 IP 处理，不去查 DNS。
+    pub fn from_host(host: String, port: u16) -> Self {
+        match host.parse::<IpAddr>() {
+            Ok(ip) => Address::from_ip(ip, port),
+            Err(_) => Address::Domain(host, port),
+        }
     }
 
     pub fn port(&self) -> u16 {
@@ -93,5 +108,25 @@ impl Metadata {
         }
         // 有多个 IP 时，规则只看第一个
         self.resolved.as_ref().map(|r| r.ips[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_address() {
+        let ip = |a: &Address| match a {
+            Address::Ip(addr) => Some(*addr),
+            Address::Domain(..) => None,
+        };
+        // IPv4 映射的 IPv6 还原成 IPv4
+        let mapped = Address::parse("[::ffff:127.0.0.1]:80").unwrap();
+        assert_eq!(ip(&mapped), Some("127.0.0.1:80".parse().unwrap()));
+        // 写成域名的 IP 按 IP 处理
+        let host = Address::from_host("10.0.0.1".into(), 443);
+        assert_eq!(ip(&host), Some("10.0.0.1:443".parse().unwrap()));
+        assert!(ip(&Address::parse("example.com:443").unwrap()).is_none());
     }
 }
