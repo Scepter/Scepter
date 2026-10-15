@@ -1,8 +1,11 @@
 //! 路由：决定一条连接怎么处理（交给哪个出站，或者劫持成 DNS）。
 //!
-//! 从上往下匹配，命中第一条就停止。
+//! 从上往下匹配。规则分两类：
+//! - 有 [`Action`] 的（配置里写了 `outbound` 或 `action`）是终点，命中就停止；
+//! - 没有的只修改连接（比如 `override` 改写目标），然后继续往下匹配，后面的规则看到的是修改后的连接。
+//!
 //! 遇到第一条需要 IP 的规则时才解析域名，结果记在 Metadata 上，后面的规则直接用。
-//! 路由只做判断，不执行动作：执行是 Tunnel 的事。
+//! 路由可以修改 Metadata，但不碰网络：执行动作是 Tunnel 的事。
 
 use std::fmt;
 use std::net::IpAddr;
@@ -43,7 +46,10 @@ pub struct Rule {
     port: Vec<u16>,
     domain: Vec<DomainPattern>,
     ip_cidr: Vec<IpNet>,
-    action: Action,
+    /// 命中时先把目标改成这个地址（配置里的 `override`）。
+    override_dst: Option<Address>,
+    /// 没有就继续匹配。
+    action: Option<Action>,
 }
 
 impl Router {
@@ -55,7 +61,7 @@ impl Router {
         }
     }
 
-    /// 可能会往 `meta.resolved` 里写入解析结果。
+    /// 可能会往 `meta.resolved` 里写入解析结果，可能改写 `meta.dst`。
     pub async fn route(&self, meta: &mut Metadata, dns: &Dns) -> &Action {
         let mut ctx = Context {
             meta,
@@ -63,8 +69,14 @@ impl Router {
             resolve_attempted: false,
         };
         for rule in &self.rules {
-            if rule.matches(&mut ctx).await {
-                return &rule.action;
+            if !rule.matches(&mut ctx).await {
+                continue;
+            }
+            if let Some(dst) = &rule.override_dst {
+                ctx.set_dst(dst.clone());
+            }
+            if let Some(action) = &rule.action {
+                return action;
             }
         }
         &self.final_action
@@ -80,6 +92,13 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
+    /// 换一个目标。原来的解析结果属于旧目标，作废；后面的 IP 规则对新目标重新解析。
+    fn set_dst(&mut self, dst: Address) {
+        self.meta.dst = dst;
+        self.meta.resolved = None;
+        self.resolve_attempted = false;
+    }
+
     /// 取目标 IP：目标本来就是 IP 就直接用；是域名就解析一次，结果记到 `meta.resolved`。
     /// 只有规则真正需要 IP 时才会调用，这就是"惰性解析"。解析失败时为空。
     async fn ips(&mut self) -> Vec<IpAddr> {
@@ -107,12 +126,13 @@ impl Context<'_> {
 }
 
 impl Rule {
-    pub fn new(m: &MatchConfig, action: Action) -> Self {
+    pub fn new(m: &MatchConfig, override_dst: Option<Address>, action: Option<Action>) -> Self {
         Rule {
             inbound: m.inbound.clone(),
             port: m.port.clone(),
             domain: m.domain.iter().map(|d| DomainPattern::parse(d)).collect(),
             ip_cidr: m.ip_cidr.clone(),
+            override_dst,
             action,
         }
     }

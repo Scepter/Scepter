@@ -326,6 +326,8 @@ impl Mapping {
         self.routing += 1;
 
         let tunnel = self.tunnel.clone();
+        // flow 按原来的目标记，路由可能改写 meta.dst（override），所以单独留一份
+        let key = dst.clone();
         let mut meta = Metadata::new(self.inbound.clone(), Network::Udp, self.source, dst);
         self.tasks.spawn(async move {
             // 路由、出站解析目标共用一个时限，和 TCP 一样。建通道另算（见 connect）
@@ -342,10 +344,7 @@ impl Mapping {
             let result = tokio::time::timeout(CONNECT_TIMEOUT, route)
                 .await
                 .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "路由超时")));
-            Event::Routed {
-                dst: meta.dst,
-                result,
-            }
+            Event::Routed { dst: key, result }
         });
     }
 

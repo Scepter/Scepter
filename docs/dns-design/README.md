@@ -222,6 +222,21 @@ final: proxy
 
 一条规则的结果是 `outbound`（交给某个出站），或者 `action`（特殊处理）。`hijack-dns` 把这条流量当作 DNS 查询交给 DNS 模块，对所有入站都生效。某个入站不想被劫持，就在 `match` 里加上 `inbound` 条件。这和 sing-box 的做法相同（`route/route.go` 中的 `RuleActionHijackDNS`）。mihomo 则是把 `dns-hijack` 写在 TUN 上，只对 TUN 生效。
 
+写了 `outbound` 或 `action` 的规则是**终点**，命中就结束。两者都没写的规则只**修改连接**，然后继续往下匹配。目前唯一的修改项是 `override: host:port`：把目标改成这个地址，用来做端口转发、反向代理（配合 `direct` 入站）。后面的规则看到的是新目标，路由时为原目标解析出的 IP 随之作废。`override` 也可以和 `outbound` 写在同一条，意思是改完直接交给这个出站；和 `action` 写在一起则报错。
+
+```yaml
+inbounds:
+  - { tag: web-in, type: direct, listen: 0.0.0.0:8080 }
+route:
+  rules:
+    - match: { inbound: web-in }
+      override: 10.0.0.5:80       # 改目标，继续匹配
+    - match: { ip-cidr: 10.0.0.0/8 }
+      outbound: direct            # 看到的是 10.0.0.5:80
+```
+
+sing-box 把这两种分成 `route` 和 `route-options` 两个动作名；这里靠"有没有写 outbound / action"区分，不另起名字。以后的嗅探等功能也归到修改类，见 [architecture.md](../architecture.md) 5.5。
+
 规则**从上往下按顺序匹配**。解析时机是**用到时再解析**：
 
 1. 遇到第一条需要 IP 的规则时，才去解析（`purpose = route`），结果记在连接上，后面的规则直接使用。

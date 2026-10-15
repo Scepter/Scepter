@@ -83,24 +83,29 @@ impl Tunnel {
 
     /// 路由并记一条日志。TCP 连接和 UDP flow 共用。
     async fn route(&self, meta: &mut Metadata) -> &Action {
+        // 规则可能改写目标（override），日志里两个都要
+        let original = meta.dst.clone();
         let action = self.router.route(meta, &self.dns).await;
         let m = &*meta;
+        let dst = if m.dst == original {
+            original.to_string()
+        } else {
+            format!("{original} (override {})", m.dst)
+        };
         match &m.resolved {
             Some(r) => tracing::info!(
-                "[{}] {} {} => {} ({:?} @{}) -> {action}",
+                "[{}] {} {} => {dst} ({:?} @{}) -> {action}",
                 m.inbound,
                 m.network,
                 m.source,
-                m.dst,
                 r.ips,
                 r.server.tag
             ),
             None => tracing::info!(
-                "[{}] {} {} => {} -> {action}",
+                "[{}] {} {} => {dst} -> {action}",
                 m.inbound,
                 m.network,
-                m.source,
-                m.dst
+                m.source
             ),
         }
         action

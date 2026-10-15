@@ -81,6 +81,8 @@ inbounds:
 # 不带 no-resolve 的规则，匹配结果与“一开始就解析”完全相同，只是省掉了不必要的解析。
 # 带 no-resolve 的规则只看匹配到它时已有的 IP，结果会受前面规则是否触发过解析的影响（见 README 4.5）。
 # 一条规则的结果是 outbound（交给某个出站），或者 action（特殊处理）。
+# 写了 outbound / action 的规则命中就结束；都没写的只修改连接，然后继续匹配。
+# 目前的修改项只有 override: host:port（改写目标，端口转发用），后面的规则看到新目标；不能和 action 一起写。
 route:
   rules:
     # direct 入站没有规则接住时会按目标直连回自己，形成环路

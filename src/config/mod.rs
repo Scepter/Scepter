@@ -169,7 +169,8 @@ pub struct RouteConfig {
     pub final_outbound: String,
 }
 
-/// 命中后要么交给出站（`outbound`），要么执行动作（`action`），两者必须写一个。
+/// 写了 `outbound`（交给出站）或 `action`（特殊处理）的规则是终点，命中就结束，两者只能写一个。
+/// 都没写的规则只修改连接（`override`），然后继续往下匹配。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct RuleConfig {
@@ -177,6 +178,9 @@ pub struct RuleConfig {
     pub matcher: MatchConfig,
     pub outbound: Option<String>,
     pub action: Option<ActionConfig>,
+    /// 把目标改成这个地址（`host:port`），用来做端口转发、反向代理。后面的规则看到的是新目标。
+    #[serde(rename = "override")]
+    pub override_dst: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]

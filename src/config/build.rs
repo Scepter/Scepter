@@ -12,6 +12,7 @@ use super::{ActionConfig, Config, RuleConfig};
 use crate::dns::Dns;
 use crate::outbound::Outbound;
 use crate::route::{Action, Router, Rule};
+use crate::session::Address;
 use crate::tunnel::Tunnel;
 
 pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
@@ -73,13 +74,23 @@ fn build_rule(
     for tag in &c.matcher.inbound {
         check_inbound(tag)?;
     }
-    let action = match (&c.outbound, c.action) {
-        (Some(tag), None) => Action::Forward(outbound(tag)?),
-        (None, Some(ActionConfig::HijackDns)) => Action::HijackDns,
-        (Some(_), Some(_)) => bail!("outbound 和 action 只能写一个"),
-        (None, None) => bail!("要写 outbound 或 action"),
+    let override_dst = match &c.override_dst {
+        Some(dst) => Some(Address::parse(dst).context("override")?),
+        None => None,
     };
-    Ok(Rule::new(&c.matcher, action))
+    let action = match (&c.outbound, c.action) {
+        (Some(tag), None) => Some(Action::Forward(outbound(tag)?)),
+        // 改写对劫持没有意义；想先改写再劫持，拆成两条
+        (None, Some(_)) if override_dst.is_some() => bail!("override 不能和 action 一起写"),
+        (None, Some(ActionConfig::HijackDns)) => Some(Action::HijackDns),
+        (Some(_), Some(_)) => bail!("outbound 和 action 只能写一个"),
+        (None, None) if override_dst.is_none() => {
+            bail!("规则什么都没做：要写 outbound、action 或 override")
+        }
+        // 只修改连接，继续往下匹配
+        (None, None) => None,
+    };
+    Ok(Rule::new(&c.matcher, override_dst, action))
 }
 
 #[cfg(test)]
@@ -109,6 +120,31 @@ route: {route}"
         assert!(
             build_yaml(
                 "{ rules: [{ match: { port: 53 }, outbound: direct, action: hijack-dns }], final: direct }"
+            )
+            .is_err()
+        );
+        // override 可以单独写（改写后继续匹配），也可以跟 outbound 写在一起，但不能跟 action
+        assert!(
+            build_yaml(
+                "{ rules: [{ match: { port: 80 }, override: '10.0.0.5:80' }], final: direct }"
+            )
+            .is_ok()
+        );
+        assert!(
+            build_yaml(
+                "{ rules: [{ match: { port: 80 }, outbound: direct, override: '10.0.0.5:80' }], final: direct }"
+            )
+            .is_ok()
+        );
+        assert!(
+            build_yaml(
+                "{ rules: [{ match: { port: 53 }, action: hijack-dns, override: '10.0.0.5:53' }], final: direct }"
+            )
+            .is_err()
+        );
+        assert!(
+            build_yaml(
+                "{ rules: [{ match: { port: 80 }, outbound: direct, override: x }], final: direct }"
             )
             .is_err()
         );
