@@ -9,6 +9,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -25,6 +26,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 
 pub type Stream = Box<dyn AsyncStream>;
 
+/// UDP 包最大 65535 字节（含 IP、UDP 头），收包缓冲按这个准备。
+pub const MAX_PACKET: usize = 65535;
+
 pub type PacketFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
 
 /// 报文通道，UDP 的出站返回它，对应 TCP 的 [`Stream`]。
@@ -32,18 +36,19 @@ pub type PacketFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send
 /// 和流不同，要保留报文边界，每个包都带着对方的地址：一个通道可以同时发往很多目标（见 tunnel/udp.rs 的
 /// NAT 映射）；经过代理时，回包的地址由代理告诉我们，不一定是 IP。
 /// 同一时刻最多一个任务在收、一个任务在发，两者可以并行。
-/// 两个方法都可以在等待中途取消，不会丢掉已经收到的包或者只发出半个包。
 ///
-/// `send_to` 不能等待网络（比如等 socket 可写、等对方确认）：调用方在等它时处理不了别的包。
-/// 底层一时发不出去就丢包、返回错误，和 UDP 一样。异步是留给以后要自己排队的通道的。
+/// `send_to` 不等待：底层一时发不出去就丢包、返回错误，和 UDP 一样。调用方是整个映射的任务，
+/// 等在一个包上就处理不了别的包。以后要自己排队的通道（比如 UDP over TCP）在内部排队。
 pub trait PacketConn: Send + Sync {
     /// 成功表示整个包发出去了。
-    fn send_to<'a>(&'a self, buf: &'a [u8], to: &'a Address) -> PacketFuture<'a, ()>;
+    fn send_to(&self, buf: &[u8], to: &Address) -> io::Result<()>;
     /// 收一个包，返回长度和发送方。长度为 0 是合法的空包，不表示结束。
+    /// 可以在等待中途取消，不会丢掉已经收到的包。
     fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)>;
 }
 
-pub type Packet = Box<dyn PacketConn>;
+/// 一个通道被映射和它的收包任务共用，所以是 `Arc`。
+pub type Packet = Arc<dyn PacketConn>;
 
 /// 建一条 TCP 连接。
 pub async fn tcp(addr: SocketAddr) -> io::Result<TcpStream> {

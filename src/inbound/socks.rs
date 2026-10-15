@@ -18,8 +18,6 @@ use crate::tunnel::{Tunnel, UDP_IDLE_TIMEOUT};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 接受连接出错后等多久再继续。
 const ACCEPT_ERROR_DELAY: Duration = Duration::from_millis(100);
-/// UDP 包最大 65535 字节，收包缓冲按这个准备。
-const MAX_PACKET: usize = 65535;
 
 /// 客户端的请求。
 enum Request {
@@ -134,7 +132,7 @@ async fn associate(
 
     let client_ip = peer.ip().to_canonical();
     let mut session = tunnel.udp_session(tag);
-    let mut buf = vec![0u8; MAX_PACKET];
+    let mut buf = vec![0u8; dial::MAX_PACKET];
     let mut control_buf = [0u8; 64];
     let idle = tokio::time::sleep(UDP_IDLE_TIMEOUT);
     tokio::pin!(idle);
@@ -159,7 +157,7 @@ async fn associate(
                     tracing::debug!("丢掉 {source} 发来的包：不是 {peer}");
                     continue;
                 }
-                match socks5::decode_udp(&buf[..n]).await {
+                match socks5::decode_udp(&buf[..n]) {
                     Ok((dst, start)) => {
                         session.submit(source, dst, buf[start..n].to_vec());
                         idle.as_mut().reset(Instant::now() + UDP_IDLE_TIMEOUT);
@@ -168,7 +166,7 @@ async fn associate(
                 }
             }
             reply = session.recv() => {
-                let packet = socks5::encode_udp(&reply.from, &reply.data)?;
+                let packet = socks5::encode_udp(&reply.from, reply.data())?;
                 // 不等 socket 可写：发送缓冲满了就丢，免得在这里卡住、处理不了控制连接和客户端的包
                 if let Err(e) = dial::udp_send_now(&socket, &packet, Some(reply.client)) {
                     tracing::debug!("发回 {} 失败: {e}", reply.client);

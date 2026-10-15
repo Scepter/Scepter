@@ -108,30 +108,28 @@ pub struct DirectPacket {
 }
 
 impl PacketConn for DirectPacket {
-    fn send_to<'a>(&'a self, buf: &'a [u8], to: &'a Address) -> PacketFuture<'a, ()> {
-        Box::pin(async move {
-            // 域名在 packet_targets 里已经换成了 IP
-            let Address::Ip(addr) = to else {
+    fn send_to(&self, buf: &[u8], to: &Address) -> io::Result<()> {
+        // 域名在 packet_targets 里已经换成了 IP
+        let Address::Ip(addr) = to else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("直连的 UDP 只能发往 IP，{to} 应该先解析"),
+            ));
+        };
+        let addr = match addr.ip() {
+            IpAddr::V4(ip) if self.dual_stack => {
+                SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), addr.port())
+            }
+            IpAddr::V6(_) if !self.dual_stack => {
                 return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("直连的 UDP 只能发往 IP，{to} 应该先解析"),
+                    io::ErrorKind::Unsupported,
+                    format!("本机不支持 IPv6，发不了 {addr}"),
                 ));
-            };
-            let addr = match addr.ip() {
-                IpAddr::V4(ip) if self.dual_stack => {
-                    SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), addr.port())
-                }
-                IpAddr::V6(_) if !self.dual_stack => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!("本机不支持 IPv6，发不了 {addr}"),
-                    ));
-                }
-                _ => *addr,
-            };
-            // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketConn 的约定
-            dial::udp_send_now(&self.socket, buf, Some(addr))
-        })
+            }
+            _ => *addr,
+        };
+        // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketConn 的约定
+        dial::udp_send_now(&self.socket, buf, Some(addr))
     }
 
     fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)> {

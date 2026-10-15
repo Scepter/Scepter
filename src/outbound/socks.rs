@@ -5,7 +5,6 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::Mutex;
 
 use crate::dial::{self, PacketConn, PacketFuture};
 use crate::dns::{Dns, Server};
@@ -76,7 +75,7 @@ impl Socks {
         };
         Ok(SocksPacket {
             socket: dial::udp(relay).await?,
-            control: Mutex::new(control),
+            control,
         })
     }
 
@@ -101,18 +100,23 @@ pub struct SocksPacket {
     /// 已经 connect 到中继，只收中继发来的包。
     socket: UdpSocket,
     /// TCP 控制连接。它断开，这个 UDP 关联就结束了（RFC 1928 第 7 节），所以收包时要一直读着它。
-    control: Mutex<TcpStream>,
+    /// 只有收包的任务读它，用 `readable` + `try_read` 就够了，不用加锁。
+    control: TcpStream,
 }
 
 impl SocksPacket {
     /// 等到控制连接断开。上游不应该在上面发数据，发了也丢掉。
     async fn control_closed(&self) -> io::Error {
-        let mut control = self.control.lock().await;
         let mut buf = [0u8; 64];
         loop {
-            match control.read(&mut buf).await {
+            if let Err(e) = self.control.readable().await {
+                return e;
+            }
+            match self.control.try_read(&mut buf) {
                 Ok(0) => return io::Error::other("上游 socks5 关闭了 UDP 关联的控制连接"),
                 Ok(_) => {}
+                // 可读的通知可能是假的
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return e,
             }
         }
@@ -120,13 +124,11 @@ impl SocksPacket {
 }
 
 impl PacketConn for SocksPacket {
-    fn send_to<'a>(&'a self, buf: &'a [u8], to: &'a Address) -> PacketFuture<'a, ()> {
-        Box::pin(async move {
-            let packet = socks5::encode_udp(to, buf)?;
-            // 加上包头后超过 UDP 的上限时这里会报错，这个包就丢了：UDP 包不能拆开发
-            // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketConn 的约定
-            dial::udp_send_now(&self.socket, &packet, None)
-        })
+    fn send_to(&self, buf: &[u8], to: &Address) -> io::Result<()> {
+        let packet = socks5::encode_udp(to, buf)?;
+        // 加上包头后超过 UDP 的上限时这里会报错，这个包就丢了：UDP 包不能拆开发
+        // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketConn 的约定
+        dial::udp_send_now(&self.socket, &packet, None)
     }
 
     fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)> {
@@ -141,7 +143,7 @@ impl PacketConn for SocksPacket {
                     },
                     e = self.control_closed() => return Err(e),
                 };
-                let (from, start) = match socks5::decode_udp(&buf[..n]).await {
+                let (from, start) = match socks5::decode_udp(&buf[..n]) {
                     Ok(decoded) => decoded,
                     Err(e) => {
                         tracing::debug!("丢掉上游 socks5 发来的坏包: {e}");

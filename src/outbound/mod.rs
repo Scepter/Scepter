@@ -9,6 +9,7 @@ mod direct;
 mod socks;
 
 use std::io;
+use std::sync::Arc;
 
 use anyhow::Context;
 
@@ -62,8 +63,8 @@ impl Outbound {
     /// 建一个 UDP 报文通道。同一个来源经过这个出站的所有 flow 共用它（见 tunnel/udp.rs）。
     pub async fn connect_packet(&self, dns: &Dns) -> io::Result<Packet> {
         match &self.kind {
-            Kind::Direct(o) => Ok(Box::new(o.connect_packet().await?)),
-            Kind::Socks(o) => Ok(Box::new(o.connect_packet(dns).await?)),
+            Kind::Direct(o) => Ok(Arc::new(o.connect_packet().await?)),
+            Kind::Socks(o) => Ok(Arc::new(o.connect_packet(dns).await?)),
         }
     }
 

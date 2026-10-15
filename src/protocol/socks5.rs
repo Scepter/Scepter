@@ -28,41 +28,59 @@ const ATYP_IPV4: u8 = 1;
 const ATYP_DOMAIN: u8 = 3;
 const ATYP_IPV6: u8 = 4;
 
+/// 从流里读一个地址。先按 ATYP 读出整个地址，再交给 [`decode_addr`]，和 UDP 包头共用一份解析。
 pub async fn read_addr<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Address> {
-    let atyp = r.read_u8().await?;
-    let addr = match atyp {
+    let mut buf = [0u8; 1 + 1 + 255 + 2];
+    // ATYP 加上地址的第一个字节（域名是长度）
+    r.read_exact(&mut buf[..2]).await?;
+    let len = match buf[0] {
+        ATYP_IPV4 => 1 + 4 + 2,
+        ATYP_IPV6 => 1 + 16 + 2,
+        ATYP_DOMAIN => 1 + 1 + usize::from(buf[1]) + 2,
+        // 未知类型由 decode_addr 报错
+        _ => 2,
+    };
+    r.read_exact(&mut buf[2..len]).await?;
+    Ok(decode_addr(&buf[..len])?.0)
+}
+
+/// 从 `buf` 开头解析一个地址，返回地址和它占的字节数。
+pub fn decode_addr(buf: &[u8]) -> io::Result<(Address, usize)> {
+    let short = || io::Error::new(io::ErrorKind::UnexpectedEof, "地址不完整");
+    let port = |rest: &[u8]| {
+        rest.first_chunk::<2>()
+            .map(|p| u16::from_be_bytes(*p))
+            .ok_or_else(short)
+    };
+    let (&atyp, rest) = buf.split_first().ok_or_else(short)?;
+    match atyp {
         ATYP_IPV4 => {
-            let mut ip = [0u8; 4];
-            r.read_exact(&mut ip).await?;
-            let port = r.read_u16().await?;
-            Address::from_ip(Ipv4Addr::from(ip).into(), port)
+            let (ip, rest) = rest.split_first_chunk::<4>().ok_or_else(short)?;
+            let addr = Address::from_ip(Ipv4Addr::from(*ip).into(), port(rest)?);
+            Ok((addr, 1 + 4 + 2))
         }
         ATYP_IPV6 => {
-            let mut ip = [0u8; 16];
-            r.read_exact(&mut ip).await?;
-            let port = r.read_u16().await?;
-            Address::from_ip(Ipv6Addr::from(ip).into(), port)
+            let (ip, rest) = rest.split_first_chunk::<16>().ok_or_else(short)?;
+            let addr = Address::from_ip(Ipv6Addr::from(*ip).into(), port(rest)?);
+            Ok((addr, 1 + 16 + 2))
         }
         ATYP_DOMAIN => {
-            let len = r.read_u8().await? as usize;
+            let (&len, rest) = rest.split_first().ok_or_else(short)?;
             if len == 0 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "域名为空"));
             }
-            let mut domain = vec![0u8; len];
-            r.read_exact(&mut domain).await?;
-            let domain = String::from_utf8(domain)
+            let len = usize::from(len);
+            let domain = rest.get(..len).ok_or_else(short)?;
+            let domain = std::str::from_utf8(domain)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "域名不是合法的 UTF-8"))?;
-            let port = r.read_u16().await?;
-            Address::from_host(domain, port)
+            let addr = Address::from_host(domain.to_owned(), port(&rest[len..])?);
+            Ok((addr, 1 + 1 + len + 2))
         }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("未知的地址类型 {atyp}"),
-            ));
-        }
-    };
-    Ok(addr)
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("未知的地址类型 {atyp}"),
+        )),
+    }
 }
 
 pub fn write_addr(buf: &mut Vec<u8>, addr: &Address) -> io::Result<()> {
@@ -89,8 +107,8 @@ pub fn write_addr(buf: &mut Vec<u8>, addr: &Address) -> io::Result<()> {
 
 /// UDP 报文头（RFC 1928 第 7 节）：RSV(2) FRAG(1) + 地址，后面是数据。
 /// 返回地址和数据开始的位置。分片的包（FRAG != 0）几乎没有实现支持，当作错误。
-pub async fn decode_udp(packet: &[u8]) -> io::Result<(Address, usize)> {
-    let Some((head, mut rest)) = packet.split_first_chunk::<3>() else {
+pub fn decode_udp(packet: &[u8]) -> io::Result<(Address, usize)> {
+    let Some((head, rest)) = packet.split_first_chunk::<3>() else {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "UDP 报文太短"));
     };
     if head[..2] != [0, 0] {
@@ -105,9 +123,8 @@ pub async fn decode_udp(packet: &[u8]) -> io::Result<(Address, usize)> {
             "不支持分片的 UDP 报文",
         ));
     }
-    // &[u8] 本身就是 AsyncRead，读完地址后剩下的就是数据
-    let addr = read_addr(&mut rest).await?;
-    Ok((addr, packet.len() - rest.len()))
+    let (addr, len) = decode_addr(rest)?;
+    Ok((addr, 3 + len))
 }
 
 /// 给数据加上 UDP 报文头。
@@ -123,20 +140,23 @@ pub fn encode_udp(addr: &Address, data: &[u8]) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn udp_header() {
+    #[test]
+    fn udp_header() {
         let addr = Address::parse("example.com:53").unwrap();
         let packet = encode_udp(&addr, b"hello").unwrap();
-        let (decoded, start) = decode_udp(&packet).await.unwrap();
+        let (decoded, start) = decode_udp(&packet).unwrap();
         assert_eq!(decoded.to_string(), "example.com:53");
         assert_eq!(&packet[start..], b"hello");
         // 分片的包
         let mut fragmented = packet.clone();
         fragmented[2] = 1;
-        assert!(decode_udp(&fragmented).await.is_err());
+        assert!(decode_udp(&fragmented).is_err());
         let mut reserved = packet.clone();
         reserved[0] = 1;
-        assert!(decode_udp(&reserved).await.is_err());
-        assert!(decode_udp(&[0, 0]).await.is_err());
+        assert!(decode_udp(&reserved).is_err());
+        assert!(decode_udp(&[0, 0]).is_err());
+        // 地址被截断：域名不完整、端口不完整
+        assert!(decode_udp(&packet[..8]).is_err());
+        assert!(decode_udp(&packet[..3 + 1 + 1 + 11 + 1]).is_err());
     }
 }

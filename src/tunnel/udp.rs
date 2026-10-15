@@ -26,7 +26,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::{CONNECT_TIMEOUT, Tunnel};
-use crate::dial::{Packet, PacketConn};
+use crate::dial::{self, Packet, PacketConn};
 use crate::outbound::Outbound;
 use crate::route::Action;
 use crate::session::{Address, Metadata, Network};
@@ -38,7 +38,7 @@ use crate::session::{Address, Metadata, Network};
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// 每个映射最多排多少个还没处理的包，满了就丢。
 const MAPPING_QUEUE: usize = 32;
-/// 一个 flow 在路由期间、一个通道在建立期间，最多先攒多少个包。
+/// 一个 flow 在路由、等通道建立期间，最多先攒多少个包。
 const PENDING: usize = 8;
 /// 每个会话最多排多少个还没交给入站的回包。
 const REPLY_QUEUE: usize = 64;
@@ -49,35 +49,19 @@ const MAX_FLOWS: usize = 1024;
 const MAX_ROUTING: usize = 16;
 /// 每个映射最多同时回答几个被劫持的 DNS 查询，再多就丢。
 const DNS_CONCURRENCY: usize = 4;
-/// UDP 包最大 65535 字节（含 IP、UDP 头），收包缓冲按这个准备。
-const MAX_PACKET: usize = 65535;
 
-/// 发回给客户端的一个包。
+/// 发回给客户端的一个包。入站发完、丢掉它时，它占着的缓冲预算还回去。
 pub struct Reply {
     /// 发给哪个客户端地址。
     pub client: SocketAddr,
     /// 客户端看到的发送方。
     pub from: Address,
-    pub data: Vec<u8>,
-    /// 这个包占着的缓冲预算，入站发完、丢掉它时还回去。
-    _budget: OwnedSemaphorePermit,
+    data: Held,
 }
 
 impl Reply {
-    /// 预算不够时返回 None，这个包就丢了。
-    fn new(
-        budget: &Arc<Semaphore>,
-        client: SocketAddr,
-        from: Address,
-        data: Vec<u8>,
-    ) -> Option<Self> {
-        let _budget = reserve(budget, &data)?;
-        Some(Reply {
-            client,
-            from,
-            data,
-            _budget,
-        })
+    pub fn data(&self) -> &[u8] {
+        &self.data.data
     }
 }
 
@@ -88,16 +72,12 @@ struct Held {
 }
 
 impl Held {
+    /// 预算不够时返回 None，这个包就丢了。
     fn new(budget: &Arc<Semaphore>, data: Vec<u8>) -> Option<Self> {
-        let _budget = reserve(budget, &data)?;
+        let len = u32::try_from(data.len()).ok()?;
+        let _budget = budget.clone().try_acquire_many_owned(len).ok()?;
         Some(Held { data, _budget })
     }
-}
-
-/// 从预算里拿出 `data` 大小的名额。
-fn reserve(budget: &Arc<Semaphore>, data: &[u8]) -> Option<OwnedSemaphorePermit> {
-    let len = u32::try_from(data.len()).ok()?;
-    budget.clone().try_acquire_many_owned(len).ok()
 }
 
 /// 一组 NAT 映射，归一个入站会话所有（比如一次 socks5 UDP ASSOCIATE）。
@@ -197,15 +177,24 @@ struct Mapping {
 
 struct Flow {
     state: FlowState,
+    /// 路由期间、通道建立期间到达的包，先攒着（最多 [`PENDING`] 个）。
+    pending: Vec<Held>,
     /// 客户端最后一次发包的时间。
     last_used: Instant,
 }
 
+impl Flow {
+    fn hold(&mut self, data: Held) {
+        if self.pending.len() < PENDING {
+            self.pending.push(data);
+        }
+    }
+}
+
 enum FlowState {
-    /// 正在路由，先把包攒着。
-    Routing(Vec<Held>),
+    Routing,
     /// 走 `channel` 这个通道，包实际发往 `targets[0]`（direct 已经把域名换成了 IP）。
-    /// 其余的是备选，只在本机发不出去时换，见 [`Mapping::forward`]。
+    /// 其余的是备选，只在本机发不出去时换，见 [`transmit`]。
     Forward {
         channel: String,
         targets: Vec<Address>,
@@ -215,9 +204,9 @@ enum FlowState {
 }
 
 enum Channel {
-    /// 正在建立，先把包攒着（哪个 flow 的、数据）。
-    Connecting(Vec<(Address, Held)>),
-    Ready(Arc<dyn PacketConn>),
+    /// 正在建立。要用它的 flow 把包攒在自己那里，建好后由 [`flush`] 发出。
+    Connecting,
+    Ready(Packet),
 }
 
 /// 子任务做完的事。
@@ -273,11 +262,11 @@ impl Mapping {
                 packet = rx.recv() => {
                     // 会话关闭了
                     let Some((dst, data)) = packet else { return };
-                    self.send(dst, data).await;
+                    self.send(dst, data);
                     idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
                 }
                 Some(event) = self.tasks.join_next() => {
-                    self.handle(event.expect("UDP 子任务不会 panic")).await;
+                    self.handle(event.expect("UDP 子任务不会 panic"));
                 }
                 () = &mut idle => return,
             }
@@ -285,7 +274,7 @@ impl Mapping {
     }
 
     /// 客户端发来一个包。
-    async fn send(&mut self, dst: Address, data: Held) {
+    fn send(&mut self, dst: Address, data: Held) {
         let now = Instant::now();
         // 空闲太久的 flow 重新路由：规则、DNS 可能已经变了。正在路由的不会这么久
         if self
@@ -300,12 +289,14 @@ impl Mapping {
         };
         flow.last_used = now;
         match &mut flow.state {
-            FlowState::Routing(pending) => {
-                if pending.len() < PENDING {
-                    pending.push(data);
+            FlowState::Routing => flow.hold(data),
+            FlowState::Forward { channel, targets } => match self.channels.get(channel.as_str()) {
+                Some(Channel::Ready(conn)) => {
+                    transmit(conn.as_ref(), targets, &data.data, self.source)
                 }
-            }
-            FlowState::Forward { .. } => self.forward(&dst, data).await,
+                // 通道还在建立。通道关闭时会一起删掉用它的 flow，正常不会是 None
+                _ => flow.hold(data),
+            },
             FlowState::Dns => self.query_dns(dst, data),
         }
     }
@@ -324,7 +315,8 @@ impl Mapping {
             }
         }
         let flow = Flow {
-            state: FlowState::Routing(vec![data]),
+            state: FlowState::Routing,
+            pending: vec![data],
             last_used: Instant::now(),
         };
         self.flows.insert(dst.clone(), flow);
@@ -361,43 +353,6 @@ impl Mapping {
             .retain(|_, flow| now.duration_since(flow.last_used) < IDLE_TIMEOUT);
     }
 
-    /// 把 flow `dst` 的一个包交给它的通道。通道还在建立时先攒着。
-    async fn forward(&mut self, dst: &Address, data: Held) {
-        // flow 可能已经随通道关闭被删了
-        let Some(Flow {
-            state: FlowState::Forward { channel, targets },
-            ..
-        }) = self.flows.get_mut(dst)
-        else {
-            return;
-        };
-        match self.channels.get_mut(channel.as_str()) {
-            Some(Channel::Ready(conn)) => {
-                // 发送失败只丢这一个包：UDP 本来就可能丢包，通道还能继续用
-                let Err(e) = conn.send_to(&data.data, &targets[0]).await else {
-                    return;
-                };
-                tracing::debug!("{} 发往 {} 失败: {e}", self.source, targets[0]);
-                // 本机发不出去这种协议的包（比如没有 IPv4 网络）：之后换另一种协议的地址。
-                // 只轮换不删，网络恢复后还能换回来
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NetworkUnreachable
-                        | io::ErrorKind::HostUnreachable
-                        | io::ErrorKind::AddrNotAvailable
-                        | io::ErrorKind::Unsupported
-                ) {
-                    switch_family(targets);
-                }
-            }
-            Some(Channel::Connecting(pending)) if pending.len() < PENDING => {
-                pending.push((dst.clone(), data));
-            }
-            // 攒满了就丢；通道关闭时会一起删掉用它的 flow，正常不会是 None
-            _ => {}
-        }
-    }
-
     /// 回答一个被劫持的 DNS 查询。应答由子任务直接交给会话，回包的发送方是客户端原来的目标。
     fn query_dns(&mut self, dst: Address, query: Held) {
         if self.dns_queries >= DNS_CONCURRENCY {
@@ -423,7 +378,7 @@ impl Mapping {
     }
 
     /// 处理子任务的结果。
-    async fn handle(&mut self, event: Event) {
+    fn handle(&mut self, event: Event) {
         match event {
             Event::Routed { dst, result } => {
                 self.routing -= 1;
@@ -431,14 +386,13 @@ impl Mapping {
                 let Some(flow) = self.flows.get_mut(&dst) else {
                     return;
                 };
-                let FlowState::Routing(pending) = &mut flow.state else {
+                if !matches!(flow.state, FlowState::Routing) {
                     return;
-                };
-                let pending = std::mem::take(pending);
+                }
                 match result {
                     Ok(Route::Dns) => {
                         flow.state = FlowState::Dns;
-                        for query in pending {
+                        for query in std::mem::take(&mut flow.pending) {
                             self.query_dns(dst.clone(), query);
                         }
                     }
@@ -447,11 +401,10 @@ impl Mapping {
                             channel: outbound.tag.clone(),
                             targets,
                         };
-                        if !self.channels.contains_key(&outbound.tag) {
-                            self.connect(outbound);
-                        }
-                        for data in pending {
-                            self.forward(&dst, data).await;
+                        match self.channels.get(&outbound.tag) {
+                            Some(Channel::Ready(conn)) => flush(flow, conn.as_ref(), self.source),
+                            Some(Channel::Connecting) => {}
+                            None => self.connect(outbound),
                         }
                     }
                     // 删掉 flow，下一个包会重新路由
@@ -463,22 +416,18 @@ impl Mapping {
             }
             Event::Connected { channel, result } => match result {
                 Ok(conn) => {
-                    let conn: Arc<dyn PacketConn> = Arc::from(conn);
-                    let Some(Channel::Connecting(pending)) = self
-                        .channels
-                        .insert(channel.clone(), Channel::Ready(conn.clone()))
-                    else {
-                        // 建立期间通道被删了：这个通道没人用了
-                        self.channels.remove(&channel);
-                        return;
-                    };
                     let budget = self.tunnel.udp_buffer.clone();
                     let replies = self.replies.clone();
-                    let reader = read(channel.clone(), conn, self.source, budget, replies);
+                    let reader = read(channel.clone(), conn.clone(), self.source, budget, replies);
                     self.tasks.spawn(reader);
-                    for (dst, data) in pending {
-                        self.forward(&dst, data).await;
+                    for flow in self.flows.values_mut() {
+                        if matches!(&flow.state, FlowState::Forward { channel: c, .. } if *c == channel)
+                        {
+                            flush(flow, conn.as_ref(), self.source);
+                        }
                     }
+                    // 建立期间只有通道自己出错才会删掉它，所以这里替换的一定是 Connecting
+                    self.channels.insert(channel, Channel::Ready(conn));
                 }
                 Err(e) => self.close(&channel, e),
             },
@@ -491,7 +440,7 @@ impl Mapping {
     /// 所以有自己的时限，不算在哪个 flow 的路由时限里。
     fn connect(&mut self, outbound: Arc<Outbound>) {
         self.channels
-            .insert(outbound.tag.clone(), Channel::Connecting(Vec::new()));
+            .insert(outbound.tag.clone(), Channel::Connecting);
         let tunnel = self.tunnel.clone();
         self.tasks.spawn(async move {
             let result =
@@ -517,6 +466,46 @@ impl Mapping {
     }
 }
 
+/// 通道建好了：把 flow 攒着的包发出去。
+fn flush(flow: &mut Flow, conn: &dyn PacketConn, source: SocketAddr) {
+    let FlowState::Forward { targets, .. } = &mut flow.state else {
+        return;
+    };
+    for data in flow.pending.drain(..) {
+        transmit(conn, targets, &data.data, source);
+    }
+}
+
+/// 把 flow 的一个包发往 `targets[0]`。发送失败只丢这一个包：UDP 本来就可能丢包，通道还能继续用。
+fn transmit(conn: &dyn PacketConn, targets: &mut [Address], data: &[u8], source: SocketAddr) {
+    let Err(e) = conn.send_to(data, &targets[0]) else {
+        return;
+    };
+    tracing::debug!("{source} 发往 {} 失败: {e}", targets[0]);
+    // 本机发不出去这种协议的包（比如没有 IPv4 网络）：之后换另一种协议的地址。
+    // 只轮换不删，网络恢复后还能换回来
+    if wrong_family(&e) {
+        switch_family(targets);
+    }
+}
+
+/// 本机发不出这种协议的包：没有这种网络，或者 socket 不支持这种地址。
+fn wrong_family(e: &io::Error) -> bool {
+    // 地址族不支持在 Rust 里没有对应的 ErrorKind，只能认错误码
+    #[cfg(unix)]
+    const EAFNOSUPPORT: i32 = libc::EAFNOSUPPORT;
+    #[cfg(windows)]
+    const EAFNOSUPPORT: i32 = 10047; // WSAEAFNOSUPPORT
+    matches!(
+        e.kind(),
+        io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::Unsupported
+    ) || e.raw_os_error() == Some(EAFNOSUPPORT)
+}
+
 /// 把另一种 IP 协议的下一个地址换到最前面；没有就不变。只轮换不删，以后还能换回来。
 fn switch_family(targets: &mut [Address]) {
     let ipv6 = |a: &Address| matches!(a, Address::Ip(addr) if addr.is_ipv6());
@@ -535,10 +524,11 @@ fn deliver(
     from: Address,
     data: Vec<u8>,
 ) {
-    let Some(reply) = Reply::new(budget, client, from, data) else {
+    let Some(data) = Held::new(budget, data) else {
         tracing::debug!("UDP 缓冲用完了，丢掉发给 {client} 的回包");
         return;
     };
+    let reply = Reply { client, from, data };
     if let Err(TrySendError::Full(_)) = replies.try_send(reply) {
         tracing::trace!("发给 {client} 的回包排满了，丢包");
     }
@@ -548,12 +538,12 @@ fn deliver(
 /// 回包的发送方原样交给客户端：direct 是对方的实际地址，代理是上游包头里的地址。
 async fn read(
     channel: String,
-    conn: Arc<dyn PacketConn>,
+    conn: Packet,
     client: SocketAddr,
     budget: Arc<Semaphore>,
     replies: mpsc::Sender<Reply>,
 ) -> Event {
-    let mut buf = vec![0u8; MAX_PACKET];
+    let mut buf = vec![0u8; dial::MAX_PACKET];
     loop {
         match conn.recv_from(&mut buf).await {
             Ok((n, from)) => deliver(&replies, &budget, client, from, buf[..n].to_vec()),
@@ -594,6 +584,18 @@ mod tests {
         assert_eq!(single.len(), 1);
     }
 
+    #[test]
+    fn wrong_family_errors() {
+        // 用真实的系统调用拿错误码，不抄常数：IPv4 socket 发往 IPv6 地址
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let e = socket.send_to(b"x", "[::1]:9").unwrap_err();
+        assert!(wrong_family(&e), "{e:?}");
+        assert!(wrong_family(&io::ErrorKind::NetworkDown.into()));
+        assert!(wrong_family(&io::ErrorKind::NetworkUnreachable.into()));
+        assert!(!wrong_family(&io::ErrorKind::WouldBlock.into()));
+        assert!(!wrong_family(&io::ErrorKind::InvalidInput.into()));
+    }
+
     /// 回包队列满了就丢，不等待，丢掉的包不占预算。
     #[test]
     fn deliver_never_waits() {
@@ -603,7 +605,7 @@ mod tests {
         deliver(&tx, &budget, addr(), from.clone(), vec![1; 100]);
         deliver(&tx, &budget, addr(), from, vec![2; 100]);
         assert_eq!(budget.available_permits(), 1024 - 100);
-        assert_eq!(rx.try_recv().unwrap().data, vec![1; 100]);
+        assert_eq!(rx.try_recv().unwrap().data(), [1; 100]);
         assert!(rx.try_recv().is_err());
     }
 }
