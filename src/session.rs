@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, bail};
 
-use crate::dns::{Dns, Purpose};
+use crate::dns::{Dns, Purpose, Query, Resolved};
 
 /// 目标地址：可能是 IP，也可能是还没解析的域名。
 #[derive(Clone, Debug)]
@@ -54,9 +54,9 @@ pub struct Metadata {
     pub source: SocketAddr,
     /// 客户端想去哪。
     pub dst: Address,
-    /// 路由时为了匹配 IP 规则解析出的 IP。direct 出站会直接复用它。
-    /// 以后加上多个 DNS 上游时，这里还要记录 resolved_by（由哪台服务器解析）。
-    pub resolved: Option<IpAddr>,
+    /// 路由时为了匹配 IP 规则解析出的结果，带着是哪个服务器解析的。
+    /// direct 出站按自己的 `reuse` 设置决定要不要复用它。
+    pub resolved: Option<Resolved>,
     /// 是否已经尝试过解析（失败也算），避免每条 IP 规则都重新解析一次。
     resolve_attempted: bool,
 }
@@ -81,11 +81,17 @@ impl Metadata {
         };
         if !self.resolve_attempted {
             self.resolve_attempted = true;
-            match dns.resolve(domain, Purpose::Route).await {
-                Ok(ips) => self.resolved = ips.first().copied(),
+            let query = Query {
+                domain,
+                inbound: &self.inbound,
+                purpose: Purpose::Route,
+            };
+            match dns.resolve(&query).await {
+                Ok(resolved) => self.resolved = Some(resolved),
                 Err(e) => tracing::warn!("路由解析 {domain} 失败: {e}"),
             }
         }
-        self.resolved
+        // 有多个 IP 时，规则只看第一个
+        self.resolved.as_ref().map(|r| r.ips[0])
     }
 }

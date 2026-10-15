@@ -1,5 +1,19 @@
 # spectra 原型配置示例
 # 运行：cargo run -- config.yaml
+# 看 DNS 细节：RUST_LOG=spectra=debug cargo run -- config.yaml
+
+dns:
+  servers:
+    - tag: local                # 国内 DNS
+      address: udp://223.5.5.5
+    - tag: remote               # 国外 DNS（还没有 detour，目前也是本机直接发出）
+      address: udp://1.1.1.1
+  rules:
+    - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"] }
+      server: local
+    - match: { purpose: [dial], outbound: [direct] }
+      server: local             # 直连拨号时，其他域名也问 local
+  final: remote
 
 inbounds:
   - tag: socks-in
@@ -9,15 +23,19 @@ inbounds:
 outbounds:
   - tag: direct
     type: direct
+    resolve:
+      server: policy            # 按 DNS 分流表查（purpose=dial, outbound=direct）
+      reuse: same-upstream      # 路由时是同一个服务器解析的就复用，否则重新解析
   - tag: proxy
     type: socks
     server: 127.0.0.1:7890      # 换成你手上的上游 socks5 代理
+                                # 写成域名时要加 server-resolve: local
 
 route:
   rules:
     - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"] }
       outbound: direct
-    # 目标是域名时，走到这条才会解析（前面的规则命中就不解析）
+    # 目标是域名时，走到这条才会解析（purpose=route，前面的规则命中就不解析）
     - match: { ip-cidr: [127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] }
       outbound: direct
   final: proxy

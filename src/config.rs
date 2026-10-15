@@ -1,5 +1,5 @@
 //! 配置文件结构。只是"把 YAML 读成 Rust 结构体"，不做业务逻辑。
-//! 字段是 .tmp/dns-design/config.yaml 的一个最小子集。
+//! 字段是 docs/dns-design/config.yaml 的一个最小子集。
 
 use std::net::SocketAddr;
 
@@ -10,6 +10,7 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Config {
+    pub dns: DnsConfig,
     pub inbounds: Vec<InboundConfig>,
     pub outbounds: Vec<OutboundConfig>,
     pub route: RouteConfig,
@@ -34,12 +35,108 @@ pub enum InboundConfig {
 pub enum OutboundConfig {
     Direct {
         tag: String,
+        #[serde(default)]
+        resolve: DirectResolveConfig,
     },
     /// 上游 socks5 代理，`server` 写成 `host:port`。
     Socks {
         tag: String,
         server: String,
+        /// `server` 是域名时用哪个 DNS 服务器解析它。是域名时必须写。
+        #[serde(rename = "server-resolve")]
+        server_resolve: Option<String>,
     },
+}
+
+/// 直连出站拨号时怎么拿到 IP。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DirectResolveConfig {
+    /// `policy` = 按 DNS 分流表查（purpose=dial, outbound=自己）；也可以写某个 DNS 服务器的 tag。
+    #[serde(default = "policy")]
+    pub server: String,
+    #[serde(default)]
+    pub reuse: Reuse,
+}
+
+impl Default for DirectResolveConfig {
+    fn default() -> Self {
+        Self {
+            server: policy(),
+            reuse: Reuse::default(),
+        }
+    }
+}
+
+fn policy() -> String {
+    POLICY.to_string()
+}
+
+/// `resolve.server` 的特殊值，所以 DNS 服务器不能叫这个名字。
+pub const POLICY: &str = "policy";
+
+/// 连接上已经有路由时解析出的 IP，直连拨号时怎么办。
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reuse {
+    /// 是同一个 DNS 服务器解析的就复用，否则重新解析。
+    #[default]
+    SameUpstream,
+    /// 有就复用。
+    Always,
+    /// 总是重新解析。
+    Never,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DnsConfig {
+    pub servers: Vec<DnsServerConfig>,
+    #[serde(default)]
+    pub rules: Vec<DnsRuleConfig>,
+    /// 所有规则都没命中时用的服务器。
+    #[serde(rename = "final")]
+    pub final_server: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DnsServerConfig {
+    pub tag: String,
+    /// 目前只支持 `udp://IP` 或 `udp://IP:端口`（默认 53）。
+    pub address: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DnsRuleConfig {
+    #[serde(rename = "match")]
+    pub matcher: DnsMatchConfig,
+    pub server: String,
+}
+
+/// 规则写法同路由：不同字段之间是"且"，同一字段的列表内是"或"。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DnsMatchConfig {
+    #[serde(default)]
+    pub inbound: Vec<String>,
+    #[serde(default)]
+    pub domain: Vec<String>,
+    /// 是谁在问。
+    #[serde(default)]
+    pub purpose: Vec<PurposeConfig>,
+    /// 哪个出站在拨号时问。写了它，就只会匹配 purpose=dial 的查询。
+    #[serde(default)]
+    pub outbound: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PurposeConfig {
+    Client,
+    Route,
+    Dial,
 }
 
 #[derive(Debug, Deserialize)]

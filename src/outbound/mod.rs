@@ -8,11 +8,12 @@ mod socks;
 
 use std::io;
 
+use anyhow::Context;
 use tokio::net::TcpStream;
 
 use crate::config::OutboundConfig;
 use crate::dns::Dns;
-use crate::session::{Address, Metadata};
+use crate::session::Metadata;
 
 pub use direct::Direct;
 pub use socks::Socks;
@@ -23,13 +24,21 @@ pub enum Outbound {
 }
 
 impl Outbound {
-    pub fn new(config: &OutboundConfig) -> anyhow::Result<(String, Self)> {
+    pub fn new(config: &OutboundConfig, dns: &Dns) -> anyhow::Result<(String, Self)> {
         Ok(match config {
-            OutboundConfig::Direct { tag } => (tag.clone(), Outbound::Direct(Direct)),
-            OutboundConfig::Socks { tag, server } => {
-                let server = Address::parse(server)
-                    .map_err(|e| anyhow::anyhow!("出站 {tag} 的 server `{server}` 不合法: {e}"))?;
-                (tag.clone(), Outbound::Socks(Socks::new(server)))
+            OutboundConfig::Direct { tag, resolve } => {
+                let direct = Direct::new(tag, resolve, dns)
+                    .with_context(|| format!("出站 {tag} 配置错误"))?;
+                (tag.clone(), Outbound::Direct(direct))
+            }
+            OutboundConfig::Socks {
+                tag,
+                server,
+                server_resolve,
+            } => {
+                let socks = Socks::new(server, server_resolve.as_deref(), dns)
+                    .with_context(|| format!("出站 {tag} 配置错误"))?;
+                (tag.clone(), Outbound::Socks(socks))
             }
         })
     }

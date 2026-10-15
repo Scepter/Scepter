@@ -1,26 +1,63 @@
 use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
 
+use anyhow::{Context, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::direct;
-use crate::dns::Dns;
+use crate::dns::{Dns, Server};
 use crate::session::{Address, Metadata};
 use crate::socks5;
 
 /// 上游 socks5 代理（只支持无认证、TCP CONNECT）。
 pub struct Socks {
-    server: Address,
+    server: ServerAddr,
+}
+
+/// 代理服务器的地址。是域名时，必须指定用哪个 DNS 服务器解析它（`server-resolve`）。
+enum ServerAddr {
+    Ip(SocketAddr),
+    Domain {
+        name: String,
+        port: u16,
+        resolve: Arc<Server>,
+    },
 }
 
 impl Socks {
-    pub fn new(server: Address) -> Self {
-        Socks { server }
+    pub fn new(server: &str, server_resolve: Option<&str>, dns: &Dns) -> anyhow::Result<Self> {
+        let server =
+            match Address::parse(server).with_context(|| format!("server `{server}` 不合法"))? {
+                Address::Ip(addr) => ServerAddr::Ip(addr),
+                Address::Domain(name, port) => {
+                    let Some(tag) = server_resolve else {
+                        bail!("server 是域名，需要写 server-resolve 指定用哪个 DNS 服务器解析它");
+                    };
+                    ServerAddr::Domain {
+                        name,
+                        port,
+                        resolve: dns.server(tag)?,
+                    }
+                }
+            };
+        Ok(Socks { server })
     }
 
     pub async fn connect(&self, meta: &Metadata, dns: &Dns) -> io::Result<TcpStream> {
         // 连到代理服务器本身是一次直连
-        let mut stream = direct::dial(&self.server, None, dns).await?;
+        let mut stream = match &self.server {
+            ServerAddr::Ip(addr) => TcpStream::connect(addr).await?,
+            ServerAddr::Domain {
+                name,
+                port,
+                resolve,
+            } => {
+                let resolved = dns.lookup(resolve, name).await?;
+                direct::connect_any(&resolved.ips, *port).await?
+            }
+        };
 
         // 1. 握手：版本 5，支持 1 种认证方式：无认证
         stream

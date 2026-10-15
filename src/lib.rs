@@ -1,7 +1,7 @@
 //! spectra 内核。
 //!
 //! 内核是一个库，`main.rs` 只是其中一种外壳。以后 iOS/macOS 的 Network Extension、
-//! Android 的 VpnService 都是"App 把内核当库调用"，见 .tmp/dns-design/platform.md。
+//! Android 的 VpnService 都是"App 把内核当库调用"，见 docs/dns-design/platform.md。
 //! 为了让这条路一直走得通，内核要守住这几条边界：
 //!
 //! - **不初始化日志**：只用 `tracing` 的宏记录，日志输出到哪由外壳决定（NE 里不能写 stdout）。
@@ -16,6 +16,7 @@
 
 pub mod config;
 mod dns;
+mod domain;
 mod inbound;
 mod outbound;
 mod route;
