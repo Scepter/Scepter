@@ -22,9 +22,12 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
+use tokio::time::timeout;
 
 use self::cache::Cache;
 use self::message::RecordType;
@@ -32,6 +35,9 @@ use crate::config::{DnsConfig, DnsRuleConfig, DnsServerConfig, POLICY, PurposeCo
 use crate::domain::{DomainPattern, normalize};
 
 const CACHE_MAX_ENTRIES: usize = 4096;
+
+/// 拨号前解析时，一种记录查到后再等另一种多久。mihomo 等 AAAA 100ms，RFC 8305 的 Resolution Delay 是 50ms。
+const LATE_FAMILY_WAIT: Duration = Duration::from_millis(50);
 
 /// 是谁在问。分流表可以按它区分。
 #[derive(Clone, Copy, Debug)]
@@ -237,20 +243,35 @@ impl Dns {
         Ok(response)
     }
 
-    /// 查分流表，然后去问选中的服务器。
+    /// 查分流表，然后去问选中的服务器。给路由用：等 A 和 AAAA 都回来，
+    /// 因为 IP 规则"有一个命中就算命中"，少一种可能选错出站。
     pub async fn resolve(&self, query: &Query<'_>) -> io::Result<Resolved> {
         let server = self.pick(query).clone();
         tracing::debug!(purpose = ?query.purpose, "{} 问 {}", query.domain, server.tag);
-        self.lookup(&server, query.domain).await
+        self.lookup_with(&server, query.domain, None).await
     }
 
-    /// 直接问指定的服务器，不查分流表。同时查 A 和 AAAA。
+    /// 直接问指定的服务器，不查分流表。给拨号用：A 和 AAAA 同时查，
+    /// 一种先查到 IP 时，另一种最多再等 [`LATE_FAMILY_WAIT`]，不让不响应的那种拖住连接。
     pub async fn lookup(&self, server: &Arc<Server>, domain: &str) -> io::Result<Resolved> {
+        self.lookup_with(server, domain, Some(LATE_FAMILY_WAIT))
+            .await
+    }
+
+    /// `wait` 为 None 时等两种都回来。
+    async fn lookup_with(
+        &self,
+        server: &Arc<Server>,
+        domain: &str,
+        wait: Option<Duration>,
+    ) -> io::Result<Resolved> {
         let domain = normalize(domain);
-        let (v4, v6) = tokio::join!(
-            self.query(server, &domain, RecordType::A),
-            self.query(server, &domain, RecordType::Aaaa),
-        );
+        let v4 = self.query(server, &domain, RecordType::A);
+        let v6 = self.query(server, &domain, RecordType::Aaaa);
+        let (v4, v6) = match wait {
+            None => tokio::join!(v4, v6),
+            Some(wait) => both(v4, v6, wait).await,
+        };
         // 有一种成功就行；都失败时返回 A 的错误
         let mut ips = Vec::new();
         let mut error = None;
@@ -275,12 +296,7 @@ impl Dns {
     }
 
     /// 查一种记录，先看缓存。
-    async fn query(
-        &self,
-        server: &Server,
-        domain: &str,
-        rtype: RecordType,
-    ) -> io::Result<Vec<IpAddr>> {
+    async fn query(&self, server: &Server, domain: &str, rtype: RecordType) -> IpResult {
         if let Some(ips) = self.cache.get(&server.tag, domain, rtype) {
             return Ok(ips);
         }
@@ -294,6 +310,35 @@ impl Dns {
         Ok(answer.ips)
     }
 }
+
+/// 同时等 A、AAAA 两个查询，返回 `(A, AAAA)`。一个先查到 IP 时，另一个最多再等 `wait`，
+/// 超时就当它没有记录（查询被取消，不写缓存）。先回来的是空结果或错误时，照常等另一个。
+async fn both<F>(v4: F, v6: F, wait: Duration) -> (IpResult, IpResult)
+where
+    F: Future<Output = IpResult>,
+{
+    let (mut v4, mut v6) = (pin!(v4), pin!(v6));
+    tokio::select! {
+        first = &mut v4 => {
+            let late = late(&first, v6, wait).await;
+            (first, late)
+        }
+        first = &mut v6 => {
+            let late = late(&first, v4, wait).await;
+            (late, first)
+        }
+    }
+}
+
+async fn late(first: &IpResult, other: impl Future<Output = IpResult>, wait: Duration) -> IpResult {
+    match first {
+        Ok(ips) if !ips.is_empty() => timeout(wait, other).await.unwrap_or(Ok(Vec::new())),
+        _ => other.await,
+    }
+}
+
+/// 一种记录（A 或 AAAA）的查询结果。为空表示没有这种记录。
+type IpResult = io::Result<Vec<IpAddr>>;
 
 fn find(servers: &HashMap<String, Arc<Server>>, tag: &str) -> anyhow::Result<Arc<Server>> {
     servers
@@ -344,5 +389,39 @@ dns:
         assert_eq!(pick("x.com", Purpose::Route), "remote");
         assert_eq!(pick("x.com", Purpose::Dial("direct")), "local");
         assert_eq!(pick("x.com", Purpose::Dial("proxy")), "remote");
+    }
+
+    /// 一种先查到 IP 时，另一种最多再等 LATE_FAMILY_WAIT；先回来的是空结果时照常等。
+    #[tokio::test(start_paused = true)]
+    async fn late_family() {
+        async fn after(ms: u64, ips: &[&str]) -> IpResult {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Ok(ips.iter().map(|ip| ip.parse().unwrap()).collect())
+        }
+        let ips = |(v4, v6): (IpResult, IpResult)| (v4.unwrap().len(), v6.unwrap().len());
+
+        // AAAA 在 A 之后 30ms 回来：等到了
+        let got = both(
+            after(10, &["1.0.0.1"]),
+            after(40, &["::1"]),
+            LATE_FAMILY_WAIT,
+        )
+        .await;
+        assert_eq!(ips(got), (1, 1));
+
+        // AAAA 一直不回来：50ms 后不等了
+        let start = tokio::time::Instant::now();
+        let got = both(
+            after(10, &["1.0.0.1"]),
+            after(4000, &["::1"]),
+            LATE_FAMILY_WAIT,
+        )
+        .await;
+        assert_eq!(ips(got), (1, 0));
+        assert_eq!(start.elapsed(), Duration::from_millis(60));
+
+        // A 是空结果：照常等 AAAA
+        let got = both(after(10, &[]), after(4000, &["::1"]), LATE_FAMILY_WAIT).await;
+        assert_eq!(ips(got), (0, 1));
     }
 }

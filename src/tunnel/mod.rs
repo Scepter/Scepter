@@ -24,7 +24,8 @@ use crate::session::Metadata;
 
 /// 从开始路由到连接建立，最多花多久。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// 劫持的 DNS 连接上，多久没有新查询就关闭（RFC 7766 建议几秒到几十秒）。
+/// 劫持的 DNS 连接上，多久没有收到一个完整的新查询就关闭（RFC 7766 建议几秒到几十秒）。
+/// 写应答也用这个限时。
 const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 整个内核最多同时有多少个 UDP NAT 映射（每个来源一个）。所有入站共用这个上限。
@@ -133,15 +134,20 @@ impl Tunnel {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         loop {
-            let len = match tokio::time::timeout(DNS_IDLE_TIMEOUT, client.read_u16()).await {
-                Ok(Ok(len)) => len,
+            // 整个查询（长度和内容）都要在限时内收到，只发了一半就不动的客户端也会被关掉
+            let read = async {
+                let len = client.read_u16().await?;
+                let mut request = vec![0u8; len.into()];
+                client.read_exact(&mut request).await?;
+                io::Result::Ok(request)
+            };
+            let request = match tokio::time::timeout(DNS_IDLE_TIMEOUT, read).await {
+                Ok(Ok(request)) => request,
                 // 客户端问完了，正常关闭
                 Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Ok(Err(e)) => return Err(e),
                 Err(_) => return Ok(()),
             };
-            let mut request = vec![0u8; len.into()];
-            client.read_exact(&mut request).await?;
 
             let response = self.dns.exchange(&request, &meta.inbound).await?;
             let len = u16::try_from(response.len())
@@ -149,7 +155,10 @@ impl Tunnel {
             let mut framed = Vec::with_capacity(2 + response.len());
             framed.extend_from_slice(&len.to_be_bytes());
             framed.extend_from_slice(&response);
-            client.write_all(&framed).await?;
+            // 客户端不读、缓冲区满了时，也不能一直挂着
+            tokio::time::timeout(DNS_IDLE_TIMEOUT, client.write_all(&framed))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS 应答写不出去"))??;
         }
     }
 }

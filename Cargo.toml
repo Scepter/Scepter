@@ -13,5 +13,9 @@ tokio = { version = "1.53.3", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
+[dev-dependencies]
+# 测试用虚拟时间（start_paused）
+tokio = { version = "1.53.3", features = ["full", "test-util"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
