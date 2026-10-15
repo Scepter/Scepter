@@ -88,10 +88,10 @@ impl Metadata {
     }
 
     /// 取目标 IP：目标本来就是 IP 就直接用；是域名就解析一次并记下来。
-    /// 只有路由规则真正需要 IP 时才会调用，这就是"惰性解析"。
-    pub async fn ip(&mut self, dns: &Dns) -> Option<IpAddr> {
+    /// 只有路由规则真正需要 IP 时才会调用，这就是"惰性解析"。解析失败时为空。
+    pub async fn ips(&mut self, dns: &Dns) -> Vec<IpAddr> {
         let domain = match &self.dst {
-            Address::Ip(addr) => return Some(addr.ip()),
+            Address::Ip(addr) => return vec![addr.ip()],
             Address::Domain(domain, _) => domain,
         };
         if !self.resolve_attempted {
@@ -106,8 +106,9 @@ impl Metadata {
                 Err(e) => tracing::warn!("路由解析 {domain} 失败: {e}"),
             }
         }
-        // 有多个 IP 时，规则只看第一个
-        self.resolved.as_ref().map(|r| r.ips[0])
+        self.resolved
+            .as_ref()
+            .map_or_else(Vec::new, |r| r.ips.clone())
     }
 }
 

@@ -90,12 +90,14 @@ impl Rule {
                 return false;
             }
         }
-        // 最后才判断 IP：只有前面的条件都满足，才值得为它解析
+        // 最后才判断 IP：只有前面的条件都满足，才值得为它解析。
+        // 解析出多个 IP 时，有一个命中就算命中（和 sing-box 一致）
         if !self.ip_cidr.is_empty() {
-            let Some(ip) = meta.ip(dns).await else {
-                return false;
-            };
-            if !self.ip_cidr.iter().any(|net| net.contains(&ip)) {
+            let ips = meta.ips(dns).await;
+            if !ips
+                .iter()
+                .any(|ip| self.ip_cidr.iter().any(|net| net.contains(ip)))
+            {
                 return false;
             }
         }

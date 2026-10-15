@@ -53,11 +53,9 @@ impl Direct {
                 Reuse::SameUpstream => Arc::ptr_eq(&resolved.server, server),
             };
             if reuse {
-                // 只连路由判断时用的那个 IP（第一个）。如果让所有 IP 竞速，
-                // 最后连上的可能是另一个 IP，"判断用的 IP = 实际连接的 IP"就不成立了
-                let ip = resolved.ips[0];
-                tracing::debug!("{domain} 复用路由时 @{} 解析出的 {ip}", resolved.server.tag);
-                return connect_any(&[ip], port).await;
+                // 所有 IP 一起竞速，不只连命中规则的那个：规则判断的是这个域名该走哪个出站
+                tracing::debug!("{domain} 复用路由时 @{} 的解析结果", resolved.server.tag);
+                return connect_any(&resolved.ips, port).await;
             }
         }
         let resolved = dns.lookup(server, domain).await?;

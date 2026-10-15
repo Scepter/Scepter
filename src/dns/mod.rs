@@ -90,7 +90,7 @@ impl Server {
 /// 解析结果，记着它是问哪个服务器得到的（设计里的 `resolved_by`）。
 #[derive(Debug)]
 pub struct Resolved {
-    /// 至少有一个。IPv4 在前。路由规则只看第一个。
+    /// 至少有一个。IPv4 在前。路由规则有一个命中就算命中。
     pub ips: Vec<IpAddr>,
     pub server: Arc<Server>,
 }

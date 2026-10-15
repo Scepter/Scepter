@@ -73,11 +73,11 @@ impl Tunnel {
         let m = &*meta;
         match &m.resolved {
             Some(r) => tracing::info!(
-                "[{}] {} => {} ({} @{}) -> {tag}",
+                "[{}] {} => {} ({:?} @{}) -> {tag}",
                 m.inbound,
                 m.source,
                 m.dst,
-                r.ips[0],
+                r.ips,
                 r.server.tag
             ),
             None => tracing::info!("[{}] {} => {} -> {tag}", m.inbound, m.source, m.dst),
