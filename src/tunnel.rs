@@ -13,7 +13,7 @@ use crate::outbound::Outbound;
 use crate::route::Router;
 use crate::session::Metadata;
 
-/// 出站建立连接最多花多久。
+/// 从开始路由到连接建立，最多花多久。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Tunnel {
@@ -68,7 +68,18 @@ impl Tunnel {
         })
     }
 
+    /// 整个过程（路由时的解析、出站的解析、TCP 连接、代理握手）共用一个时限。
     pub async fn connect(&self, meta: &mut Metadata) -> io::Result<TcpStream> {
+        match tokio::time::timeout(CONNECT_TIMEOUT, self.route_and_connect(meta)).await {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("连接 {} 超时", meta.dst),
+            )),
+        }
+    }
+
+    async fn route_and_connect(&self, meta: &mut Metadata) -> io::Result<TcpStream> {
         let tag = self.router.route(meta, &self.dns).await;
         let m = &*meta;
         match &m.resolved {
@@ -82,12 +93,7 @@ impl Tunnel {
             ),
             None => tracing::info!("[{}] {} => {} -> {tag}", m.inbound, m.source, m.dst),
         }
-        // new() 已检查过，这里一定存在。整个建立过程（解析、TCP 连接、代理握手）共用一个时限
-        let connect = self.outbounds[tag].connect(meta, &self.dns);
-        tokio::time::timeout(CONNECT_TIMEOUT, connect)
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, format!("连接 {} 超时", meta.dst))
-            })?
+        // new() 已检查过，这里一定存在
+        self.outbounds[tag].connect(meta, &self.dns).await
     }
 }

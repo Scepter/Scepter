@@ -141,14 +141,15 @@ pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Resul
     }
 
     // 没有记录：能缓存多久由授权部分的 SOA 记录决定（RFC 2308），
-    // 取 SOA 记录本身的 TTL 和它数据里最后一个字段 MINIMUM 中较小的。没有 SOA 就不缓存
+    // 取 SOA 记录本身的 TTL 和它数据里最后一个字段 MINIMUM 中较小的。没有 SOA 就不缓存。
+    // 回答部分可能有 CNAME 链（别名指向的域名没有这种记录），同样不能超过它们的 TTL
     let mut ttl = None;
     for _ in 0..authorities {
         let record = r.record()?;
         if record.class == CLASS_IN && record.rtype == TYPE_SOA && record.data.len() >= 4 {
             let minimum =
                 u32::from_be_bytes(record.data[record.data.len() - 4..].try_into().unwrap());
-            ttl = Some(record.ttl.min(sanitize_ttl(minimum)));
+            ttl = Some(record.ttl.min(sanitize_ttl(minimum)).min(min_ttl));
             break;
         }
     }
@@ -315,5 +316,15 @@ mod tests {
         resp.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 60]);
         let answer = decode_response(&resp, "a.bc", RecordType::A).unwrap();
         assert_eq!(answer.ttl, Some(60));
+
+        // 前面有一条 TTL 10 的 CNAME，别名指向的域名没有 A 记录 → 不能超过 10
+        let mut resp = response(1, 1);
+        resp.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 10, 0, 2, 0xc0, 12]);
+        resp.extend_from_slice(&[0xc0, 12, 0, 6, 0, 1, 0, 0, 1, 44, 0, 24]);
+        resp.extend_from_slice(&[0xc0, 12, 0xc0, 12]);
+        resp.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 60]);
+        let answer = decode_response(&resp, "a.bc", RecordType::A).unwrap();
+        assert!(answer.ips.is_empty());
+        assert_eq!(answer.ttl, Some(10));
     }
 }
