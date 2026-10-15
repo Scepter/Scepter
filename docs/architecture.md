@@ -45,10 +45,10 @@ UDP 没有连接，分两层：
 
 | 问题 | 现在的做法 |
 |---|---|
-| 出站接口 | `Outbound::connect_packet` 返回 `Packet`（`dial::PacketConn`）：`send_to` / `recv_from`，保留报文边界，每个包都带对方地址（`Address`，经过代理时可能是域名）。不装成 `Stream`。`Outbound::packet_targets` 给出 flow 可以发往的地址（direct 在这里解析域名） |
-| 通道 | 按（来源, 出站）共用：一个映射里每个出站最多一个通道。通道收到的包不管来自哪里都交回这个来源（不过滤，EIF） |
+| 出站接口 | `Outbound::connect_packet` 返回 `Packet`：发送端 `PacketSend::send_to` 和接收端 `PacketRecv::recv_from`，保留报文边界，每个包都带对方地址（`Address`，经过代理时可能是域名）。不装成 `Stream`。两端分别归映射和它的收包任务所有，各自独占（`&mut self`），所以 socks 的控制连接归接收端，不用加锁。`Outbound::packet_targets` 给出 flow 可以发往的地址（direct 在这里解析域名） |
+| 通道 | 按（来源, 出站）共用：一个映射里每个出站最多一个通道。通道收到的包不管来自哪里都交回这个来源（不过滤，EIF）。通道坏了只由接收端报告（`recv_from` 返回错误）；`send_to` 返回错误只丢这一个包 |
 | flow 内 | 路由和建通道期间到达的包先攒着（8 个，满了丢） |
-| 不等待 | 映射的任务不等网络、不等回包队列：回包、DNS 应答排不进去就丢；`send_to` 的约定是不等网络（见 `dial::PacketConn`），现在的出站和 socks 入站发包都直接调用非阻塞的 `send` / `sendto`（`dial::udp_send_now`），socket 发送缓冲满了就丢；内核自己的 DNS 查询也把发送算在每次尝试的 2 秒时限里。所以计时器、通道关闭和控制连接总能及时处理 |
+| 不等待 | 映射的任务不等网络、不等回包队列：回包、DNS 应答排不进去就丢；`send_to` 的约定是不等网络（见 `dial::PacketSend`），现在的出站和 socks 入站发包都直接调用非阻塞的 `send` / `sendto`（`dial::udp_send_now`），socket 发送缓冲满了就丢；内核自己的 DNS 查询也把发送算在每次尝试的 2 秒时限里。所以计时器、通道关闭和控制连接总能及时处理 |
 | 一个 socks5 关联 | 一个来源可以有很多目标，每个目标单独路由（比如同一个 socket 发普通数据和发往 53 端口的 DNS 查询，可以分别转发和劫持）。和 sing-box（整个关联按第一个包路由一次）、mihomo（按来源，第一个包决定）都不同；mihomo 也是 full-cone，但同一来源的所有包都跟着第一个包走 |
 | 生命周期 | 映射 5 分钟没有客户端发出的包就结束（回包不续命：full-cone 下谁都能往映射的端口发包，否则外面一直发包就能让映射一直占着名额。RFC 4787 只要求发出的包续命；mihomo 是两个方向都续命、60 秒，sing-box 的 socks 入站两个方向都续命、5 分钟）。只收不发的应用会因此断开。flow 空闲 5 分钟后，下一个包重新路由；flow 满了时先清掉空闲的。通道出错时删掉它和用它的 flow，下一个包重建。socks5 关联在 TCP 控制连接断开，或者客户端 5 分钟没发 UDP 包（包括一直不发第一个包）时结束。等第一个包的期限和 sing-box 一样；之后 sing-box 两个方向的包都续命，spectra 只算客户端发的 |
 | 时限 | 一个 flow 的路由（含 direct 解析目标）10 秒；建通道另算 10 秒：通道属于整个映射、被很多 flow 共用，不算在某个 flow 头上。所以第一个包最多可能等 20 秒 |
@@ -75,7 +75,7 @@ src/
 ├── tunnel/
 │   ├── mod.rs        执行 Action：连出站、转发、劫持 DNS
 │   └── udp.rs        UDP：按来源的映射（UdpSession）、按 flow 路由、按出站共用通道
-├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 PacketConn
+├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 Packet（PacketSend / PacketRecv）
 ├── protocol/         协议编解码，入站和出站共用（socks5）
 ├── inbound/          入站：监听、握手、交给 Tunnel
 ├── outbound/         出站：direct、socks
@@ -124,7 +124,8 @@ src/
 |---|---|
 | 分组 | flow 的第一个包选定**实际节点**后固定不变；通道按实际节点找，不按分组的 tag，否则后来选了别的成员的 flow 会用错通道 |
 | TUN | 同一个来源发往不同目标的包要进同一个映射（一个 `UdpSession` 管整个 TUN），不能每个五元组一个会话，否则不是 EIM；回包要能以没联系过的地址为来源写回 TUN（EIF） |
-| detour | `PacketConn` 不用改；但 socks 出站的控制连接和发往中继的 UDP 都要接到下一跳上，不只是换一个底层 socket |
+| detour | `Packet` 不用改；但 socks 出站的控制连接和发往中继的 UDP 都要接到下一跳上，不只是换一个底层 socket。上游把中继地址回复成 `0.0.0.0` 时，现在用控制连接的 `peer_addr` 补全；经过 detour 后那是第一跳的地址，要改用 socks 节点自己的地址（或它的解析结果） |
+| 流上的通道（UDP over TCP 等） | 照 `dial::Packet` 的约定：`send_to` 不等待，在通道内部排队，队列满了返回 `WouldBlock`，排队的包也要算进 UDP 缓冲预算；后台写失败要让接收端返回错误；读了一半的帧存在接收端自己身上，保证 `recv_from` 可以中途取消 |
 | DNS 入站 | `inbound/dns.rs`，UDP 和 TCP 一起监听，每个查询交给 `Dns::exchange` |
 
 ### 5.2 分组

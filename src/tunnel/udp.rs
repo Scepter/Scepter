@@ -26,7 +26,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::{CONNECT_TIMEOUT, Tunnel};
-use crate::dial::{self, Packet, PacketConn};
+use crate::dial::{self, Packet, PacketRecv, PacketSend};
 use crate::outbound::Outbound;
 use crate::route::Action;
 use crate::session::{Address, Metadata, Network};
@@ -206,7 +206,8 @@ enum FlowState {
 enum Channel {
     /// 正在建立。要用它的 flow 把包攒在自己那里，建好后由 [`flush`] 发出。
     Connecting,
-    Ready(Packet),
+    /// 发送端。接收端在收包任务里（见 [`read`]）。
+    Ready(Box<dyn PacketSend>),
 }
 
 /// 子任务做完的事。
@@ -290,13 +291,15 @@ impl Mapping {
         flow.last_used = now;
         match &mut flow.state {
             FlowState::Routing => flow.hold(data),
-            FlowState::Forward { channel, targets } => match self.channels.get(channel.as_str()) {
-                Some(Channel::Ready(conn)) => {
-                    transmit(conn.as_ref(), targets, &data.data, self.source)
+            FlowState::Forward { channel, targets } => {
+                match self.channels.get_mut(channel.as_str()) {
+                    Some(Channel::Ready(conn)) => {
+                        transmit(conn.as_mut(), targets, &data.data, self.source)
+                    }
+                    // 通道还在建立。通道关闭时会一起删掉用它的 flow，正常不会是 None
+                    _ => flow.hold(data),
                 }
-                // 通道还在建立。通道关闭时会一起删掉用它的 flow，正常不会是 None
-                _ => flow.hold(data),
-            },
+            }
             FlowState::Dns => self.query_dns(dst, data),
         }
     }
@@ -401,8 +404,8 @@ impl Mapping {
                             channel: outbound.tag.clone(),
                             targets,
                         };
-                        match self.channels.get(&outbound.tag) {
-                            Some(Channel::Ready(conn)) => flush(flow, conn.as_ref(), self.source),
+                        match self.channels.get_mut(&outbound.tag) {
+                            Some(Channel::Ready(conn)) => flush(flow, conn.as_mut(), self.source),
                             Some(Channel::Connecting) => {}
                             None => self.connect(outbound),
                         }
@@ -415,15 +418,15 @@ impl Mapping {
                 }
             }
             Event::Connected { channel, result } => match result {
-                Ok(conn) => {
+                Ok((mut conn, receiver)) => {
                     let budget = self.tunnel.udp_buffer.clone();
                     let replies = self.replies.clone();
-                    let reader = read(channel.clone(), conn.clone(), self.source, budget, replies);
+                    let reader = read(channel.clone(), receiver, self.source, budget, replies);
                     self.tasks.spawn(reader);
                     for flow in self.flows.values_mut() {
                         if matches!(&flow.state, FlowState::Forward { channel: c, .. } if *c == channel)
                         {
-                            flush(flow, conn.as_ref(), self.source);
+                            flush(flow, conn.as_mut(), self.source);
                         }
                     }
                     // 建立期间只有通道自己出错才会删掉它，所以这里替换的一定是 Connecting
@@ -467,7 +470,7 @@ impl Mapping {
 }
 
 /// 通道建好了：把 flow 攒着的包发出去。
-fn flush(flow: &mut Flow, conn: &dyn PacketConn, source: SocketAddr) {
+fn flush(flow: &mut Flow, conn: &mut dyn PacketSend, source: SocketAddr) {
     let FlowState::Forward { targets, .. } = &mut flow.state else {
         return;
     };
@@ -477,7 +480,7 @@ fn flush(flow: &mut Flow, conn: &dyn PacketConn, source: SocketAddr) {
 }
 
 /// 把 flow 的一个包发往 `targets[0]`。发送失败只丢这一个包：UDP 本来就可能丢包，通道还能继续用。
-fn transmit(conn: &dyn PacketConn, targets: &mut [Address], data: &[u8], source: SocketAddr) {
+fn transmit(conn: &mut dyn PacketSend, targets: &mut [Address], data: &[u8], source: SocketAddr) {
     let Err(e) = conn.send_to(data, &targets[0]) else {
         return;
     };
@@ -538,7 +541,7 @@ fn deliver(
 /// 回包的发送方原样交给客户端：direct 是对方的实际地址，代理是上游包头里的地址。
 async fn read(
     channel: String,
-    conn: Packet,
+    mut conn: Box<dyn PacketRecv>,
     client: SocketAddr,
     budget: Arc<Semaphore>,
     replies: mpsc::Sender<Reply>,

@@ -9,7 +9,6 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -31,24 +30,33 @@ pub const MAX_PACKET: usize = 65535;
 
 pub type PacketFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
 
-/// 报文通道，UDP 的出站返回它，对应 TCP 的 [`Stream`]。
+/// 报文通道，UDP 的出站返回它，对应 TCP 的 [`Stream`]。分成发送端和接收端，
+/// 分别归映射和它的收包任务所有（见 tunnel/udp.rs），两端可以并行使用。
 ///
 /// 和流不同，要保留报文边界，每个包都带着对方的地址：一个通道可以同时发往很多目标（见 tunnel/udp.rs 的
 /// NAT 映射）；经过代理时，回包的地址由代理告诉我们，不一定是 IP。
-/// 同一时刻最多一个任务在收、一个任务在发，两者可以并行。
 ///
-/// `send_to` 不等待：底层一时发不出去就丢包、返回错误，和 UDP 一样。调用方是整个映射的任务，
-/// 等在一个包上就处理不了别的包。以后要自己排队的通道（比如 UDP over TCP）在内部排队。
-pub trait PacketConn: Send + Sync {
-    /// 成功表示整个包发出去了。
-    fn send_to(&self, buf: &[u8], to: &Address) -> io::Result<()>;
-    /// 收一个包，返回长度和发送方。长度为 0 是合法的空包，不表示结束。
-    /// 可以在等待中途取消，不会丢掉已经收到的包。
-    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)>;
+/// 通道坏了（比如上游关闭了控制连接、后台写失败）只通过接收端报告：[`PacketRecv::recv_from`]
+/// 返回错误，调用方就关闭整个通道。两端都 drop 时，通道内部的任务也要一起结束。
+pub type Packet = (Box<dyn PacketSend>, Box<dyn PacketRecv>);
+
+/// 报文通道的发送端。
+pub trait PacketSend: Send {
+    /// 不等待：调用方是整个映射的任务，等在一个包上就处理不了别的包。
+    /// 成功表示整个包被通道接受了：可能已经发出，也可能进了通道自己的队列（比如以后的 UDP over TCP）。
+    /// 一时发不出去（socket 发送缓冲满、队列满）就丢掉这个包，返回 `WouldBlock`，和 UDP 一样。
+    /// 返回错误只表示这个包丢了，通道还能继续用。
+    fn send_to(&mut self, buf: &[u8], to: &Address) -> io::Result<()>;
 }
 
-/// 一个通道被映射和它的收包任务共用，所以是 `Arc`。
-pub type Packet = Arc<dyn PacketConn>;
+/// 报文通道的接收端。
+pub trait PacketRecv: Send {
+    /// 收一个包，返回长度和发送方。长度为 0 是合法的空包，不表示结束。返回错误表示通道坏了。
+    ///
+    /// 可以在等待中途取消，不会丢掉已经收到的数据：在流上收包的通道，读了一半的帧要存在
+    /// 接收端自己身上，不能放在这次调用的 future 里（直接连着几个 `read_exact().await` 做不到这一点）。
+    fn recv_from<'a>(&'a mut self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)>;
+}
 
 /// 建一条 TCP 连接。
 pub async fn tcp(addr: SocketAddr) -> io::Result<TcpStream> {

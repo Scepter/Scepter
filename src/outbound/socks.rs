@@ -6,7 +6,7 @@ use anyhow::{Context, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
-use crate::dial::{self, PacketConn, PacketFuture};
+use crate::dial::{self, Packet, PacketFuture, PacketRecv, PacketSend};
 use crate::dns::{Dns, Server};
 use crate::protocol::socks5;
 use crate::session::{Address, Metadata};
@@ -53,7 +53,7 @@ impl Socks {
 
     /// UDP ASSOCIATE：在 TCP 控制连接上申请一个 UDP 中继，之后的包都发给中继。
     /// 目标是域名时原样写进 UDP 包头，由上游解析，和 TCP 一样。
-    pub async fn connect_packet(&self, dns: &Dns) -> io::Result<SocksPacket> {
+    pub async fn connect_packet(&self, dns: &Dns) -> io::Result<Packet> {
         let mut control = self.connect_server(dns).await?;
         // 我们还不知道自己会从哪个地址发 UDP 包，按 RFC 1928 第 6 节填 0.0.0.0:0
         let unknown = Address::Ip((Ipv4Addr::UNSPECIFIED, 0).into());
@@ -64,7 +64,8 @@ impl Socks {
                     "上游 socks5 回复的中继端口是 0",
                 ));
             }
-            // 服务器监听在 0.0.0.0 时会把它原样回过来，这时中继就在我们连上的那个地址上
+            // 服务器监听在 0.0.0.0 时会把它原样回过来，这时中继就在我们连上的那个地址上。
+            // 以后控制连接经过 detour 时，peer_addr 是第一跳，不是这个代理，要改用代理自己的地址
             Address::Ip(addr) if addr.ip().is_unspecified() => {
                 SocketAddr::new(control.peer_addr()?.ip(), addr.port())
             }
@@ -73,10 +74,11 @@ impl Socks {
                 return Err(io::Error::other("上游 socks5 的中继地址是域名，暂不支持"));
             }
         };
-        Ok(SocksPacket {
-            socket: dial::udp(relay).await?,
-            control,
-        })
+        let socket = Arc::new(dial::udp(relay).await?);
+        let send = SocksSend {
+            socket: socket.clone(),
+        };
+        Ok((Box::new(send), Box::new(SocksRecv { socket, control })))
     }
 
     /// 连到代理服务器本身是一次直连。
@@ -95,43 +97,30 @@ impl Socks {
     }
 }
 
-/// 经过上游 socks5 的报文通道。每个包加上 socks5 的 UDP 包头，发给中继。
-pub struct SocksPacket {
-    /// 已经 connect 到中继，只收中继发来的包。
-    socket: UdpSocket,
+/// 经过上游 socks5 的报文通道的发送端。每个包加上 socks5 的 UDP 包头，发给中继。
+struct SocksSend {
+    /// 已经 connect 到中继，只收中继发来的包。两端共用。
+    socket: Arc<UdpSocket>,
+}
+
+impl PacketSend for SocksSend {
+    fn send_to(&mut self, buf: &[u8], to: &Address) -> io::Result<()> {
+        let packet = socks5::encode_udp(to, buf)?;
+        // 加上包头后超过 UDP 的上限时这里会报错，这个包就丢了：UDP 包不能拆开发
+        // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketSend 的约定
+        dial::udp_send_now(&self.socket, &packet, None)
+    }
+}
+
+struct SocksRecv {
+    socket: Arc<UdpSocket>,
     /// TCP 控制连接。它断开，这个 UDP 关联就结束了（RFC 1928 第 7 节），所以收包时要一直读着它。
-    /// 只有收包的任务读它，用 `readable` + `try_read` 就够了，不用加锁。
+    /// 归接收端所有：通道坏了只通过接收端报告（见 [`dial::Packet`]）。
     control: TcpStream,
 }
 
-impl SocksPacket {
-    /// 等到控制连接断开。上游不应该在上面发数据，发了也丢掉。
-    async fn control_closed(&self) -> io::Error {
-        let mut buf = [0u8; 64];
-        loop {
-            if let Err(e) = self.control.readable().await {
-                return e;
-            }
-            match self.control.try_read(&mut buf) {
-                Ok(0) => return io::Error::other("上游 socks5 关闭了 UDP 关联的控制连接"),
-                Ok(_) => {}
-                // 可读的通知可能是假的
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => return e,
-            }
-        }
-    }
-}
-
-impl PacketConn for SocksPacket {
-    fn send_to(&self, buf: &[u8], to: &Address) -> io::Result<()> {
-        let packet = socks5::encode_udp(to, buf)?;
-        // 加上包头后超过 UDP 的上限时这里会报错，这个包就丢了：UDP 包不能拆开发
-        // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketConn 的约定
-        dial::udp_send_now(&self.socket, &packet, None)
-    }
-
-    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)> {
+impl PacketRecv for SocksRecv {
+    fn recv_from<'a>(&'a mut self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)> {
         Box::pin(async move {
             loop {
                 let n = tokio::select! {
@@ -141,7 +130,7 @@ impl PacketConn for SocksPacket {
                         Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                         Err(e) => return Err(e),
                     },
-                    e = self.control_closed() => return Err(e),
+                    e = closed(&mut self.control) => return Err(e),
                 };
                 let (from, start) = match socks5::decode_udp(&buf[..n]) {
                     Ok(decoded) => decoded,
@@ -154,6 +143,18 @@ impl PacketConn for SocksPacket {
                 return Ok((n - start, from));
             }
         })
+    }
+}
+
+/// 等到控制连接断开。上游不应该在上面发数据，发了也丢掉。可以中途取消。
+async fn closed<S: AsyncRead + Unpin>(control: &mut S) -> io::Error {
+    let mut buf = [0u8; 64];
+    loop {
+        match control.read(&mut buf).await {
+            Ok(0) => return io::Error::other("上游 socks5 关闭了 UDP 关联的控制连接"),
+            Ok(_) => {}
+            Err(e) => return e,
+        }
     }
 }
 

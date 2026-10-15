@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::net::{TcpStream, UdpSocket};
 
 use crate::config::{DirectResolveConfig, POLICY, Reuse};
-use crate::dial::{self, PacketConn, PacketFuture};
+use crate::dial::{self, Packet, PacketFuture, PacketRecv, PacketSend};
 use crate::dns::{Dns, Purpose, Query, Server};
 use crate::session::{Address, Metadata};
 
@@ -41,9 +41,14 @@ impl Direct {
     }
 
     /// 建一个 UDP 报文通道。一个通道可以发往很多目标，所以这里不解析，解析在 [`packet_targets`](Self::packet_targets)。
-    pub async fn connect_packet(&self) -> io::Result<DirectPacket> {
+    pub async fn connect_packet(&self) -> io::Result<Packet> {
         let (socket, dual_stack) = dial::udp_unconnected().await?;
-        Ok(DirectPacket { socket, dual_stack })
+        let socket = Arc::new(socket);
+        let send = DirectSend {
+            socket: socket.clone(),
+            dual_stack,
+        };
+        Ok((Box::new(send), Box::new(DirectRecv { socket })))
     }
 
     /// UDP flow 可以发往哪些地址。目标是域名时解析一次，按解析结果的顺序（IPv4 在前）。
@@ -100,15 +105,16 @@ impl Direct {
     }
 }
 
-/// 直连的报文通道：没有 connect 的 UDP socket，能发往任何地址，也能收到任何地址发来的包。
-pub struct DirectPacket {
-    socket: UdpSocket,
+/// 直连报文通道的发送端。两端共用一个没有 connect 的 UDP socket，
+/// 能发往任何地址，也能收到任何地址发来的包。
+struct DirectSend {
+    socket: Arc<UdpSocket>,
     /// 是双栈 socket（见 [`dial::udp_unconnected`]），IPv4 地址要写成 `::ffff:a.b.c.d`。
     dual_stack: bool,
 }
 
-impl PacketConn for DirectPacket {
-    fn send_to(&self, buf: &[u8], to: &Address) -> io::Result<()> {
+impl PacketSend for DirectSend {
+    fn send_to(&mut self, buf: &[u8], to: &Address) -> io::Result<()> {
         // 域名在 packet_targets 里已经换成了 IP
         let Address::Ip(addr) = to else {
             return Err(io::Error::new(
@@ -128,11 +134,17 @@ impl PacketConn for DirectPacket {
             }
             _ => *addr,
         };
-        // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketConn 的约定
+        // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketSend 的约定
         dial::udp_send_now(&self.socket, buf, Some(addr))
     }
+}
 
-    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)> {
+struct DirectRecv {
+    socket: Arc<UdpSocket>,
+}
+
+impl PacketRecv for DirectRecv {
+    fn recv_from<'a>(&'a mut self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)> {
         Box::pin(async move {
             loop {
                 return match self.socket.recv_from(buf).await {
