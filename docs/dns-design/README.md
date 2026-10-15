@@ -132,7 +132,7 @@ resolved_by = remote      ← 这个 IP 是问 remote 得到的
 它不真正解析，而是从地址池里挑一个假 IP 返回，并记下 `198.18.0.5 ↔ a.com`。客户端连接 `198.18.0.5` 时，代理软件就知道它其实想访问 `a.com`。
 
 - 地址池和映射表**全局只有一份**。连接不管从哪个入站进来，只要目标落在地址池里就去反查。
-- **fake 只回答 `purpose=client` 的查询。** 路由和直连拨号要的是真实 IP，如果拿到假 IP 就全乱了，所以在 `route` / `dial` 时，指向 fake 的规则会被自动跳过，继续往下匹配。
+- **fake 只回答 `purpose=client` 的查询。** 路由和直连拨号要的是真实 IP，如果拿到假 IP 就全乱了。所以指向 fake 的规则必须显式写上 `purpose: client`，漏写时加载配置报错；`route` / `dial` 的查询自然不会命中它。没有"自动跳过"这条隐式规则，"命中第一条就停止"始终成立。
 
 > 注意：`remote` 的地址写的是 IP（`1.1.1.1`）。如果写成域名（如 `dns.google`），还得先解析这个域名，又会遇到 4.6 节"代理节点域名"那样的先有鸡还是先有蛋的问题。草稿暂时要求 DNS 服务器地址写成 IP。
 
@@ -148,7 +148,7 @@ resolved_by = remote      ← 这个 IP 是问 remote 得到的
 rules:
   - match: { domain-set: [geosite:private, "+.lan", "+.local"] }  # 局域网域名 → local
     server: local
-  - match: { inbound: tun-in, qtype: [A, AAAA] }   # tun-in 的客户端查询 → 假 IP
+  - match: { inbound: tun-in, purpose: client, qtype: [A, AAAA] }   # tun-in 的客户端查询 → 假 IP
     server: fake
   - match: { domain-set: geosite:cn }          # 国内域名 → local
     server: local
@@ -163,7 +163,7 @@ final: remote                                  # 兜底
 
 - 第 1 条放在 fake 前面，局域网域名就不会拿到假 IP。这就是 mihomo `fake-ip-filter` 的作用，在这里只是规则顺序。
 - 第 2 条决定**哪些查询用假 IP**。上面的写法只对 `tun-in` 生效，从 `lan-dns` 进来的查询不命中，往下拿真实 IP。想对所有入站都用假 IP，去掉 `inbound` 即可。
-- 第 2 条在 `route` / `dial` 时自动跳过（见 4.1），不需要手写 `purpose: client`。
+- 第 2 条必须写 `purpose: client`（见 4.1），所以 `route` / `dial` 时不会命中它。
 
 ### 4.4 `inbounds` —— 查询怎么进来
 
@@ -313,7 +313,7 @@ D1 局域网 → local    D2 tun-in → fake    D3 cn → local    D4 !cn → re
    → D1 没命中，D2 命中 → fake → 返回假 IP 198.18.0.5（没有真正解析）
 ② 路由：geosite:cn 命中 → direct（还没遇到 IP 规则，没有解析）
 ③ 直连拨号：resolved_by 为空 → 查分流表（purpose=dial, outbound=direct）
-   → D2 跳过（fake 只回答 client）→ D3 命中 → local
+   → D2 不命中（purpose 不是 client）→ D3 命中 → local
    → 问 local，得到真实 IP，发起连接
 ```
 **共解析 1 次。**
@@ -335,7 +335,7 @@ D1 局域网 → local    D2 tun-in → fake    D3 cn → local    D4 !cn → re
 ② 路由：
    域名规则都没命中
    混合规则集 my-mixed-list：域名条目没命中 → 需要比对 IP 条目 → 触发解析
-     查分流表（purpose=route）→ D2 跳过，其他都没命中 → final: remote
+     查分流表（purpose=route）→ D2 不命中（purpose 不是 client），其他都没命中 → final: remote
      得到 IP 5.5.5.5，记录 resolved_by=remote
      IP 条目也没命中
    geoip:private：用已有的 5.5.5.5 比对，没命中
@@ -418,7 +418,7 @@ outbounds:
 2. **`reuse` 的默认值应该是 `same-upstream` 还是 `always`？** `always` 最符合直觉，但直连有可能连到不是最优、甚至被污染的 IP。
 3. **real-ip 模式下，回答客户端之前要不要先跑一遍路由，预测这个域名会走哪个出站？** 对纯域名规则可以预测准确，遇到 IP 规则就又会变成"先有鸡还是先有蛋"的问题。
 4. **DNS 服务器地址允许写域名吗？** 允许的话，需要再加一个类似 `server-resolve` 的设置来解析它（对应 mihomo 的 `default-nameserver`）。
-5. **fake 应答查询 A/AAAA 以外的类型怎么办？** 4.3 的例子用 `qtype: [A, AAAA]` 限定。如果用户漏写，fake 收到 HTTPS、MX 等查询时，应该返回空结果，还是跳过继续往下匹配？倾向跳过，与 `route` / `dial` 时的处理一致。
+5. **fake 应答查询 A/AAAA 以外的类型怎么办？** 4.3 的例子用 `qtype: [A, AAAA]` 限定。如果用户漏写，fake 收到 HTTPS、MX 等查询时怎么办？倾向和 `purpose: client` 一样：指向 fake 的规则必须显式限定 `qtype`，漏写时加载配置报错，而不是在运行时隐式跳过或返回空结果。
 6. **路由规则的结果形式。** 目前是 `outbound:` 与 `action:` 二选一。以后还会有 `reject` 等动作，是否统一写成 `action:`（`outbound` 也算一种 action），等路由规则设计时再定。
 7. **路由时解析失败怎么办？** 现在（和 mihomo 一样）解析失败时，后面所有 IP 规则都按"没命中"处理，继续往下匹配。这可能改变结果：比如某条 IP 规则本该让连接走代理，`final` 是 direct，路由用的 DNS 刚好超时，这个连接就直连了。可选做法：
 
@@ -435,7 +435,7 @@ outbounds:
    - 映射表要不要持久化
    - 连到一个查不到映射的假 IP 时，直接拒绝连接（不能猜）
 
-   映射表和普通 DNS 缓存是两样东西，要分开管理。另外，"fake 只回答 client"不能只靠"规则自动跳过"：`final` 或者直连出站的 `resolve.server` 直接写 fake 时，加载配置就该报错。
+   映射表和普通 DNS 缓存是两样东西，要分开管理。另外，除了规则必须写 `purpose: client`（4.1），`final` 或者直连出站的 `resolve.server` 直接写 fake 时，加载配置也要报错。
 9. **fake-ip 时，A/AAAA 以外的查询要和 TUN 接管范围一起设计。** HTTPS / SVCB 记录里可以带着真实 IP（`ipv4hint` / `ipv6hint`），应用可能直接用它们连接。如果 TUN 只接管假 IP 段，这些连接就会绕过 TUN。可能需要把这类记录里的地址提示去掉，或者对这类查询返回空结果。见第 5 条。
 10. **（TODO）拨号前的解析不必等 A 和 AAAA 都回来。** 现在每次解析都要等两种记录都有结果（`dns/mod.rs` 的 `lookup`），一种很快、另一种不响应时，要白等到超时才开始连接。以后加上"优先 IPv4 / 优先 IPv6 / 仅 IPv4 / 仅 IPv6"的设置时一起改：
 

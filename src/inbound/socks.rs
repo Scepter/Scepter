@@ -7,8 +7,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
+use crate::protocol::socks5;
 use crate::session::{Address, Metadata};
-use crate::socks5;
 use crate::tunnel::Tunnel;
 
 /// 从连上来到读出目标地址，最多等多久。
@@ -72,8 +72,8 @@ async fn handle(
 
     // 3. 交给 Tunnel：路由、出站、连接。连上之后才回复成功
     let mut meta = Metadata::new(tag, peer, dst);
-    let mut remote = match tunnel.connect(&mut meta).await {
-        Ok(remote) => remote,
+    let target = match tunnel.connect(&mut meta).await {
+        Ok(target) => target,
         Err(e) => {
             reply(&mut stream, socks5::REPLY_GENERAL_FAILURE).await?;
             return Err(e.into());
@@ -81,8 +81,8 @@ async fn handle(
     };
     reply(&mut stream, socks5::REPLY_SUCCEEDED).await?;
 
-    // 4. 双向转发。一边关闭写方向后，另一个方向继续转发，直到两边都结束
-    tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
+    // 4. 之后的转发由 Tunnel 负责
+    tunnel.serve(&meta, target, &mut stream).await?;
     Ok(())
 }
 

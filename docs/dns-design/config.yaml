@@ -35,9 +35,9 @@ dns:
   rules:
     - match: { domain-set: [geosite:private, "+.lan", "+.local"] }
       server: local             # 局域网域名要真实 IP（相当于 mihomo 的 fake-ip-filter）
-    - match: { inbound: tun-in, qtype: [A, AAAA] }
+    - match: { inbound: tun-in, purpose: client, qtype: [A, AAAA] }
       server: fake              # tun-in 进来的查询用假 IP；lan-dns 进来的不命中，拿真实 IP
-                                # fake 只回答 purpose=client：route / dial 时这条自动跳过
+                                # fake 只回答 purpose=client：必须显式写出，漏写时加载报错
     - match: { domain-set: geosite:cn }
       server: local
     - match: { domain-set: geosite:geolocation-!cn }
@@ -153,7 +153,8 @@ outbounds:
 # ============================================================
 # 五、provider：配置片段的来源
 # ============================================================
-# 定期拉取一份与主配置格式相同的片段，合并进 outbounds / inbounds。
+# 定期拉取一份与主配置格式相同的片段，合并进 outbounds。
+# 第一版片段里只能有节点（不是分组的出站），有分组或入站时拒绝这次更新（见 providers.md 第 3 节）
 # 合并后的条目自动带上 provider 标记，id = provider/tag。详见 providers.md
 # provider 的名字不能叫 config（保留给“手写的条目”）
 providers:
@@ -161,8 +162,6 @@ providers:
     url: https://example.com/sub
     interval: 1h
     format: auto                # 自家格式 / clash yaml / base64 链接，统一转成自家格式
-    allow: [outbounds]          # 允许提供哪些部分，默认只有 outbounds
-                                # inbounds 必须显式写出（会在本机开端口）
     drop: { name: "剩余|过期|官网" }   # 加载时丢弃的条目（结构同 members 的查询）
   - tag: sub2
     url: https://example.com/sub2

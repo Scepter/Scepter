@@ -1,9 +1,16 @@
 //! DNS 模块：一组上游服务器 + 一张分流表 + 缓存。设计见 docs/dns-design/README.md。
 //!
+//! 分两层，共用同一张分流表：
+//! - [`Dns::exchange`]：客户端发来的查询（purpose=client），返回完整的应答报文，原样交给客户端
+//! - [`Dns::resolve`] / [`Dns::lookup`]：内核自己要 IP（路由、拨号），返回 IP 和"出自哪个服务器"
+//!
+//! 两层最终都通过 [`Server::exchange`] 收发报文。以后的 DoH、fake-ip、hosts 都是一种 Server，
+//! 只换这一层。
+//!
 //! 第一版只做设计里的最小子集：
 //! - 服务器只支持 `udp://`，查询都从本机直接发出（还没有 `detour`）
 //! - 分流表的条件：`inbound`、`domain`、`purpose`、`outbound`
-//! - 解析结果带上"出自哪个服务器"（[`Resolved::server`]），直连出站据此决定要不要复用
+//! - 只有内核自己的解析走缓存；客户端的查询每次都转发给上游
 //!
 //! 还没有：DNS 入站、fake-ip、DoH、hosts 文件。
 
@@ -29,8 +36,7 @@ const CACHE_MAX_ENTRIES: usize = 4096;
 /// 是谁在问。分流表可以按它区分。
 #[derive(Clone, Copy, Debug)]
 pub enum Purpose<'a> {
-    /// 客户端发来的 DNS 查询（以后的 DNS 入站、hijack-dns 用）。
-    #[allow(dead_code)]
+    /// 客户端发来的 DNS 查询（hijack-dns，以后还有 DNS 入站）。
     Client,
     /// 路由规则需要 IP 才能判断。
     Route,
@@ -84,6 +90,11 @@ impl Server {
             tag: tag.clone(),
             addr,
         })
+    }
+
+    /// 发一个查询报文，收回应答报文。只保证 ID 对得上，内容由调用方检查。
+    async fn exchange(&self, request: &[u8]) -> io::Result<Vec<u8>> {
+        udp::exchange(self.addr, request).await
     }
 }
 
@@ -203,6 +214,29 @@ impl Dns {
             .map_or(&self.final_server, |r| &r.server)
     }
 
+    /// 回答客户端发来的查询：按分流表选服务器，把查询转发过去，应答原样返回。
+    /// 转发时换成我们自己的随机 ID，返回前再换回客户端的 ID。
+    pub async fn exchange(&self, request: &[u8], inbound: &str) -> io::Result<Vec<u8>> {
+        let question = message::decode_query(request)?;
+        let query = Query {
+            domain: &question.name,
+            inbound,
+            purpose: Purpose::Client,
+        };
+        let server = self.pick(&query);
+        tracing::debug!("客户端查询 {} 问 {}", question.name, server.tag);
+
+        let mut forwarded = request.to_vec();
+        message::set_id(&mut forwarded, random_id());
+        let mut response = server.exchange(&forwarded).await?;
+        message::check_response(&response, &question)?;
+        message::set_id(
+            &mut response,
+            message::id(request).expect("decode_query 检查过长度"),
+        );
+        Ok(response)
+    }
+
     /// 查分流表，然后去问选中的服务器。
     pub async fn resolve(&self, query: &Query<'_>) -> io::Result<Resolved> {
         let server = self.pick(query).clone();
@@ -251,7 +285,7 @@ impl Dns {
             return Ok(ips);
         }
         let request = message::encode_query(random_id(), domain, rtype)?;
-        let response = udp::exchange(server.addr, &request).await?;
+        let response = server.exchange(&request).await?;
         let answer = message::decode_response(&response, domain, rtype)?;
         if let Some(ttl) = answer.ttl {
             self.cache

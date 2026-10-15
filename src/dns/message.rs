@@ -68,6 +68,52 @@ pub fn id(buf: &[u8]) -> Option<u16> {
     Some(u16::from_be_bytes(buf.get(..2)?.try_into().ok()?))
 }
 
+/// 报文里的问题：问的是哪个域名的哪种记录。
+#[derive(Debug)]
+pub struct Question {
+    /// 原样读出，没有 normalize。
+    pub name: String,
+    pub qtype: u16,
+    pub qclass: u16,
+}
+
+impl Question {
+    /// 域名不区分大小写。
+    fn same_as(&self, other: &Question) -> bool {
+        self.name.eq_ignore_ascii_case(&other.name)
+            && self.qtype == other.qtype
+            && self.qclass == other.qclass
+    }
+}
+
+/// 读出客户端查询里的问题。只接受正好一个问题的查询：实际上没有服务器支持一次问多个。
+pub fn decode_query(buf: &[u8]) -> io::Result<Question> {
+    let mut r = Reader { buf, pos: 0 };
+    let header = r.header()?;
+    if header.flags & FLAG_RESPONSE != 0 {
+        return Err(invalid("不是查询报文"));
+    }
+    r.question(header.questions)
+}
+
+/// 检查上游的应答是不是在回答 `question`。只看头部和问题，回答内容原样交给客户端。
+pub fn check_response(buf: &[u8], question: &Question) -> io::Result<()> {
+    let mut r = Reader { buf, pos: 0 };
+    let header = r.header()?;
+    if header.flags & FLAG_RESPONSE == 0 {
+        return Err(invalid("不是应答报文"));
+    }
+    if !r.question(header.questions)?.same_as(question) {
+        return Err(invalid(format!("应答对应的问题不是 {}", question.name)));
+    }
+    Ok(())
+}
+
+/// 改写报文的 ID。转发客户端的查询时换成我们自己的随机 ID，拿到应答后再换回去。
+pub fn set_id(buf: &mut [u8], id: u16) {
+    buf[..2].copy_from_slice(&id.to_be_bytes());
+}
+
 pub struct Answer {
     /// 可能为空：域名不存在，或者没有这种类型的记录。
     pub ips: Vec<IpAddr>,
@@ -82,12 +128,9 @@ pub struct Answer {
 /// 这里直接收下所有对应类型的记录。
 pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Result<Answer> {
     let mut r = Reader { buf, pos: 0 };
-    let _id = r.u16()?;
-    let flags = r.u16()?;
-    let questions = r.u16()?;
-    let answers = r.u16()?;
-    let authorities = r.u16()?;
-    let _additionals = r.u16()?;
+    let header = r.header()?;
+    let flags = header.flags;
+    let (answers, authorities) = (header.answers, header.authorities);
 
     if flags & FLAG_RESPONSE == 0 {
         return Err(invalid("不是应答报文"));
@@ -98,14 +141,17 @@ pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Resul
     }
 
     // 问题部分：必须正好是我们问的那一个
-    if questions != 1 {
-        return Err(invalid("应答里的问题数不对"));
-    }
-    let name = r.read_name()?;
-    let qtype = r.u16()?;
-    let qclass = r.u16()?;
-    if !name.eq_ignore_ascii_case(domain) || qtype != rtype.code() || qclass != CLASS_IN {
-        return Err(invalid(format!("应答对应的问题是 {name}，不是 {domain}")));
+    let question = r.question(header.questions)?;
+    let expected = Question {
+        name: domain.to_string(),
+        qtype: rtype.code(),
+        qclass: CLASS_IN,
+    };
+    if !question.same_as(&expected) {
+        return Err(invalid(format!(
+            "应答对应的问题是 {}，不是 {domain}",
+            question.name
+        )));
     }
 
     match flags & 0x000f {
@@ -168,6 +214,14 @@ fn sanitize_ttl(ttl: u32) -> u32 {
     if ttl > i32::MAX as u32 { 0 } else { ttl }
 }
 
+struct Header {
+    flags: u16,
+    questions: u16,
+    answers: u16,
+    authorities: u16,
+    _additionals: u16,
+}
+
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -193,6 +247,30 @@ impl<'a> Reader<'a> {
 
     fn u32(&mut self) -> io::Result<u32> {
         Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    /// 读头部。ID 不在这里核对：发送方各自比较。
+    fn header(&mut self) -> io::Result<Header> {
+        let _id = self.u16()?;
+        Ok(Header {
+            flags: self.u16()?,
+            questions: self.u16()?,
+            answers: self.u16()?,
+            authorities: self.u16()?,
+            _additionals: self.u16()?,
+        })
+    }
+
+    /// 读问题部分，必须正好一个问题。
+    fn question(&mut self, count: u16) -> io::Result<Question> {
+        if count != 1 {
+            return Err(invalid(format!("问题数是 {count}，应为 1")));
+        }
+        Ok(Question {
+            name: self.read_name()?,
+            qtype: self.u16()?,
+            qclass: self.u16()?,
+        })
     }
 
     /// 读一条资源记录：域名 | 类型 | 类别 | TTL | 数据长度 | 数据。
@@ -299,6 +377,25 @@ mod tests {
         // TC 标志
         resp[2] |= 0x02;
         assert!(decode_response(&resp, "a.bc", RecordType::A).is_err());
+    }
+
+    #[test]
+    fn forward() {
+        let query = encode_query(0x1234, "A.bc", RecordType::A).unwrap();
+        let question = decode_query(&query).unwrap();
+        assert_eq!((question.name.as_str(), question.qtype), ("A.bc", 1));
+        // 应答不能当查询
+        assert!(decode_query(&response(0, 0)).is_err());
+
+        let mut resp = response(0, 0);
+        assert!(check_response(&resp, &question).is_ok());
+        assert!(check_response(&query, &question).is_err());
+        // 问题不同的应答
+        let other = decode_query(&encode_query(1, "a.bc", RecordType::Aaaa).unwrap()).unwrap();
+        assert!(check_response(&resp, &other).is_err());
+
+        set_id(&mut resp, 0xabcd);
+        assert_eq!(id(&resp), Some(0xabcd));
     }
 
     #[test]

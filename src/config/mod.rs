@@ -1,5 +1,8 @@
-//! 配置文件结构。只是"把 YAML 读成 Rust 结构体"，不做业务逻辑。
+//! 配置文件结构。这里只是"把 YAML 读成 Rust 结构体"；
+//! 引用检查和组装运行时对象在 [`build`]。
 //! 字段是 docs/dns-design/config.yaml 的一个最小子集。
+
+pub(crate) mod build;
 
 use std::net::SocketAddr;
 
@@ -150,12 +153,21 @@ pub struct RouteConfig {
     pub final_outbound: String,
 }
 
+/// 命中后要么交给出站（`outbound`），要么执行动作（`action`），两者必须写一个。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct RuleConfig {
     #[serde(rename = "match")]
     pub matcher: MatchConfig,
-    pub outbound: String,
+    pub outbound: Option<String>,
+    pub action: Option<ActionConfig>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActionConfig {
+    /// 把这条连接当作 DNS 查询，交给 DNS 模块回答。
+    HijackDns,
 }
 
 /// 同一条规则里，不同字段之间是"且"，同一字段的列表内是"或"。不写的字段不参与判断。

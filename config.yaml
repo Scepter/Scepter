@@ -33,6 +33,9 @@ outbounds:
 
 route:
   rules:
+    # 发往 53 端口的连接当作 DNS 查询，由 DNS 模块按分流表回答（purpose=client）
+    - match: { port: 53 }
+      action: hijack-dns
     - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"] }
       outbound: direct
     # 目标是域名时，走到这条才会解析（purpose=route，前面的规则命中就不解析）

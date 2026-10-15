@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, bail};
 
-use crate::dns::{Dns, Purpose, Query, Resolved};
+use crate::dns::Resolved;
 
 /// 目标地址：可能是 IP，也可能是还没解析的域名。
 #[derive(Clone, Debug)]
@@ -61,6 +61,7 @@ impl fmt::Display for Address {
 }
 
 /// 连接的元数据。入站创建它，路由和出站读取（路由可能补上解析结果）。
+/// 只放数据：解析由路由负责（见 route.rs），这里只记结果。
 #[derive(Debug)]
 pub struct Metadata {
     /// 从哪个入站进来（入站的 tag）。DNS 规则和路由规则都可能用到。
@@ -72,8 +73,6 @@ pub struct Metadata {
     /// 路由时为了匹配 IP 规则解析出的结果，带着是哪个服务器解析的。
     /// direct 出站按自己的 `reuse` 设置决定要不要复用它。
     pub resolved: Option<Resolved>,
-    /// 是否已经尝试过解析（失败也算），避免每条 IP 规则都重新解析一次。
-    resolve_attempted: bool,
 }
 
 impl Metadata {
@@ -83,32 +82,7 @@ impl Metadata {
             source,
             dst,
             resolved: None,
-            resolve_attempted: false,
         }
-    }
-
-    /// 取目标 IP：目标本来就是 IP 就直接用；是域名就解析一次并记下来。
-    /// 只有路由规则真正需要 IP 时才会调用，这就是"惰性解析"。解析失败时为空。
-    pub async fn ips(&mut self, dns: &Dns) -> Vec<IpAddr> {
-        let domain = match &self.dst {
-            Address::Ip(addr) => return vec![addr.ip()],
-            Address::Domain(domain, _) => domain,
-        };
-        if !self.resolve_attempted {
-            self.resolve_attempted = true;
-            let query = Query {
-                domain,
-                inbound: &self.inbound,
-                purpose: Purpose::Route,
-            };
-            match dns.resolve(&query).await {
-                Ok(resolved) => self.resolved = Some(resolved),
-                Err(e) => tracing::warn!("路由解析 {domain} 失败: {e}"),
-            }
-        }
-        self.resolved
-            .as_ref()
-            .map_or_else(Vec::new, |r| r.ips.clone())
     }
 }
 
