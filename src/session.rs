@@ -8,7 +8,7 @@ use anyhow::{Context, bail};
 use crate::dns::Resolved;
 
 /// 目标地址：可能是 IP，也可能是还没解析的域名。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Address {
     Ip(SocketAddr),
     Domain(String, u16),
@@ -60,12 +60,30 @@ impl fmt::Display for Address {
     }
 }
 
+/// 传输层协议。
+#[derive(Clone, Copy, Debug)]
+pub enum Network {
+    Tcp,
+    /// 一个 UDP flow：同一个来源发往同一个目标的一串包。
+    Udp,
+}
+
+impl fmt::Display for Network {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Network::Tcp => "tcp",
+            Network::Udp => "udp",
+        })
+    }
+}
+
 /// 连接的元数据。入站创建它，路由和出站读取（路由可能补上解析结果）。
 /// 只放数据：解析由路由负责（见 route.rs），这里只记结果。
 #[derive(Debug)]
 pub struct Metadata {
     /// 从哪个入站进来（入站的 tag）。DNS 规则和路由规则都可能用到。
     pub inbound: String,
+    pub network: Network,
     /// 客户端地址。
     pub source: SocketAddr,
     /// 客户端想去哪。
@@ -76,9 +94,10 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    pub fn new(inbound: String, source: SocketAddr, dst: Address) -> Self {
+    pub fn new(inbound: String, network: Network, source: SocketAddr, dst: Address) -> Self {
         Self {
             inbound,
+            network,
             source,
             dst,
             resolved: None,

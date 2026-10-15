@@ -5,11 +5,17 @@
 //! 3. [`Tunnel::serve`]：在客户端和对端之间转发，直到连接结束
 //!
 //! 以后的连接统计、"关闭所有连接"也放在这里，入站不用各自实现。
+//!
+//! UDP 没有连接，按 flow 处理，见 [`udp`]。
+
+mod udp;
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 use crate::dial::Stream;
 use crate::dns::Dns;
@@ -21,9 +27,21 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 劫持的 DNS 连接上，多久没有新查询就关闭（RFC 7766 建议几秒到几十秒）。
 const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 整个内核最多同时有多少个 UDP NAT 映射（每个来源一个）。所有入站共用这个上限。
+const MAX_UDP_MAPPINGS: usize = 256;
+/// 整个内核排队中的 UDP 包（还没发出去的、还没交给入站的）最多占多少字节，超出就丢包。
+/// 各处的队列只限包数，包最大 64 KiB，靠这个保证最坏情况的内存。
+const UDP_BUFFER: usize = 8 * 1024 * 1024;
+
+pub use udp::IDLE_TIMEOUT as UDP_IDLE_TIMEOUT;
+
 pub struct Tunnel {
     router: Router,
     dns: Dns,
+    /// UDP NAT 映射的名额，每个映射拿一个，结束时还回来。
+    udp_mappings: Arc<Semaphore>,
+    /// UDP 排队缓冲的预算，一个字节一个名额。
+    udp_buffer: Arc<Semaphore>,
 }
 
 /// 客户端将要和谁通信。
@@ -37,7 +55,12 @@ pub enum Peer {
 impl Tunnel {
     /// 组装和校验在 config::build 里做。
     pub fn new(router: Router, dns: Dns) -> Self {
-        Tunnel { router, dns }
+        Tunnel {
+            router,
+            dns,
+            udp_mappings: Arc::new(Semaphore::new(MAX_UDP_MAPPINGS)),
+            udp_buffer: Arc::new(Semaphore::new(UDP_BUFFER)),
+        }
     }
 
     /// 整个过程（路由时的解析、出站的解析、TCP 连接、代理握手）共用一个时限。
@@ -52,23 +75,35 @@ impl Tunnel {
     }
 
     async fn route_and_connect(&self, meta: &mut Metadata) -> io::Result<Peer> {
+        match self.route(meta).await {
+            Action::Forward(outbound) => Ok(Peer::Remote(outbound.connect(meta, &self.dns).await?)),
+            Action::HijackDns => Ok(Peer::Dns),
+        }
+    }
+
+    /// 路由并记一条日志。TCP 连接和 UDP flow 共用。
+    async fn route(&self, meta: &mut Metadata) -> &Action {
         let action = self.router.route(meta, &self.dns).await;
         let m = &*meta;
         match &m.resolved {
             Some(r) => tracing::info!(
-                "[{}] {} => {} ({:?} @{}) -> {action}",
+                "[{}] {} {} => {} ({:?} @{}) -> {action}",
                 m.inbound,
+                m.network,
                 m.source,
                 m.dst,
                 r.ips,
                 r.server.tag
             ),
-            None => tracing::info!("[{}] {} => {} -> {action}", m.inbound, m.source, m.dst),
+            None => tracing::info!(
+                "[{}] {} {} => {} -> {action}",
+                m.inbound,
+                m.network,
+                m.source,
+                m.dst
+            ),
         }
-        match action {
-            Action::Forward(outbound) => Ok(Peer::Remote(outbound.connect(meta, &self.dns).await?)),
-            Action::HijackDns => Ok(Peer::Dns),
-        }
+        action
     }
 
     /// 在客户端和对端之间转发，直到连接结束。

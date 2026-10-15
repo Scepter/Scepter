@@ -23,6 +23,40 @@
 
 分成 `connect` 和 `serve` 两步，是因为 socks5 要等连上目标之后才能回复成功。
 
+UDP 没有连接，分两层：
+
+- **flow** =（来源, 目标），是路由的单位：第一个包决定走哪个出站，flow 有效期内不变（空闲 5 分钟后重新路由）。
+- **映射**（Mapping）= 一个来源的所有 flow。同一个来源走同一个出站的 flow 共用一个报文通道，所以：
+  - 不管发往哪个目标，对方看到的都是同一个地址（映射行为：endpoint-independent mapping，EIM）；
+  - 没联系过的地址发到这个地址的包，也照样交给客户端（过滤行为：endpoint-independent filtering，EIF）。
+
+  EIM + EIF 合起来就是俗称的 full-cone。范围是同一个会话、同一个来源、同一个出站、同一种 IP 协议：走不同出站的 flow 对外地址不同；direct 的 IPv4、IPv6 共用一个端口，但 IP 自然不同；本机有多个出口时，系统也可能按目标选不同的本地 IP。出口后面还有 NAT（家里的路由器、远端代理）时，最终表现还要看它们，spectra 改变不了。
+
+```
+入站（socks5 UDP ASSOCIATE）        UdpSession（tunnel/udp.rs）              出站 / DNS
+   │  校验来源、去掉包头                 │                                        │
+   │── submit(来源, 目标, 数据) ───────▶│ 按来源找映射（没有就建一个任务）          │
+   │                                    │  映射里按目标找 flow，新 flow 路由一次    │
+   │                                    │   Forward → 这个出站的通道（没有就建）───▶ Outbound::connect_packet
+   │                                    │   HijackDns → 每个包交给 Dns::exchange    │
+   │◀── recv() → (客户端, 发送方, 数据) ─│  回包                                    │
+   │  加上包头，发回客户端                 │                                        │
+```
+
+| 问题 | 现在的做法 |
+|---|---|
+| 出站接口 | `Outbound::connect_packet` 返回 `Packet`（`dial::PacketConn`）：`send_to` / `recv_from`，保留报文边界，每个包都带对方地址（`Address`，经过代理时可能是域名）。不装成 `Stream`。`Outbound::packet_targets` 给出 flow 可以发往的地址（direct 在这里解析域名） |
+| 通道 | 按（来源, 出站）共用：一个映射里每个出站最多一个通道。通道收到的包不管来自哪里都交回这个来源（不过滤，EIF） |
+| flow 内 | 路由和建通道期间到达的包先攒着（8 个，满了丢） |
+| 不等待 | 映射的任务不等网络、不等回包队列：回包、DNS 应答排不进去就丢；`send_to` 的约定是不等网络（见 `dial::PacketConn`），现在的出站和 socks 入站发包都用 `try_send`，socket 发送缓冲满了就丢。所以计时器、通道关闭和控制连接总能及时处理 |
+| 一个 socks5 关联 | 一个来源可以有很多目标，每个目标单独路由（比如同一个 socket 发普通数据和发往 53 端口的 DNS 查询，可以分别转发和劫持）。和 sing-box（整个关联按第一个包路由一次）、mihomo（按来源，第一个包决定）都不同；mihomo 也是 full-cone，但同一来源的所有包都跟着第一个包走 |
+| 生命周期 | 映射 5 分钟没有客户端发出的包就结束（回包不续命：full-cone 下谁都能往映射的端口发包，否则外面一直发包就能让映射一直占着名额。RFC 4787 只要求发出的包续命；mihomo 是两个方向都续命、60 秒，sing-box 的 socks 入站两个方向都续命、5 分钟）。只收不发的应用会因此断开。flow 空闲 5 分钟后，下一个包重新路由；flow 满了时先清掉空闲的。通道出错时删掉它和用它的 flow，下一个包重建。socks5 关联在 TCP 控制连接断开，或者客户端 5 分钟没发 UDP 包（包括一直不发第一个包）时结束。等第一个包的期限和 sing-box 一样；之后 sing-box 两个方向的包都续命，spectra 只算客户端发的 |
+| 时限 | 一个 flow 的路由（含 direct 解析目标）10 秒；建通道另算 10 秒：通道属于整个映射、被很多 flow 共用，不算在某个 flow 头上。所以第一个包最多可能等 20 秒 |
+| 上限 | 整个内核最多 256 个映射（所有入站共用）；排队中的包（还没发出、还没交给入站、劫持的 DNS 查询和应答）全内核共用 8 MiB 预算，超出就丢。每个映射最多 1024 个 flow、同时路由 16 个新 flow、同时回答 4 个劫持的 DNS 查询 |
+| 回包地址 | 原样交给客户端：direct 是对方的实际 IP:端口（目标是域名也一样，不写回域名：不少客户端不认域名类型的 UDP 回包，比如 Surge、mihomo、NatTypeTester；共用通道时回包也分不清属于哪个域名）。socks：上游包头里的地址，可能是域名。劫持：原来的目标 |
+| direct 选 IP | 按解析结果的顺序（IPv4 在前）用第一个；UDP 没法试连，发出去也不知道对方收没收到。只有本机明确发不出去（网络不可达、协议不支持，比如只有 IPv6 网络）时，flow 换成另一种协议的下一个 IP；只轮换不删，网络恢复后还能换回来。通道是一个双栈 socket，IPv4、IPv6 共用一个端口；本机不支持 IPv6 时退回只有 IPv4 的 socket |
+| TUN | TUN 收到的是原始 IP 包，由协议栈先变成 TCP 流和 UDP 包，再交给 Tunnel / `UdpSession`。原始包不进入 Tunnel（要守住的边界见 5.1） |
+
 ---
 
 ## 2. 目录
@@ -38,8 +72,10 @@ src/
 ├── session.rs        Address、Metadata（只放数据）
 ├── domain.rs         域名匹配，路由和 DNS 分流表共用
 ├── route.rs          匹配规则 → Action（只判断，不执行）
-├── tunnel.rs         执行 Action：连出站、转发、劫持 DNS
-├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream
+├── tunnel/
+│   ├── mod.rs        执行 Action：连出站、转发、劫持 DNS
+│   └── udp.rs        UDP：按来源的映射（UdpSession）、按 flow 路由、按出站共用通道
+├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 PacketConn
 ├── protocol/         协议编解码，入站和出站共用（socks5）
 ├── inbound/          入站：监听、握手、交给 Tunnel
 ├── outbound/         出站：direct、socks
@@ -59,7 +95,8 @@ src/
 | `Metadata` | 一条连接的数据：入站、来源、目标、路由时的解析结果 | 不调 DNS、不做判断 |
 | `Router` | 按顺序匹配，返回 `Action`（`Forward(出站)` 或 `HijackDns`）；需要 IP 时惰性解析 | 不连接、不转发 |
 | `Tunnel` | 执行 Action；限时；转发；以后的连接统计也放这里 | 不解析协议 |
-| `Outbound` | enum；`connect` 返回通用的 `Stream` | 不自己建 socket，走 `dial` |
+| `UdpSession` | 一个入站会话的映射表：每个来源一个映射任务，任务里管 flow、通道、空闲回收，收回包 | 不碰入站协议（socks5 包头由入站处理） |
+| `Outbound` | enum；`connect` 返回通用的 `Stream`，`connect_packet` 返回报文通道 `Packet` | 不自己建 socket，走 `dial` |
 | `dial` | 建 TCP/UDP socket、Happy Eyeballs；以后 protect、绑定网卡、detour 都接在这里 | 不决定该连哪个 IP（那是出站的 `resolve` 设置） |
 | `Dns` | 两层：`exchange` 回答客户端（完整报文）；`resolve` / `lookup` 给内核要 IP（带来源服务器）。两层共用分流表，都经过 `Server::exchange` 收发 | 客户端查询暂不走缓存（见第 6 节） |
 
@@ -81,14 +118,14 @@ src/
 
 ### 5.1 UDP
 
+已经实现，见第 1 节。还没做的：
+
 | 问题 | 设计 |
 |---|---|
-| 出站接口 | 和 TCP 分开：出站再加一个"建立报文通道"的方法，返回的通道要保留报文边界，每个包都带对方地址。不能装成 `Stream` |
-| 路由的单位 | **flow**：同一个来源发往同一个目标的一串包。一次 socks5 UDP ASSOCIATE 里可以有很多目标，每个目标单独路由、单独选出站 |
-| flow 内 | 第一个包决定出站，之后固定不变（分组也固定选中的那个节点）；回包按 flow 送回原来的客户端地址 |
-| flow 生命周期 | 空闲超时后回收；flow 表要有上限（[platform.md](dns-design/platform.md)：增长的结构都要有上限） |
-| 劫持 | `HijackDns` 对 UDP 就是"这个 flow 的每个包都交给 `Dns::exchange`" |
-| TUN | TUN 收到的是原始 IP 包，由协议栈先变成 TCP 流和 UDP flow，再进入上面的流程。原始包不进入 Tunnel |
+| 分组 | flow 的第一个包选定**实际节点**后固定不变；通道按实际节点找，不按分组的 tag，否则后来选了别的成员的 flow 会用错通道 |
+| TUN | 同一个来源发往不同目标的包要进同一个映射（一个 `UdpSession` 管整个 TUN），不能每个五元组一个会话，否则不是 EIM；回包要能以没联系过的地址为来源写回 TUN（EIF） |
+| detour | `PacketConn` 不用改；但 socks 出站的控制连接和发往中继的 UDP 都要接到下一跳上，不只是换一个底层 socket |
+| DNS 入站 | `inbound/dns.rs`，UDP 和 TCP 一起监听，每个查询交给 `Dns::exchange` |
 
 ### 5.2 分组
 
@@ -134,3 +171,8 @@ DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能�
 | 上游 UDP 应答被截断（TC）时原样交给客户端；即使客户端是通过 TCP 问的，它也只拿到截断的结果 | 上游支持 TCP 后，截断时改用 TCP 重查 |
 | 劫持的 TCP DNS 连接上一次只回答一个查询，按顺序来 | 需要时再并发 |
 | `Outbound::connect` 拿的是 `&Metadata` | 做 detour 时改，见 5.3 |
+| UDP 经过上游 socks5 时，每个会话、每个来源、每个出站单独做一次 UDP ASSOCIATE（多一条 TCP 控制连接） | 不打算跨来源共用：普通 socks5 的 UDP 回包不带客户端标识，没联系过的地址发来的包（EIF）分不出该给谁 |
+| UDP 的映射名额、缓冲预算全内核共用，不分客户端：一个客户端用很多源端口就能占满 256 个映射 | 有了用户/客户端的概念再按它分额度 |
+| UDP 的 8 MiB 预算只管排队中的包。每个通道、每个关联的 64 KiB 收包缓冲，以及路由时 DNS 解析的收包缓冲另算（最坏 256 个映射 × 16 个路由 × A/AAAA 两个查询） | 需要时让同一个域名的并发解析合并成一次 |
+| UDP 关联的个数没有上限，只靠 5 分钟空闲结束；和 TCP 连接一样 | 和 TCP 连接一起加连接数上限 |
+| 上游 socks5 回复的 UDP 中继地址是域名时不支持 | 用 `server-resolve` 解析 |

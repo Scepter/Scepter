@@ -3,6 +3,7 @@
 //! 种类用 enum 而不是 trait：出站种类是内核自己定的，enum 写起来最简单，
 //! 也不用处理 async trait 的装箱问题。种类多了以后再考虑换。
 //! 返回值是通用的 [`Stream`]：以后的 TLS、代理协议、detour 都不是 `TcpStream`。
+//! UDP 返回的是 [`Packet`]，和流分开：要保留报文边界，每个包都带地址。
 
 mod direct;
 mod socks;
@@ -12,9 +13,9 @@ use std::io;
 use anyhow::Context;
 
 use crate::config::OutboundConfig;
-use crate::dial::Stream;
+use crate::dial::{Packet, Stream};
 use crate::dns::Dns;
-use crate::session::Metadata;
+use crate::session::{Address, Metadata};
 
 pub use direct::Direct;
 pub use socks::Socks;
@@ -55,6 +56,23 @@ impl Outbound {
         match &self.kind {
             Kind::Direct(o) => Ok(Box::new(o.connect(&self.tag, meta, dns).await?)),
             Kind::Socks(o) => Ok(Box::new(o.connect(meta, dns).await?)),
+        }
+    }
+
+    /// 建一个 UDP 报文通道。同一个来源经过这个出站的所有 flow 共用它（见 tunnel/udp.rs）。
+    pub async fn connect_packet(&self, dns: &Dns) -> io::Result<Packet> {
+        match &self.kind {
+            Kind::Direct(o) => Ok(Box::new(o.connect_packet().await?)),
+            Kind::Socks(o) => Ok(Box::new(o.connect_packet(dns).await?)),
+        }
+    }
+
+    /// 一个 UDP flow 的包可以发往哪些地址，按优先顺序，至少一个。direct 要先把域名解析成 IP；
+    /// 代理原样把域名交给上游。
+    pub async fn packet_targets(&self, meta: &Metadata, dns: &Dns) -> io::Result<Vec<Address>> {
+        match &self.kind {
+            Kind::Direct(o) => o.packet_targets(&self.tag, meta, dns).await,
+            Kind::Socks(_) => Ok(vec![meta.dst.clone()]),
         }
     }
 }

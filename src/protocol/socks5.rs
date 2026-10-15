@@ -15,6 +15,7 @@ use crate::session::Address;
 pub const VERSION: u8 = 5;
 
 pub const CMD_CONNECT: u8 = 1;
+pub const CMD_UDP_ASSOCIATE: u8 = 3;
 
 pub const METHOD_NO_AUTH: u8 = 0;
 pub const METHOD_NONE_ACCEPTABLE: u8 = 0xff;
@@ -84,4 +85,58 @@ pub fn write_addr(buf: &mut Vec<u8>, addr: &Address) -> io::Result<()> {
     }
     buf.extend_from_slice(&addr.port().to_be_bytes());
     Ok(())
+}
+
+/// UDP 报文头（RFC 1928 第 7 节）：RSV(2) FRAG(1) + 地址，后面是数据。
+/// 返回地址和数据开始的位置。分片的包（FRAG != 0）几乎没有实现支持，当作错误。
+pub async fn decode_udp(packet: &[u8]) -> io::Result<(Address, usize)> {
+    let Some((head, mut rest)) = packet.split_first_chunk::<3>() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "UDP 报文太短"));
+    };
+    if head[..2] != [0, 0] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "UDP 报文头的保留字段不为 0",
+        ));
+    }
+    if head[2] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "不支持分片的 UDP 报文",
+        ));
+    }
+    // &[u8] 本身就是 AsyncRead，读完地址后剩下的就是数据
+    let addr = read_addr(&mut rest).await?;
+    Ok((addr, packet.len() - rest.len()))
+}
+
+/// 给数据加上 UDP 报文头。
+pub fn encode_udp(addr: &Address, data: &[u8]) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(3 + 1 + 255 + 2 + data.len());
+    buf.extend_from_slice(&[0, 0, 0]);
+    write_addr(&mut buf, addr)?;
+    buf.extend_from_slice(data);
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn udp_header() {
+        let addr = Address::parse("example.com:53").unwrap();
+        let packet = encode_udp(&addr, b"hello").unwrap();
+        let (decoded, start) = decode_udp(&packet).await.unwrap();
+        assert_eq!(decoded.to_string(), "example.com:53");
+        assert_eq!(&packet[start..], b"hello");
+        // 分片的包
+        let mut fragmented = packet.clone();
+        fragmented[2] = 1;
+        assert!(decode_udp(&fragmented).await.is_err());
+        let mut reserved = packet.clone();
+        reserved[0] = 1;
+        assert!(decode_udp(&reserved).await.is_err());
+        assert!(decode_udp(&[0, 0]).await.is_err());
+    }
 }

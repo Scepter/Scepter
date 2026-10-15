@@ -321,6 +321,7 @@ dependencies = [
  "ipnet",
  "serde",
  "serde_yaml_ng",
+ "socket2",
  "tokio",
  "tracing",
  "tracing-subscriber",

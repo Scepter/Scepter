@@ -5,13 +5,18 @@
 //!
 //! 这里只管"怎么连上"，不管"该连哪个 IP"：解析由调用方决定（见 direct 的 `resolve`）。
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::time::Duration;
 
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::task::JoinSet;
+
+use crate::session::Address;
 
 /// 双向字节流。出站返回它而不是 `TcpStream`：经过 TLS、代理协议或 detour 得到的连接都不是 `TcpStream`。
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -20,18 +25,83 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 
 pub type Stream = Box<dyn AsyncStream>;
 
+pub type PacketFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
+
+/// 报文通道，UDP 的出站返回它，对应 TCP 的 [`Stream`]。
+///
+/// 和流不同，要保留报文边界，每个包都带着对方的地址：一个通道可以同时发往很多目标（见 tunnel/udp.rs 的
+/// NAT 映射）；经过代理时，回包的地址由代理告诉我们，不一定是 IP。
+/// 同一时刻最多一个任务在收、一个任务在发，两者可以并行。
+/// 两个方法都可以在等待中途取消，不会丢掉已经收到的包或者只发出半个包。
+///
+/// `send_to` 不能等待网络（比如等 socket 可写、等对方确认）：调用方在等它时处理不了别的包。
+/// 底层一时发不出去就丢包、返回错误，和 UDP 一样。异步是留给以后要自己排队的通道的。
+pub trait PacketConn: Send + Sync {
+    /// 成功表示整个包发出去了。
+    fn send_to<'a>(&'a self, buf: &'a [u8], to: &'a Address) -> PacketFuture<'a, ()>;
+    /// 收一个包，返回长度和发送方。长度为 0 是合法的空包，不表示结束。
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)>;
+}
+
+pub type Packet = Box<dyn PacketConn>;
+
 /// 建一条 TCP 连接。
 pub async fn tcp(addr: SocketAddr) -> io::Result<TcpStream> {
     TcpStream::connect(addr).await
 }
 
+/// 建一个不限定对方的 UDP socket，能和任何地址收发。本地端口由系统随机分配。
+///
+/// 用双栈 socket：IPv4、IPv6 共用一个本地端口，发往哪种地址都不用再挑 socket。IPv4 地址收发时
+/// 是 `::ffff:a.b.c.d` 的形式。Windows 上 IPv6 socket 默认只收发 IPv6，所以要显式关掉 IPV6_V6ONLY。
+/// 本机不支持 IPv6 时退回只有 IPv4 的 socket；返回值说明是不是双栈。
+pub async fn udp_unconnected() -> io::Result<(UdpSocket, bool)> {
+    match udp_dual_stack() {
+        Ok(socket) => Ok((socket, true)),
+        Err(e) => {
+            tracing::debug!("建不了双栈 UDP socket，只用 IPv4: {e}");
+            Ok((udp_bind(false).await?, false))
+        }
+    }
+}
+
+fn udp_dual_stack() -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(false)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+async fn udp_bind(ipv6: bool) -> io::Result<UdpSocket> {
+    let local: SocketAddr = if ipv6 {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    UdpSocket::bind(local).await
+}
+
+/// 立刻发一个 UDP 包，不等 socket 可写：系统的发送缓冲满了就返回 `WouldBlock`，这个包就丢了。
+/// `to` 为 None 时发给 connect 过的地址。
+///
+/// 直接调用一次非阻塞的 sendto，不用 tokio 的 `try_send_to`：后者先看 tokio 记下的可写状态，
+/// 刚建好的 socket 在 Windows 上还没有这个状态，会无故返回 `WouldBlock`。
+pub fn udp_send_now(socket: &UdpSocket, buf: &[u8], to: Option<SocketAddr>) -> io::Result<()> {
+    let socket = SockRef::from(socket);
+    let n = match to {
+        Some(to) => socket.send_to(buf, &to.into())?,
+        None => socket.send(buf)?,
+    };
+    if n != buf.len() {
+        return Err(io::Error::other("UDP 包没有完整发出"));
+    }
+    Ok(())
+}
+
 /// 建一个只和 `server` 通信的 UDP socket。本地端口由系统随机分配。
 pub async fn udp(server: SocketAddr) -> io::Result<UdpSocket> {
-    let local: SocketAddr = match server {
-        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
-        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
-    };
-    let socket = UdpSocket::bind(local).await?;
+    let socket = udp_bind(server.is_ipv6()).await?;
     // connect 之后只会收到这个地址发来的包
     socket.connect(server).await?;
     Ok(socket)

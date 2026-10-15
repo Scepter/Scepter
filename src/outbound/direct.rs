@@ -1,10 +1,11 @@
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 
 use crate::config::{DirectResolveConfig, POLICY, Reuse};
-use crate::dial;
+use crate::dial::{self, PacketConn, PacketFuture};
 use crate::dns::{Dns, Purpose, Query, Server};
 use crate::session::{Address, Metadata};
 
@@ -29,10 +30,51 @@ impl Direct {
 
     /// `tag` 是这个出站自己的 tag，DNS 分流表用它判断"哪个出站在问"。
     pub async fn connect(&self, tag: &str, meta: &Metadata, dns: &Dns) -> io::Result<TcpStream> {
-        let (domain, port) = match &meta.dst {
-            Address::Ip(addr) => return dial::tcp(*addr).await,
-            Address::Domain(domain, port) => (domain, *port),
-        };
+        match &meta.dst {
+            Address::Ip(addr) => dial::tcp(*addr).await,
+            Address::Domain(domain, port) => {
+                let ips = self.resolve(tag, meta, dns, domain).await?;
+                // 所有 IP 一起竞速，不只连命中规则的那个：规则判断的是这个域名该走哪个出站
+                dial::tcp_any(&ips, *port).await
+            }
+        }
+    }
+
+    /// 建一个 UDP 报文通道。一个通道可以发往很多目标，所以这里不解析，解析在 [`packet_targets`](Self::packet_targets)。
+    pub async fn connect_packet(&self) -> io::Result<DirectPacket> {
+        let (socket, dual_stack) = dial::udp_unconnected().await?;
+        Ok(DirectPacket { socket, dual_stack })
+    }
+
+    /// UDP flow 可以发往哪些地址。目标是域名时解析一次，按解析结果的顺序（IPv4 在前）。
+    /// flow 只用第一个：UDP 没法像 TCP 那样试连，发出去也不知道对方收没收到。
+    /// 只有本机明确发不出去时（比如没有 IPv4 网络）才换另一种协议的 IP，见 tunnel/udp.rs。
+    pub async fn packet_targets(
+        &self,
+        tag: &str,
+        meta: &Metadata,
+        dns: &Dns,
+    ) -> io::Result<Vec<Address>> {
+        match &meta.dst {
+            Address::Ip(_) => Ok(vec![meta.dst.clone()]),
+            Address::Domain(domain, port) => {
+                let ips = self.resolve(tag, meta, dns, domain).await?;
+                Ok(ips
+                    .into_iter()
+                    .map(|ip| Address::from_ip(ip, *port))
+                    .collect())
+            }
+        }
+    }
+
+    /// 拨号前拿到目标域名的 IP：能复用路由时的解析结果就复用，否则按 `resolve` 设置重新解析。
+    async fn resolve(
+        &self,
+        tag: &str,
+        meta: &Metadata,
+        dns: &Dns,
+        domain: &str,
+    ) -> io::Result<Vec<IpAddr>> {
         let query = Query {
             domain,
             inbound: &meta.inbound,
@@ -50,12 +92,60 @@ impl Direct {
                 Reuse::SameUpstream => Arc::ptr_eq(&resolved.server, server),
             };
             if reuse {
-                // 所有 IP 一起竞速，不只连命中规则的那个：规则判断的是这个域名该走哪个出站
                 tracing::debug!("{domain} 复用路由时 @{} 的解析结果", resolved.server.tag);
-                return dial::tcp_any(&resolved.ips, port).await;
+                return Ok(resolved.ips.clone());
             }
         }
-        let resolved = dns.lookup(server, domain).await?;
-        dial::tcp_any(&resolved.ips, port).await
+        Ok(dns.lookup(server, domain).await?.ips)
+    }
+}
+
+/// 直连的报文通道：没有 connect 的 UDP socket，能发往任何地址，也能收到任何地址发来的包。
+pub struct DirectPacket {
+    socket: UdpSocket,
+    /// 是双栈 socket（见 [`dial::udp_unconnected`]），IPv4 地址要写成 `::ffff:a.b.c.d`。
+    dual_stack: bool,
+}
+
+impl PacketConn for DirectPacket {
+    fn send_to<'a>(&'a self, buf: &'a [u8], to: &'a Address) -> PacketFuture<'a, ()> {
+        Box::pin(async move {
+            // 域名在 packet_targets 里已经换成了 IP
+            let Address::Ip(addr) = to else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("直连的 UDP 只能发往 IP，{to} 应该先解析"),
+                ));
+            };
+            let addr = match addr.ip() {
+                IpAddr::V4(ip) if self.dual_stack => {
+                    SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), addr.port())
+                }
+                IpAddr::V6(_) if !self.dual_stack => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("本机不支持 IPv6，发不了 {addr}"),
+                    ));
+                }
+                _ => *addr,
+            };
+            // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketConn 的约定
+            dial::udp_send_now(&self.socket, buf, Some(addr))
+        })
+    }
+
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)> {
+        Box::pin(async move {
+            loop {
+                return match self.socket.recv_from(buf).await {
+                    // from_ip 会把双栈 socket 上的 ::ffff:a.b.c.d 换回 IPv4
+                    Ok((n, from)) => Ok((n, Address::from_ip(from.ip(), from.port()))),
+                    // Windows 上，之前发出的包收到"端口不可达"时，下一次 recv 会报这个错。
+                    // 它不代表 socket 坏了，跳过继续收
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(e) => Err(e),
+                };
+            }
+        })
     }
 }
