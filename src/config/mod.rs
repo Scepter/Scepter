@@ -31,7 +31,23 @@ impl Config {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum InboundConfig {
-    Socks { tag: String, listen: SocketAddr },
+    Socks {
+        tag: String,
+        listen: SocketAddr,
+    },
+    /// 不握手，TCP 和 UDP 原样交给路由，目标是监听地址本身。当 DNS 服务器用时配一条 hijack-dns 规则。
+    Direct {
+        tag: String,
+        listen: SocketAddr,
+    },
+}
+
+impl InboundConfig {
+    pub fn tag(&self) -> &str {
+        match self {
+            InboundConfig::Socks { tag, .. } | InboundConfig::Direct { tag, .. } => tag,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

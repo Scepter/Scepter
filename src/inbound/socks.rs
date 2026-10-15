@@ -6,7 +6,6 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::dial;
@@ -16,8 +15,6 @@ use crate::tunnel::{Tunnel, UDP_IDLE_TIMEOUT};
 
 /// 从连上来到读出目标地址，最多等多久。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// 接受连接出错后等多久再继续。
-const ACCEPT_ERROR_DELAY: Duration = Duration::from_millis(100);
 
 /// 客户端的请求。
 enum Request {
@@ -27,47 +24,18 @@ enum Request {
     UdpAssociate,
 }
 
-/// 监听端口。和 `serve` 分开，是为了让"端口被占用"这类错误在启动时就返回给调用方，
-/// 而不是等到后台任务里才出错。
 pub async fn bind(tag: &str, listen: SocketAddr) -> anyhow::Result<TcpListener> {
-    let listener = TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("入站 {tag} 监听 {listen} 失败"))?;
+    let listener = super::bind_tcp(tag, listen).await?;
     tracing::info!("入站 {tag} 监听 {listen}");
     Ok(listener)
 }
 
 /// socks5 入站（只支持无认证；CONNECT 和 UDP ASSOCIATE）。
 pub async fn serve(tag: String, listener: TcpListener, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
-    // 连接任务归属于这个入站，而不是直接用 tokio::spawn 放出去：
-    // 入站任务被取消时 conns 随之 drop，里面的连接也一起中止。Instance::stop 能停干净靠的就是这个。
-    let mut conns = JoinSet::new();
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, peer) = match accepted {
-                    Ok(accepted) => accepted,
-                    // 多半是暂时的（比如文件描述符用完了），不能因此让整个入站退出。
-                    // 稍等一下再继续，免得错误一直出现时空转
-                    Err(e) => {
-                        tracing::warn!("入站 {tag} 接受连接失败: {e}");
-                        tokio::time::sleep(ACCEPT_ERROR_DELAY).await;
-                        continue;
-                    }
-                };
-                let tag = tag.clone();
-                let tunnel = tunnel.clone();
-                // 每条连接一个任务，互不影响
-                conns.spawn(async move {
-                    if let Err(e) = handle(stream, peer, tag, tunnel).await {
-                        tracing::debug!("{peer} 连接结束: {e:#}");
-                    }
-                });
-            }
-            // 回收已结束的连接任务，否则 JoinSet 会一直攒着它们的结果
-            Some(_) = conns.join_next() => {}
-        }
-    }
+    super::serve_tcp(&tag, listener, |stream, peer| {
+        handle(stream, peer, tag.clone(), tunnel.clone())
+    })
+    .await
 }
 
 async fn handle(

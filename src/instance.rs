@@ -1,5 +1,6 @@
 //! 内核实例的生命周期：启动、等待、停止。
 
+use std::pin::Pin;
 use std::sync::Arc;
 
 use tokio::task::JoinSet;
@@ -21,23 +22,29 @@ impl Instance {
     pub async fn start(config: Config) -> anyhow::Result<Self> {
         let tunnel = Arc::new(config::build::build(&config)?);
 
-        // 先把所有端口都监听上，全部成功后再开始服务；中途失败时，已监听的端口随 listeners 一起释放
-        let mut listeners = Vec::new();
+        // 先把所有端口都监听上，全部成功后再开始服务；中途失败时，已监听的端口随 servers 一起释放。
+        // future 在 spawn 之前不会运行
+        let mut servers: Vec<Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>> = Vec::new();
         for inbound in config.inbounds {
+            let tunnel = tunnel.clone();
             match inbound {
                 InboundConfig::Socks { tag, listen } => {
                     let listener = inbound::socks::bind(&tag, listen).await?;
-                    listeners.push((tag, listener));
+                    servers.push(Box::pin(inbound::socks::serve(tag, listener, tunnel)));
+                }
+                InboundConfig::Direct { tag, listen } => {
+                    let listener = inbound::direct::bind(&tag, listen).await?;
+                    servers.push(Box::pin(inbound::direct::serve(tag, listener, tunnel)));
                 }
             }
         }
-        if listeners.is_empty() {
+        if servers.is_empty() {
             anyhow::bail!("没有配置任何入站");
         }
 
         let mut inbounds = JoinSet::new();
-        for (tag, listener) in listeners {
-            inbounds.spawn(inbound::socks::serve(tag, listener, tunnel.clone()));
+        for server in servers {
+            inbounds.spawn(server);
         }
         Ok(Instance { inbounds })
     }

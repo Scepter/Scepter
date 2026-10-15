@@ -51,12 +51,12 @@ dns:
 # ============================================================
 # 入站只负责把流量（包括 DNS 查询）送进来；DNS 怎么回答全部由 dns.rules 决定。
 # DNS 查询进入 DNS 模块的三种方式：
-#   发给 type: dns 入站            → 必然是 DNS，直接交给 DNS 模块
+#   发给 direct 入站               → 由路由规则交给 DNS 模块（见 route 第一条）
 #   发给 TUN 自己的 DNS 地址       → 必然是 DNS，直接交给 DNS 模块（见 system-dns）
 #   混在其他流量里、发往别处的 53  → 由路由规则决定要不要劫持（见 route 的 hijack-dns）
 inbounds:
-  - tag: lan-dns                # 给局域网设备用的 DNS 端口，只是一个监听，没有 mode
-    type: dns
+  - tag: lan-dns                # 给局域网设备用的 DNS 端口。direct = 不握手，TCP/UDP 原样交给路由，
+    type: direct                # 目标是监听地址本身；靠 route 里的 hijack-dns 规则变成 DNS 服务器
     listen: 0.0.0.0:53
 
   - tag: tun-in
@@ -83,6 +83,10 @@ inbounds:
 # 一条规则的结果是 outbound（交给某个出站），或者 action（特殊处理）。
 route:
   rules:
+    # direct 入站没有规则接住时会按目标直连回自己，形成环路
+    - match: { inbound: lan-dns }
+      action: hijack-dns
+
     # 任何入站里发往别处 53 端口的流量（写死 8.8.8.8 的应用、socks5 UDP 里的 DNS）
     # 都交给 DNS 模块。不想劫持某个入站，就在 match 里加 inbound 条件
     - match: { port: 53 }

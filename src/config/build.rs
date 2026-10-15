@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 
-use super::{ActionConfig, Config, InboundConfig, RuleConfig};
+use super::{ActionConfig, Config, RuleConfig};
 use crate::dns::Dns;
 use crate::outbound::Outbound;
 use crate::route::{Action, Router, Rule};
@@ -17,8 +17,8 @@ use crate::tunnel::Tunnel;
 pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
     let mut inbounds = HashSet::new();
     for c in &config.inbounds {
-        let InboundConfig::Socks { tag, .. } = c;
-        if !inbounds.insert(tag.as_str()) {
+        let tag = c.tag();
+        if !inbounds.insert(tag) {
             bail!("入站 tag `{tag}` 重复");
         }
     }

@@ -171,8 +171,8 @@ final: remote                                  # 兜底
 
 ```yaml
 inbounds:
-  - tag: lan-dns          # 给局域网设备用的 DNS 端口
-    type: dns
+  - tag: lan-dns          # 给局域网设备用的 DNS 端口：direct 入站 + hijack-dns 规则（见下）
+    type: direct
     listen: 0.0.0.0:53
   - tag: tun-in
     type: tun
@@ -186,11 +186,11 @@ DNS 查询进入 DNS 模块有三种方式：
 
 | 入口 | 处理 |
 |---|---|
-| 发给 `type: dns` 入站 | 必然是 DNS，直接交给 DNS 模块 |
+| 发给 `direct` 入站（比如上面的 `lan-dns`） | 由路由规则 `match: { inbound: lan-dns }` + `hijack-dns` 交给 DNS 模块 |
 | 发给 TUN 自己的 DNS 地址（`system-dns`） | 必然是 DNS，直接交给 DNS 模块 |
 | 混在其他流量里、发往别处 53 端口的包（写死 `8.8.8.8` 的应用、socks5 UDP 里的 DNS） | 由路由规则决定要不要劫持（4.5 节的 `hijack-dns`） |
 
-一句话："发给我们自己的"自动处理，"发给别人的"交给规则。
+没有专门的 `dns` 入站，做法同 sing-box：`direct` 入站只是一个不握手的端口，收到的 TCP、UDP 原样交给路由，目标是监听地址本身，由规则决定拿它做什么（当 DNS 服务器、以后加上改写目标后做端口转发）。代价是要多写一条规则；忘了写时流量会按目标直连回自己，形成环路。
 
 所谓 fake-ip 模式 / real-ip 模式，现在只是分流表的结果：查询命中了指向 `fake` 的规则，就是 fake-ip；否则就是 real-ip，真解析（`purpose = client`）并记下 `resolved_by`。不同入站想要不同行为，用 `inbound` 条件区分即可（见 4.3）。
 

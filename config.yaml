@@ -19,6 +19,9 @@ inbounds:
   - tag: socks-in
     type: socks
     listen: 127.0.0.1:1080
+  - tag: dns-in                 # DNS 服务器：dig @127.0.0.1 -p 15353 example.com
+    type: direct                # 不握手，TCP/UDP 原样交给路由，靠下面第一条规则变成 DNS
+    listen: 127.0.0.1:15353
 
 outbounds:
   - tag: direct
@@ -33,6 +36,9 @@ outbounds:
 
 route:
   rules:
+    # direct 入站没有规则接住时会按目标直连回自己，形成环路
+    - match: { inbound: dns-in }
+      action: hijack-dns
     # 发往 53 端口的连接当作 DNS 查询，由 DNS 模块按分流表回答（purpose=client）。TCP 和 UDP 都算
     - match: { port: 53 }
       action: hijack-dns

@@ -77,12 +77,12 @@ src/
 │   └── udp.rs        UDP：按来源的映射（UdpSession）、按 flow 路由、按出站共用通道
 ├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 Packet（PacketSend / PacketRecv）
 ├── protocol/         协议编解码，入站和出站共用（socks5）
-├── inbound/          入站：监听、握手、交给 Tunnel
+├── inbound/          入站：监听、握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用）
 ├── outbound/         出站：direct、socks
 └── dns/              分流表、缓存、报文、上游（udp）
 ```
 
-功能来了再加文件，不提前建空目录。以后大概会有：`inbound/tun.rs`、`inbound/dns.rs`、`outbound/group/`、`dns/` 下的 doh、fakeip、hosts、`platform.rs`（打开网卡、protect、系统 DNS，见 [platform.md](dns-design/platform.md)）、`provider/`。
+功能来了再加文件，不提前建空目录。以后大概会有：`inbound/tun.rs`、`outbound/group/`、`dns/` 下的 doh、fakeip、hosts、`platform.rs`（打开网卡、protect、系统 DNS，见 [platform.md](dns-design/platform.md)）、`provider/`。
 
 ---
 
@@ -126,7 +126,6 @@ src/
 | TUN | 同一个来源发往不同目标的包要进同一个映射（一个 `UdpSession` 管整个 TUN），不能每个五元组一个会话，否则不是 EIM；回包要能以没联系过的地址为来源写回 TUN（EIF） |
 | detour | `Packet` 不用改；但 socks 出站的控制连接和发往中继的 UDP 都要接到下一跳上，不只是换一个底层 socket。上游把中继地址回复成 `0.0.0.0` 时，现在用控制连接的 `peer_addr` 补全；经过 detour 后那是第一跳的地址，要改用 socks 节点自己的地址（或它的解析结果） |
 | 流上的通道（UDP over TCP 等） | 照 `dial::Packet` 的约定：`send_to` 不等待，在通道内部排队，队列满了返回 `WouldBlock`，排队的包也要算进 UDP 缓冲预算；后台写失败要让接收端返回错误；读了一半的帧存在接收端自己身上，保证 `recv_from` 可以中途取消 |
-| DNS 入站 | `inbound/dns.rs`，UDP 和 TCP 一起监听，每个查询交给 `Dns::exchange` |
 
 ### 5.2 分组
 

@@ -40,7 +40,7 @@ sniproxy 式只支持 TLS/HTTP，内核不专门支持。后两种以后用 TUN 
 
 | 入口 | 处理 |
 |---|---|
-| 发给 `type: dns` 入站 | 必然是 DNS，直接交给 DNS 模块 |
+| 发给 `direct` 入站 | 由路由规则 `inbound` 条件 + `hijack-dns` 交给 DNS 模块（见 README 4.4） |
 | 发给 TUN 自己的 DNS 地址（`system-dns`） | 必然是 DNS，直接交给 DNS 模块 |
 | 混在其他流量里、发往别处 53 端口的包 | 由路由规则 `hijack-dns` 决定要不要劫持 |
 

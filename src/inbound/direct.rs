@@ -1,0 +1,95 @@
+//! direct 入站（同 sing-box 的 direct 入站）：在一个端口上同时收 TCP 和 UDP，不做任何握手，
+//! 原样交给 Tunnel。目标就是客户端连的地址本身（监听地址），所以要靠路由规则决定拿它做什么。
+//! 最常见的用法是当 DNS 服务器：
+//!
+//! ```yaml
+//! inbounds:
+//!   - { tag: dns-in, type: direct, listen: 0.0.0.0:53 }
+//! route:
+//!   rules:
+//!     - match: { inbound: dns-in }
+//!       action: hijack-dns
+//! ```
+//!
+//! 没有规则接住时，流量会按目标（也就是自己）直连出去，又连回这个端口，形成环路。
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::Context;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+use super::ACCEPT_ERROR_DELAY;
+use crate::dial;
+use crate::session::{Address, Metadata, Network};
+use crate::tunnel::Tunnel;
+
+pub struct Listener {
+    tcp: TcpListener,
+    udp: UdpSocket,
+}
+
+/// 同一个地址上监听 TCP 和 UDP。端口写 0 时，UDP 用系统给 TCP 分配的那个端口。
+pub async fn bind(tag: &str, listen: SocketAddr) -> anyhow::Result<Listener> {
+    let tcp = super::bind_tcp(tag, listen).await?;
+    let listen = tcp.local_addr()?;
+    let udp = UdpSocket::bind(listen)
+        .await
+        .with_context(|| format!("入站 {tag} 监听 UDP {listen} 失败"))?;
+    tracing::info!("入站 {tag} 监听 {listen}（TCP 和 UDP）");
+    Ok(Listener { tcp, udp })
+}
+
+pub async fn serve(tag: String, listener: Listener, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
+    let tcp = super::serve_tcp(&tag, listener.tcp, |stream, peer| {
+        handle(stream, peer, tag.clone(), tunnel.clone())
+    });
+    let udp = serve_udp(&tag, listener.udp, &tunnel);
+    tokio::try_join!(tcp, udp).map(|_| ())
+}
+
+async fn handle(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    tag: String,
+    tunnel: Arc<Tunnel>,
+) -> anyhow::Result<()> {
+    // 监听 0.0.0.0 时，local_addr 是客户端实际连的那个 IP
+    let local = stream.local_addr()?;
+    let dst = Address::from_ip(local.ip(), local.port());
+    let mut meta = Metadata::new(tag, Network::Tcp, peer, dst);
+    let peer = tunnel.connect(&mut meta).await?;
+    tunnel.serve(&meta, peer, &mut stream).await?;
+    Ok(())
+}
+
+/// 所有客户端共用一个 [`UdpSession`](crate::tunnel)，每个来源一个映射。
+/// 回包一律从监听的 socket 发出：客户端只认得这个地址。
+async fn serve_udp(tag: &str, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> anyhow::Result<()> {
+    // 监听 0.0.0.0 时，UDP 拿不到客户端实际发往哪个 IP，目标就是 0.0.0.0:端口
+    let local = socket.local_addr()?;
+    let dst = Address::from_ip(local.ip(), local.port());
+    let mut session = tunnel.udp_session(tag.to_string());
+    let mut buf = vec![0u8; dial::MAX_PACKET];
+    loop {
+        tokio::select! {
+            received = socket.recv_from(&mut buf) => match received {
+                Ok((n, source)) => session.submit(source, dst.clone(), buf[..n].to_vec()),
+                // Windows 上，发给客户端的包收到"端口不可达"后会报这个错，socket 还能用
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                // 和接受 TCP 连接出错一样，不让整个入站退出
+                Err(e) => {
+                    tracing::warn!("入站 {tag} 收 UDP 包失败: {e}");
+                    tokio::time::sleep(ACCEPT_ERROR_DELAY).await;
+                }
+            },
+            reply = session.recv() => {
+                // 不等 socket 可写：发送缓冲满了就丢，原因同 socks 入站
+                if let Err(e) = dial::udp_send_now(&socket, reply.data(), Some(reply.client)) {
+                    tracing::debug!("发回 {} 失败: {e}", reply.client);
+                }
+            }
+        }
+    }
+}
