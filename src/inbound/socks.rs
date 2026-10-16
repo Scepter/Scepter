@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use crate::dial;
 use crate::protocol::socks5;
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::{Tunnel, UDP_IDLE_TIMEOUT};
+use crate::tunnel::Tunnel;
 
 /// 从连上来到读出目标地址，最多等多久。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -32,7 +32,7 @@ pub async fn bind(tag: &str, listen: SocketAddr) -> anyhow::Result<TcpListener> 
 
 /// socks5 入站（只支持无认证；CONNECT 和 UDP ASSOCIATE）。
 pub async fn serve(tag: String, listener: TcpListener, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
-    super::serve_tcp(&tag, listener, |stream, peer| {
+    super::serve_tcp(&tag, listener, &tunnel, |stream, peer| {
         handle(stream, peer, tag.clone(), tunnel.clone())
     })
     .await
@@ -71,8 +71,8 @@ async fn handle(
 
 /// UDP ASSOCIATE：给这个客户端开一个 UDP 端口，在上面收发带 socks5 包头的 UDP 包。
 /// TCP 控制连接一断，这个关联和它的所有 flow 就结束（RFC 1928 第 7 节）。
-/// 客户端 [`UDP_IDLE_TIMEOUT`] 没发 UDP 包（包括一直不发第一个包，这一点和 sing-box 一样）也结束：
-/// 这时它的映射都已经过期了，留着关联只是白占端口。只算客户端发的包，原因见 [`UDP_IDLE_TIMEOUT`]。
+/// 客户端 [`udp_timeout`](Tunnel::udp_timeout) 没发 UDP 包（包括一直不发第一个包，这一点和 sing-box 一样）
+/// 也结束：这时它的映射都已经过期了，留着关联只是白占端口。只算客户端发的包，原因同映射。
 async fn associate(
     mut control: TcpStream,
     peer: SocketAddr,
@@ -102,7 +102,8 @@ async fn associate(
     let mut session = tunnel.udp_session(tag);
     let mut buf = vec![0u8; dial::MAX_PACKET];
     let mut control_buf = [0u8; 64];
-    let idle = tokio::time::sleep(UDP_IDLE_TIMEOUT);
+    let timeout = tunnel.udp_timeout();
+    let idle = tokio::time::sleep(timeout);
     tokio::pin!(idle);
     loop {
         tokio::select! {
@@ -128,7 +129,7 @@ async fn associate(
                 match socks5::decode_udp(&buf[..n]) {
                     Ok((dst, start)) => {
                         session.submit(source, dst, buf[start..n].to_vec());
-                        idle.as_mut().reset(Instant::now() + UDP_IDLE_TIMEOUT);
+                        idle.as_mut().reset(Instant::now() + timeout);
                     }
                     Err(e) => tracing::debug!("丢掉 {source} 发来的坏包: {e}"),
                 }

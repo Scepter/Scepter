@@ -5,6 +5,7 @@
 pub(crate) mod build;
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::Context;
 use ipnet::IpNet;
@@ -18,6 +19,8 @@ pub struct Config {
     pub inbounds: Vec<InboundConfig>,
     pub outbounds: Vec<OutboundConfig>,
     pub route: RouteConfig,
+    #[serde(default)]
+    pub limits: LimitsConfig,
 }
 
 impl Config {
@@ -230,6 +233,76 @@ pub struct MatchConfig {
     pub ip_cidr: Vec<IpNet>,
 }
 
+/// 资源上限，整个内核共用（不分入站）。都可以不写，默认值按桌面准备；
+/// 内存紧的环境（比如 iOS 的 Network Extension）把它们调小，不用改代码。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
+pub struct LimitsConfig {
+    /// 最多同时有多少个 UDP NAT 映射（每个来源一个），满了丢掉新来源的包。
+    /// 映射每经过一个出站就有一个通道：一个 socket 和一块 64 KiB 的收包缓冲。
+    pub udp_mappings: usize,
+    /// UDP 映射多久没有客户端发出的包就结束，空闲这么久的 flow 也要重新路由；socks5 的 UDP 关联同样。
+    /// 只有发出的包算：full-cone 下谁都能往映射的端口发包，回包也续命的话，
+    /// 外面一直发包就能让映射一直占着名额。只收不发的应用因此会在超时后断开。
+    /// RFC 4787 要求不少于 2 分钟（REQ-5），只要求发出的包续命（REQ-6），建议 5 分钟（REQ-5c）。
+    #[serde(deserialize_with = "duration")]
+    pub udp_timeout: Duration,
+    /// 排队中的 UDP 包（还没发出去的、还没交给入站的）最多占多少字节，超出就丢包。
+    /// 各处的队列只限包数，包最大 64 KiB，靠这个保证最坏情况的内存。
+    #[serde(deserialize_with = "size")]
+    pub udp_buffer: usize,
+    /// DNS 缓存最多多少条。一条是（服务器, 域名, 记录类型）。
+    pub dns_cache: usize,
+    /// 最多同时有多少个发给上游、还在等应答的 DNS 查询（A、AAAA 各算一个），满了排队等。
+    /// 每个查询占一块 64 KiB 的收包缓冲。
+    pub dns_inflight: usize,
+    /// 所有入站最多同时处理多少条 TCP 连接（包括 socks5 UDP 关联的控制连接、TUN 接管的连接），
+    /// 满了直接关闭新连接。
+    pub tcp_connections: usize,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        LimitsConfig {
+            udp_mappings: 1024,
+            udp_timeout: Duration::from_secs(5 * 60),
+            udp_buffer: 8 << 20,
+            dns_cache: 4096,
+            dns_inflight: 128,
+            tcp_connections: 1024,
+        }
+    }
+}
+
+/// 时长写成 `30s`、`5m`、`1h`。
+fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    with_unit(&text, &[("s", 1), ("m", 60), ("h", 60 * 60)])
+        .map(Duration::from_secs)
+        .ok_or_else(|| D::Error::custom(format!("时长 `{text}` 要写成 30s、5m、1h 这样")))
+}
+
+/// 大小写成 `512KiB`、`8MiB`、`1GiB`。
+fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    with_unit(
+        &text,
+        &[("KiB", 1 << 10), ("MiB", 1 << 20), ("GiB", 1 << 30)],
+    )
+    .and_then(|n| usize::try_from(n).ok())
+    .ok_or_else(|| D::Error::custom(format!("大小 `{text}` 要写成 512KiB、8MiB 这样")))
+}
+
+/// "数字 + 单位"换算成最小单位。单位不认识、数字不合法或者溢出时返回 None。
+fn with_unit(text: &str, units: &[(&str, u64)]) -> Option<u64> {
+    units.iter().find_map(|&(unit, scale)| {
+        text.strip_suffix(unit)?
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(scale)
+    })
+}
+
 /// 匹配条件既可以写一个值，也可以写列表。
 /// 先读成 YAML 值再分情况转换，这样写错时的报错能指出具体是哪个值不对。
 fn one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -266,6 +339,30 @@ route: {{ final: x }}
         assert_eq!(m.purpose, vec![PurposeConfig::Dial]);
         assert_eq!(m.outbound, vec!["a", "b"]);
         assert!(serde_yaml_ng::from_str::<DnsMatchConfig>("{ purpose: dail }").is_err());
+    }
+
+    #[test]
+    fn limits() {
+        let limits = |text: &str| {
+            parse(&format!(
+                "inbounds: []\noutbounds: []\nlimits: {{ {text} }}"
+            ))
+            .map(|c| c.limits)
+        };
+        let l = limits("udp-timeout: 2m, udp-buffer: 1MiB").unwrap();
+        assert_eq!(l.udp_timeout, Duration::from_secs(120));
+        assert_eq!(l.udp_buffer, 1 << 20);
+        assert_eq!(l.dns_cache, 4096, "没写的用默认值");
+        for bad in [
+            "udp-timeout: 300",
+            "udp-timeout: 5ms",
+            "udp-buffer: 8MB",
+            "udp-buffer: -1KiB",
+            "udp-buffer: 99999999999GiB",
+            "udp-mapping: 1",
+        ] {
+            assert!(limits(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

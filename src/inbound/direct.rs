@@ -42,7 +42,7 @@ pub async fn bind(tag: &str, listen: SocketAddr) -> anyhow::Result<Listener> {
 }
 
 pub async fn serve(tag: String, listener: Listener, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
-    let tcp = super::serve_tcp(&tag, listener.tcp, |stream, peer| {
+    let tcp = super::serve_tcp(&tag, listener.tcp, &tunnel, |stream, peer| {
         handle(stream, peer, tag.clone(), tunnel.clone())
     });
     let udp = serve_udp(&tag, listener.udp, &tunnel);

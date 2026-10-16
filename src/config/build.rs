@@ -5,11 +5,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use ipnet::IpNet;
+use tokio::sync::Semaphore;
 
-use super::{ActionConfig, Config, InboundConfig, MatchConfig, RuleConfig};
+use super::{ActionConfig, Config, InboundConfig, LimitsConfig, MatchConfig, RuleConfig};
+use crate::dial;
 use crate::dns::Dns;
 use crate::inbound::tun;
 use crate::outbound::Outbound;
@@ -18,6 +21,8 @@ use crate::session::Address;
 use crate::tunnel::Tunnel;
 
 pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
+    check_limits(&config.limits)?;
+
     let mut inbounds = HashSet::new();
     for c in &config.inbounds {
         let tag = c.tag();
@@ -32,7 +37,7 @@ pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
         Ok(())
     };
 
-    let dns = Dns::new(&config.dns)?;
+    let dns = Dns::new(&config.dns, &config.limits)?;
 
     let mut outbounds = HashMap::new();
     for c in &config.outbounds {
@@ -78,7 +83,33 @@ pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
     let final_outbound = outbound(&config.route.final_outbound).context("route.final")?;
     let router = Router::new(rules, final_outbound);
 
-    Ok(Tunnel::new(router, dns))
+    Ok(Tunnel::new(router, dns, &config.limits))
+}
+
+fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
+    let counts = [
+        ("udp-mappings", limits.udp_mappings),
+        ("udp-buffer", limits.udp_buffer),
+        ("dns-cache", limits.dns_cache),
+        ("dns-inflight", limits.dns_inflight),
+        ("tcp-connections", limits.tcp_connections),
+    ];
+    for (name, n) in counts {
+        if n == 0 {
+            bail!("limits.{name} 不能是 0");
+        }
+        // 这些值大多用作信号量的名额数，超过它的上限会 panic
+        if n > Semaphore::MAX_PERMITS {
+            bail!("limits.{name} 太大");
+        }
+    }
+    if limits.udp_timeout < Duration::from_secs(2 * 60) {
+        bail!("limits.udp-timeout 不能少于 2m（RFC 4787 REQ-5）");
+    }
+    if limits.udp_buffer < dial::MAX_PACKET {
+        bail!("limits.udp-buffer 至少要 64KiB，否则大的 UDP 包永远排不进去");
+    }
+    Ok(())
 }
 
 /// TUN 的 `system-dns`：系统按设置把查询发给网卡的下一个地址，这些一定是 DNS 查询，
@@ -138,6 +169,13 @@ route: {route}"
         build(&Config::parse(&text)?)
     }
 
+    /// 根目录的 config.yaml 是范本，配置结构改了它也要跟着改。
+    #[test]
+    fn sample() {
+        let config = Config::parse(include_str!("../../config.yaml")).unwrap();
+        build(&config).unwrap();
+    }
+
     #[test]
     fn references() {
         assert!(build_yaml("{ final: direct }").is_ok());
@@ -184,5 +222,19 @@ route: {route}"
             build_yaml("{ rules: [{ match: { inbound: x }, outbound: direct }], final: direct }")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn limits() {
+        let build_limits = |limits: &str| {
+            build_yaml(&format!(
+                "{{ final: direct }}
+limits: {limits}"
+            ))
+        };
+        assert!(build_limits("{ udp-timeout: 2m, udp-buffer: 64KiB }").is_ok());
+        assert!(build_limits("{ udp-timeout: 119s }").is_err());
+        assert!(build_limits("{ udp-buffer: 32KiB }").is_err());
+        assert!(build_limits("{ tcp-connections: 0 }").is_err());
     }
 }

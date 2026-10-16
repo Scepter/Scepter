@@ -22,8 +22,8 @@ dns:
   #    同一个域名问同一个服务器，缓存有效期内第二次直接命中缓存
   cache:
     enabled: true
-    max-entries: 4096
     optimistic: true            # 过期后先返回旧值，后台再刷新
+                                # 最多缓存多少条在 limits.dns-cache
 
   # 3. 分流表：某个域名该问哪个服务器
   #    从上往下匹配，命中第一条就停止
@@ -72,6 +72,10 @@ inbounds:
     type: socks
     listen: 127.0.0.1:1080
 
+  - tag: forward-in             # 端口转发入口，配合 route 里的 override 规则
+    type: direct
+    listen: 127.0.0.1:10080
+
 # ============================================================
 # 三、路由：决定连接走哪个出站
 # ============================================================
@@ -93,6 +97,10 @@ route:
     # 都交给 DNS 模块。不想劫持某个入站，就在 match 里加 inbound 条件
     - match: { port: 53 }
       action: hijack-dns
+
+    # 端口转发：只写 override 的规则改写目标后继续匹配，后面的规则看到的是新目标
+    - match: { inbound: forward-in }
+      override: example.com:80
 
     - match: { domain-set: geosite:cn }
       outbound: direct
@@ -136,6 +144,13 @@ outbounds:
     target: remote              # remote：把目标域名原样发给远端，由远端解析
                                 # local：本地解析后把 IP 发给远端
 
+  - tag: proxy-b
+    type: socks
+    server: proxy.example.com:1080
+    server-resolve: local
+    username: user              # 用户名密码认证（RFC 1929），两个要么都写，要么都不写
+    password: pass
+
   # ---------- 分组：本身也是出站，只是“从几条路线里挑一条” ----------
   # 分组的策略参数还没设计，这里只演示 members（详见 providers.md 第 6 节）
   # members 的每一项：
@@ -175,3 +190,15 @@ providers:
   - tag: sub3
     url: https://example.com/sub3
     interval: 1h
+
+# ============================================================
+# 六、资源上限：不写就用默认值，内存紧的环境（比如 iOS）调小
+# ============================================================
+# 各项含义和参考值见 README 4.7
+limits:
+  udp-mappings: 1024
+  udp-timeout: 5m
+  udp-buffer: 8MiB
+  dns-cache: 4096
+  dns-inflight: 128
+  tcp-connections: 1024

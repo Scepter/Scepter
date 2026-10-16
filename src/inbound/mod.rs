@@ -11,6 +11,8 @@ use anyhow::Context;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
+use crate::tunnel::Tunnel;
+
 /// 接受连接出错后等多久再继续。
 const ACCEPT_ERROR_DELAY: Duration = Duration::from_millis(100);
 
@@ -23,7 +25,13 @@ async fn bind_tcp(tag: &str, listen: SocketAddr) -> anyhow::Result<TcpListener> 
 }
 
 /// 接受连接，每条连接交给 `handle` 在单独的任务里处理。
-async fn serve_tcp<F, Fut>(tag: &str, listener: TcpListener, handle: F) -> anyhow::Result<()>
+/// 连接数到了上限（`limits.tcp-connections`）时，新连接接受后马上关闭，不排队。
+async fn serve_tcp<F, Fut>(
+    tag: &str,
+    listener: TcpListener,
+    tunnel: &Tunnel,
+    handle: F,
+) -> anyhow::Result<()>
 where
     F: Fn(TcpStream, SocketAddr) -> Fut,
     Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
@@ -44,12 +52,18 @@ where
                         continue;
                     }
                 };
+                let Some(permit) = tunnel.tcp_permit() else {
+                    tracing::warn!("TCP 连接太多，入站 {tag} 关闭 {peer} 的连接");
+                    continue;
+                };
                 // 每条连接一个任务，互不影响
                 let conn = handle(stream, peer);
                 conns.spawn(async move {
                     if let Err(e) = conn.await {
                         tracing::debug!("{peer} 连接结束: {e:#}");
                     }
+                    // 连接结束才还名额
+                    drop(permit);
                 });
             }
             // 回收已结束的连接任务，否则 JoinSet 会一直攒着它们的结果

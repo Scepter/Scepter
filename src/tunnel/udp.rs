@@ -2,7 +2,7 @@
 //!
 //! 分两层：
 //! - **flow**：同一个来源发往同一个目标的一串包，是路由的单位。第一个包决定走哪个出站，
-//!   flow 有效期内不变（空闲 [`IDLE_TIMEOUT`] 后重新路由）。
+//!   flow 有效期内不变（空闲 [`udp_timeout`](Tunnel::udp_timeout) 后重新路由）。
 //! - **NAT 映射**：一个来源的所有 flow。同一个来源经过同一个出站的 flow 共用一个报文通道，
 //!   所以不管发往哪个目标，对外都是同一个地址（RFC 4787 的 endpoint-independent mapping；
 //!   范围和例外见 docs/architecture.md）；
@@ -31,11 +31,10 @@ use crate::outbound::Outbound;
 use crate::route::Action;
 use crate::session::{Address, Metadata, Network};
 
-/// NAT 映射多久没有客户端发出的包就结束，空闲这么久的 flow 也要重新路由。
-/// 只有发出的包算：full-cone 下谁都能往映射的端口发包，回包也续命的话，
-/// 外面一直发包就能让映射一直占着名额（RFC 4787 REQ-6 只要求发出的包续命，并建议至少 5 分钟）。
-/// 只收不发的应用因此会在 5 分钟后断开。
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// 没有通道的映射（通常只有劫持的 DNS）多久没有客户端发出的包就结束。
+/// 它在外面没有占着端口，没有要保持的 NAT 映射，不必等 [`udp_timeout`](Tunnel::udp_timeout)。
+/// TUN 下系统每个 DNS 查询都换一个源端口、各占一个映射，等 5 分钟的话名额很快就满了。
+const NO_CHANNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 每个映射最多排多少个还没处理的包，满了就丢。
 const MAPPING_QUEUE: usize = 32;
 /// 一个 flow 在路由、等通道建立期间，最多先攒多少个包。
@@ -256,7 +255,9 @@ impl Mapping {
 
     /// `_permit` 是映射的名额，任务结束时还回去。
     async fn run(mut self, mut rx: mpsc::Receiver<(Address, Held)>, _permit: OwnedSemaphorePermit) {
-        let idle = tokio::time::sleep(IDLE_TIMEOUT);
+        // 客户端最后一次发包的时间。回包和子任务的事件不续命
+        let mut active = Instant::now();
+        let idle = tokio::time::sleep(self.idle_timeout());
         tokio::pin!(idle);
         loop {
             tokio::select! {
@@ -264,24 +265,36 @@ impl Mapping {
                     // 会话关闭了
                     let Some((dst, data)) = packet else { return };
                     self.send(dst, data);
-                    idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
+                    active = Instant::now();
                 }
                 Some(event) = self.tasks.join_next() => {
                     self.handle(event.expect("UDP 子任务不会 panic"));
                 }
                 () = &mut idle => return,
             }
+            // 空闲多久结束取决于有没有通道，处理完包和事件都可能变
+            idle.as_mut().reset(active + self.idle_timeout());
+        }
+    }
+
+    /// 映射空闲多久结束。正在路由、建通道、回答 DNS 时按有通道算，等它们做完再决定。
+    fn idle_timeout(&self) -> Duration {
+        if self.channels.is_empty() && self.routing == 0 && self.dns_queries == 0 {
+            NO_CHANNEL_IDLE_TIMEOUT
+        } else {
+            self.tunnel.udp_timeout
         }
     }
 
     /// 客户端发来一个包。
     fn send(&mut self, dst: Address, data: Held) {
         let now = Instant::now();
+        let timeout = self.tunnel.udp_timeout;
         // 空闲太久的 flow 重新路由：规则、DNS 可能已经变了。正在路由的不会这么久
         if self
             .flows
             .get(&dst)
-            .is_some_and(|flow| now.duration_since(flow.last_used) >= IDLE_TIMEOUT)
+            .is_some_and(|flow| now.duration_since(flow.last_used) >= timeout)
         {
             self.flows.remove(&dst);
         }
@@ -348,11 +361,12 @@ impl Mapping {
         });
     }
 
-    /// flow 满了：去掉空闲超过 IDLE_TIMEOUT 的。
+    /// flow 满了：去掉空闲超过 `udp_timeout` 的。
     fn evict(&mut self) {
         let now = Instant::now();
+        let timeout = self.tunnel.udp_timeout;
         self.flows
-            .retain(|_, flow| now.duration_since(flow.last_used) < IDLE_TIMEOUT);
+            .retain(|_, flow| now.duration_since(flow.last_used) < timeout);
     }
 
     /// 回答一个被劫持的 DNS 查询。应答由子任务直接交给会话，回包的发送方是客户端原来的目标。
@@ -596,6 +610,33 @@ mod tests {
         assert!(wrong_family(&io::ErrorKind::NetworkUnreachable.into()));
         assert!(!wrong_family(&io::ErrorKind::WouldBlock.into()));
         assert!(!wrong_family(&io::ErrorKind::InvalidInput.into()));
+    }
+
+    /// 没有通道、手上也没有事的映射很快结束，其余按配置的 udp-timeout。
+    #[test]
+    fn idle_timeout() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }
+limits: { udp-timeout: 3m }";
+        let config = crate::config::Config::parse(text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config).unwrap());
+        let (replies, _) = mpsc::channel(1);
+        let mut mapping = Mapping::new(tunnel, "in".into(), addr(), replies);
+        assert_eq!(mapping.idle_timeout(), NO_CHANNEL_IDLE_TIMEOUT);
+
+        let configured = Duration::from_secs(3 * 60);
+        mapping.dns_queries = 1;
+        assert_eq!(mapping.idle_timeout(), configured, "还在回答 DNS");
+        mapping.dns_queries = 0;
+        mapping.routing = 1;
+        assert_eq!(mapping.idle_timeout(), configured, "还在路由");
+        mapping.routing = 0;
+        mapping
+            .channels
+            .insert("direct".into(), Channel::Connecting);
+        assert_eq!(mapping.idle_timeout(), configured, "有通道");
     }
 
     /// 回包队列满了就丢，不等待，丢掉的包不占预算。

@@ -27,14 +27,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use self::cache::Cache;
 use self::message::RecordType;
-use crate::config::{DnsConfig, DnsRuleConfig, DnsServerConfig, POLICY, PurposeConfig};
+use crate::config::{
+    DnsConfig, DnsRuleConfig, DnsServerConfig, LimitsConfig, POLICY, PurposeConfig,
+};
 use crate::domain::{DomainPattern, normalize};
-
-const CACHE_MAX_ENTRIES: usize = 4096;
 
 /// 拨号前解析时，一种记录查到后再等另一种多久。mihomo 等 AAAA 100ms，RFC 8305 的 Resolution Delay 是 50ms。
 const LATE_FAMILY_WAIT: Duration = Duration::from_millis(50);
@@ -162,10 +163,12 @@ pub struct Dns {
     rules: Vec<Rule>,
     final_server: Arc<Server>,
     cache: Cache,
+    /// 发给上游、还在等应答的查询的名额，见 [`LimitsConfig::dns_inflight`]。
+    inflight: Semaphore,
 }
 
 impl Dns {
-    pub fn new(config: &DnsConfig) -> anyhow::Result<Self> {
+    pub fn new(config: &DnsConfig, limits: &LimitsConfig) -> anyhow::Result<Self> {
         let mut servers = HashMap::new();
         for c in &config.servers {
             if c.tag == POLICY {
@@ -187,7 +190,8 @@ impl Dns {
             final_server: find(&servers, &config.final_server)?,
             servers,
             rules,
-            cache: Cache::new(CACHE_MAX_ENTRIES),
+            cache: Cache::new(limits.dns_cache),
+            inflight: Semaphore::new(limits.dns_inflight),
         })
     }
 
@@ -234,7 +238,7 @@ impl Dns {
 
         let mut forwarded = request.to_vec();
         message::set_id(&mut forwarded, random_id());
-        let mut response = server.exchange(&forwarded).await?;
+        let mut response = self.send(server, &forwarded).await?;
         message::check_response(&response, &question)?;
         message::set_id(
             &mut response,
@@ -301,13 +305,20 @@ impl Dns {
             return Ok(ips);
         }
         let request = message::encode_query(random_id(), domain, rtype)?;
-        let response = server.exchange(&request).await?;
+        let response = self.send(server, &request).await?;
         let answer = message::decode_response(&response, domain, rtype)?;
         if let Some(ttl) = answer.ttl {
             self.cache
                 .insert(&server.tag, domain, rtype, answer.ips.clone(), ttl);
         }
         Ok(answer.ips)
+    }
+
+    /// 把查询发给上游。名额满了就排队：排队的查询还没分配收包缓冲，个数也有限
+    /// （每条 TCP 连接、每个 UDP 映射同时发起的查询都有上限）。
+    async fn send(&self, server: &Server, request: &[u8]) -> io::Result<Vec<u8>> {
+        let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
+        server.exchange(request).await
     }
 }
 
@@ -360,7 +371,8 @@ mod tests {
 
     fn dns(yaml: &str) -> Dns {
         let text = format!("{yaml}\ninbounds: []\noutbounds: []\nroute: {{ final: x }}");
-        Dns::new(&Config::parse(&text).unwrap().dns).unwrap()
+        let config = Config::parse(&text).unwrap();
+        Dns::new(&config.dns, &config.limits).unwrap()
     }
 
     #[test]

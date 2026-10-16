@@ -130,8 +130,8 @@ pub async fn serve<D: TunDevice>(
         sides.push(side);
         let (tag, nat, tunnel) = (tag.clone(), nat.clone(), tunnel.clone());
         tasks.spawn(async move {
-            let name = tag.clone();
-            super::serve_tcp(&name, listener, move |stream, peer| {
+            let (name, limits) = (tag.clone(), tunnel.clone());
+            super::serve_tcp(&name, listener, &limits, move |stream, peer| {
                 handle_tcp(
                     stream,
                     peer,

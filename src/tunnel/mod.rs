@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::config::LimitsConfig;
 use crate::dial::Stream;
 use crate::dns::Dns;
 use crate::route::{Action, Router};
@@ -28,14 +29,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 写应答也用这个限时。
 const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 整个内核最多同时有多少个 UDP NAT 映射（每个来源一个）。所有入站共用这个上限。
-const MAX_UDP_MAPPINGS: usize = 256;
-/// 整个内核排队中的 UDP 包（还没发出去的、还没交给入站的）最多占多少字节，超出就丢包。
-/// 各处的队列只限包数，包最大 64 KiB，靠这个保证最坏情况的内存。
-const UDP_BUFFER: usize = 8 * 1024 * 1024;
-
-pub use udp::IDLE_TIMEOUT as UDP_IDLE_TIMEOUT;
-
 pub struct Tunnel {
     router: Router,
     dns: Dns,
@@ -43,6 +36,9 @@ pub struct Tunnel {
     udp_mappings: Arc<Semaphore>,
     /// UDP 排队缓冲的预算，一个字节一个名额。
     udp_buffer: Arc<Semaphore>,
+    udp_timeout: Duration,
+    /// TCP 连接的名额，每条连接拿一个，结束时还回来。
+    tcp_connections: Arc<Semaphore>,
 }
 
 /// 客户端将要和谁通信。
@@ -55,13 +51,25 @@ pub enum Peer {
 
 impl Tunnel {
     /// 组装和校验在 config::build 里做。
-    pub fn new(router: Router, dns: Dns) -> Self {
+    pub fn new(router: Router, dns: Dns, limits: &LimitsConfig) -> Self {
         Tunnel {
             router,
             dns,
-            udp_mappings: Arc::new(Semaphore::new(MAX_UDP_MAPPINGS)),
-            udp_buffer: Arc::new(Semaphore::new(UDP_BUFFER)),
+            udp_mappings: Arc::new(Semaphore::new(limits.udp_mappings)),
+            udp_buffer: Arc::new(Semaphore::new(limits.udp_buffer)),
+            udp_timeout: limits.udp_timeout,
+            tcp_connections: Arc::new(Semaphore::new(limits.tcp_connections)),
         }
+    }
+
+    /// UDP 映射多久没有客户端发出的包就结束，见 [`LimitsConfig::udp_timeout`]。
+    pub fn udp_timeout(&self) -> Duration {
+        self.udp_timeout
+    }
+
+    /// 给一条新的 TCP 连接拿名额，连接结束时 drop。名额用完时返回 None，入站应当关闭这条连接。
+    pub fn tcp_permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.tcp_connections.clone().try_acquire_owned().ok()
     }
 
     /// 整个过程（路由时的解析、出站的解析、TCP 连接、代理握手）共用一个时限。

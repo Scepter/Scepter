@@ -333,7 +333,8 @@ mod tests {
 inbounds: []
 outbounds: []
 route: { final: x }";
-        let dns = Dns::new(&crate::config::Config::parse(text).unwrap().dns).unwrap();
+        let config = crate::config::Config::parse(text).unwrap();
+        let dns = Dns::new(&config.dns, &config.limits).unwrap();
         let new = |u, p| Socks::new("127.0.0.1:1080", None, u, p, &dns).is_ok();
         assert!(new(None, None));
         assert!(new(Some("u"), Some("p")));
