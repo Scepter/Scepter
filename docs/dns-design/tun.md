@@ -14,9 +14,13 @@
 
 ### 现状（第一版）
 
-- 已实现：打开网卡（`tun-rs`，Windows 要 wintun.dll）→ 用户态协议栈（`netstack-smoltcp`）→ TCP/UDP 交给 Tunnel；`system-dns` 是在所有路由规则前面隐含一条 `match: { inbound: 本入站, ip-cidr: 下一个地址, port: 53 }, action: hijack-dns`。
-- 网卡由 `platform::TunDevice` 抽象（收发 IP 包），移动端把 App 交来的 fd 包成它，协议栈不用改。
-- 还没做：改系统路由表（现在只有网卡自己的网段和手动加的路由会进来，所以不会形成环路）、把系统 DNS 设置成 `system-dns` 地址、出站 socket 绑定物理网卡（防环路，接管默认路由前必须做）、ICMP。
+- 已实现：打开网卡（`tun-rs`，Windows 要 wintun.dll）→ TCP/UDP 交给 Tunnel；`system-dns` 是在所有路由规则前面隐含一条 `match: { inbound: 本入站, ip-cidr: 下一个地址, port: 53 }, action: hijack-dns`。
+- TCP 用系统协议栈（同 sing-box 的 system 栈）：网卡地址上开一个 TCP 监听，客户端的包改写成"下一个地址:转换端口 → 监听"写回网卡，系统回的包再改回去。只有 SYN 建转换，重传的 SYN 复用同一个端口。用户态协议栈以后可能自己写。
+- UDP 直接解析，回包自己构造。分片、IPv6 扩展头、ICMP 不处理。
+- 网卡自己的网段只放行发往 `system-dns` 地址 53 端口的包，其他的（广播、发往下一个地址其他端口的）丢掉，否则 direct 出去会被路由回网卡。
+- Windows：加地址时要跳过重复地址检测（DAD），否则地址要等一两秒才能用，监听会失败（10049）。tun-rs 还没做，暂时用 fork（见 Cargo.toml 的 `[patch.crates-io]`）。TCP 监听要防火墙放行入站，否则系统直接丢掉改写后的 SYN；现在还没自动加规则（sing-box 会加一条放行本程序的规则）。
+- 网卡由 `platform::TunDevice` 抽象（收发 IP 包），移动端把 App 交来的 fd 包成它。
+- 还没做：改系统路由表（现在只有手动加的路由会进来）、把系统 DNS 设置成 `system-dns` 地址、出站 socket 绑定物理网卡（防环路，接管默认路由前必须做）、ICMP、UDP 映射上限的配置（全内核 256 个映射，TUN 下每个源端口一个，不够用）。
 
 ---
 

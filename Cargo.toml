@@ -5,11 +5,9 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
-# 检查 TUN 收到的包；和 netstack-smoltcp 用同一个版本
+# 构造 TUN 的 UDP 回包
 etherparse = "0.16"
-futures = "0.3"
 ipnet = { version = "2.12.2", features = ["serde"] }
-netstack-smoltcp = "0.2.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_yaml_ng = "0.10.0"
 socket2 = "0.6.5"
@@ -24,3 +22,8 @@ tokio = { version = "1.53.3", features = ["full", "test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
+
+
+[patch.crates-io]
+# Windows 上新加的地址不等重复地址检测（DAD），建好网卡就能监听；上游合并后删掉
+tun-rs = { git = "https://github.com/Scepter/tun-rs.git", rev = "2a08c00d5eba9e81b386ba5473018e94f57059bd" }

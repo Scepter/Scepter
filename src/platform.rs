@@ -7,9 +7,9 @@ use std::io;
 
 use ipnet::IpNet;
 
-/// 收发 IP 包的网卡。协议栈只认这个，不关心网卡是内核自己建的，还是 App 交来的 fd。
+/// 收发 IP 包的网卡。TUN 入站只认这个，不关心网卡是内核自己建的，还是 App 交来的 fd。
 pub trait TunDevice: Send + Sync + 'static {
-    /// 收一个 IP 包，返回长度。
+    /// 收一个 IP 包，返回长度。要能放在 `select!` 里取消，取消时不能丢包。
     fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
     /// 发一个 IP 包。
     fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;

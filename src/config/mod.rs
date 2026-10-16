@@ -43,7 +43,8 @@ pub enum InboundConfig {
     /// TUN 网卡：接管路由到这块网卡上的所有 TCP/UDP 流量。接管哪些 IP 由系统路由表决定，内核暂不修改。
     Tun {
         tag: String,
-        /// 网卡自己的地址，IPv4、IPv6 各最多一个。
+        /// 网卡自己的地址，IPv4、IPv6 各最多一个。网段里要有网卡地址的下一个地址：
+        /// 转发 TCP 时用它当源地址，`system-dns` 也在这个地址上。
         #[serde(default = "default_tun_address", deserialize_with = "one_or_many")]
         address: Vec<IpNet>,
         /// 发往 `address` 下一个地址 53 端口的查询直接交给 DNS 模块（隐含一条最前面的 hijack-dns 规则）。

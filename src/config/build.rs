@@ -66,7 +66,7 @@ pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
         {
             tun::check_address(address).with_context(|| format!("入站 {tag}"))?;
             if *system_dns {
-                rules.push(system_dns_rule(tag, address)?);
+                rules.push(system_dns_rule(tag, address));
             }
         }
     }
@@ -82,22 +82,19 @@ pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
 }
 
 /// TUN 的 `system-dns`：系统按设置把查询发给网卡的下一个地址，这些一定是 DNS 查询，
-/// 所以在所有路由规则前面隐含一条 hijack-dns 规则。
-fn system_dns_rule(tag: &str, address: &[IpNet]) -> anyhow::Result<Rule> {
-    let mut ip_cidr = Vec::new();
-    for net in address {
-        let ip = tun::dns_address(net).with_context(|| {
-            format!("入站 {tag}：网段 {net} 里没有网卡地址的下一个地址，放不下 system-dns")
-        })?;
-        ip_cidr.push(IpNet::from(ip));
-    }
+/// 所以在所有路由规则前面隐含一条 hijack-dns 规则。`address` 已经过 `tun::check_address` 检查。
+fn system_dns_rule(tag: &str, address: &[IpNet]) -> Rule {
+    let ip_cidr = address
+        .iter()
+        .map(|net| IpNet::from(tun::next_address(net).expect("检查过")))
+        .collect();
     let matcher = MatchConfig {
         inbound: vec![tag.to_string()],
         port: vec![53],
         ip_cidr,
         ..Default::default()
     };
-    Ok(Rule::new(&matcher, None, Some(Action::HijackDns)))
+    Rule::new(&matcher, None, Some(Action::HijackDns))
 }
 
 fn build_rule(

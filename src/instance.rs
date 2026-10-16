@@ -41,10 +41,10 @@ impl Instance {
                     address,
                     system_dns,
                 } => {
-                    let device = inbound::tun::open(&tag, &address)?;
-                    servers.push(Box::pin(async move {
-                        inbound::tun::serve(tag, device, &address, system_dns, tunnel).await
-                    }));
+                    let (device, ifaces) = inbound::tun::open(&tag, &address).await?;
+                    servers.push(Box::pin(inbound::tun::serve(
+                        tag, device, ifaces, system_dns, tunnel,
+                    )));
                 }
             }
         }
