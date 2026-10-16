@@ -11,10 +11,10 @@ use std::net::IpAddr;
 use std::os::windows::io::AsRawSocket;
 use std::ptr::{addr_of, null_mut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use ipnet::IpNet;
 use socket2::SockRef;
+use tokio::sync::Notify;
 use windows_sys::Win32::Foundation::{
     ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, HANDLE, WIN32_ERROR,
 };
@@ -169,9 +169,10 @@ fn set_interface_metric(index: u32, v6: bool) -> io::Result<()> {
     check(unsafe { SetIpInterfaceEntry(&mut row) })
 }
 
-/// 系统通知路由、网卡状态、网卡地址变了，就立起标记。回调在系统的线程上运行，只做这一件事。
+/// 系统通知路由、网卡状态、网卡地址变了，就唤醒等着的 [`changed`](Self::changed)。
+/// 回调在系统的线程上运行，只做这一件事。
 pub struct Watch {
-    changed: Arc<AtomicBool>,
+    notify: Arc<Notify>,
     handles: Vec<HANDLE>,
 }
 
@@ -182,11 +183,11 @@ unsafe impl Sync for Watch {}
 impl Watch {
     pub fn new() -> io::Result<Self> {
         let mut watch = Watch {
-            changed: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
             handles: Vec::new(),
         };
-        // 回调拿到的是标记的地址，标记归 watch 所有，注销（drop）之后才释放
-        let context = Arc::as_ptr(&watch.changed).cast::<c_void>();
+        // 回调拿到的是 notify 的地址，它归 watch 所有，注销（drop）之后才释放
+        let context = Arc::as_ptr(&watch.notify).cast::<c_void>();
         let mut handle = null_mut();
         unsafe {
             check(NotifyRouteChange2(
@@ -217,9 +218,10 @@ impl Watch {
         Ok(watch)
     }
 
-    /// 上次调用以来网络有没有变过。
-    pub fn changed(&self) -> bool {
-        self.changed.swap(false, Ordering::AcqRel)
+    /// 等网络变化。上次返回以来已经有过变化的，马上返回（多次变化合成一次）。
+    pub async fn changed(&self) -> io::Result<()> {
+        self.notify.notified().await;
+        Ok(())
     }
 }
 
@@ -237,8 +239,9 @@ unsafe extern "system" fn notified<T>(
     _row: *const T,
     _kind: MIB_NOTIFICATION_TYPE,
 ) {
-    let changed = unsafe { &*context.cast::<AtomicBool>() };
-    changed.store(true, Ordering::Release);
+    let notify = unsafe { &*context.cast::<Notify>() };
+    // 没有人在等时留下一个通知，下次 changed 马上返回
+    notify.notify_one();
 }
 
 /// 读当前的默认网卡和本机网段。默认网卡和 sing-box 一样挑：
@@ -291,25 +294,30 @@ pub fn scan(tun: u32) -> io::Result<Interfaces> {
     })
 }
 
-/// 让 socket 只从 `index` 这块网卡发出（只影响这种 IP）。
-pub fn bind(socket: &SockRef<'_>, v6: bool, index: u32) -> io::Result<()> {
-    // IPv4 的网卡序号要用网络字节序，IPv6 的不用
-    let (level, name, value) = if v6 {
-        (IPPROTO_IPV6, IPV6_UNICAST_IF, index)
-    } else {
-        (IPPROTO_IP, IP_UNICAST_IF, index.to_be())
-    };
-    let result = unsafe {
-        setsockopt(
-            socket.as_raw_socket() as SOCKET,
-            level,
-            name,
-            (&raw const value).cast(),
-            size_of::<u32>() as i32,
-        )
-    };
-    if result == SOCKET_ERROR {
-        return Err(io::Error::last_os_error());
+/// 让 socket 发的每种 IP（true 是 IPv6）只从对应的网卡发出，None 是这种不绑。
+/// 每种 IP 各设各的，双栈 socket 上 IPv4 的选项管发往 IPv4 地址的包。网卡关了 IPv6 时，
+/// IPv6 的选项会设置失败（mihomo 也遇到过），调用方退回只有 IPv4 的 socket。
+pub fn bind(socket: &SockRef<'_>, binds: &[(bool, Option<u32>)]) -> io::Result<()> {
+    for &(v6, index) in binds {
+        let Some(index) = index else { continue };
+        // IPv4 的网卡序号要用网络字节序，IPv6 的不用
+        let (level, name, value) = if v6 {
+            (IPPROTO_IPV6, IPV6_UNICAST_IF, index)
+        } else {
+            (IPPROTO_IP, IP_UNICAST_IF, index.to_be())
+        };
+        let result = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as SOCKET,
+                level,
+                name,
+                (&raw const value).cast(),
+                size_of::<u32>() as i32,
+            )
+        };
+        if result == SOCKET_ERROR {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
 }

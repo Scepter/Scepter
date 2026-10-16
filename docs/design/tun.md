@@ -16,12 +16,13 @@
 
 - 已实现：打开网卡（`tun-rs`，Windows 要 wintun.dll）→ TCP/UDP 交给 Tunnel；`system-dns` 是在所有路由规则前面隐含一条 `match: { inbound: 本入站, ip-cidr: 下一个地址, port: 53 }, action: hijack-dns`。
 - TCP 用系统协议栈（同 sing-box 的 system 栈）：网卡地址上开一个 TCP 监听，客户端的包改写成"下一个地址:转换端口 → 监听"写回网卡，系统回的包再改回去。只有 SYN 建转换，重传的 SYN 复用同一个端口。用户态协议栈以后可能自己写。
-- UDP 直接解析，回包自己构造。收到的分片先重组，超过 MTU 的回包分片写回；IPv6 扩展头跳过。ICMP 不处理：开了 `auto-route` 后 ping 不通。sing-box 会替目标回 ping，这里不做，免得把不通的地址显示成通的。
+- UDP 直接解析，回包自己构造。收到的分片先重组，超过 `mtu` 的回包分片写回；IPv6 扩展头跳过。ICMP 不处理：开了 `auto-route` 后 ping 不通。sing-box 会替目标回 ping，这里不做，免得把不通的地址显示成通的。
 - 写网卡在收包循环里就地等，网卡写满时收发一起停（Windows 的 tun-rs 最多重试约 5 秒）；写失败只记 debug 日志、丢掉这个包。
 - 网卡自己的网段只放行发往 `system-dns` 地址 53 端口的包，其他的（广播、发往下一个地址其他端口的）丢掉，否则 direct 出去会被路由回网卡。
 - Windows：加地址时要跳过重复地址检测（DAD），否则地址要等一两秒才能用，监听会失败（10049）。tun-rs 还没做，暂时用 fork（见 Cargo.toml 的 `[patch.crates-io]`）。TCP 监听要防火墙放行入站，否则系统直接丢掉改写后的 SYN：内核用 WFP 加一条放行本程序在 TUN 上接受连接的规则（同 sing-box），程序退出（包括崩溃）时系统自动删掉。
 - 网卡由 `platform::TunDevice` 抽象（收发 IP 包），移动端把 App 交来的 fd 包成它。
 - `auto-route`、`system-dns` 对系统的修改见第 4 节，退出时撤销。
+- `mtu` 默认 9000（同 sing-box），最小 1280（IPv6 的最小 MTU）。`address` 不能是链路本地地址（169.254.0.0/16、fe80::/10）。
 - 还没做：ICMP、按规则接管（TUN 规则）。
 
 ---
@@ -141,24 +142,31 @@ sing-box 在 TUN 层也会提前判定（`route/route.go` 的 `PreMatchHijackDNS
 | macOS | 两个 /1 指向 TUN（比默认路由具体，不动原来的默认路由） | 同上（`IP_BOUND_IF`） | 还不支持，配置时报错 |
 | Linux | 单独的路由表 2022 + 策略路由规则（`ip rule`） | socket 打标记 0x2022，第一条规则让它跳过 TUN | systemd-resolved（`resolvectl`），没有时报错 |
 
-- 默认网卡跟着系统走（换 Wi-Fi、插网线）：系统通知网络变了只记一个标记，下次建 socket 时才重新读，不开单独的任务。已有的连接不动。
-- Linux 的规则先查 main 表里非默认的路由（本机网段、别的 VPN 的具体路由照常用），只接管还没选源地址的、源地址在 TUN 网段里的本机包，以及转发的 IPv4 包；本机服务用物理网卡地址发出的回复不进 TUN。规则和路由都标了来源（协议号 233），启动时顺带清掉上次被强杀留下的。
+- 默认网卡跟着系统走（换 Wi-Fi、插网线）：有一个任务等系统的通知，网络变了就重新读（Linux 读 main 表的默认路由），之后建的 socket 绑新网卡。
+  **默认网卡换了时，已有的 TCP 连接和 UDP 映射全部关掉**（同 sing-box）：它们的 socket 还绑在旧网卡上，留着也通不了；客户端重连时走新网卡。只是地址、本机网段变了不关。
+- UDP 共用通道（同一个出站的所有目标共用一个 socket，见架构文档的 EIM）发往很多目标，Windows、macOS 上只能绑默认网卡：发往其他网卡上本机网段的 UDP 也从默认网卡出去。被 `override` 改写过目标的 flow 用独占的通道，照常按目标挑网卡。
+- macOS 上一个 socket 只能绑一块网卡，不分 IP：双栈 socket 按要连的那种 IP 绑，IPv4、IPv6 的默认网卡不同时，另一种也跟着走这块。
+- Linux 的规则先查 main 表里非默认的路由（本机网段、别的 VPN 的具体路由照常用），只接管还没选源地址的、源地址在 TUN 网段里的本机包，以及转发的 IPv4 包；本机服务用物理网卡地址发出的回复不进 TUN。规则和路由都标了来源（协议号 233），启动时顺带清掉上次被强杀留下的。同一台机器（同一个网络命名空间）上同时只能有一个实例开 `auto-route`，第二个启动时报错，免得互相删规则。
 - 环回地址不绑网卡。连接上游 socks 节点在 127.0.0.1 时照常连。
 
 `route-exclude` 只是从接管范围里扣掉这些网段。扣掉的网段如果在本机网段里，本来就不进网卡；
 在本机网段之外，就照系统原来的路由走。
 
+注意：Windows、macOS 上排除的网段不要比本机网段更细。比如局域网是 192.168.1.0/24，只排除 192.168.1.1/32 的话，
+算出来的接管路由（比如 192.168.1.0/32、192.168.1.2/31……）比局域网的路由更具体，局域网其他地址反而进了网卡（sing-box 也是这样）。
+要排除局域网就写整个网段。Linux 先查 main 表里的具体路由，不受影响。
+
 `strict-route`：网卡接不住的流量不让走（内核自己的 socket 不受影响）。
 
 | | 拦什么 | 代价 |
 |---|---|---|
-| 没有 IPv6 地址时（默认的 `address` 只有 IPv4） | 所有 IPv6（Windows 放行邻居发现） | 本机 IPv6 全断，网站退回 IPv4 |
+| 没有 IPv6 地址时（默认的 `address` 只有 IPv4） | 所有 IPv6（Windows 放行邻居发现；macOS 靠两条 IPv6 /1 拒绝路由，只拦走默认路由的，比 /1 更具体的路由——本机网段、别的 VPN——照常走） | 本机 IPv6 全断，网站退回 IPv4 |
 | Windows 上同时开了 `system-dns` | 发往其他网卡 53 端口的连接（Windows 会同时问所有网卡的 DNS，用最先回来的） | 本机其他 DNS 服务（比如 AdGuard 监听在别的网卡地址上）也问不到了 |
 
 不开 `strict-route` 时，没有 IPv6 地址的网卡接管不了 IPv6，IPv6 流量照常从物理网卡出去。
 
 还没做（需要时再加）：Windows 上关掉 TUN 网卡的 DNS 注册（DisableDNSRegistration）；Linux 上 Docker 等转发流量的 FORWARD 放行；
-macOS 的 `system-dns`；Linux 被 SIGTERM 结束时不会撤销（下次启动时清掉）。
+macOS 的 `system-dns`。收到 Ctrl+C、SIGTERM（Windows 上是关窗口、注销、关机）时会撤销；被强杀时来不及撤销，Linux 下次启动时清掉。
 
 ### 4.0.1 以后的 TUN 规则
 

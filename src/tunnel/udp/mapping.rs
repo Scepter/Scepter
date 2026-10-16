@@ -28,6 +28,8 @@ const MAX_FLOWS: usize = 1024;
 /// 每个映射最多同时路由几个新 flow。路由和 direct 解析目标可能要查 DNS，不限的话
 /// 一个来源连发很多新目标就能同时发起上千个查询。超出的包丢掉，客户端重发时再路由。
 const MAX_ROUTING: usize = 16;
+/// 每个映射最多几个独占的通道（被 override 改写过目标的 flow 各占一个，每个都是一个 socket）。
+const MAX_DEDICATED: usize = 64;
 /// 每个映射最多同时回答几个被劫持的 DNS 查询，再多就丢。
 const DNS_CONCURRENCY: usize = 4;
 
@@ -39,7 +41,7 @@ pub(super) struct Mapping {
     inbound: Arc<str>,
     source: SocketAddr,
     flows: HashMap<Address, Flow>,
-    /// 这个来源的通道。共用的按出站分，出站个数是固定的；独占的跟着它的 flow，flow 有上限。
+    /// 这个来源的通道。共用的按出站分，出站个数是固定的；独占的跟着它的 flow，最多 [`MAX_DEDICATED`] 个。
     channels: HashMap<ChannelKey, Channel>,
     tasks: JoinSet<Event>,
     /// 正在路由的 flow 数。
@@ -165,7 +167,8 @@ impl Mapping {
         }
     }
 
-    /// `_permit` 是映射的名额，任务结束时还回去。
+    /// `_permit` 是映射的名额，任务结束时还回去。网络变了（[`Tunnel::reset`]）时也结束，
+    /// 通道和子任务跟着一起关掉，下一个包重新建映射。
     pub(super) async fn run(
         mut self,
         mut rx: mpsc::Receiver<(Address, Held)>,
@@ -174,7 +177,8 @@ impl Mapping {
         // 客户端最后一次发包的时间。回包和子任务的事件不续命
         let mut active = Instant::now();
         let idle = tokio::time::sleep(self.idle_timeout());
-        tokio::pin!(idle);
+        let reset = self.tunnel.reset_signal();
+        tokio::pin!(idle, reset);
         loop {
             tokio::select! {
                 packet = rx.recv() => {
@@ -190,6 +194,7 @@ impl Mapping {
                     Err(e) => std::panic::resume_unwind(e.into_panic()),
                 },
                 () = &mut idle => return,
+                () = &mut reset => return,
             }
             // 空闲多久结束取决于有没有通道，处理完包和事件都可能变
             idle.as_mut().reset(active + self.idle_timeout());
@@ -369,6 +374,27 @@ impl Mapping {
                             outbound: outbound.tag.clone(),
                             dedicated: overridden.then(|| dst.clone()),
                         };
+                        if overridden
+                            && !self.channels.contains_key(&channel)
+                            && self
+                                .channels
+                                .keys()
+                                .filter(|k| k.dedicated.is_some())
+                                .count()
+                                >= MAX_DEDICATED
+                        {
+                            tracing::debug!(
+                                "{} 改写过目标的 flow 太多，丢掉发往 {dst} 的包",
+                                self.source
+                            );
+                            self.flows.remove(&dst);
+                            return;
+                        }
+                        // 独占的通道只发往这个 flow 的目标，出站可以按它挑网卡
+                        let to = match &targets[0] {
+                            Address::Ip(addr) if overridden => Some(*addr),
+                            _ => None,
+                        };
                         flow.state = FlowState::Forward {
                             channel: channel.clone(),
                             targets,
@@ -378,7 +404,7 @@ impl Mapping {
                                 flush(flow, conn.as_mut(), self.source)
                             }
                             Some(Channel::Connecting) => {}
-                            None => self.connect(outbound, channel),
+                            None => self.connect(outbound, channel, to),
                         }
                     }
                     // 删掉 flow，下一个包会重新路由
@@ -419,12 +445,13 @@ impl Mapping {
 
     /// 建立经过 `outbound` 的通道。通道一般被很多 flow 共用，
     /// 所以有自己的时限，不算在哪个 flow 的路由时限里。
-    fn connect(&mut self, outbound: Arc<Outbound>, channel: ChannelKey) {
+    /// `to` 见 [`Outbound::connect_packet`]。
+    fn connect(&mut self, outbound: Arc<Outbound>, channel: ChannelKey, to: Option<SocketAddr>) {
         self.channels.insert(channel.clone(), Channel::Connecting);
         let tunnel = self.tunnel.clone();
         self.spawn(async move {
             let result =
-                tokio::time::timeout(CONNECT_TIMEOUT, outbound.connect_packet(&tunnel.dns))
+                tokio::time::timeout(CONNECT_TIMEOUT, outbound.connect_packet(&tunnel.dns, to))
                     .await
                     .unwrap_or_else(|_| {
                         Err(io::Error::new(io::ErrorKind::TimedOut, "建立 UDP 通道超时"))

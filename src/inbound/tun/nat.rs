@@ -68,10 +68,18 @@ impl Nat {
 
     /// 客户端发出的包：返回改写用的端口。只有 SYN 能建新的转换，别的包找不到就返回 None（丢掉）；
     /// 重传的 SYN 拿到同一个端口，由系统协议栈去重。端口都占满时也返回 None。
+    ///
+    /// 客户端可能用同一对地址重新连（比如固定了本地端口），新的 SYN 落在空着的旧转换上：
+    /// 从现在重新算空闲，否则它可能排在队头，在监听接受之前就被换给别的连接。
     pub fn forward(&self, flow: Flow, syn: bool) -> Option<u16> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         if let Some(&port) = inner.ports.get(&flow) {
+            let entry = inner.entries.get_mut(&port).expect("两张表一致");
+            if syn && !entry.open {
+                entry.since = now;
+                inner.queue(port, now);
+            }
             return Some(port);
         }
         if !syn {
@@ -240,5 +248,19 @@ mod tests {
         tokio::time::advance(IDLE + Duration::from_secs(1)).await;
         assert_eq!(nat.forward(flow(4), true), Some(1));
         assert_eq!(nat.forward(flow(5), true), Some(2));
+    }
+
+    /// 空着的旧转换上来了新的 SYN：重新算空闲，不会在被接受之前换给别人。
+    #[tokio::test(start_paused = true)]
+    async fn new_syn_on_idle_entry_restarts() {
+        let nat = Arc::new(Nat::with_ports(1..=2));
+        assert_eq!(nat.forward(flow(1), true), Some(1));
+        assert_eq!(nat.forward(flow(2), true), Some(2));
+        tokio::time::advance(IDLE + Duration::from_secs(1)).await;
+        assert_eq!(nat.forward(flow(1), true), Some(1));
+        // 端口 1 刚重新开始空闲，回收的是端口 2
+        assert_eq!(nat.forward(flow(3), true), Some(2));
+        assert_eq!(nat.forward(flow(4), true), None);
+        assert_eq!(nat.back(1), Some(flow(1)));
     }
 }

@@ -43,7 +43,7 @@ pub async fn bind(
         }
         InboundConfig::Tun(config) => {
             let (device, ifaces, takeover) = tun::open(&config, network).await?;
-            let server = tun::serve(config.tag.into(), device, ifaces, config.system_dns, tunnel);
+            let server = async move { tun::serve(&config, device, ifaces, tunnel).await };
             (Box::pin(server), Some(takeover))
         }
     })

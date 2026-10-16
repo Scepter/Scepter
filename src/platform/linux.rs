@@ -1,7 +1,8 @@
 //! Linux：策略路由（ip rule）+ 单独的路由表，做法和 sing-box 一样；系统 DNS 交给 systemd-resolved。
 //!
 //! 防回环不用挑网卡：内核自己的 socket 打上标记 [`MARK`]，第一条规则让带标记的包跳过 TUN 的规则，
-//! 照常查 main 表。换网卡由系统自己处理，不用监控。
+//! 照常查 main 表，新连接自然走新的默认网卡。监控（[`Network::watch`]）只为了在默认网卡换了时
+//! 关掉已有的连接，和别的系统一样。
 //!
 //! 每种 IP 的规则（优先级从 [`PRIORITY`] 开始，越小越先看）：
 //!
@@ -20,13 +21,15 @@
 //! 路由表里的路由都指向 TUN，网卡关掉时系统自己删掉，不用另外撤。
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{self, UnixListener};
 use std::process::Command;
 use std::sync::Arc;
 
 use ipnet::IpNet;
 use netlink_packet_core::{
-    NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NetlinkHeader, NetlinkMessage,
+    NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REQUEST, NetlinkHeader, NetlinkMessage,
     NetlinkPayload,
 };
 use netlink_packet_route::route::{
@@ -36,6 +39,8 @@ use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessa
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{Socket, protocols::NETLINK_ROUTE};
 use socket2::SockRef;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 
 use super::route_ranges;
 use crate::config::{TunConfig, tun_peer};
@@ -54,17 +59,98 @@ const NOP: u32 = PRIORITY + 10;
 /// 我们加的规则和路由标的"来源"（路由协议号）。系统用了 0～4 和一些常见的路由软件，这个没人用。
 const PROTOCOL: RouteProtocol = RouteProtocol::Other(233);
 
-/// 给内核自己的 socket 打标记。
-pub struct Network;
+/// 网卡、地址、路由有变化时系统发的通知（netlink 的组播组）。
+const GROUPS: u32 = (libc::RTMGRP_LINK
+    | libc::RTMGRP_IPV4_IFADDR
+    | libc::RTMGRP_IPV4_ROUTE
+    | libc::RTMGRP_IPV6_IFADDR
+    | libc::RTMGRP_IPV6_ROUTE) as u32;
+/// 同时只能有一个实例开自动路由：大家的规则都标着 [`PROTOCOL`]，后来的会把先来的删掉。
+/// 用这个名字的抽象 unix socket 占位，进程退出（包括被强杀）时系统自己释放。
+const LOCK: &[u8] = b"spectra-auto-route";
+
+/// 给内核自己的 socket 打标记，监控默认网卡。
+pub struct Network {
+    /// 收变化通知的 netlink socket。
+    events: AsyncFd<Socket>,
+    /// 读路由表用的。
+    netlink: Netlink,
+}
 
 impl Network {
+    /// 要在 tokio 运行时里调用。
     pub fn new() -> io::Result<Self> {
-        Ok(Network)
+        let mut socket = Socket::new(NETLINK_ROUTE)?;
+        socket.bind(&netlink_sys::SocketAddr::new(0, GROUPS))?;
+        socket.set_non_blocking(true)?;
+        // SAFETY: socket 归 AsyncFd 所有，这期间不会被关掉或者换掉
+        let events = unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE)? };
+        Ok(Network {
+            events,
+            netlink: Netlink::new()?,
+        })
+    }
+
+    /// 跟着系统的通知重新读默认路由，一直运行；默认网卡换了时调用 `reset`。
+    /// 只在收不到通知时返回错误，读路由表失败不算（等下次通知再读）。
+    pub async fn watch(&self, reset: impl Fn()) -> io::Result<()> {
+        // 上次读到的默认网卡
+        let mut last = None;
+        loop {
+            match self.netlink.default_routes() {
+                Ok(default) if last != Some(default) => {
+                    tracing::info!(
+                        "默认网卡：IPv4 {}，IPv6 {}",
+                        name(default[0]),
+                        name(default[1])
+                    );
+                    if last.is_some() {
+                        reset();
+                    }
+                    last = Some(default);
+                }
+                Ok(_) => {}
+                Err(e) => tracing::debug!("读路由表失败: {e}"),
+            }
+            self.changed().await?;
+        }
+    }
+
+    /// 等网络变化：等到通知就把攒着的都读掉（多次变化合成一次）。
+    async fn changed(&self) -> io::Result<()> {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            let mut guard = self.events.readable().await?;
+            let mut changed = false;
+            loop {
+                match guard.get_inner().recv(&mut &mut buf[..], 0) {
+                    Ok(_) => changed = true,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        guard.clear_ready();
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    // 通知太多，系统丢了一些：反正要重新读
+                    Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => changed = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            if changed {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn name(index: Option<u32>) -> String {
+    match index {
+        Some(index) => getifaddrs::if_indextoname(index).unwrap_or_else(|_| format!("#{index}")),
+        None => "无".into(),
     }
 }
 
 impl Protect for Network {
-    fn protect(&self, socket: SockRef<'_>, _dst: Option<std::net::SocketAddr>) -> io::Result<()> {
+    fn protect(&self, socket: SockRef<'_>, _dst: Option<SocketAddr>) -> io::Result<()> {
         socket.set_mark(MARK)
     }
 }
@@ -103,14 +189,27 @@ impl Takeover {
 /// 加过的规则。
 struct Rules {
     netlink: Netlink,
+    /// 见 [`LOCK`]，规则删完（drop）才释放。
+    _lock: UnixListener,
 }
 
 impl Rules {
     fn add(index: u32, name: &str, config: &TunConfig) -> io::Result<Self> {
+        let lock = net::SocketAddr::from_abstract_name(LOCK)
+            .and_then(|addr| UnixListener::bind_addr(&addr))
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::AddrInUse => {
+                    io::Error::new(e.kind(), "已经有另一个实例开着自动路由，同时只能有一个")
+                }
+                _ => e,
+            })?;
         let netlink = Netlink::new()?;
         // 上次被强杀时留下的规则，现在不清掉会把流量引到不存在的网卡
         netlink.delete_rules()?;
-        let rules = Rules { netlink };
+        let rules = Rules {
+            netlink,
+            _lock: lock,
+        };
         for net in route_ranges(&config.address, &config.route_exclude) {
             rules.netlink.add_route(net, index)?;
         }
@@ -295,22 +394,92 @@ impl Netlink {
         Ok(())
     }
 
+    /// main 表里每种 IP（IPv4、IPv6）的默认路由所在的网卡，有几条时取优先级数字最小的。
+    fn default_routes(&self) -> io::Result<[Option<u32>; 2]> {
+        // 不指定 IP 种类，两种都给
+        self.send(
+            RouteNetlinkMessage::GetRoute(RouteMessage::default()),
+            NLM_F_DUMP,
+        )?;
+        // (优先级, 网卡)
+        let mut best: [Option<(u32, u32)>; 2] = [None, None];
+        loop {
+            let (reply, _) = self.socket.recv_from_full()?;
+            // 一次收到的可能有好几条
+            let mut rest = &reply[..];
+            while !rest.is_empty() {
+                let message = parse(rest)?;
+                let len = (message.header.length as usize).next_multiple_of(4);
+                rest = rest.get(len..).unwrap_or_default();
+                let route = match message.payload {
+                    NetlinkPayload::Done(_) => return Ok(best.map(|b| b.map(|(_, i)| i))),
+                    NetlinkPayload::Error(e) if e.code.is_some() => return Err(e.to_io()),
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => route,
+                    _ => continue,
+                };
+                let Some((v6, priority, index)) = default_route(&route) else {
+                    continue;
+                };
+                let slot = &mut best[usize::from(v6)];
+                if slot.is_none_or(|(p, _)| priority < p) {
+                    *slot = Some((priority, index));
+                }
+            }
+        }
+    }
+
     fn request(&self, message: RouteNetlinkMessage, flags: u16) -> io::Result<()> {
+        self.send(message, NLM_F_ACK | flags)?;
+        let (reply, _) = self.socket.recv_from_full()?;
+        match parse(&reply)?.payload {
+            NetlinkPayload::Error(e) if e.code.is_some() => Err(e.to_io()),
+            _ => Ok(()),
+        }
+    }
+
+    fn send(&self, message: RouteNetlinkMessage, flags: u16) -> io::Result<()> {
         let mut header = NetlinkHeader::default();
-        header.flags = NLM_F_REQUEST | NLM_F_ACK | flags;
+        header.flags = NLM_F_REQUEST | flags;
         let mut message = NetlinkMessage::new(header, NetlinkPayload::InnerMessage(message));
         message.finalize();
         let mut buf = vec![0; message.buffer_len()];
         message.serialize(&mut buf);
         self.socket.send(&buf, 0)?;
-        let (reply, _) = self.socket.recv_from_full()?;
-        let reply = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&reply)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        match reply.payload {
-            NetlinkPayload::Error(e) if e.code.is_some() => Err(e.to_io()),
-            _ => Ok(()),
+        Ok(())
+    }
+}
+
+fn parse(buf: &[u8]) -> io::Result<NetlinkMessage<RouteNetlinkMessage>> {
+    NetlinkMessage::deserialize(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+/// main 表里的默认路由：(是不是 IPv6, 优先级, 网卡)。多路径的取第一个下一跳的网卡。
+fn default_route(route: &RouteMessage) -> Option<(bool, u32, u32)> {
+    let header = &route.header;
+    if header.destination_prefix_length != 0 || header.kind != RouteType::Unicast {
+        return None;
+    }
+    let v6 = match header.address_family {
+        AddressFamily::Inet => false,
+        AddressFamily::Inet6 => true,
+        _ => return None,
+    };
+    // 表号大于 255 时放在属性里
+    let mut table = u32::from(header.table);
+    let (mut priority, mut index) = (0, None);
+    for attribute in &route.attributes {
+        match attribute {
+            RouteAttribute::Table(t) => table = *t,
+            RouteAttribute::Priority(p) => priority = *p,
+            RouteAttribute::Oif(i) => index = Some(*i),
+            RouteAttribute::MultiPath(hops) => {
+                index = index.or(hops.first().map(|h| h.interface_index))
+            }
+            _ => {}
         }
     }
+    (table == MAIN).then_some((v6, priority, index?))
 }
 
 /// 让 systemd-resolved 把所有域名的查询发给网卡上的 DNS 地址，drop 时还原。

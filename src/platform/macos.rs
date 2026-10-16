@@ -11,6 +11,8 @@ use std::sync::Arc;
 use ipnet::IpNet;
 use route_manager::{Route, RouteKind, RouteManager};
 use socket2::{Domain, SockRef, Socket, Type};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 
 use super::net::Interfaces;
 use super::{Network, has_family, monitor, route_ranges};
@@ -94,29 +96,42 @@ impl Drop for Routes {
     }
 }
 
-/// 路由套接字：路由、网卡、地址有变化时，系统往里面写一条消息。设成不阻塞，读空了就是没有变化。
+/// 路由套接字：路由、网卡、地址有变化时，系统往里面写一条消息（和 sing-box 一样，不细分是哪种消息）。
 pub struct Watch {
-    socket: Socket,
+    socket: AsyncFd<Socket>,
 }
 
 impl Watch {
+    /// 要在 tokio 运行时里调用。
     pub fn new() -> io::Result<Self> {
         let socket = Socket::new(Domain::from(libc::AF_ROUTE), Type::RAW, None)?;
         socket.set_nonblocking(true)?;
+        // SAFETY: socket 归 AsyncFd 所有，这期间不会被关掉或者换掉
+        let socket = unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE)? };
         Ok(Watch { socket })
     }
 
-    /// 上次调用以来网络有没有变过。
-    pub fn changed(&self) -> bool {
+    /// 等网络变化：等到消息就把攒着的都读掉（多次变化合成一次）。
+    pub async fn changed(&self) -> io::Result<()> {
         let mut buf = [0u8; 2048];
-        let mut changed = false;
         loop {
-            match (&self.socket).read(&mut buf) {
-                Ok(_) => changed = true,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return changed,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                // 读不了（比如消息太多丢了），当作变过，重新读一遍
-                Err(_) => return true,
+            let mut guard = self.socket.readable().await?;
+            let mut changed = false;
+            loop {
+                match guard.get_inner().read(&mut buf) {
+                    Ok(_) => changed = true,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        guard.clear_ready();
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    // 消息太多，系统丢了一些：反正要重新读
+                    Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => changed = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            if changed {
+                return Ok(());
             }
         }
     }
@@ -146,10 +161,17 @@ pub fn name(index: u32) -> Option<String> {
     getifaddrs::if_indextoname(index).ok()
 }
 
-/// 让 socket 只从 `index` 这块网卡发出（只影响这种 IP）。
-pub fn bind(socket: &SockRef<'_>, v6: bool, index: u32) -> io::Result<()> {
+/// 让 socket 只从一块网卡发出。`binds` 是 socket 发的每种 IP（true 是 IPv6）该绑的网卡，None 是不绑。
+///
+/// macOS 上绑定是整个 socket 的，不分 IP：IPv6 socket（包括双栈的）用 IPV6_BOUND_IF，IPv4 的用 IP_BOUND_IF，
+/// 只能绑一块。按排在第一的那种（要连的地址那种）绑；它不用绑（环回地址）就都不绑。
+/// 双栈 socket 两种 IP 的默认网卡不同时，另一种只能跟着走这块网卡。
+pub fn bind(socket: &SockRef<'_>, binds: &[(bool, Option<u32>)]) -> io::Result<()> {
+    let Some(&(_, Some(index))) = binds.first() else {
+        return Ok(());
+    };
     let index = NonZeroU32::new(index);
-    if v6 {
+    if binds.iter().any(|&(v6, _)| v6) {
         socket.bind_device_by_index_v6(index)
     } else {
         socket.bind_device_by_index_v4(index)

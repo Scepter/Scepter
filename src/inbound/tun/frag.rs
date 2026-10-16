@@ -2,7 +2,7 @@
 //!
 //! 重组表有上限（[`MAX_PENDING`] 个没收齐的包，每个最多 64 KiB），收不齐的包 [`TIMEOUT`] 后丢掉。
 //! 分片重叠时整个包丢掉（IPv6 是 RFC 5722 的要求，IPv4 也这样做，重叠的分片多半是攻击）；
-//! 完全相同的重复分片只算一次。
+//! 完全相同的重复分片只算一次，位置相同、内容不同的也整个丢掉（RFC 8200 4.5 节）。
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -12,11 +12,11 @@ use super::packet::{self, FRAGMENT, fold, sum, u16_at};
 
 /// 同时在重组的包最多几个。分片只会来自本机，正常情况下同时没收齐的包很少。
 const MAX_PENDING: usize = 64;
-/// 一个包最多几片。按 1280 的最小 MTU 算，64 KiB 的包也只有 50 多片。
+/// 一个包最多几片。按 1280 的最小 MTU 算（config::build 检查），64 KiB 的包也只有 50 多片。
 const MAX_FRAGMENTS: usize = 64;
 /// 从收到第一片算起，和 Linux 的 ipfrag_time 一样（RFC 8200 给 IPv6 的是 60 秒，这里统一用短的）。
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// 重组后的包最大多长（IP 头里的长度字段是 16 位）。
+/// 重组后的包最大多长：IP 头里的长度字段是 16 位，IPv4 算整个包，IPv6 不算 40 字节的固定头。
 const MAX_LEN: usize = u16::MAX as usize;
 
 /// 同一个包的分片：源、目标、标识，IPv4 还有协议号（IPv6 的写 0）。
@@ -119,12 +119,13 @@ impl Pending {
     /// 加一片，返回 false 表示这个包坏了，要整个丢掉。
     fn add(&mut self, f: &Fragment) -> bool {
         let (start, end) = (f.offset, f.offset + f.data.len());
+        let fixed = if f.header[0] >> 4 == 4 { 0 } else { 40 };
         // 除了最后一片，每片的长度都是 8 的倍数
-        if (f.more && !f.data.len().is_multiple_of(8)) || end + f.header.len() > MAX_LEN {
+        if (f.more && !f.data.len().is_multiple_of(8)) || f.header.len() - fixed + end > MAX_LEN {
             return false;
         }
         if self.ranges.contains(&(start, end)) {
-            return true;
+            return self.data[start..end] == *f.data;
         }
         if self.ranges.len() >= MAX_FRAGMENTS
             || self.ranges.iter().any(|&(s, e)| start < e && s < end)
@@ -169,13 +170,15 @@ impl Pending {
         }
         let mut packet = header.clone();
         packet.extend_from_slice(&self.data[..total]);
-        let len = packet.len() as u16;
+        // `add` 检查过长度，放得进长度字段
         if packet[0] >> 4 == 4 {
+            let len = packet.len() as u16;
             packet[2..4].copy_from_slice(&len.to_be_bytes());
             packet[6..8].fill(0);
             set_ipv4_checksum(&mut packet[..header.len()]);
         } else {
-            packet[4..6].copy_from_slice(&(len - 40).to_be_bytes());
+            let len = (packet.len() - 40) as u16;
+            packet[4..6].copy_from_slice(&len.to_be_bytes());
         }
         Some(packet)
     }
@@ -234,40 +237,36 @@ impl Reassembler {
     }
 }
 
-/// 把 [`packet::udp`] 构造的包按 `mtu` 分片，不超过 `mtu` 的原样返回。`id` 是分片标识，IPv4 只用低 16 位。
-pub fn split(packet: Vec<u8>, mtu: usize, id: u32) -> Vec<Vec<u8>> {
-    if packet.len() <= mtu {
-        return vec![packet];
-    }
+/// 把 [`packet::udp`] 构造的、超过 `mtu` 的包分片。`id` 是分片标识，IPv4 只用低 16 位。
+pub fn split(packet: &[u8], mtu: usize, id: u32) -> impl Iterator<Item = Vec<u8>> + '_ {
+    debug_assert!(packet.len() > mtu);
     let v4 = packet[0] >> 4 == 4;
     // 构造的包没有 IPv4 选项和 IPv6 扩展头；IPv6 每片多一个 8 字节的分片头
     let header = if v4 { 20 } else { 40 };
     let per = (mtu - header - if v4 { 0 } else { 8 }) & !7;
     let data = &packet[header..];
     let count = data.len().div_ceil(per);
-    (0..count)
-        .map(|i| {
-            let chunk = &data[i * per..data.len().min((i + 1) * per)];
-            let more = u16::from(i + 1 < count);
-            let offset = (i * per) as u16;
-            let mut out = packet[..header].to_vec();
-            if v4 {
-                out[2..4].copy_from_slice(&((header + chunk.len()) as u16).to_be_bytes());
-                out[4..6].copy_from_slice(&(id as u16).to_be_bytes());
-                // 分片偏移以 8 字节为单位；DF 清掉
-                out[6..8].copy_from_slice(&((offset / 8) | (more << 13)).to_be_bytes());
-                set_ipv4_checksum(&mut out);
-            } else {
-                out[4..6].copy_from_slice(&((8 + chunk.len()) as u16).to_be_bytes());
-                out[6] = FRAGMENT;
-                out.extend_from_slice(&[packet[6], 0]);
-                out.extend_from_slice(&(offset | more).to_be_bytes());
-                out.extend_from_slice(&id.to_be_bytes());
-            }
-            out.extend_from_slice(chunk);
-            out
-        })
-        .collect()
+    (0..count).map(move |i| {
+        let chunk = &data[i * per..data.len().min((i + 1) * per)];
+        let more = u16::from(i + 1 < count);
+        let offset = (i * per) as u16;
+        let mut out = packet[..header].to_vec();
+        if v4 {
+            out[2..4].copy_from_slice(&((header + chunk.len()) as u16).to_be_bytes());
+            out[4..6].copy_from_slice(&(id as u16).to_be_bytes());
+            // 分片偏移以 8 字节为单位；DF 清掉
+            out[6..8].copy_from_slice(&((offset / 8) | (more << 13)).to_be_bytes());
+            set_ipv4_checksum(&mut out);
+        } else {
+            out[4..6].copy_from_slice(&((8 + chunk.len()) as u16).to_be_bytes());
+            out[6] = FRAGMENT;
+            out.extend_from_slice(&[packet[6], 0]);
+            out.extend_from_slice(&(offset | more).to_be_bytes());
+            out.extend_from_slice(&id.to_be_bytes());
+        }
+        out.extend_from_slice(chunk);
+        out
+    })
 }
 
 fn set_ipv4_checksum(header: &mut [u8]) {
@@ -294,7 +293,7 @@ mod tests {
     fn roundtrip(src: &str, dst: &str, order: impl Fn(usize) -> Vec<usize>) {
         let (src, dst) = (addr(src), addr(dst));
         let whole = packet::udp(src, dst, &payload()).unwrap();
-        let fragments = split(whole.clone(), 1500, 7);
+        let fragments: Vec<_> = split(&whole, 1500, 7).collect();
         assert!(fragments.len() > 1 && fragments.iter().all(|f| f.len() <= 1500));
         let order = order(fragments.len());
         let mut r = Reassembler::default();
@@ -358,9 +357,8 @@ mod tests {
     }
 
     #[test]
-    fn small_packets_are_not_split() {
+    fn whole_packets_pass() {
         let packet = packet::udp(addr("1.2.3.4:53"), addr("5.6.7.8:53"), b"x").unwrap();
-        assert_eq!(split(packet.clone(), 1500, 1), vec![packet.clone()]);
         assert!(matches!(
             Reassembler::default().push(&packet, Instant::now()),
             Push::Whole
@@ -371,7 +369,7 @@ mod tests {
     fn bad_fragments() {
         let now = Instant::now();
         let packet = packet::udp(addr("1.2.3.4:53"), addr("5.6.7.8:53"), &payload()).unwrap();
-        let fragments = split(packet, 1500, 7);
+        let fragments: Vec<_> = split(&packet, 1500, 7).collect();
 
         // 重叠：第二片往前挪 8 字节，整个包丢掉，之后补上的分片也凑不齐
         let mut r = Reassembler::default();
@@ -398,9 +396,42 @@ mod tests {
         let mut r = Reassembler::default();
         for id in 0..MAX_PENDING as u32 {
             let p = packet::udp(addr("1.2.3.4:53"), addr("5.6.7.8:53"), &payload()).unwrap();
-            r.push(&split(p, 1500, id + 100)[0], now);
+            r.push(&split(&p, 1500, id + 100).next().unwrap(), now);
         }
         assert!(matches!(r.push(&fragments[0], now), Push::Pending));
         assert!(!r.pending.keys().any(|k| k.id == 7));
+
+        // 同一位置、内容不同的重复分片：整个包丢掉
+        let mut r = Reassembler::default();
+        let mut changed = fragments[1].clone();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(matches!(r.push(&fragments[1], now), Push::Pending));
+        assert!(matches!(r.push(&changed, now), Push::Pending));
+        assert!(r.pending.is_empty());
+    }
+
+    /// IPv6 的长度字段不算固定头：内容正好 65535 字节的包能重组，再多就不行。
+    #[test]
+    fn ipv6_max_length() {
+        let (src, dst) = (addr("[2001:db8::1]:53"), addr("[fdfe::1]:5000"));
+        let now = Instant::now();
+        let whole = packet::udp(src, dst, &vec![1; 65535 - 8]).unwrap();
+        let mut r = Reassembler::default();
+        let done = split(&whole, 1500, 1).filter_map(|f| match r.push(&f, now) {
+            Push::Done(p) => Some(p),
+            _ => None,
+        });
+        assert_eq!(done.collect::<Vec<_>>(), vec![whole.clone()]);
+
+        // 最后一片多 8 字节，超出长度字段
+        let mut r = Reassembler::default();
+        let mut fragments: Vec<_> = split(&whole, 1500, 2).collect();
+        let last = fragments.last_mut().unwrap();
+        last.extend_from_slice(&[0; 8]);
+        let len = u16_at(last, 4) + 8;
+        last[4..6].copy_from_slice(&len.to_be_bytes());
+        for f in &fragments {
+            assert!(matches!(r.push(f, now), Push::Pending));
+        }
     }
 }

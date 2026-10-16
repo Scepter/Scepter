@@ -4,7 +4,7 @@
 //! 2. 入站向客户端回复成功（socks5 要等连上之后才能回复，所以要分成两步）
 //! 3. [`Tunnel::serve`]：在客户端和对端之间转发，直到连接结束
 //!
-//! 以后的连接统计、"关闭所有连接"也放在这里，入站不用各自实现。
+//! 连接统计、"关闭所有连接"（[`Tunnel::reset`]）也放在这里，入站不用各自实现。
 //!
 //! UDP 没有连接，按 flow 处理，见 [`udp`]。
 //!
@@ -12,12 +12,14 @@
 
 mod udp;
 
+pub use self::udp::UdpSession;
+
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TrackedFuture;
 
@@ -44,6 +46,8 @@ pub struct Tunnel {
     /// TCP 连接的名额，每条连接拿一个，结束时还回来。
     tcp_connections: Arc<Semaphore>,
     tasks: TaskTracker,
+    /// [`reset`](Self::reset) 时发一次，正在转发的连接、UDP 映射收到后结束。
+    resets: watch::Sender<()>,
 }
 
 /// 客户端将要和谁通信。
@@ -65,6 +69,23 @@ impl Tunnel {
             udp_timeout: limits.udp_timeout,
             tcp_connections: Arc::new(Semaphore::new(limits.tcp_connections)),
             tasks: TaskTracker::new(),
+            resets: watch::Sender::new(()),
+        }
+    }
+
+    /// 关闭所有正在转发的连接和 UDP 映射。默认网卡换了时调用（和 sing-box 一样）：
+    /// 它们的 socket 绑的还是旧网卡、用的还是旧地址，留着只会一直卡到超时。
+    /// 客户端会重连，UDP 的下一个包重新建映射；还在建立中的连接不管，它们有自己的时限。
+    pub fn reset(&self) {
+        self.resets.send_replace(());
+    }
+
+    /// 等下一次 [`reset`](Self::reset)。之前的不算。
+    fn reset_signal(&self) -> impl Future<Output = ()> + use<> {
+        let mut resets = self.resets.subscribe();
+        async move {
+            // 发送端归 Tunnel，Tunnel 活着就不会出错
+            let _ = resets.changed().await;
         }
     }
 
@@ -146,8 +167,13 @@ impl Tunnel {
         match peer {
             // 一边关闭写方向后，另一个方向继续转发，直到两边都结束
             Peer::Remote(mut remote) => {
-                tokio::io::copy_bidirectional(client, &mut remote).await?;
-                Ok(())
+                tokio::select! {
+                    copied = tokio::io::copy_bidirectional(client, &mut remote) => copied.map(drop),
+                    () = self.reset_signal() => Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "网络变了，关闭连接",
+                    )),
+                }
             }
             Peer::Dns => self.serve_dns(meta, client).await,
         }
@@ -186,5 +212,45 @@ impl Tunnel {
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS 应答写不出去"))??;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{Address, Network};
+
+    /// reset 关掉正在转发的连接，之后的连接不受之前的 reset 影响。
+    #[tokio::test]
+    async fn reset_closes_connections() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }";
+        let config = crate::config::Config::parse(text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let serve = |tunnel: Arc<Tunnel>| {
+            let addr = "127.0.0.1:1".parse().unwrap();
+            let meta = Metadata::new("in".into(), Network::Tcp, addr, Address::Ip(addr));
+            let (mut client, client_end) = tokio::io::duplex(64);
+            let (remote, remote_end) = tokio::io::duplex(64);
+            tokio::spawn(async move {
+                // 两头都开着、不发东西，连接自己不会结束
+                let _ends = (client_end, remote_end);
+                tunnel
+                    .serve(&meta, Peer::Remote(Box::new(remote)), &mut client)
+                    .await
+            })
+        };
+        let first = serve(tunnel.clone());
+        tokio::task::yield_now().await;
+        tunnel.reset();
+        let e = first.await.unwrap().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+
+        let second = serve(tunnel.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!second.is_finished(), "之前的 reset 不算");
+        second.abort();
     }
 }

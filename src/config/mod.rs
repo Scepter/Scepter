@@ -73,6 +73,14 @@ pub struct TunConfig {
     /// 内核自己的 socket 不受影响。代价见 docs/design/tun.md。
     #[serde(default)]
     pub strict_route: bool,
+    /// 网卡的 MTU，1280 到 65535。大的 MTU 让系统少切分 TCP 段、少分片 UDP 包，
+    /// 系统发出去时还会按真实网络重新切分，所以默认用 9000（和 sing-box 一样）。
+    #[serde(default = "default_tun_mtu")]
+    pub mtu: u16,
+}
+
+fn default_tun_mtu() -> u16 {
+    9000
 }
 
 fn default_tun_address() -> Vec<IpNet> {

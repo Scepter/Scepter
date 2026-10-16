@@ -9,6 +9,7 @@ mod direct;
 mod socks;
 
 use std::io;
+use std::net::SocketAddr;
 
 use anyhow::Context;
 
@@ -56,9 +57,10 @@ impl Outbound {
     }
 
     /// 建一个 UDP 报文通道。同一个来源经过这个出站的所有 flow 共用它（见 tunnel/udp/mapping.rs）。
-    pub async fn connect_packet(&self, dns: &Dns) -> io::Result<Packet> {
+    /// 通道只给一个 flow 用时，`to` 是它发往的地址，直连按它挑出站的网卡（见 [`Dialer::udp_unconnected`](crate::dial::Dialer::udp_unconnected)）。
+    pub async fn connect_packet(&self, dns: &Dns, to: Option<SocketAddr>) -> io::Result<Packet> {
         match &self.kind {
-            Kind::Direct(o) => o.connect_packet().await,
+            Kind::Direct(o) => o.connect_packet(to).await,
             Kind::Socks(o) => o.connect_packet(dns).await,
         }
     }

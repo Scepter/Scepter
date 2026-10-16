@@ -44,7 +44,8 @@ inbounds:
   #   system-dns: true          # 把系统 DNS 设成网卡地址的下一个（172.19.0.2），发往那里的查询直接交给 DNS 模块
   #                             # Linux 要 systemd-resolved；macOS 还不支持
   #   auto-route: true          # 把默认路由指向网卡（本机网段除外），退出时改回来；不开时路由表要自己设置
-  #   route-exclude: [10.0.0.0/8]   # 不进网卡的网段（要 auto-route）
+  #   mtu: 9000                 # 网卡的 MTU，默认 9000，最小 1280
+  #   route-exclude: [10.0.0.0/8]   # 不进网卡的网段（要 auto-route）；排除局域网时写整个网段，见 docs/design/tun.md 第 4 节
   #   strict-route: true        # 网卡接不住的流量不让走：address 没有 IPv6 时禁止 IPv6；
   #                             # Windows 上开了 system-dns 时，禁止发往其他网卡 DNS 的查询（要 auto-route）
 

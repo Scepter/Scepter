@@ -4,6 +4,7 @@
 //! 启动和以后的热更新都走这一条路径：先在旁边把新的对象图建好，成功了才替换。
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -145,6 +146,10 @@ fn system_dns_rule(tag: &str, address: &[IpNet]) -> Rule {
 /// 检查 TUN 入站的设置。
 fn check_tun(tun: &TunConfig) -> anyhow::Result<()> {
     check_tun_address(&tun.address)?;
+    // IPv6 要求链路至少 1280；IPv4 也用这个下限，分片重组按它估算分片数
+    if tun.mtu < 1280 {
+        bail!("mtu 至少要 1280");
+    }
     if !tun.auto_route {
         if !tun.route_exclude.is_empty() {
             bail!("route-exclude 要和 auto-route 一起用");
@@ -178,7 +183,12 @@ fn check_tun_address(address: &[IpNet]) -> anyhow::Result<()> {
             bail!("address 里 IPv4、IPv6 各最多写一个");
         }
         let ip = net.addr();
-        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        // 链路本地地址也不行：发往网卡下一个地址的包会被当成链路本地的包丢掉
+        let link_local = match ip {
+            IpAddr::V4(a) => a.is_link_local(),
+            IpAddr::V6(a) => a.is_unicast_link_local(),
+        };
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || link_local {
             bail!("网卡地址 {ip} 要是普通的单播地址");
         }
         if tun_peer(net).is_none() {
@@ -324,6 +334,7 @@ route: {{ final: direct }}"
             "[{ tag: t, type: tun, route-exclude: 10.0.0.0/8 }]",
             "[{ tag: t, type: tun, auto-route: true, route-exclude: 172.16.0.0/12 }]",
             "[{ tag: t, type: tun, address: 127.0.0.1/30 }]",
+            "[{ tag: t, type: tun, mtu: 1000 }]",
             "[{ tag: a, type: tun, auto-route: true }, { tag: b, type: tun, auto-route: true, address: 172.19.0.5/30 }]",
             "[{ tag: a, type: tun, system-dns: true }, { tag: b, type: tun, system-dns: true, address: 172.19.0.5/30 }]",
         ] {
@@ -338,7 +349,9 @@ route: {{ final: direct }}"
         assert!(check_tun_address(&[net("172.19.0.1/30"), net("10.0.0.1/24")]).is_err());
         assert!(check_tun_address(&[net("172.19.0.1/32")]).is_err());
         assert!(check_tun_address(&[]).is_err());
-        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+        assert!(check_tun_address(&[net("169.254.0.1/30")]).is_err());
+        assert!(check_tun_address(&[net("fe80::1/126")]).is_err());
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
         assert_eq!(tun_peer(&net("172.19.0.1/30")), ip("172.19.0.2"));
         assert_eq!(tun_peer(&net("fdfe::1/126")), ip("fdfe::2"));
         assert_eq!(tun_peer(&net("172.19.0.0/31")), ip("172.19.0.1"));

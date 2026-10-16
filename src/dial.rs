@@ -70,7 +70,8 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(75);
 /// 内核连出去的 socket 要绕开它，否则会被吸回 TUN 形成环路。桌面系统上是绑定物理网卡或者打标记，
 /// 以后 Android 上是 VpnService 的 `protect(fd)`。
 pub trait Protect: Send + Sync {
-    /// `dst` 是要连的地址，无连接的 UDP（发往哪里都行）是 None。UDP socket 调用时已经绑定了本地地址。
+    /// `dst` 是要连的地址；无连接的 UDP 是主要发往的地址，发往哪里都行时是 None。
+    /// UDP socket 调用时已经绑定了本地地址。socket 能发的每种 IP 都要保护（双栈 socket 两种都要），
     /// 返回错误时这个 socket 不能用：不能退回不保护的 socket，那样流量会绕回 TUN。
     fn protect(&self, socket: SockRef<'_>, dst: Option<SocketAddr>) -> io::Result<()>;
 }
@@ -117,20 +118,23 @@ impl Dialer {
     }
 
     /// 建一个不限定对方的 UDP socket，能和任何地址收发。本地端口由系统随机分配。
+    /// `to` 是主要发往的地址（只给一个 flow 用的通道），None 是发往哪里都行，[`Protect`] 按它挑网卡。
     ///
     /// 用双栈 socket：IPv4、IPv6 共用一个本地端口，发往哪种地址都不用再挑 socket。IPv4 地址收发时
     /// 是 `::ffff:a.b.c.d` 的形式。Windows 上 IPv6 socket 默认只收发 IPv6，所以要显式关掉 IPV6_V6ONLY。
-    /// 本机不支持 IPv6 时退回只有 IPv4 的 socket；返回值说明是不是双栈。
-    pub async fn udp_unconnected(&self) -> io::Result<(UdpSocket, bool)> {
-        let (socket, dual_stack) = match udp_dual_stack() {
-            Ok(socket) => (socket, true),
-            Err(e) => {
-                tracing::debug!("建不了双栈 UDP socket，只用 IPv4: {e}");
-                (udp_bind(false).await?, false)
-            }
-        };
-        self.protect(SockRef::from(&socket), None)?;
-        Ok((socket, dual_stack))
+    /// 本机不支持 IPv6、或者双栈 socket 保护不了（比如 Windows 上网卡关了 IPv6，绑不上）时，
+    /// 退回只有 IPv4 的 socket；返回值说明是不是双栈。
+    pub async fn udp_unconnected(&self, to: Option<SocketAddr>) -> io::Result<(UdpSocket, bool)> {
+        match udp_dual_stack() {
+            Ok(socket) => match self.protect(SockRef::from(&socket), to) {
+                Ok(()) => return Ok((socket, true)),
+                Err(e) => tracing::debug!("双栈 UDP socket 绑不了网卡，只用 IPv4: {e}"),
+            },
+            Err(e) => tracing::debug!("建不了双栈 UDP socket，只用 IPv4: {e}"),
+        }
+        let socket = udp_bind(false).await?;
+        self.protect(SockRef::from(&socket), to)?;
+        Ok((socket, false))
     }
 
     /// 建一个只和 `server` 通信的 UDP socket。本地端口由系统随机分配。

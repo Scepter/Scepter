@@ -80,13 +80,13 @@ src/
 │       └── mapping.rs  一个来源的映射：按 flow 路由、按出站共用通道
 ├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 Packet（PacketSend / PacketRecv）
 ├── protocol/         协议编解码，入站和出站共用（socks5）
-├── platform.rs       跟操作系统打交道：TunDevice（收发 IP 包的网卡）、桌面上打开网卡
+├── platform/         跟操作系统打交道：TunDevice（收发 IP 包的网卡）、打开网卡、自动路由和系统 DNS、防回环（Network）
 ├── inbound/          入站：`bind` 按配置监听；握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用；tun 把 IP 包变成连接和包）
 ├── outbound/         出站：direct、socks
 └── dns/              分流表、缓存、报文、上游（udp）
 ```
 
-功能来了再加文件，不提前建空目录。以后大概会有：`outbound/group/`、`dns/` 下的 doh、fakeip、hosts、`provider/`；`platform.rs` 里还会加 protect、系统 DNS（见 [platform.md](design/platform.md)）。
+功能来了再加文件，不提前建空目录。以后大概会有：`outbound/group/`、`dns/` 下的 doh、fakeip、hosts、`provider/`；`platform/` 里还会加 Android 的 protect（见 [platform.md](design/platform.md)）。
 
 ---
 
@@ -101,7 +101,7 @@ src/
 | `Tunnel` | 执行 Action；限时；转发；以后的连接统计也放这里 | 不解析协议 |
 | `UdpSession` | 一个入站会话的映射表：每个来源一个映射任务，任务里管 flow、通道、空闲回收，收回包 | 不碰入站协议（socks5 包头由入站处理） |
 | `Outbound` | enum；`connect` 返回通用的 `Stream`，`connect_packet` 返回报文通道 `Packet` | 不自己建 socket，走 `dial` |
-| `dial` | 建 TCP/UDP socket、Happy Eyeballs；以后 protect、绑定网卡、detour 都接在这里 | 不决定该连哪个 IP（那是出站的 `resolve` 设置） |
+| `dial` | 建 TCP/UDP socket、Happy Eyeballs、防回环（`Protect`）；以后 detour 也接在这里 | 不决定该连哪个 IP（那是出站的 `resolve` 设置） |
 | `Dns` | 两层：`exchange` 回答客户端（完整报文）；`resolve` / `lookup` 给内核要 IP（带来源服务器）。两层共用分流表，都经过 `Server::exchange` 收发 | 客户端查询暂不走缓存（见第 6 节） |
 
 ---
@@ -214,5 +214,5 @@ DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能�
 | direct 入站监听 `0.0.0.0` 时，UDP 拿不到客户端实际发往的 IP（和 sing-box 一样），目标记成 `0.0.0.0:端口`，回包从系统选的地址发出 | 需要时用 IP_PKTINFO 拿目标地址、按它回包 |
 | TUN 写网卡在收包循环里就地等，没有单独的写任务：网卡写满时（Windows 的 tun-rs 会重试最多约 5 秒）两个方向一起停；写失败（包太大等）只记 debug 日志，丢掉这个包 | 真遇到写阻塞拖慢收包时再拆出写任务 |
 | TUN 不处理 ICMP，开了 `auto-route` 后 ping 不通 | 需要时转发 ICMP（比如 direct 出站用系统的 ICMP socket） |
-| 自动路由时默认网卡变了，已有的连接不迁移，等它们自然断开；新连接用新网卡 | 不打算做 |
+| 自动路由时默认网卡变了，已有的 TCP 连接和 UDP 映射全部关掉（同 sing-box），客户端重连时走新网卡；正在建立、还没开始转发的连接不关 | 不打算迁移连接 |
 | TCP 连接没有空闲超时，只开了 keepalive（5 分钟后开始探测，间隔 75 秒，同 sing-box）：对方还在、只是不说话的连接一直占着名额 | 需要时按入站加空闲超时 |

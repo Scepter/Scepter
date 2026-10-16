@@ -43,8 +43,8 @@ impl Direct {
     }
 
     /// 建一个 UDP 报文通道。一个通道可以发往很多目标，所以这里不解析，解析在 [`packet_targets`](Self::packet_targets)。
-    pub async fn connect_packet(&self) -> io::Result<Packet> {
-        let (socket, dual_stack) = self.dialer.udp_unconnected().await?;
+    pub async fn connect_packet(&self, to: Option<SocketAddr>) -> io::Result<Packet> {
+        let (socket, dual_stack) = self.dialer.udp_unconnected(to).await?;
         let socket = Arc::new(socket);
         let send = DirectSend {
             socket: socket.clone(),

@@ -1,11 +1,11 @@
 //! 默认网卡监控和绑定网卡（Windows、macOS）。
 //!
 //! 开了自动路由，系统的默认路由指向 TUN，内核自己的 socket 要绑定物理网卡才不会绕回来。
-//! 绑哪块要跟着系统走（换 Wi-Fi、插网线）：系统通知网络变了只记一个标记，
-//! 下次建 socket 时才重新读路由表和网卡地址，不用单独的任务或线程。
-//! 网卡变了，已有的连接不动（多半会自然断开），新连接用新网卡。
+//! 绑哪块要跟着系统走（换 Wi-Fi、插网线）：[`Network::watch`] 收到系统的通知就重新读路由表和网卡地址，
+//! 新的 socket 绑新的网卡；默认网卡换了时，已有的连接全部关掉（[`Tunnel::reset`](crate::tunnel::Tunnel::reset)）。
 
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -24,7 +24,7 @@ pub struct Network {
     watch: sys::Watch,
     /// 我们的 TUN 的网卡序号（0 是还没有），挑默认网卡时跳过它。
     tun: AtomicU32,
-    /// None 是要重新读。
+    /// None 是要重新读：还没读过，或者上次读失败了。
     current: Mutex<Option<Interfaces>>,
 }
 
@@ -43,27 +43,52 @@ impl Network {
         *self.current.lock().expect("没有 panic") = None;
     }
 
-    /// 用当前的网卡情况做 `f`，网络变过就先重新读。
+    /// 跟着系统的通知重新读网卡情况，一直运行；默认网卡换了时调用 `reset`。
+    /// 只在收不到通知时返回错误，读网卡情况失败不算（下次建 socket 时再读）。
+    pub async fn watch(&self, reset: impl Fn()) -> io::Result<()> {
+        // 上次读到的默认网卡
+        let mut last = None;
+        loop {
+            match sys::scan(self.tun.load(Ordering::Relaxed)) {
+                Ok(new) => {
+                    let default = new.default;
+                    *self.current.lock().expect("没有 panic") = Some(new);
+                    if last != Some(default) {
+                        tracing::info!(
+                            "出站绑定的默认网卡：IPv4 {}，IPv6 {}",
+                            name(default[0]),
+                            name(default[1])
+                        );
+                        if last.is_some() {
+                            reset();
+                        }
+                        last = Some(default);
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("读网卡情况失败: {e}");
+                    *self.current.lock().expect("没有 panic") = None;
+                }
+            }
+            // 读的过程中又有变化，通知留着，马上再读一遍
+            self.watch.changed().await?;
+        }
+    }
+
+    /// 用当前的网卡情况做 `f`，还没有就先读。
     fn with<T>(&self, f: impl FnOnce(&Interfaces) -> io::Result<T>) -> io::Result<T> {
         let mut current = self.current.lock().expect("没有 panic");
-        // 先取标记再读：读的过程中又有变化，标记会重新立起来，下次再读
-        let changed = self.watch.changed();
-        if changed || current.is_none() {
-            let new = sys::scan(self.tun.load(Ordering::Relaxed))?;
-            if current.as_ref().map(|c| c.default) != Some(new.default) {
-                let name = |index: Option<u32>| match index {
-                    Some(index) => sys::name(index).unwrap_or_else(|| format!("#{index}")),
-                    None => "无".into(),
-                };
-                tracing::info!(
-                    "出站绑定的默认网卡：IPv4 {}，IPv6 {}",
-                    name(new.default[0]),
-                    name(new.default[1])
-                );
-            }
-            *current = Some(new);
+        if current.is_none() {
+            *current = Some(sys::scan(self.tun.load(Ordering::Relaxed))?);
         }
         f(current.as_ref().expect("刚读过"))
+    }
+}
+
+fn name(index: Option<u32>) -> String {
+    match index {
+        Some(index) => sys::name(index).unwrap_or_else(|| format!("#{index}")),
+        None => "无".into(),
     }
 }
 
@@ -88,20 +113,40 @@ pub(super) fn local_nets(tun: u32) -> io::Result<Vec<(IpNet, u32)>> {
     Ok(nets)
 }
 
+/// socket 能发哪几种 IP（true 是 IPv6），`dst` 的那种排在前面。
+fn families(socket: &SockRef<'_>, dst: Option<SocketAddr>) -> io::Result<Vec<bool>> {
+    let mut families = match socket.local_addr().ok().and_then(|a| a.as_socket()) {
+        Some(SocketAddr::V4(_)) => vec![false],
+        Some(SocketAddr::V6(_)) if !socket.only_v6()? => vec![false, true],
+        Some(SocketAddr::V6(_)) => vec![true],
+        // 还没绑定本地地址（要连 dst 的 TCP socket，Windows 上读不到本地地址），只会发往 dst
+        None => match dst {
+            Some(dst) => vec![dst.is_ipv6()],
+            None => return Err(io::Error::other("要保护的 UDP socket 还没绑定本地地址")),
+        },
+    };
+    if dst.is_some_and(|d| d.is_ipv6()) {
+        families.reverse();
+    }
+    Ok(families)
+}
+
 impl Protect for Network {
-    fn protect(&self, socket: SockRef<'_>, dst: Option<std::net::SocketAddr>) -> io::Result<()> {
-        self.with(|interfaces| match dst {
-            Some(dst) => match interfaces.choose(dst.ip())? {
-                Some(index) => sys::bind(&socket, dst.is_ipv6(), index),
-                None => Ok(()),
-            },
-            // 无连接的 UDP 发往哪里都行：IPv4、IPv6 各绑各的默认网卡。
-            // 只有一种 IP 的 socket 另一种会失败，一种成功就行
-            None => {
-                let v4 = sys::bind(&socket, false, interfaces.default_for(false)?);
-                let v6 = sys::bind(&socket, true, interfaces.default_for(true)?);
-                v4.or(v6)
+    /// 每种 IP 各绑各的网卡：`dst` 那种按 `dst` 挑（本机网段走对应网卡），别的绑默认网卡。
+    /// 只绑一部分的话，另一种 IP 的包会进 TUN 绕回来，所以有一种绑不上就整个失败。
+    fn protect(&self, socket: SockRef<'_>, dst: Option<SocketAddr>) -> io::Result<()> {
+        let families = families(&socket, dst)?;
+        self.with(|interfaces| {
+            let mut binds = Vec::new();
+            for v6 in families {
+                let index = match dst {
+                    // 环回地址不用绑
+                    Some(dst) if dst.is_ipv6() == v6 => interfaces.choose(dst.ip())?,
+                    _ => Some(interfaces.default_for(v6)?),
+                };
+                binds.push((v6, index));
             }
+            sys::bind(&socket, &binds)
         })
     }
 }

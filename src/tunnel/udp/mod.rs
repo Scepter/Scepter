@@ -97,28 +97,33 @@ impl Tunnel {
 
 impl UdpSession {
     /// 交给 Tunnel 一个包：`source` 发往 `dst`。不会等待，队列满了、预算不够或者映射太多时丢包。
+    /// 先确定有地方放，再拿预算、复制。
     pub fn submit(&mut self, source: SocketAddr, dst: Address, payload: &[u8]) {
-        let Some(payload) = Held::new(&self.tunnel.udp_buffer, payload) else {
-            tracing::debug!("UDP 缓冲用完了，丢掉 {source} 的包");
-            return;
-        };
-        let packet = match self.mappings.get(&source) {
-            Some(queue) => match queue.try_send((dst, payload)) {
-                Ok(()) => return,
-                Err(TrySendError::Full(_)) => {
+        if let Some(queue) = self.mappings.get(&source) {
+            match queue.try_reserve() {
+                Ok(slot) => {
+                    if let Some(payload) = hold(&self.tunnel.udp_buffer, source, payload) {
+                        slot.send((dst, payload));
+                    }
+                    return;
+                }
+                Err(TrySendError::Full(())) => {
                     tracing::trace!("{source} 的 UDP 队列已满，丢包");
                     return;
                 }
                 // 这个映射刚结束（空闲超时），还没来得及删，建一个新的
-                Err(TrySendError::Closed(packet)) => packet,
-            },
-            None => (dst, payload),
-        };
+                Err(TrySendError::Closed(())) => {}
+            }
+        }
 
         let Ok(permit) = self.tunnel.udp_mappings.clone().try_acquire_owned() else {
             tracing::warn!("UDP 映射太多，丢掉 {source} 的包");
             return;
         };
+        let Some(payload) = hold(&self.tunnel.udp_buffer, source, payload) else {
+            return;
+        };
+        let packet = (dst, payload);
         let (queue, rx) = mpsc::channel(MAPPING_QUEUE);
         queue.try_send(packet).expect("新队列不会满");
         self.mappings.insert(source, queue);
@@ -150,6 +155,14 @@ impl UdpSession {
             }
         }
     }
+}
+
+fn hold(budget: &Arc<Semaphore>, source: SocketAddr, payload: &[u8]) -> Option<Held> {
+    let held = Held::new(budget, payload);
+    if held.is_none() {
+        tracing::debug!("UDP 缓冲用完了，丢掉 {source} 的包");
+    }
+    held
 }
 
 /// 把一个回包交给会话。不等待：队列满了或者预算不够就丢，UDP 本来就可能丢包。

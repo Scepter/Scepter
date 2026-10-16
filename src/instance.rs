@@ -14,7 +14,8 @@ use crate::{inbound, platform};
 /// 直接 drop 也会中止所有任务（JoinSet 的行为），但不会等它们结束；需要干净退出时用 [`stop`](Self::stop)。
 pub struct Instance {
     tunnel: Arc<Tunnel>,
-    inbounds: JoinSet<anyhow::Result<()>>,
+    /// 入站，还有开了自动路由时的网络监控。
+    tasks: JoinSet<anyhow::Result<()>>,
     /// TUN 入站对系统的修改（路由、DNS、防火墙），drop 时撤销。
     takeovers: Vec<platform::Takeover>,
 }
@@ -51,20 +52,30 @@ impl Instance {
             takeovers.extend(takeover);
         }
 
-        let mut inbounds = JoinSet::new();
+        let mut tasks = JoinSet::new();
         for server in servers {
-            inbounds.spawn(tunnel.track(server));
+            tasks.spawn(tunnel.track(server));
+        }
+        if let Some(network) = network {
+            // 默认网卡换了时关掉所有连接和 UDP 映射（同 sing-box）。监控出错不影响别的，只是不再重置
+            let tunnel_ = tunnel.clone();
+            tasks.spawn(tunnel.track(async move {
+                if let Err(e) = network.watch(|| tunnel_.reset()).await {
+                    tracing::warn!("监控网络变化失败，换网时已有的连接不会自动关掉: {e}");
+                }
+                Ok(())
+            }));
         }
         Ok(Instance {
             tunnel,
-            inbounds,
+            tasks,
             takeovers,
         })
     }
 
     /// 等待内核出错。入站正常情况下一直运行，所以这个函数只会在某个入站出错时返回。
     pub async fn wait(&mut self) -> anyhow::Result<()> {
-        while let Some(result) = self.inbounds.join_next().await {
+        while let Some(result) = self.tasks.join_next().await {
             result??;
         }
         Ok(())
@@ -79,7 +90,7 @@ impl Instance {
     /// 先撤销对系统的修改（路由不再指向 TUN），再停入站。
     pub async fn stop(mut self) {
         self.takeovers.clear();
-        self.inbounds.shutdown().await;
+        self.tasks.shutdown().await;
         self.tunnel.shutdown().await;
         tracing::info!("已停止");
     }

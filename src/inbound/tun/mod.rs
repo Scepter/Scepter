@@ -21,6 +21,7 @@ mod packet;
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,18 +36,29 @@ use self::packet::Proto;
 use crate::config::{TunConfig, tun_peer};
 use crate::platform::{self, TunDevice};
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::Tunnel;
+use crate::tunnel::{Tunnel, UdpSession};
 
-/// 网卡的 MTU。
-const MTU: u16 = 1500;
 /// 网卡刚建好时地址可能还没生效（比如还在做重复地址检测），监听会报"地址不可用"，最多再试几次。
 const LISTEN_RETRIES: u32 = 3;
 const LISTEN_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// 网卡上的一个地址，和在这个地址上接收转发来的 TCP 连接的监听。
 pub struct Iface {
-    net: IpNet,
+    side: Side,
     listener: TcpListener,
+}
+
+impl Iface {
+    /// `net` 已由 config::build 检查过。
+    fn new(net: IpNet, listener: TcpListener) -> io::Result<Self> {
+        let side = Side {
+            net,
+            peer: tun_peer(&net).expect("config::build 检查过"),
+            port: listener.local_addr()?.port(),
+            nat: Arc::new(Nat::new()),
+        };
+        Ok(Iface { side, listener })
+    }
 }
 
 /// 打开网卡、在网卡地址上监听，再按配置改系统设置（路由、DNS、防火墙）。和 `serve` 分开，
@@ -58,16 +70,20 @@ pub async fn open(
 ) -> anyhow::Result<(Arc<tun_rs::AsyncDevice>, Vec<Iface>, platform::Takeover)> {
     let tag = &config.tag;
     let address = &config.address;
-    let device = platform::open_tun(address, MTU).with_context(|| {
+    let device = platform::open_tun(address, config.mtu).with_context(|| {
         format!("入站 {tag} 打开 TUN 网卡失败（需要管理员权限，Windows 还要 wintun.dll）")
     })?;
     let device = Arc::new(device);
     let mut ifaces = Vec::new();
     for &net in address {
-        let listener = listen(net.addr())
-            .await
-            .with_context(|| format!("入站 {tag} 在网卡地址 {} 上监听 TCP 失败", net.addr()))?;
-        ifaces.push(Iface { net, listener });
+        let iface = match listen(net.addr()).await {
+            Ok(listener) => Iface::new(net, listener),
+            Err(e) => Err(e),
+        };
+        ifaces
+            .push(iface.with_context(|| {
+                format!("入站 {tag} 在网卡地址 {} 上监听 TCP 失败", net.addr())
+            })?);
     }
     // 先监听再改路由：路由改好时，转进来的连接已经有地方接
     let takeover = platform::Takeover::new(&device, config, network)
@@ -97,24 +113,19 @@ async fn listen(ip: IpAddr) -> io::Result<TcpListener> {
     }
 }
 
+/// `config` 只用来取 `system-dns` 和 `mtu`。
 pub async fn serve<D: TunDevice>(
-    tag: Arc<str>,
+    config: &TunConfig,
     device: D,
     ifaces: Vec<Iface>,
-    system_dns: bool,
     tunnel: Arc<Tunnel>,
 ) -> anyhow::Result<()> {
+    let tag: Arc<str> = config.tag.as_str().into();
     let mut sides = Vec::new();
     // 这几件事都一直运行，任何一个结束都说明出错了，整个入站随之结束。
     // 任务归 JoinSet 所有，入站被取消时一起中止
     let mut tasks = JoinSet::new();
-    for Iface { net, listener } in ifaces {
-        let side = Side {
-            net,
-            peer: tun_peer(&net).expect("config::build 检查过"),
-            port: listener.local_addr()?.port(),
-            nat: Arc::new(Nat::new()),
-        };
+    for Iface { side, listener } in ifaces {
         let (peer, nat) = (side.peer, side.nat.clone());
         sides.push(side);
         let (tag, tunnel) = (tag.clone(), tunnel.clone());
@@ -126,7 +137,11 @@ pub async fn serve<D: TunDevice>(
             .await
         }));
     }
-    let stack = Stack { sides, system_dns };
+    let stack = Stack {
+        sides,
+        system_dns: config.system_dns,
+        mtu: config.mtu.into(),
+    };
     tasks.spawn(tunnel.track(forward(tag, device, stack, tunnel.clone())));
     tasks.join_next().await.expect("有任务")??;
     bail!("TUN 入站意外结束")
@@ -148,6 +163,8 @@ struct Side {
 struct Stack {
     sides: Vec<Side>,
     system_dns: bool,
+    /// 网卡的 MTU，超过的 UDP 回包分片写回。
+    mtu: usize,
 }
 
 impl Stack {
@@ -222,41 +239,17 @@ async fn forward<D: TunDevice>(
     tunnel: Arc<Tunnel>,
 ) -> anyhow::Result<()> {
     let mut session = tunnel.udp_session(tag);
-    let mut buf = vec![0u8; u16::MAX.into()];
     let mut fragments = Reassembler::default();
     // 回包分片用的标识，依次加一
     let mut fragment_id = 0u32;
+    // 收包一直挂着，处理回包时不取消再重来：收包虽然可以取消，但取消一次就要重新等网卡
+    let mut receiving = pin!(receive(&device, vec![0u8; u16::MAX.into()]));
     loop {
         tokio::select! {
-            received = device.recv(&mut buf) => {
+            (received, mut buf) = &mut receiving => {
                 let n = received.context("从 TUN 网卡收包失败")?;
-                let mut whole;
-                let buf = match fragments.push(&buf[..n], Instant::now()) {
-                    Push::Whole => &mut buf[..n],
-                    Push::Pending => continue,
-                    Push::Done(packet) => {
-                        whole = packet;
-                        &mut whole[..]
-                    }
-                };
-                let Some(p) = packet::parse(buf) else {
-                    tracing::trace!("丢掉一个不支持的包（{} 字节）", buf.len());
-                    continue;
-                };
-                match p.proto {
-                    // 重组出来的 TCP 包可能超过 MTU，系统协议栈照样收
-                    Proto::Tcp => {
-                        if stack.tcp(&mut buf[..p.len], &p) {
-                            write(&device, &buf[..p.len]).await;
-                        }
-                    }
-                    Proto::Udp => {
-                        if stack.allowed(p.dst) {
-                            let dst = Address::from_ip(p.dst.ip(), p.dst.port());
-                            session.submit(p.src, dst, p.payload(buf));
-                        }
-                    }
-                }
+                inbound(&device, &stack, &mut session, &mut fragments, &mut buf[..n]).await;
+                receiving.set(receive(&device, buf));
             }
             reply = session.recv() => {
                 // 写回网卡的包要有源 IP。上游 socks5 回包的地址是域名，或者和客户端不是同一种 IP 时，
@@ -269,10 +262,57 @@ async fn forward<D: TunDevice>(
                     tracing::debug!("回包的发送方 {} 没法写回 {}，丢掉", reply.from, reply.client);
                     continue;
                 };
-                fragment_id = fragment_id.wrapping_add(1);
-                for packet in frag::split(packet, MTU.into(), fragment_id) {
+                if packet.len() <= stack.mtu {
                     write(&device, &packet).await;
+                    continue;
                 }
+                fragment_id = fragment_id.wrapping_add(1);
+                for fragment in frag::split(&packet, stack.mtu, fragment_id) {
+                    write(&device, &fragment).await;
+                }
+            }
+        }
+    }
+}
+
+/// 收一个包，连同缓冲区一起返回，这样收包的 future 不借用缓冲区，可以一直挂着。
+async fn receive<D: TunDevice>(device: &D, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+    let received = device.recv(&mut buf).await;
+    (received, buf)
+}
+
+/// 处理网卡收到的一个包。
+async fn inbound<D: TunDevice>(
+    device: &D,
+    stack: &Stack,
+    session: &mut UdpSession,
+    fragments: &mut Reassembler,
+    buf: &mut [u8],
+) {
+    let mut whole;
+    let buf = match fragments.push(buf, Instant::now()) {
+        Push::Whole => buf,
+        Push::Pending => return,
+        Push::Done(packet) => {
+            whole = packet;
+            &mut whole[..]
+        }
+    };
+    let Some(p) = packet::parse(buf) else {
+        tracing::trace!("丢掉一个不支持的包（{} 字节）", buf.len());
+        return;
+    };
+    match p.proto {
+        // 重组出来的 TCP 包可能超过 MTU，系统协议栈照样收
+        Proto::Tcp => {
+            if stack.tcp(&mut buf[..p.len], &p) {
+                write(device, &buf[..p.len]).await;
+            }
+        }
+        Proto::Udp => {
+            if stack.allowed(p.dst) {
+                let dst = Address::from_ip(p.dst.ip(), p.dst.port());
+                session.submit(p.src, dst, p.payload(buf));
             }
         }
     }
@@ -314,9 +354,11 @@ mod tests {
     use tokio::sync::{Mutex, mpsc};
 
     use super::*;
-    use crate::config::{self, Config};
+    use crate::config::{self, Config, InboundConfig};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+    /// 比默认的小，测试里几 KB 的包就要分片。
+    const MTU: usize = 1500;
     /// 客户端用网卡自己的地址发包，和系统的做法一样。
     const CLIENT: [u8; 4] = [172, 19, 0, 1];
     const PEER: [u8; 4] = [172, 19, 0, 2];
@@ -357,15 +399,17 @@ mod tests {
         async fn start(dns: SocketAddr, echo: SocketAddr) -> Self {
             let text = format!(
                 "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
-inbounds: [{{ tag: tun-in, type: tun, system-dns: true }}]
+inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU} }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
   rules: [{{ match: {{ ip-cidr: 192.0.2.1/32 }}, override: '{echo}' }}]
   final: direct"
             );
-            let tunnel = Arc::new(
-                config::build::build(&Config::parse(&text).unwrap(), &Default::default()).unwrap(),
-            );
+            let mut config = Config::parse(&text).unwrap();
+            let tunnel = Arc::new(config::build::build(&config, &Default::default()).unwrap());
+            let Some(InboundConfig::Tun(config)) = config.inbounds.pop() else {
+                unreachable!()
+            };
             let (inject, inject_rx) = mpsc::channel(64);
             let (sent_tx, sent) = mpsc::unbounded_channel();
             let device = FakeDevice {
@@ -374,11 +418,8 @@ route:
             };
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let iface = Iface {
-                net: "172.19.0.1/30".parse().unwrap(),
-                listener,
-            };
-            tokio::spawn(serve("tun-in".into(), device, vec![iface], true, tunnel));
+            let iface = Iface::new("172.19.0.1/30".parse().unwrap(), listener).unwrap();
+            tokio::spawn(async move { serve(&config, device, vec![iface], tunnel).await });
             Host { inject, sent, port }
         }
 
@@ -460,6 +501,7 @@ route:
                 side("fdfe::1/126", "fdfe::2"),
             ],
             system_dns,
+            mtu: MTU,
         };
         let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
         let on = stack(true);
@@ -545,7 +587,7 @@ route:
         let data: Vec<u8> = (0..4000u32).map(|i| i as u8).collect();
 
         // 发出去的分片重组后转发，回包超过 MTU，分片写回
-        for f in frag::split(udp(client, remote, &data), MTU.into(), 1) {
+        for f in frag::split(&udp(client, remote, &data), MTU, 1) {
             host.send(f).await;
         }
         let mut r = Reassembler::default();
@@ -554,7 +596,7 @@ route:
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(f.len() <= MTU.into());
+            assert!(f.len() <= MTU);
             if let Push::Done(packet) = r.push(&f, Instant::now()) {
                 break packet;
             }
