@@ -63,9 +63,12 @@ inbounds:
     type: tun
     address: [172.19.0.1/30]    # TUN 网卡自己的地址，不写用默认值
                                 # 与 fake-ip 地址池无关，但不能重叠（重叠报错）
-                                # 接管哪些 IP 暂不设计，以后由 TUN 规则统一管理（见 tun.md）
     system-dns: true            # 把系统 DNS 设置成 TUN 网段里的地址（默认 address 的下一个，172.19.0.2）
                                 # 发往这个地址的查询直接交给 DNS 模块
+    auto-route: true            # 把默认路由指向网卡（本机网段除外），内核自己的连接绑定物理网卡
+    route-exclude: [192.168.0.0/16]   # 不进网卡的网段（要 auto-route）
+    strict-route: false         # 网卡接不住的流量不让走：没有 IPv6 地址时禁 IPv6 等（要 auto-route，见 tun.md 4.0）
+                                # 更细的接管范围以后由 TUN 规则统一管理（见 tun.md）
     sniff: true                 # 从 TLS/HTTP 中嗅探出域名
 
   - tag: socks-in

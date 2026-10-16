@@ -35,6 +35,7 @@ use self::message::RecordType;
 use crate::config::{
     DnsConfig, DnsRuleConfig, DnsServerConfig, LimitsConfig, POLICY, PurposeConfig,
 };
+use crate::dial::Dialer;
 use crate::rule::{Common, any_of};
 
 /// 拨号前解析时，一种记录查到后再等另一种多久。mihomo 等 AAAA 100ms，RFC 8305 的 Resolution Delay 是 50ms。
@@ -78,10 +79,11 @@ pub struct Query<'a> {
 pub struct Server {
     pub tag: String,
     addr: SocketAddr,
+    dialer: Dialer,
 }
 
 impl Server {
-    fn new(config: &DnsServerConfig) -> anyhow::Result<Self> {
+    fn new(config: &DnsServerConfig, dialer: &Dialer) -> anyhow::Result<Self> {
         let tag = &config.tag;
         let host = config
             .address
@@ -100,6 +102,7 @@ impl Server {
         Ok(Server {
             tag: tag.clone(),
             addr,
+            dialer: dialer.clone(),
         })
     }
 
@@ -109,7 +112,7 @@ impl Server {
         request: &[u8],
         parse: impl Fn(&[u8]) -> io::Result<T>,
     ) -> io::Result<T> {
-        udp::exchange(self.addr, request, parse).await
+        udp::exchange(&self.dialer, self.addr, request, parse).await
     }
 }
 
@@ -169,14 +172,14 @@ struct Upstream {
 }
 
 impl Dns {
-    pub fn new(config: &DnsConfig, limits: &LimitsConfig) -> anyhow::Result<Self> {
+    pub fn new(config: &DnsConfig, limits: &LimitsConfig, dialer: &Dialer) -> anyhow::Result<Self> {
         let mut servers = HashMap::new();
         for c in &config.servers {
             if c.tag == POLICY {
                 bail!("DNS 服务器不能叫 `{POLICY}`，这个名字留给直连出站的 resolve.server");
             }
             if servers
-                .insert(c.tag.clone(), Arc::new(Server::new(c)?))
+                .insert(c.tag.clone(), Arc::new(Server::new(c, dialer)?))
                 .is_some()
             {
                 bail!("DNS 服务器 tag `{}` 重复", c.tag);
@@ -455,7 +458,7 @@ mod tests {
     fn dns(yaml: &str) -> Dns {
         let text = format!("{yaml}\ninbounds: []\noutbounds: []\nroute: {{ final: x }}");
         let config = Config::parse(&text).unwrap();
-        Dns::new(&config.dns, &config.limits).unwrap()
+        Dns::new(&config.dns, &config.limits, &Dialer::default()).unwrap()
     }
 
     #[test]

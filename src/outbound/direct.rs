@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::net::{TcpStream, UdpSocket};
 
 use crate::config::{DirectResolveConfig, POLICY, Reuse};
-use crate::dial::{self, Packet, PacketFuture, PacketRecv, PacketSend};
+use crate::dial::{self, Dialer, Packet, PacketFuture, PacketRecv, PacketSend};
 use crate::dns::{Dns, Late, Purpose, Query, Server};
 use crate::session::{Address, Metadata};
 
@@ -14,10 +14,11 @@ pub struct Direct {
     /// 拨号时问哪个 DNS 服务器。None = 按分流表查。
     server: Option<Arc<Server>>,
     reuse: Reuse,
+    dialer: Dialer,
 }
 
 impl Direct {
-    pub fn new(config: &DirectResolveConfig, dns: &Dns) -> anyhow::Result<Self> {
+    pub fn new(config: &DirectResolveConfig, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
         let server = match config.server.as_str() {
             POLICY => None,
             tag => Some(dns.server(tag)?),
@@ -25,24 +26,25 @@ impl Direct {
         Ok(Direct {
             server,
             reuse: config.reuse,
+            dialer: dialer.clone(),
         })
     }
 
     /// `tag` 是这个出站自己的 tag，DNS 分流表用它判断"哪个出站在问"。
     pub async fn connect(&self, tag: &str, meta: &Metadata, dns: &Dns) -> io::Result<TcpStream> {
         match &meta.dst {
-            Address::Ip(addr) => dial::tcp(*addr).await,
+            Address::Ip(addr) => self.dialer.tcp(*addr).await,
             Address::Domain(domain, port) => {
                 let (ips, late) = self.resolve(tag, meta, dns, domain).await?;
                 // 所有 IP 一起竞速，不只连命中规则的那个：规则判断的是这个域名该走哪个出站
-                dial::tcp_any(&ips, late, *port).await
+                self.dialer.tcp_any(&ips, late, *port).await
             }
         }
     }
 
     /// 建一个 UDP 报文通道。一个通道可以发往很多目标，所以这里不解析，解析在 [`packet_targets`](Self::packet_targets)。
     pub async fn connect_packet(&self) -> io::Result<Packet> {
-        let (socket, dual_stack) = dial::udp_unconnected().await?;
+        let (socket, dual_stack) = self.dialer.udp_unconnected().await?;
         let socket = Arc::new(socket);
         let send = DirectSend {
             socket: socket.clone(),

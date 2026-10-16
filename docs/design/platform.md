@@ -21,3 +21,16 @@
    | 提供系统 DNS | Android App 读不到 `/etc/resolv.conf`，要由 App 推送进来 |
 
    学 sing-box 的 `PlatformInterface`，把这些集中在一处定义；不要学 mihomo 那样用零散的全局变量 hook（`dialer.DefaultSocketHook`、`process.DefaultPackageNameResolver` 等，每处都要加注释 "never change type traits because it's used in CMFA"）。
+
+---
+
+## 现在的实现（`src/platform/`）
+
+| 能力 | 代码 | 说明 |
+|---|---|---|
+| 收发 IP 包 | `TunDevice` | 桌面上是 tun-rs 的网卡，测试里是假网卡，移动端以后包 App 交来的 fd |
+| 保护 socket | `Network`，实现 `dial::Protect` | 只在开了 `auto-route` 时创建，交给 `Dialer`。Windows、macOS 绑默认网卡（`monitor.rs`），Linux 打标记。Android 以后换成调 App 的 `protect(fd)` |
+| 对系统的修改 | `Takeover` | TUN 打开后创建：路由、系统 DNS、Windows 防火墙。由几部分组成，各自 drop 时撤销，所以中途失败也会撤销已经做的。`Instance::stop` 先撤销它，再停入站 |
+| 算路由、挑网卡 | `net.rs` | 不碰系统，三个平台共用，有单元测试 |
+
+各平台的做法见 [tun.md](tun.md) 第 4 节。移动端的 App 自己设置路由和 DNS，不用 `Takeover`。

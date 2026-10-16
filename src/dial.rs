@@ -1,7 +1,7 @@
 //! 拨号：内核里所有向外的 socket 都从这里创建。
 //!
-//! 出站连目标、代理出站连节点、DNS 发查询，都走这里，不各自建 socket。这样以后的
-//! 平台能力（Android 的 protect、绑定网卡）、detour 都只需要接在这一处。
+//! 出站连目标、代理出站连节点、DNS 发查询，都走这里（[`Dialer`]），不各自建 socket。
+//! 防止内核自己的 socket 被 TUN 吸回来（[`Protect`]）、以后的 detour 都只需要接在这一处。
 //!
 //! 这里只管"怎么连上"，不管"该连哪个 IP"：解析由调用方决定（见 direct 的 `resolve`）。
 
@@ -10,12 +10,13 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 use crate::dns::Late;
 use crate::session::Address;
@@ -65,11 +66,132 @@ pub trait PacketRecv: Send {
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(5 * 60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(75);
 
-/// 建一条 TCP 连接。
-pub async fn tcp(addr: SocketAddr) -> io::Result<TcpStream> {
-    let stream = TcpStream::connect(addr).await?;
-    configure_tcp(&stream);
-    Ok(stream)
+/// 内核自己的 socket 在连接、发送之前要做的事：开了自动路由时，系统的默认路由指向 TUN，
+/// 内核连出去的 socket 要绕开它，否则会被吸回 TUN 形成环路。桌面系统上是绑定物理网卡或者打标记，
+/// 以后 Android 上是 VpnService 的 `protect(fd)`。
+pub trait Protect: Send + Sync {
+    /// `dst` 是要连的地址，无连接的 UDP（发往哪里都行）是 None。UDP socket 调用时已经绑定了本地地址。
+    /// 返回错误时这个 socket 不能用：不能退回不保护的 socket，那样流量会绕回 TUN。
+    fn protect(&self, socket: SockRef<'_>, dst: Option<SocketAddr>) -> io::Result<()>;
+}
+
+/// 建向外的 socket。由 [`Instance`](crate::Instance) 创建（决定要不要 [`Protect`]），
+/// 交给 DNS 和出站；克隆很便宜。
+#[derive(Clone, Default)]
+pub struct Dialer {
+    protect: Option<Arc<dyn Protect>>,
+}
+
+impl std::fmt::Debug for Dialer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dialer")
+            .field("protected", &self.protect.is_some())
+            .finish()
+    }
+}
+
+impl Dialer {
+    pub fn new(protect: Arc<dyn Protect>) -> Self {
+        Dialer {
+            protect: Some(protect),
+        }
+    }
+
+    fn protect(&self, socket: SockRef<'_>, dst: Option<SocketAddr>) -> io::Result<()> {
+        match &self.protect {
+            Some(p) => p.protect(socket, dst),
+            None => Ok(()),
+        }
+    }
+
+    /// 建一条 TCP 连接。
+    pub async fn tcp(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+        let socket = match addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        self.protect(SockRef::from(&socket), Some(addr))?;
+        let stream = socket.connect(addr).await?;
+        configure_tcp(&stream);
+        Ok(stream)
+    }
+
+    /// 建一个不限定对方的 UDP socket，能和任何地址收发。本地端口由系统随机分配。
+    ///
+    /// 用双栈 socket：IPv4、IPv6 共用一个本地端口，发往哪种地址都不用再挑 socket。IPv4 地址收发时
+    /// 是 `::ffff:a.b.c.d` 的形式。Windows 上 IPv6 socket 默认只收发 IPv6，所以要显式关掉 IPV6_V6ONLY。
+    /// 本机不支持 IPv6 时退回只有 IPv4 的 socket；返回值说明是不是双栈。
+    pub async fn udp_unconnected(&self) -> io::Result<(UdpSocket, bool)> {
+        let (socket, dual_stack) = match udp_dual_stack() {
+            Ok(socket) => (socket, true),
+            Err(e) => {
+                tracing::debug!("建不了双栈 UDP socket，只用 IPv4: {e}");
+                (udp_bind(false).await?, false)
+            }
+        };
+        self.protect(SockRef::from(&socket), None)?;
+        Ok((socket, dual_stack))
+    }
+
+    /// 建一个只和 `server` 通信的 UDP socket。本地端口由系统随机分配。
+    pub async fn udp(&self, server: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = udp_bind(server.is_ipv6()).await?;
+        self.protect(SockRef::from(&socket), Some(server))?;
+        // connect 之后只会收到这个地址发来的包
+        socket.connect(server).await?;
+        Ok(socket)
+    }
+
+    /// 从多个候选 IP 里连上一个（Happy Eyeballs，RFC 8305 的简化版）。
+    ///
+    /// 先连第一个；ATTEMPT_DELAY 内没有结果就不再等它，同时开始连下一个，谁先连上用谁。
+    /// 某个尝试失败时立刻开始下一个。IPv4 和 IPv6 交替排列，
+    /// 这样一种协议不通时，另一种协议最多只晚 ATTEMPT_DELAY 开始。
+    ///
+    /// `late` 是解析时没等到的另一种记录（见 [`Dns::lookup`](crate::dns::Dns::lookup)）：查到了就和还没试的交替排进去；
+    /// 手上的都失败了还没查到，就等它。
+    pub async fn tcp_any(
+        &self,
+        ips: &[IpAddr],
+        mut late: Option<Late>,
+        port: u16,
+    ) -> io::Result<TcpStream> {
+        let mut queue = VecDeque::from(interleave(ips));
+        let mut attempts = Attempts::default();
+        let mut error = None;
+        loop {
+            if attempts.0.is_empty() {
+                match queue.pop_front() {
+                    Some(ip) => attempts.start(self, SocketAddr::new(ip, port)),
+                    // 全部失败，返回最后一个错误
+                    None if late.is_none() => {
+                        return Err(error.unwrap_or_else(|| {
+                            io::Error::new(io::ErrorKind::NotFound, "没有能连的 IP")
+                        }));
+                    }
+                    None => {}
+                }
+            }
+            tokio::select! {
+                result = attempts.next(), if !attempts.0.is_empty() => match result {
+                    // 返回时其余还在进行的尝试跟着 attempts 一起丢掉
+                    Ok(stream) => return Ok(stream),
+                    // 下一轮开始下一个
+                    Err(e) => error = Some(e),
+                },
+                _ = tokio::time::sleep(ATTEMPT_DELAY), if !queue.is_empty() => {
+                    let ip = queue.pop_front().expect("刚检查过不为空");
+                    attempts.start(self, SocketAddr::new(ip, port));
+                }
+                found = arrive(&mut late) => {
+                    late = None;
+                    // 晚到的是另一种协议，从它开始和剩下的交替
+                    let rest: Vec<_> = found.into_iter().chain(queue).collect();
+                    queue = interleave(&rest).into();
+                }
+            }
+        }
+    }
 }
 
 /// 内核里每条 TCP 连接（连出去的、入站接受的）都这样设置：关掉 Nagle（代理转发的数据不该再攒），
@@ -91,21 +213,6 @@ pub fn configure_tcp(stream: &TcpStream) {
 /// "端口不可达"后，下一次收包会报 ConnectionReset。
 pub fn udp_reset(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::ConnectionReset
-}
-
-/// 建一个不限定对方的 UDP socket，能和任何地址收发。本地端口由系统随机分配。
-///
-/// 用双栈 socket：IPv4、IPv6 共用一个本地端口，发往哪种地址都不用再挑 socket。IPv4 地址收发时
-/// 是 `::ffff:a.b.c.d` 的形式。Windows 上 IPv6 socket 默认只收发 IPv6，所以要显式关掉 IPV6_V6ONLY。
-/// 本机不支持 IPv6 时退回只有 IPv4 的 socket；返回值说明是不是双栈。
-pub async fn udp_unconnected() -> io::Result<(UdpSocket, bool)> {
-    match udp_dual_stack() {
-        Ok(socket) => Ok((socket, true)),
-        Err(e) => {
-            tracing::debug!("建不了双栈 UDP socket，只用 IPv4: {e}");
-            Ok((udp_bind(false).await?, false))
-        }
-    }
 }
 
 fn udp_dual_stack() -> io::Result<UdpSocket> {
@@ -142,62 +249,8 @@ pub fn udp_send_now(socket: &UdpSocket, buf: &[u8], to: Option<SocketAddr>) -> i
     Ok(())
 }
 
-/// 建一个只和 `server` 通信的 UDP socket。本地端口由系统随机分配。
-pub async fn udp(server: SocketAddr) -> io::Result<UdpSocket> {
-    let socket = udp_bind(server.is_ipv6()).await?;
-    // connect 之后只会收到这个地址发来的包
-    socket.connect(server).await?;
-    Ok(socket)
-}
-
 /// 两次尝试之间最多等多久（RFC 8305 建议 250ms）。
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
-
-/// 从多个候选 IP 里连上一个（Happy Eyeballs，RFC 8305 的简化版）。
-///
-/// 先连第一个；ATTEMPT_DELAY 内没有结果就不再等它，同时开始连下一个，谁先连上用谁。
-/// 某个尝试失败时立刻开始下一个。IPv4 和 IPv6 交替排列，
-/// 这样一种协议不通时，另一种协议最多只晚 ATTEMPT_DELAY 开始。
-///
-/// `late` 是解析时没等到的另一种记录（见 [`Dns::lookup`](crate::dns::Dns::lookup)）：查到了就和还没试的交替排进去；
-/// 手上的都失败了还没查到，就等它。
-pub async fn tcp_any(ips: &[IpAddr], mut late: Option<Late>, port: u16) -> io::Result<TcpStream> {
-    let mut queue = VecDeque::from(interleave(ips));
-    let mut attempts = Attempts::default();
-    let mut error = None;
-    loop {
-        if attempts.0.is_empty() {
-            match queue.pop_front() {
-                Some(ip) => attempts.start(SocketAddr::new(ip, port)),
-                // 全部失败，返回最后一个错误
-                None if late.is_none() => {
-                    return Err(error.unwrap_or_else(|| {
-                        io::Error::new(io::ErrorKind::NotFound, "没有能连的 IP")
-                    }));
-                }
-                None => {}
-            }
-        }
-        tokio::select! {
-            result = attempts.next(), if !attempts.0.is_empty() => match result {
-                // 返回时其余还在进行的尝试跟着 attempts 一起丢掉
-                Ok(stream) => return Ok(stream),
-                // 下一轮开始下一个
-                Err(e) => error = Some(e),
-            },
-            _ = tokio::time::sleep(ATTEMPT_DELAY), if !queue.is_empty() => {
-                let ip = queue.pop_front().expect("刚检查过不为空");
-                attempts.start(SocketAddr::new(ip, port));
-            }
-            found = arrive(&mut late) => {
-                late = None;
-                // 晚到的是另一种协议，从它开始和剩下的交替
-                let rest: Vec<_> = found.into_iter().chain(queue).collect();
-                queue = interleave(&rest).into();
-            }
-        }
-    }
-}
 
 /// 等晚到的解析结果，没有就一直等（这个分支不会被选中）。
 async fn arrive(late: &mut Option<Late>) -> Vec<IpAddr> {
@@ -209,11 +262,11 @@ async fn arrive(late: &mut Option<Late>) -> Vec<IpAddr> {
 
 /// 同时进行的连接尝试。在调用方的 future 里轮询，不另开任务：连接被取消（比如停止内核）时它们一起结束。
 #[derive(Default)]
-struct Attempts(Vec<Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>>);
+struct Attempts<'a>(Vec<Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + 'a>>>);
 
-impl Attempts {
-    fn start(&mut self, addr: SocketAddr) {
-        self.0.push(Box::pin(tcp(addr)));
+impl<'a> Attempts<'a> {
+    fn start(&mut self, dialer: &'a Dialer, addr: SocketAddr) {
+        self.0.push(Box::pin(dialer.tcp(addr)));
     }
 
     /// 等下一个结束的尝试。尝试最多几个，每次唤醒都挨个查一遍就行。
@@ -274,10 +327,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             vec![IpAddr::from([127, 0, 0, 1])]
         });
-        let stream = tcp_any(&[refused], Some(late), port).await.unwrap();
+        let dialer = Dialer::default();
+        let stream = dialer.tcp_any(&[refused], Some(late), port).await.unwrap();
         assert_eq!(stream.peer_addr().unwrap().port(), port);
 
         // 没有晚到的：返回最后一个错误
-        assert!(tcp_any(&[refused], None, port).await.is_err());
+        assert!(dialer.tcp_any(&[refused], None, port).await.is_err());
     }
 }

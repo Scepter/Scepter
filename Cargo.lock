@@ -757,8 +757,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "etherparse",
+ "getifaddrs",
  "ipnet",
  "libc",
+ "netlink-packet-core 0.9.0",
+ "netlink-packet-route 0.33.0",
+ "netlink-sys",
+ "route_manager",
  "serde",
  "serde_yaml_ng",
  "socket2",
@@ -767,6 +772,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tun-rs",
+ "windows-sys",
 ]
 
 [[package]]

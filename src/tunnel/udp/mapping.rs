@@ -556,7 +556,7 @@ outbounds: [{ tag: direct, type: direct }]
 route: { final: direct }
 limits: { udp-timeout: 3m }";
         let config = crate::config::Config::parse(text).unwrap();
-        let tunnel = Arc::new(crate::config::build::build(&config).unwrap());
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
         let (replies, _) = mpsc::channel(1);
         let mut mapping = Mapping::new(tunnel, "in".into(), addr(), replies);
         assert_eq!(mapping.idle_timeout(), NO_CHANNEL_IDLE_TIMEOUT);

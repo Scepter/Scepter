@@ -37,12 +37,16 @@ inbounds:
   #   type: direct
   #   listen: 127.0.0.1:10080
 
-  # TUN 网卡：接管路由到这块网卡的所有 TCP/UDP。需要管理员权限；系统路由表目前要自己设置
+  # TUN 网卡：接管路由到这块网卡的所有 TCP/UDP。需要管理员权限（Windows 还要 wintun.dll）
   # - tag: tun-in
   #   type: tun
   #   address: [172.19.0.1/30, "fdfe:dcba:9876::1/126"]   # 网卡地址，IPv4、IPv6 各最多一个；不写默认 172.19.0.1/30
-  #   system-dns: true          # 发往网卡地址下一个地址（172.19.0.2）53 端口的查询直接交给 DNS 模块
-  #                             # 把系统 DNS 设成这个地址目前要手动做
+  #   system-dns: true          # 把系统 DNS 设成网卡地址的下一个（172.19.0.2），发往那里的查询直接交给 DNS 模块
+  #                             # Linux 要 systemd-resolved；macOS 还不支持
+  #   auto-route: true          # 把默认路由指向网卡（本机网段除外），退出时改回来；不开时路由表要自己设置
+  #   route-exclude: [10.0.0.0/8]   # 不进网卡的网段（要 auto-route）
+  #   strict-route: true        # 网卡接不住的流量不让走：address 没有 IPv6 时禁止 IPv6；
+  #                             # Windows 上开了 system-dns 时，禁止发往其他网卡 DNS 的查询（要 auto-route）
 
 outbounds:
   - tag: direct

@@ -11,15 +11,18 @@ use anyhow::{Context, bail};
 use ipnet::IpNet;
 use tokio::sync::Semaphore;
 
-use super::{ActionConfig, Config, InboundConfig, LimitsConfig, MatchConfig, RuleConfig, tun_peer};
-use crate::dial;
+use super::{
+    ActionConfig, Config, InboundConfig, LimitsConfig, MatchConfig, RuleConfig, TunConfig, tun_peer,
+};
+use crate::dial::{self, Dialer};
 use crate::dns::Dns;
 use crate::outbound::Outbound;
 use crate::route::{Action, Router, Rule};
 use crate::session::Address;
 use crate::tunnel::Tunnel;
 
-pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
+/// `dialer` 是内核建向外 socket 的地方，交给 DNS 和出站。
+pub fn build(config: &Config, dialer: &Dialer) -> anyhow::Result<Tunnel> {
     check_limits(&config.limits)?;
 
     let mut inbounds = HashSet::new();
@@ -36,11 +39,11 @@ pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
         Ok(())
     };
 
-    let dns = Dns::new(&config.dns, &config.limits)?;
+    let dns = Dns::new(&config.dns, &config.limits, dialer)?;
 
     let mut outbounds = HashMap::new();
     for c in &config.outbounds {
-        let outbound = Arc::new(Outbound::new(c, &dns)?);
+        let outbound = Arc::new(Outbound::new(c, &dns, dialer)?);
         if let Some(old) = outbounds.insert(outbound.tag.clone(), outbound) {
             bail!("出站 tag `{}` 重复", old.tag);
         }
@@ -61,18 +64,26 @@ pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
     }
 
     let mut rules = Vec::new();
-    for c in &config.inbounds {
-        if let InboundConfig::Tun {
-            tag,
-            address,
-            system_dns,
-        } = c
-        {
-            check_tun_address(address).with_context(|| format!("入站 {tag}"))?;
-            if *system_dns {
-                rules.push(system_dns_rule(tag, address));
-            }
+    let tuns: Vec<_> = config
+        .inbounds
+        .iter()
+        .filter_map(|c| match c {
+            InboundConfig::Tun(tun) => Some(tun),
+            _ => None,
+        })
+        .collect();
+    for tun in &tuns {
+        check_tun(tun).with_context(|| format!("入站 {}", tun.tag))?;
+        if tun.system_dns {
+            rules.push(system_dns_rule(&tun.tag, &tun.address));
         }
+    }
+    // 默认路由、系统 DNS 都只有一份，两块网卡抢着改只会互相覆盖
+    if tuns.iter().filter(|t| t.auto_route).count() > 1 {
+        bail!("最多一个 TUN 入站开 auto-route");
+    }
+    if tuns.iter().filter(|t| t.system_dns).count() > 1 {
+        bail!("最多一个 TUN 入站开 system-dns");
     }
     for (i, c) in config.route.rules.iter().enumerate() {
         let rule = build_rule(c, &outbound, &check_inbound)
@@ -131,7 +142,30 @@ fn system_dns_rule(tag: &str, address: &[IpNet]) -> Rule {
     Rule::new(&matcher, None, Some(Action::HijackDns))
 }
 
-/// 检查 TUN 网卡地址：至少一个，IPv4、IPv6 各最多一个，网段里要有网卡地址的下一个地址。
+/// 检查 TUN 入站的设置。
+fn check_tun(tun: &TunConfig) -> anyhow::Result<()> {
+    check_tun_address(&tun.address)?;
+    if !tun.auto_route {
+        if !tun.route_exclude.is_empty() {
+            bail!("route-exclude 要和 auto-route 一起用");
+        }
+        if tun.strict_route {
+            bail!("strict-route 要和 auto-route 一起用");
+        }
+    }
+    if cfg!(target_os = "macos") && tun.system_dns {
+        bail!("macOS 上还不支持 system-dns");
+    }
+    for net in &tun.route_exclude {
+        if tun.address.iter().any(|a| net.contains(&a.addr())) {
+            bail!("route-exclude 的 {net} 包含了网卡自己的地址");
+        }
+    }
+    Ok(())
+}
+
+/// 检查 TUN 网卡地址：至少一个，IPv4、IPv6 各最多一个，是普通的单播地址，
+/// 网段里要有网卡地址的下一个地址。
 fn check_tun_address(address: &[IpNet]) -> anyhow::Result<()> {
     if address.is_empty() {
         bail!("address 不能为空");
@@ -142,6 +176,10 @@ fn check_tun_address(address: &[IpNet]) -> anyhow::Result<()> {
             .any(|n| n.addr().is_ipv4() == net.addr().is_ipv4())
         {
             bail!("address 里 IPv4、IPv6 各最多写一个");
+        }
+        let ip = net.addr();
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+            bail!("网卡地址 {ip} 要是普通的单播地址");
         }
         if tun_peer(net).is_none() {
             bail!(
@@ -190,14 +228,14 @@ inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:1080' }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route: {route}"
         );
-        build(&Config::parse(&text)?)
+        build(&Config::parse(&text)?, &Dialer::default())
     }
 
     /// 根目录的 config.yaml 是范本，配置结构改了它也要跟着改。
     #[test]
     fn sample() {
         let config = Config::parse(include_str!("../../config.yaml")).unwrap();
-        build(&config).unwrap();
+        build(&config, &Dialer::default()).unwrap();
     }
 
     #[test]
@@ -261,6 +299,36 @@ limits: {limits}"
         assert!(build_limits("{ udp-timeout: 25h }").is_err());
         assert!(build_limits("{ udp-buffer: 32KiB }").is_err());
         assert!(build_limits("{ tcp-connections: 0 }").is_err());
+    }
+
+    #[test]
+    fn tun_options() {
+        let build_tuns = |tuns: &str| {
+            let text = format!(
+                "dns: {{ servers: [{{ tag: d, address: 'udp://1.1.1.1' }}], final: d }}
+inbounds: {tuns}
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ final: direct }}"
+            );
+            build(&Config::parse(&text)?, &Dialer::default())
+        };
+        assert!(build_tuns("[{ tag: t, type: tun }]").is_ok());
+        assert!(
+            build_tuns(
+                "[{ tag: t, type: tun, auto-route: true, strict-route: true, route-exclude: 10.0.0.0/8 }]"
+            )
+            .is_ok()
+        );
+        for bad in [
+            "[{ tag: t, type: tun, strict-route: true }]",
+            "[{ tag: t, type: tun, route-exclude: 10.0.0.0/8 }]",
+            "[{ tag: t, type: tun, auto-route: true, route-exclude: 172.16.0.0/12 }]",
+            "[{ tag: t, type: tun, address: 127.0.0.1/30 }]",
+            "[{ tag: a, type: tun, auto-route: true }, { tag: b, type: tun, auto-route: true, address: 172.19.0.5/30 }]",
+            "[{ tag: a, type: tun, system-dns: true }, { tag: b, type: tun, system-dns: true, address: 172.19.0.5/30 }]",
+        ] {
+            assert!(build_tuns(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

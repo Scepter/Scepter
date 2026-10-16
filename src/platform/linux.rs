@@ -1,0 +1,383 @@
+//! Linux：策略路由（ip rule）+ 单独的路由表，做法和 sing-box 一样；系统 DNS 交给 systemd-resolved。
+//!
+//! 防回环不用挑网卡：内核自己的 socket 打上标记 [`MARK`]，第一条规则让带标记的包跳过 TUN 的规则，
+//! 照常查 main 表。换网卡由系统自己处理，不用监控。
+//!
+//! 每种 IP 的规则（优先级从 [`PRIORITY`] 开始，越小越先看）：
+//!
+//! | 规则 | 作用 |
+//! |---|---|
+//! | 带标记的包，跳到最后 | 内核自己的连接不进 TUN |
+//! | 查 main 表，但不要其中前缀长度为 0 的（默认路由） | 本机网段、别的 VPN 的具体路由照常用 |
+//! | 从 TUN 进来的包，跳到最后 | 不把 TUN 的包又送回 TUN |
+//! | 别的情况查 [`TABLE`]（里面是指向 TUN 的路由） | 见下面 |
+//!
+//! "别的情况"：IPv4 是转发的包、还没选源地址的本机包、源地址在 TUN 网段里的本机包；
+//! IPv6 是还没选源地址的、源地址在 TUN 网段里的本机包。本机服务已经用物理网卡地址发出的包
+//! （比如回复外面连进来的连接）不进 TUN。
+//!
+//! 规则和路由都标上 [`PROTOCOL`]，撤销、清理上次没撤掉的（程序被强杀）时按它找，不碰别人的。
+//! 路由表里的路由都指向 TUN，网卡关掉时系统自己删掉，不用另外撤。
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::process::Command;
+use std::sync::Arc;
+
+use ipnet::IpNet;
+use netlink_packet_core::{
+    NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NetlinkHeader, NetlinkMessage,
+    NetlinkPayload,
+};
+use netlink_packet_route::route::{
+    RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
+};
+use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage};
+use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
+use netlink_sys::{Socket, protocols::NETLINK_ROUTE};
+use socket2::SockRef;
+
+use super::route_ranges;
+use crate::config::{TunConfig, tun_peer};
+use crate::dial::Protect;
+
+/// 内核自己的 socket 打的标记（同 sing-box 的默认值）。
+const MARK: u32 = 0x2022;
+/// 指向 TUN 的路由放在这张表里（同 sing-box 的默认值）。
+const TABLE: u32 = 2022;
+/// 第一条规则的优先级。系统自带的规则是 0（local）、32766（main）、32767（default）。
+const PRIORITY: u32 = 9000;
+/// 系统的 main 表。
+const MAIN: u32 = 254;
+/// 什么都不做的规则，"跳到最后"跳到这里，之后接着查 main 表。
+const NOP: u32 = PRIORITY + 10;
+/// 我们加的规则和路由标的"来源"（路由协议号）。系统用了 0～4 和一些常见的路由软件，这个没人用。
+const PROTOCOL: RouteProtocol = RouteProtocol::Other(233);
+
+/// 给内核自己的 socket 打标记。
+pub struct Network;
+
+impl Network {
+    pub fn new() -> io::Result<Self> {
+        Ok(Network)
+    }
+}
+
+impl Protect for Network {
+    fn protect(&self, socket: SockRef<'_>, _dst: Option<std::net::SocketAddr>) -> io::Result<()> {
+        socket.set_mark(MARK)
+    }
+}
+
+/// 网卡打开后对系统的修改，drop 时撤销（撤销失败只记日志）。
+pub struct Takeover {
+    // 按撤销的顺序排：先撤规则，流量不再进网卡；再还原 DNS
+    _rules: Option<Rules>,
+    _dns: Option<Dns>,
+}
+
+impl Takeover {
+    pub fn new(
+        device: &Arc<tun_rs::AsyncDevice>,
+        config: &TunConfig,
+        _network: Option<&Network>,
+    ) -> io::Result<Self> {
+        let name = device.name()?;
+        let rules = if config.auto_route {
+            Some(Rules::add(device.if_index()?, &name, config)?)
+        } else {
+            None
+        };
+        let dns = if config.system_dns {
+            Some(Dns::set(&name, &config.address)?)
+        } else {
+            None
+        };
+        Ok(Takeover {
+            _rules: rules,
+            _dns: dns,
+        })
+    }
+}
+
+/// 加过的规则。
+struct Rules {
+    netlink: Netlink,
+}
+
+impl Rules {
+    fn add(index: u32, name: &str, config: &TunConfig) -> io::Result<Self> {
+        let netlink = Netlink::new()?;
+        // 上次被强杀时留下的规则，现在不清掉会把流量引到不存在的网卡
+        netlink.delete_rules()?;
+        let rules = Rules { netlink };
+        for net in route_ranges(&config.address, &config.route_exclude) {
+            rules.netlink.add_route(net, index)?;
+        }
+        for v6 in [false, true] {
+            let tun_net = config.address.iter().find(|n| n.addr().is_ipv6() == v6);
+            for rule in rule_list(v6, tun_net.copied(), name, config.strict_route) {
+                rules.netlink.add_rule(rule)?;
+            }
+        }
+        Ok(rules)
+    }
+}
+
+impl Drop for Rules {
+    fn drop(&mut self) {
+        if let Err(e) = self.netlink.delete_rules() {
+            tracing::warn!("删除路由规则失败: {e}");
+        }
+    }
+}
+
+/// 一种 IP 的规则。`tun_net` 是网卡这种 IP 的地址，没有时这种 IP 不进网卡。
+fn rule_list(v6: bool, tun_net: Option<IpNet>, tun: &str, strict: bool) -> Vec<RuleMessage> {
+    let rule = |priority| new_rule(v6, priority);
+    let mut list = Vec::new();
+    let Some(tun_net) = tun_net else {
+        // 没有 IPv6 地址时，IPv6 进不了网卡，干脆不让走（内核自己的连接照常）
+        if strict && v6 {
+            let mut unreachable = rule(PRIORITY + 1);
+            unreachable.header.action = RuleAction::Unreachable;
+            list.extend([marked(rule(PRIORITY)), unreachable, rule(NOP)]);
+        }
+        return list;
+    };
+    list.push(marked(rule(PRIORITY)));
+
+    let mut main = rule(PRIORITY + 1);
+    main.header.action = RuleAction::ToTable;
+    main.attributes.extend([
+        RuleAttribute::Table(MAIN),
+        RuleAttribute::SuppressPrefixLen(0),
+    ]);
+    list.push(main);
+
+    let mut from_tun = rule(PRIORITY + 2);
+    from_tun.header.action = RuleAction::Goto;
+    from_tun
+        .attributes
+        .extend([RuleAttribute::Iifname(tun.into()), RuleAttribute::Goto(NOP)]);
+    list.push(from_tun);
+
+    let lookup = |priority, from: Option<IpNet>, iif_lo: Option<bool>| {
+        let mut r = rule(priority);
+        r.header.action = RuleAction::ToTable;
+        r.attributes.push(RuleAttribute::Table(TABLE));
+        if let Some(net) = from {
+            set_source(&mut r, net);
+        }
+        if let Some(lo) = iif_lo {
+            r.attributes.push(RuleAttribute::Iifname("lo".into()));
+            if !lo {
+                r.header.flags |= RuleFlags::Invert;
+            }
+        }
+        r
+    };
+    if v6 {
+        list.push(lookup(PRIORITY + 3, Some(tun_net.trunc()), Some(true)));
+        // 源地址已经选好、又不在 TUN 网段里的本机包不进 TUN（还没选源地址时，带源地址条件的规则都不算匹配）
+        for half in ["::/1", "8000::/1"] {
+            let mut skip = rule(PRIORITY + 4);
+            skip.header.action = RuleAction::Goto;
+            set_source(&mut skip, half.parse().expect("合法的网段"));
+            skip.attributes.extend([
+                RuleAttribute::Iifname("lo".into()),
+                RuleAttribute::Goto(NOP),
+            ]);
+            list.push(skip);
+        }
+        list.push(lookup(PRIORITY + 5, None, None));
+    } else {
+        let unspecified = IpNet::from(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        list.extend([
+            lookup(PRIORITY + 3, None, Some(false)),
+            lookup(PRIORITY + 3, Some(unspecified), Some(true)),
+            lookup(PRIORITY + 3, Some(tun_net.trunc()), Some(true)),
+        ]);
+    }
+    list.push(rule(NOP));
+    list
+}
+
+fn new_rule(v6: bool, priority: u32) -> RuleMessage {
+    let mut rule = RuleMessage::default();
+    rule.header.family = family(v6);
+    rule.header.action = RuleAction::Nop;
+    rule.attributes.extend([
+        RuleAttribute::Priority(priority),
+        RuleAttribute::Protocol(PROTOCOL),
+    ]);
+    rule
+}
+
+/// 带标记的包跳到最后。
+fn marked(mut rule: RuleMessage) -> RuleMessage {
+    rule.header.action = RuleAction::Goto;
+    rule.attributes.extend([
+        RuleAttribute::FwMark(MARK),
+        RuleAttribute::FwMask(u32::MAX),
+        RuleAttribute::Goto(NOP),
+    ]);
+    rule
+}
+
+fn set_source(rule: &mut RuleMessage, net: IpNet) {
+    rule.header.src_len = net.prefix_len();
+    rule.attributes.push(RuleAttribute::Source(net.network()));
+}
+
+fn family(v6: bool) -> AddressFamily {
+    if v6 {
+        AddressFamily::Inet6
+    } else {
+        AddressFamily::Inet
+    }
+}
+
+/// 一个 netlink 连接，一次发一个请求，等系统确认。
+struct Netlink {
+    socket: Socket,
+}
+
+impl Netlink {
+    fn new() -> io::Result<Self> {
+        let mut socket = Socket::new(NETLINK_ROUTE)?;
+        socket.bind_auto()?;
+        socket.connect(&netlink_sys::SocketAddr::new(0, 0))?;
+        Ok(Netlink { socket })
+    }
+
+    fn add_route(&self, net: IpNet, index: u32) -> io::Result<()> {
+        let mut route = RouteMessage::default();
+        route.header.address_family = family(net.addr().is_ipv6());
+        route.header.destination_prefix_length = net.prefix_len();
+        route.header.protocol = PROTOCOL;
+        route.header.scope = RouteScope::Link;
+        route.header.kind = RouteType::Unicast;
+        route.attributes.extend([
+            RouteAttribute::Destination(RouteAddress::from(net.network())),
+            RouteAttribute::Oif(index),
+            RouteAttribute::Table(TABLE),
+        ]);
+        self.request(
+            RouteNetlinkMessage::NewRoute(route),
+            NLM_F_CREATE | NLM_F_EXCL,
+        )
+    }
+
+    fn add_rule(&self, rule: RuleMessage) -> io::Result<()> {
+        self.request(
+            RouteNetlinkMessage::NewRule(rule),
+            NLM_F_CREATE | NLM_F_EXCL,
+        )
+    }
+
+    /// 删掉所有标了 [`PROTOCOL`] 的规则：只给出来源，系统每次删一条匹配的，删到没有为止。
+    fn delete_rules(&self) -> io::Result<()> {
+        for v6 in [false, true] {
+            loop {
+                let mut rule = RuleMessage::default();
+                rule.header.family = family(v6);
+                rule.attributes.push(RuleAttribute::Protocol(PROTOCOL));
+                match self.request(RouteNetlinkMessage::DelRule(rule), 0) {
+                    Ok(()) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => break,
+                    // 系统不支持 IPv6
+                    Err(e) if v6 && e.raw_os_error() == Some(libc::EAFNOSUPPORT) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn request(&self, message: RouteNetlinkMessage, flags: u16) -> io::Result<()> {
+        let mut header = NetlinkHeader::default();
+        header.flags = NLM_F_REQUEST | NLM_F_ACK | flags;
+        let mut message = NetlinkMessage::new(header, NetlinkPayload::InnerMessage(message));
+        message.finalize();
+        let mut buf = vec![0; message.buffer_len()];
+        message.serialize(&mut buf);
+        self.socket.send(&buf, 0)?;
+        let (reply, _) = self.socket.recv_from_full()?;
+        let reply = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&reply)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        match reply.payload {
+            NetlinkPayload::Error(e) if e.code.is_some() => Err(e.to_io()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// 让 systemd-resolved 把所有域名的查询发给网卡上的 DNS 地址，drop 时还原。
+struct Dns {
+    tun: String,
+}
+
+impl Dns {
+    fn set(tun: &str, address: &[IpNet]) -> io::Result<Self> {
+        let servers: Vec<String> = address
+            .iter()
+            .map(|net| tun_peer(net).expect("config::build 检查过").to_string())
+            .collect();
+        let mut args = vec!["dns", tun];
+        args.extend(servers.iter().map(String::as_str));
+        resolvectl(&args)?;
+        let dns = Dns { tun: tun.into() };
+        // "~." 是所有域名；同样是 ~. 时，default-route 的网卡才会被选上
+        resolvectl(&["domain", tun, "~."])?;
+        resolvectl(&["default-route", tun, "true"])?;
+        Ok(dns)
+    }
+}
+
+impl Drop for Dns {
+    fn drop(&mut self) {
+        if let Err(e) = resolvectl(&["revert", &self.tun]) {
+            tracing::warn!("还原 TUN 网卡的 DNS 设置失败: {e}");
+        }
+    }
+}
+
+fn resolvectl(args: &[&str]) -> io::Result<()> {
+    let output = Command::new("resolvectl")
+        .args(args)
+        .output()
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("system-dns 要用 systemd-resolved，运行 resolvectl 失败: {e}"),
+            )
+        })?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "resolvectl {} 失败: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules() {
+        let net = Some("172.19.0.1/30".parse().unwrap());
+        assert_eq!(rule_list(false, net, "tun0", false).len(), 7);
+        assert!(rule_list(true, None, "tun0", false).is_empty());
+        assert!(rule_list(false, None, "tun0", true).is_empty());
+        // strict：没有 IPv6 地址时 IPv6 不让走，但内核自己的连接照常
+        let strict = rule_list(true, None, "tun0", true);
+        assert_eq!(strict.len(), 3);
+        assert_eq!(strict[1].header.action, RuleAction::Unreachable);
+        let net6 = Some("fdfe::1/126".parse().unwrap());
+        assert_eq!(rule_list(true, net6, "tun0", true).len(), 8);
+    }
+}

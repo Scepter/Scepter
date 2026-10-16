@@ -1,7 +1,7 @@
 //! 网卡上的 IP 包：解析出 TCP/UDP 的地址，原地改写 TCP 包的地址和端口，构造 UDP 回包。
 //!
-//! 只认不分片、没有 IPv6 扩展头的 TCP/UDP 包；其他的包（包括格式不对的、UDP 校验和不对的）解析不出来，
-//! 由调用方丢掉。分片不重组：超过 MTU 的 UDP 包收不到。
+//! 只认不分片的 TCP/UDP 包，IPv6 的逐跳选项、路由、目的选项扩展头跳过；其他的包（包括格式不对的、
+//! UDP 校验和不对的）解析不出来，由调用方丢掉。分片由 [`super::frag`] 先重组。
 //!
 //! UDP 的内容直接交出去，所以校验和在这里验；TCP 包只改写地址，校验和增量更新，坏包照样是坏的，
 //! 由系统协议栈丢掉。
@@ -12,6 +12,14 @@ use etherparse::PacketBuilder;
 
 const TCP: u8 = 6;
 const UDP: u8 = 17;
+/// 能跳过的 IPv6 扩展头。
+const HOP_BY_HOP: u8 = 0;
+const ROUTING: u8 = 43;
+const DEST_OPTS: u8 = 60;
+/// IPv6 分片头。
+pub(super) const FRAGMENT: u8 = 44;
+/// 最多跳过几个扩展头。正常的包只有一两个。
+const MAX_EXTENSIONS: usize = 8;
 /// 构造回包用的 TTL。
 const TTL: u8 = 64;
 
@@ -47,15 +55,16 @@ pub fn parse(buf: &[u8]) -> Option<Packet> {
             let dst = <[u8; 4]>::try_from(&buf[16..20]).ok()?;
             (src.into(), dst.into(), buf[9], ihl, len)
         }
-        // 扩展头（包括分片头）不处理：下一个头必须直接是 TCP/UDP
         6 if buf.len() >= 40 => {
             let len = 40 + usize::from(u16_at(buf, 4));
             if len > buf.len() {
                 return None;
             }
+            // 跳过扩展头后下一个头必须是 TCP/UDP，分片头、AH、ESP 等都不认
+            let (proto, l4, _) = ipv6_next(&buf[..len])?;
             let src = <[u8; 16]>::try_from(&buf[8..24]).ok()?;
             let dst = <[u8; 16]>::try_from(&buf[24..40]).ok()?;
-            (src.into(), dst.into(), buf[6], 40, len)
+            (src.into(), dst.into(), proto, l4, len)
         }
         _ => return None,
     };
@@ -160,7 +169,55 @@ pub fn udp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> 
     Some(packet)
 }
 
-fn u16_at(buf: &[u8], at: usize) -> u16 {
+/// 跳过 IPv6 包里能跳过的扩展头，返回（下一个头的类型，它在包里的位置，写着这个类型的字段的位置）。
+/// `buf` 是整个包，不含尾部填充。
+pub(super) fn ipv6_next(buf: &[u8]) -> Option<(u8, usize, usize)> {
+    let (mut next, mut at, mut field) = (buf[6], 40, 6);
+    for _ in 0..=MAX_EXTENSIONS {
+        if !matches!(next, HOP_BY_HOP | ROUTING | DEST_OPTS) {
+            return Some((next, at, field));
+        }
+        let len = buf.get(at + 1).map(|&n| (usize::from(n) + 1) * 8)?;
+        let header = buf.get(at..at + len)?;
+        let ok = match next {
+            // 路由头里还有没走到的中转地址：目标地址不是最终目标，校验和的伪头也不一样，不支持
+            ROUTING => header[3] == 0,
+            _ => options_ok(&header[2..]),
+        };
+        if !ok {
+            return None;
+        }
+        field = at;
+        next = header[0];
+        at += len;
+    }
+    None
+}
+
+/// 逐跳选项、目的选项里的选项都能忽略：选项类型的最高两位是 00 表示"不认识就跳过"，
+/// 别的值要求不认识的节点丢包或者回 ICMP 错误（RFC 8200 4.2）。填充选项（0、1）也是 00。
+fn options_ok(mut options: &[u8]) -> bool {
+    while let Some(&kind) = options.first() {
+        if kind >> 6 != 0 {
+            return false;
+        }
+        // Pad1 只有一个字节，其他选项是类型、长度、内容
+        let len = match kind {
+            0 => 1,
+            _ => match options.get(1) {
+                Some(&n) => 2 + usize::from(n),
+                None => return false,
+            },
+        };
+        let Some(rest) = options.get(len..) else {
+            return false;
+        };
+        options = rest;
+    }
+    true
+}
+
+pub(super) fn u16_at(buf: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([buf[at], buf[at + 1]])
 }
 
@@ -190,14 +247,14 @@ fn l4_checksum_ok(buf: &[u8], proto: u8, segment: &[u8]) -> bool {
 }
 
 /// 按 16 位累加，最后不满 16 位的补 0。
-fn sum(data: &[u8], mut acc: u32) -> u32 {
+pub(super) fn sum(data: &[u8], mut acc: u32) -> u32 {
     for c in data.chunks(2) {
         acc += u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]));
     }
     acc
 }
 
-fn fold(mut acc: u32) -> u16 {
+pub(super) fn fold(mut acc: u32) -> u16 {
     while acc > 0xffff {
         acc = (acc & 0xffff) + (acc >> 16);
     }
@@ -331,5 +388,49 @@ mod tests {
         let mut zero = v6.clone();
         zero[46..48].fill(0);
         assert!(parse(&zero).is_none());
+    }
+
+    /// 在 IPv6 包的固定头后面插一个扩展头。
+    fn with_extension(packet: &[u8], kind: u8, mut header: Vec<u8>) -> Vec<u8> {
+        header[0] = packet[6];
+        let mut out = packet[..40].to_vec();
+        out[6] = kind;
+        let len = u16_at(packet, 4) + header.len() as u16;
+        out[4..6].copy_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&packet[40..]);
+        out
+    }
+
+    #[test]
+    fn ipv6_extension_headers() {
+        let (src, dst) = (addr("[fdfe::1]:5000"), addr("[2001:db8::1]:53"));
+        let packet = udp(src, dst, b"hello").unwrap();
+        // 逐跳选项（一个 PadN 选项）后面再跟一个目的选项
+        let pad = vec![0, 0, 1, 4, 0, 0, 0, 0];
+        let inner = with_extension(&packet, DEST_OPTS, pad.clone());
+        let both = with_extension(&inner, HOP_BY_HOP, pad.clone());
+        let p = parse(&both).unwrap();
+        assert_eq!((p.proto, p.src, p.dst), (Proto::Udp, src, dst));
+        assert_eq!(p.payload(&both), b"hello");
+        // 走完了的路由头可以跳过，还有中转地址的不行
+        let routing = |left| with_extension(&packet, ROUTING, vec![0, 0, 4, left, 0, 0, 0, 0]);
+        assert!(parse(&routing(0)).is_some());
+        assert!(parse(&routing(1)).is_none());
+        // AH、分片头不认；扩展头的长度超出包
+        assert!(parse(&with_extension(&packet, 51, pad.clone())).is_none());
+        assert!(parse(&with_extension(&packet, FRAGMENT, pad.clone())).is_none());
+        let mut long = with_extension(&packet, DEST_OPTS, pad.clone());
+        long[41] = 200;
+        assert!(parse(&long).is_none());
+        // 要求不认识就丢包的选项（Jumbo Payload，类型 0xc2）
+        let jumbo = with_extension(&packet, HOP_BY_HOP, vec![0, 0, 0xc2, 4, 0, 0, 0, 0]);
+        assert!(parse(&jumbo).is_none());
+        // 扩展头太多
+        let mut many = packet.clone();
+        for _ in 0..=MAX_EXTENSIONS {
+            many = with_extension(&many, DEST_OPTS, pad.clone());
+        }
+        assert!(parse(&many).is_none());
     }
 }

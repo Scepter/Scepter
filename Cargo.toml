@@ -7,10 +7,12 @@ edition = "2024"
 anyhow = "1.0.104"
 # 构造 TUN 的 UDP 回包
 etherparse = "0.16"
+# 列出网卡地址和网段（自动路由时挑出站网卡；tun-rs 也依赖它）
+getifaddrs = "0.6"
 ipnet = { version = "2.12.2", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_yaml_ng = "0.10.0"
-socket2 = "0.6.5"
+socket2 = { version = "0.6.5", features = ["all"] }
 tokio = { version = "1.53.3", features = ["full"] }
 # TaskTracker：停止时等所有任务结束
 tokio-util = { version = "0.7.18", features = ["rt"] }
@@ -24,6 +26,26 @@ tokio = { version = "1.53.3", features = ["full", "test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
+
+# 自动路由：改路由表、规则、DNS
+[target.'cfg(target_os = "linux")'.dependencies]
+netlink-packet-core = "0.9"
+netlink-packet-route = "0.33"
+netlink-sys = "0.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+route_manager = "0.2.16"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Rpc",
+] }
 
 
 [patch.crates-io]

@@ -43,18 +43,36 @@ pub enum InboundConfig {
         tag: String,
         listen: SocketAddr,
     },
-    /// TUN 网卡：接管路由到这块网卡上的所有 TCP/UDP 流量。接管哪些 IP 由系统路由表决定，内核暂不修改。
-    Tun {
-        tag: String,
-        /// 网卡自己的地址，IPv4、IPv6 各最多一个。网段里要有网卡地址的下一个地址：
-        /// 转发 TCP 时用它当源地址，`system-dns` 也在这个地址上。
-        #[serde(default = "default_tun_address", deserialize_with = "one_or_many")]
-        address: Vec<IpNet>,
-        /// 发往 `address` 下一个地址 53 端口的查询直接交给 DNS 模块（隐含一条最前面的 hijack-dns 规则）。
-        /// 把系统 DNS 设置成这个地址的部分还没做，现在要手动设置。
-        #[serde(default, rename = "system-dns")]
-        system_dns: bool,
-    },
+    /// TUN 网卡：接管路由到这块网卡上的所有 TCP/UDP 流量。
+    Tun(TunConfig),
+}
+
+/// 哪些流量进网卡由系统路由表决定。默认内核不改路由表（只有网卡自己的网段），
+/// 开了 `auto-route` 才把默认路由指向网卡。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TunConfig {
+    pub tag: String,
+    /// 网卡自己的地址，IPv4、IPv6 各最多一个。网段里要有网卡地址的下一个地址：
+    /// 转发 TCP 时用它当源地址，`system-dns` 也在这个地址上。
+    #[serde(default = "default_tun_address", deserialize_with = "one_or_many")]
+    pub address: Vec<IpNet>,
+    /// 把系统 DNS 设成 `address` 的下一个地址，发往那里 53 端口的查询直接交给 DNS 模块
+    /// （隐含一条最前面的 hijack-dns 规则）。macOS 上还不支持。
+    #[serde(default)]
+    pub system_dns: bool,
+    /// 把系统的默认路由指向网卡，`address` 里有的那种 IP 全部进网卡（本机网段除外）。
+    /// 内核自己连出去的 socket 会绑定物理网卡（Linux 上是打标记），不会绕回网卡。
+    #[serde(default)]
+    pub auto_route: bool,
+    /// 开了 `auto-route` 时不进网卡的网段。
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub route_exclude: Vec<IpNet>,
+    /// 开了 `auto-route` 时，网卡接不住的流量不让走：`address` 里没有 IPv6 时禁止 IPv6；
+    /// Windows 上开了 `system-dns` 时，禁止发往其他网卡 DNS 服务器的查询（Windows 会同时问所有网卡的 DNS）。
+    /// 内核自己的 socket 不受影响。代价见 docs/design/tun.md。
+    #[serde(default)]
+    pub strict_route: bool,
 }
 
 fn default_tun_address() -> Vec<IpNet> {
@@ -78,7 +96,7 @@ impl InboundConfig {
         match self {
             InboundConfig::Socks { tag, .. }
             | InboundConfig::Direct { tag, .. }
-            | InboundConfig::Tun { tag, .. } => tag,
+            | InboundConfig::Tun(TunConfig { tag, .. }) => tag,
         }
     }
 }

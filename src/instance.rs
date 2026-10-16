@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use tokio::task::JoinSet;
 
-use crate::config::{self, Config};
-use crate::inbound;
+use crate::config::{self, Config, InboundConfig};
+use crate::dial::Dialer;
 use crate::tunnel::Tunnel;
+use crate::{inbound, platform};
 
 /// 一个正在运行的内核实例。
 ///
@@ -14,6 +15,8 @@ use crate::tunnel::Tunnel;
 pub struct Instance {
     tunnel: Arc<Tunnel>,
     inbounds: JoinSet<anyhow::Result<()>>,
+    /// TUN 入站对系统的修改（路由、DNS、防火墙），drop 时撤销。
+    takeovers: Vec<platform::Takeover>,
 }
 
 impl Instance {
@@ -21,22 +24,42 @@ impl Instance {
     ///
     /// 配置错误、端口被占用等问题会在这里直接返回，而不是启动后才在后台报错。
     pub async fn start(config: Config) -> anyhow::Result<Self> {
-        let tunnel = Arc::new(config::build::build(&config)?);
+        // 开了 auto-route，系统的默认路由会指向 TUN，内核自己的 socket 要绑定物理网卡才不会绕回来
+        let auto_route = config
+            .inbounds
+            .iter()
+            .any(|i| matches!(i, InboundConfig::Tun(tun) if tun.auto_route));
+        let (network, dialer) = if auto_route {
+            let network = Arc::new(platform::Network::new()?);
+            (Some(network.clone()), Dialer::new(network))
+        } else {
+            (None, Dialer::default())
+        };
+        let tunnel = Arc::new(config::build::build(&config, &dialer)?);
         if config.inbounds.is_empty() {
             anyhow::bail!("没有配置任何入站");
         }
 
-        // 先把所有端口都监听上，全部成功后再开始服务；中途失败时，已监听的端口随 servers 一起释放
+        // 先把所有端口都监听上，全部成功后再开始服务；中途失败时，已监听的端口随 servers 一起释放，
+        // 对系统的修改随 takeovers 一起撤销
         let mut servers = Vec::new();
+        let mut takeovers = Vec::new();
         for inbound in config.inbounds {
-            servers.push(inbound::bind(inbound, tunnel.clone()).await?);
+            let (server, takeover) =
+                inbound::bind(inbound, tunnel.clone(), network.as_deref()).await?;
+            servers.push(server);
+            takeovers.extend(takeover);
         }
 
         let mut inbounds = JoinSet::new();
         for server in servers {
             inbounds.spawn(tunnel.track(server));
         }
-        Ok(Instance { tunnel, inbounds })
+        Ok(Instance {
+            tunnel,
+            inbounds,
+            takeovers,
+        })
     }
 
     /// 等待内核出错。入站正常情况下一直运行，所以这个函数只会在某个入站出错时返回。
@@ -52,7 +75,10 @@ impl Instance {
     /// 入站任务被取消时，它们的 JoinSet 跟着 drop，又取消了里面的连接和映射；这些任务都登记过
     /// （见 [`Tunnel::track`]），所以能等到全部结束。内核里别的等待（DNS 查询、Happy Eyeballs 的
     /// 连接尝试）都不另开任务，在发起它的任务里进行，跟着一起结束。
+    ///
+    /// 先撤销对系统的修改（路由不再指向 TUN），再停入站。
     pub async fn stop(mut self) {
+        self.takeovers.clear();
         self.inbounds.shutdown().await;
         self.tunnel.shutdown().await;
         tracing::info!("已停止");

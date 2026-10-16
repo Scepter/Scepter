@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 use crate::config::SocksOutboundConfig;
-use crate::dial::{self, Packet, PacketFuture, PacketRecv, PacketSend};
+use crate::dial::{self, Dialer, Packet, PacketFuture, PacketRecv, PacketSend};
 use crate::dns::{Dns, Server};
 use crate::protocol::socks5;
 use crate::session::{Address, Metadata};
@@ -16,6 +16,7 @@ use crate::session::{Address, Metadata};
 pub struct Socks {
     server: ServerAddr,
     auth: Option<Auth>,
+    dialer: Dialer,
 }
 
 /// 用户名密码认证（RFC 1929）。两个都是 1 到 255 字节。
@@ -35,7 +36,7 @@ enum ServerAddr {
 }
 
 impl Socks {
-    pub fn new(config: &SocksOutboundConfig, dns: &Dns) -> anyhow::Result<Self> {
+    pub fn new(config: &SocksOutboundConfig, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
         let auth = match (&config.username, &config.password) {
             (None, None) => None,
             (Some(username), Some(password)) => {
@@ -66,7 +67,11 @@ impl Socks {
                     }
                 }
             };
-        Ok(Socks { server, auth })
+        Ok(Socks {
+            server,
+            auth,
+            dialer: dialer.clone(),
+        })
     }
 
     pub async fn connect(&self, meta: &Metadata, dns: &Dns) -> io::Result<TcpStream> {
@@ -111,7 +116,7 @@ impl Socks {
                 return Err(io::Error::other("上游 socks5 的中继地址是域名，暂不支持"));
             }
         };
-        let socket = Arc::new(dial::udp(relay).await?);
+        let socket = Arc::new(self.dialer.udp(relay).await?);
         let send = SocksSend {
             socket: socket.clone(),
             packet: Vec::new(),
@@ -122,14 +127,14 @@ impl Socks {
     /// 连到代理服务器本身是一次直连。
     async fn connect_server(&self, dns: &Dns) -> io::Result<TcpStream> {
         match &self.server {
-            ServerAddr::Ip(addr) => dial::tcp(*addr).await,
+            ServerAddr::Ip(addr) => self.dialer.tcp(*addr).await,
             ServerAddr::Domain {
                 name,
                 port,
                 resolve,
             } => {
                 let (resolved, late) = dns.lookup(resolve, name).await?;
-                dial::tcp_any(&resolved.ips, late, *port).await
+                self.dialer.tcp_any(&resolved.ips, late, *port).await
             }
         }
     }
@@ -332,7 +337,7 @@ inbounds: []
 outbounds: []
 route: { final: x }";
         let config = crate::config::Config::parse(text).unwrap();
-        let dns = Dns::new(&config.dns, &config.limits).unwrap();
+        let dns = Dns::new(&config.dns, &config.limits, &Dialer::default()).unwrap();
         let new = |u: Option<&str>, p: Option<&str>| {
             let config = SocksOutboundConfig {
                 tag: "s".into(),
@@ -341,7 +346,7 @@ route: { final: x }";
                 username: u.map(Into::into),
                 password: p.map(Into::into),
             };
-            Socks::new(&config, &dns).is_ok()
+            Socks::new(&config, &dns, &Dialer::default()).is_ok()
         };
         assert!(new(None, None));
         assert!(new(Some("u"), Some("p")));

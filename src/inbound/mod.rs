@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 
 use crate::config::InboundConfig;
 use crate::dial;
+use crate::platform;
 use crate::tunnel::Tunnel;
 
 /// 接受连接出错后等多久再继续。
@@ -25,23 +26,25 @@ pub type Server = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
 
 /// 按配置监听（打开网卡）。端口被占用、没有权限这类错误在这里返回，而不是等到后台任务里才出错。
 /// 返回的 future 在被 spawn 之前不会运行，丢掉它就释放了监听。
-pub async fn bind(config: InboundConfig, tunnel: Arc<Tunnel>) -> anyhow::Result<Server> {
+/// TUN 入站还返回它对系统的修改（[`platform::Takeover`]），drop 时撤销；开了 `auto-route` 时要传 `network`。
+pub async fn bind(
+    config: InboundConfig,
+    tunnel: Arc<Tunnel>,
+    network: Option<&platform::Network>,
+) -> anyhow::Result<(Server, Option<platform::Takeover>)> {
     Ok(match config {
         InboundConfig::Socks { tag, listen } => {
             let listener = socks::bind(&tag, listen).await?;
-            Box::pin(socks::serve(tag.into(), listener, tunnel))
+            (Box::pin(socks::serve(tag.into(), listener, tunnel)), None)
         }
         InboundConfig::Direct { tag, listen } => {
             let listener = direct::bind(&tag, listen).await?;
-            Box::pin(direct::serve(tag.into(), listener, tunnel))
+            (Box::pin(direct::serve(tag.into(), listener, tunnel)), None)
         }
-        InboundConfig::Tun {
-            tag,
-            address,
-            system_dns,
-        } => {
-            let (device, ifaces) = tun::open(&tag, &address).await?;
-            Box::pin(tun::serve(tag.into(), device, ifaces, system_dns, tunnel))
+        InboundConfig::Tun(config) => {
+            let (device, ifaces, takeover) = tun::open(&config, network).await?;
+            let server = tun::serve(config.tag.into(), device, ifaces, config.system_dns, tunnel);
+            (Box::pin(server), Some(takeover))
         }
     })
 }

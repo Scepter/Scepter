@@ -13,7 +13,7 @@ use std::io;
 use anyhow::Context;
 
 use crate::config::OutboundConfig;
-use crate::dial::{Packet, Stream};
+use crate::dial::{Dialer, Packet, Stream};
 use crate::dns::Dns;
 use crate::session::{Address, Metadata};
 
@@ -31,15 +31,16 @@ enum Kind {
 }
 
 impl Outbound {
-    pub fn new(config: &OutboundConfig, dns: &Dns) -> anyhow::Result<Self> {
+    pub fn new(config: &OutboundConfig, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
         let (tag, kind) = match config {
             OutboundConfig::Direct { tag, resolve } => {
-                let direct = Direct::new(resolve, dns);
+                let direct = Direct::new(resolve, dns, dialer);
                 (tag, direct.map(Kind::Direct))
             }
-            OutboundConfig::Socks(config) => {
-                (&config.tag, Socks::new(config, dns).map(Kind::Socks))
-            }
+            OutboundConfig::Socks(config) => (
+                &config.tag,
+                Socks::new(config, dns, dialer).map(Kind::Socks),
+            ),
         };
         Ok(Outbound {
             tag: tag.clone(),

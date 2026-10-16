@@ -8,20 +8,21 @@
 
 - "DNS 劫持"有两种意思：**劫持 DNS 请求本身**（拿到域名），和**用 DNS 应答引流**（决定哪些流量会进来）。
 - 劫持 DNS 请求**不是 TUN 专属**：凡是在 IP 层透明接管流量的入站都可能遇到。所以它是一条**路由动作**（`hijack-dns`），而不是 TUN 的字段。
-- TUN 自己只管平台层面的事：网卡地址，以及把系统 DNS 设置成我们（`system-dns`）。
-- TUN "接管哪些 IP"暂不设计成固定模式，以后由 **TUN 规则**统一管理。
+- TUN 自己只管平台层面的事：网卡地址，把系统 DNS 设置成我们（`system-dns`），把默认路由指向网卡（`auto-route`）。
+- 更细的"接管哪些 IP"（只接管假 IP 段、按 DNS 应答接管）以后由 **TUN 规则**统一管理；现在只有全部接管加排除网段（第 4 节）。
 - TUN 地址和 fake-ip 地址池是**两回事**，不需要一致，只要求不重叠。
 
 ### 现状（第一版）
 
 - 已实现：打开网卡（`tun-rs`，Windows 要 wintun.dll）→ TCP/UDP 交给 Tunnel；`system-dns` 是在所有路由规则前面隐含一条 `match: { inbound: 本入站, ip-cidr: 下一个地址, port: 53 }, action: hijack-dns`。
 - TCP 用系统协议栈（同 sing-box 的 system 栈）：网卡地址上开一个 TCP 监听，客户端的包改写成"下一个地址:转换端口 → 监听"写回网卡，系统回的包再改回去。只有 SYN 建转换，重传的 SYN 复用同一个端口。用户态协议栈以后可能自己写。
-- UDP 直接解析，回包自己构造。分片、IPv6 扩展头、ICMP 不处理。
+- UDP 直接解析，回包自己构造。收到的分片先重组，超过 MTU 的回包分片写回；IPv6 扩展头跳过。ICMP 不处理：开了 `auto-route` 后 ping 不通。sing-box 会替目标回 ping，这里不做，免得把不通的地址显示成通的。
 - 写网卡在收包循环里就地等，网卡写满时收发一起停（Windows 的 tun-rs 最多重试约 5 秒）；写失败只记 debug 日志、丢掉这个包。
 - 网卡自己的网段只放行发往 `system-dns` 地址 53 端口的包，其他的（广播、发往下一个地址其他端口的）丢掉，否则 direct 出去会被路由回网卡。
-- Windows：加地址时要跳过重复地址检测（DAD），否则地址要等一两秒才能用，监听会失败（10049）。tun-rs 还没做，暂时用 fork（见 Cargo.toml 的 `[patch.crates-io]`）。TCP 监听要防火墙放行入站，否则系统直接丢掉改写后的 SYN；现在还没自动加规则（sing-box 会加一条放行本程序的规则）。
+- Windows：加地址时要跳过重复地址检测（DAD），否则地址要等一两秒才能用，监听会失败（10049）。tun-rs 还没做，暂时用 fork（见 Cargo.toml 的 `[patch.crates-io]`）。TCP 监听要防火墙放行入站，否则系统直接丢掉改写后的 SYN：内核用 WFP 加一条放行本程序在 TUN 上接受连接的规则（同 sing-box），程序退出（包括崩溃）时系统自动删掉。
 - 网卡由 `platform::TunDevice` 抽象（收发 IP 包），移动端把 App 交来的 fd 包成它。
-- 还没做：改系统路由表（现在只有手动加的路由会进来）、把系统 DNS 设置成 `system-dns` 地址、出站 socket 绑定物理网卡（防环路，接管默认路由前必须做）、ICMP。
+- `auto-route`、`system-dns` 对系统的修改见第 4 节，退出时撤销。
+- 还没做：ICMP、按规则接管（TUN 规则）。
 
 ---
 
@@ -122,9 +123,46 @@ sing-box 在 TUN 层也会提前判定（`route/route.go` 的 `PreMatchHijackDNS
   type: tun
   address: [172.19.0.1/30]    # TUN 网卡自己的地址，不写用默认值
   system-dns: true
+  auto-route: true            # 默认路由指向网卡
+  route-exclude: [192.168.0.0/16]   # 这些网段不进网卡（要 auto-route）
+  strict-route: true          # 网卡接不住的流量不让走（要 auto-route）
 ```
 
-目前只有这几个字段。**接管哪些 IP 不在这里设计**，以后由 TUN 规则统一管理。规则能表达的比几个固定模式更全面，例如：
+不开 `auto-route` 时内核不改路由表，只有网卡自己的网段（和用户手动加的路由）进来。
+
+### 4.0 `auto-route` 和防回环（已实现，做法同 sing-box）
+
+开了 `auto-route`，`address` 里有的那种 IP 全部进网卡，本机网段（各网卡直连的网段）除外。
+内核自己的 socket（direct 出站、连代理节点、DNS 上游）必须绕开网卡，否则会被吸回来形成环路：
+
+| | 改路由 | 防回环 | `system-dns` |
+|---|---|---|---|
+| Windows | 0.0.0.0/0、::/0 挂在 TUN 上，路由和网卡跃点数 0 | 绑定默认网卡（`IP_UNICAST_IF`），发往本机网段的绑那块网卡 | 网卡的 DNS 设成下一个地址 |
+| macOS | 两个 /1 指向 TUN（比默认路由具体，不动原来的默认路由） | 同上（`IP_BOUND_IF`） | 还不支持，配置时报错 |
+| Linux | 单独的路由表 2022 + 策略路由规则（`ip rule`） | socket 打标记 0x2022，第一条规则让它跳过 TUN | systemd-resolved（`resolvectl`），没有时报错 |
+
+- 默认网卡跟着系统走（换 Wi-Fi、插网线）：系统通知网络变了只记一个标记，下次建 socket 时才重新读，不开单独的任务。已有的连接不动。
+- Linux 的规则先查 main 表里非默认的路由（本机网段、别的 VPN 的具体路由照常用），只接管还没选源地址的、源地址在 TUN 网段里的本机包，以及转发的 IPv4 包；本机服务用物理网卡地址发出的回复不进 TUN。规则和路由都标了来源（协议号 233），启动时顺带清掉上次被强杀留下的。
+- 环回地址不绑网卡。连接上游 socks 节点在 127.0.0.1 时照常连。
+
+`route-exclude` 只是从接管范围里扣掉这些网段。扣掉的网段如果在本机网段里，本来就不进网卡；
+在本机网段之外，就照系统原来的路由走。
+
+`strict-route`：网卡接不住的流量不让走（内核自己的 socket 不受影响）。
+
+| | 拦什么 | 代价 |
+|---|---|---|
+| 没有 IPv6 地址时（默认的 `address` 只有 IPv4） | 所有 IPv6（Windows 放行邻居发现） | 本机 IPv6 全断，网站退回 IPv4 |
+| Windows 上同时开了 `system-dns` | 发往其他网卡 53 端口的连接（Windows 会同时问所有网卡的 DNS，用最先回来的） | 本机其他 DNS 服务（比如 AdGuard 监听在别的网卡地址上）也问不到了 |
+
+不开 `strict-route` 时，没有 IPv6 地址的网卡接管不了 IPv6，IPv6 流量照常从物理网卡出去。
+
+还没做（需要时再加）：Windows 上关掉 TUN 网卡的 DNS 注册（DisableDNSRegistration）；Linux 上 Docker 等转发流量的 FORWARD 放行；
+macOS 的 `system-dns`；Linux 被 SIGTERM 结束时不会撤销（下次启动时清掉）。
+
+### 4.0.1 以后的 TUN 规则
+
+更细的接管范围不靠加字段，以后由 TUN 规则统一管理。规则能表达的比几个固定模式更全面，例如：
 
 | 想要的效果 | 规则大概的意思 |
 |---|---|
@@ -215,6 +253,6 @@ mihomo 把两者绑在一起：
 ## 6. 待定问题
 
 1. **TUN 规则的设计。** 语法是否复用 `route.rules` 的 `match`；动态接管的条目写在系统路由表还是 nftset 等（可能需要按平台选实现）。
-2. **全部接管时的防回环。** 内核自己的出站流量必须绕开 TUN（绑定物理网卡、fwmark、排除进程等），各平台做法不同，需要单独设计。
+2. ~~全部接管时的防回环~~：已实现，见 4.0。
 3. **`system-dns` 是否需要更细的选项。** sing-box 区分了 `disabled / native / hijack`，还允许自定义 `dns_address`。我们目前只有开关，`hijack` 那部分已经移到路由规则里，自定义地址等确实需要时再加。
 4. **`hijack-dns` 匹配 `port: 53` 还是 `protocol: dns`。** 后者要靠嗅探识别 DNS 报文，能抓到非 53 端口的 DNS，代价是需要先嗅探。第一版用端口就够了。
