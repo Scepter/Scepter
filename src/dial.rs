@@ -5,17 +5,19 @@
 //!
 //! 这里只管"怎么连上"，不管"该连哪个 IP"：解析由调用方决定（见 direct 的 `resolve`）。
 
-use std::future::Future;
+use std::collections::VecDeque;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
 
-use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::task::JoinSet;
 
+use crate::dns::Late;
 use crate::session::Address;
 
 /// 双向字节流。出站返回它而不是 `TcpStream`：经过 TLS、代理协议或 detour 得到的连接都不是 `TcpStream`。
@@ -31,9 +33,9 @@ pub const MAX_PACKET: usize = 65535;
 pub type PacketFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
 
 /// 报文通道，UDP 的出站返回它，对应 TCP 的 [`Stream`]。分成发送端和接收端，
-/// 分别归映射和它的收包任务所有（见 tunnel/udp.rs），两端可以并行使用。
+/// 分别归映射和它的收包任务所有（见 tunnel/udp/mapping.rs），两端可以并行使用。
 ///
-/// 和流不同，要保留报文边界，每个包都带着对方的地址：一个通道可以同时发往很多目标（见 tunnel/udp.rs 的
+/// 和流不同，要保留报文边界，每个包都带着对方的地址：一个通道可以同时发往很多目标（见 tunnel/udp/mapping.rs 的
 /// NAT 映射）；经过代理时，回包的地址由代理告诉我们，不一定是 IP。
 ///
 /// 通道坏了（比如上游关闭了控制连接、后台写失败）只通过接收端报告：[`PacketRecv::recv_from`]
@@ -58,9 +60,37 @@ pub trait PacketRecv: Send {
     fn recv_from<'a>(&'a mut self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)>;
 }
 
+/// TCP keepalive：空闲多久开始探测、探测间隔（和 sing-box 的默认值一样）。
+/// 对方断电、NAT 表过期这类没有 FIN 的断开，靠它在十几分钟内发现，连接名额不会一直被占着。
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(5 * 60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(75);
+
 /// 建一条 TCP 连接。
 pub async fn tcp(addr: SocketAddr) -> io::Result<TcpStream> {
-    TcpStream::connect(addr).await
+    let stream = TcpStream::connect(addr).await?;
+    configure_tcp(&stream);
+    Ok(stream)
+}
+
+/// 内核里每条 TCP 连接（连出去的、入站接受的）都这样设置：关掉 Nagle（代理转发的数据不该再攒），
+/// 开 keepalive。设置失败不影响使用，只记一条日志。
+pub fn configure_tcp(stream: &TcpStream) {
+    let socket = SockRef::from(stream);
+    let keepalive = TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL);
+    if let Err(e) = stream
+        .set_nodelay(true)
+        .and_then(|()| socket.set_tcp_keepalive(&keepalive))
+    {
+        tracing::debug!("设置 TCP 选项失败: {e}");
+    }
+}
+
+/// UDP socket 收包时报的这个错可以忽略，socket 还能用：Windows 上，之前发出的包收到
+/// "端口不可达"后，下一次收包会报 ConnectionReset。
+pub fn udp_reset(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::ConnectionReset
 }
 
 /// 建一个不限定对方的 UDP socket，能和任何地址收发。本地端口由系统随机分配。
@@ -128,35 +158,76 @@ const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 /// 先连第一个；ATTEMPT_DELAY 内没有结果就不再等它，同时开始连下一个，谁先连上用谁。
 /// 某个尝试失败时立刻开始下一个。IPv4 和 IPv6 交替排列，
 /// 这样一种协议不通时，另一种协议最多只晚 ATTEMPT_DELAY 开始。
-pub async fn tcp_any(ips: &[IpAddr], port: u16) -> io::Result<TcpStream> {
-    let mut queue = interleave(ips).into_iter();
-    let mut attempts = JoinSet::new();
-    let first = queue.next().expect("Resolved 保证至少有一个 IP");
-    attempts.spawn(tcp(SocketAddr::new(first, port)));
-
-    // 循环里 attempts 始终不为空：每次有尝试结束，要么返回，要么补上下一个
+///
+/// `late` 是解析时没等到的另一种记录（见 [`Dns::lookup`](crate::dns::Dns::lookup)）：查到了就和还没试的交替排进去；
+/// 手上的都失败了还没查到，就等它。
+pub async fn tcp_any(ips: &[IpAddr], mut late: Option<Late>, port: u16) -> io::Result<TcpStream> {
+    let mut queue = VecDeque::from(interleave(ips));
+    let mut attempts = Attempts::default();
+    let mut error = None;
     loop {
-        tokio::select! {
-            Some(joined) = attempts.join_next() => {
-                let err = match joined.expect("连接任务不会 panic") {
-                    // 返回时 attempts 被丢弃，其余还在进行的尝试会被自动取消
-                    Ok(stream) => return Ok(stream),
-                    Err(e) => e,
-                };
-                match queue.next() {
-                    Some(ip) => {
-                        attempts.spawn(tcp(SocketAddr::new(ip, port)));
-                    }
-                    // 全部失败，返回最后一个错误
-                    None if attempts.is_empty() => return Err(err),
-                    None => {}
+        if attempts.0.is_empty() {
+            match queue.pop_front() {
+                Some(ip) => attempts.start(SocketAddr::new(ip, port)),
+                // 全部失败，返回最后一个错误
+                None if late.is_none() => {
+                    return Err(error.unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "没有能连的 IP")
+                    }));
                 }
-            }
-            _ = tokio::time::sleep(ATTEMPT_DELAY), if !queue.as_slice().is_empty() => {
-                let ip = queue.next().expect("刚检查过不为空");
-                attempts.spawn(tcp(SocketAddr::new(ip, port)));
+                None => {}
             }
         }
+        tokio::select! {
+            result = attempts.next(), if !attempts.0.is_empty() => match result {
+                // 返回时其余还在进行的尝试跟着 attempts 一起丢掉
+                Ok(stream) => return Ok(stream),
+                // 下一轮开始下一个
+                Err(e) => error = Some(e),
+            },
+            _ = tokio::time::sleep(ATTEMPT_DELAY), if !queue.is_empty() => {
+                let ip = queue.pop_front().expect("刚检查过不为空");
+                attempts.start(SocketAddr::new(ip, port));
+            }
+            found = arrive(&mut late) => {
+                late = None;
+                // 晚到的是另一种协议，从它开始和剩下的交替
+                let rest: Vec<_> = found.into_iter().chain(queue).collect();
+                queue = interleave(&rest).into();
+            }
+        }
+    }
+}
+
+/// 等晚到的解析结果，没有就一直等（这个分支不会被选中）。
+async fn arrive(late: &mut Option<Late>) -> Vec<IpAddr> {
+    match late {
+        Some(late) => late.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// 同时进行的连接尝试。在调用方的 future 里轮询，不另开任务：连接被取消（比如停止内核）时它们一起结束。
+#[derive(Default)]
+struct Attempts(Vec<Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>>);
+
+impl Attempts {
+    fn start(&mut self, addr: SocketAddr) {
+        self.0.push(Box::pin(tcp(addr)));
+    }
+
+    /// 等下一个结束的尝试。尝试最多几个，每次唤醒都挨个查一遍就行。
+    async fn next(&mut self) -> io::Result<TcpStream> {
+        poll_fn(|cx| {
+            for i in 0..self.0.len() {
+                if let Poll::Ready(result) = self.0[i].as_mut().poll(cx) {
+                    drop(self.0.swap_remove(i));
+                    return Poll::Ready(result);
+                }
+            }
+            Poll::Pending
+        })
+        .await
     }
 }
 
@@ -190,5 +261,23 @@ mod tests {
         let expected = vec![ip("::1"), ip("1.1.1.1"), ip("::2"), ip("::3")];
         assert_eq!(interleave(&input), expected);
         assert_eq!(interleave(&[]), Vec::<IpAddr>::new());
+    }
+
+    /// 手上的 IP 都连不上时，等晚到的解析结果，用它连上。
+    #[tokio::test]
+    async fn late_ips_join() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // 只监听了 IPv4，IPv6 的回环地址上这个端口连不上
+        let refused: IpAddr = "::1".parse().unwrap();
+        let late: Late = Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            vec![IpAddr::from([127, 0, 0, 1])]
+        });
+        let stream = tcp_any(&[refused], Some(late), port).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap().port(), port);
+
+        // 没有晚到的：返回最后一个错误
+        assert!(tcp_any(&[refused], None, port).await.is_err());
     }
 }

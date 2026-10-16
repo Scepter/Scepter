@@ -1,7 +1,10 @@
 //! 网卡上的 IP 包：解析出 TCP/UDP 的地址，原地改写 TCP 包的地址和端口，构造 UDP 回包。
 //!
-//! 只认不分片、没有 IPv6 扩展头的 TCP/UDP 包；其他的包（包括格式不对的）解析不出来，由调用方丢掉。
-//! 分片不重组：超过 MTU 的 UDP 包收不到。
+//! 只认不分片、没有 IPv6 扩展头的 TCP/UDP 包；其他的包（包括格式不对的、UDP 校验和不对的）解析不出来，
+//! 由调用方丢掉。分片不重组：超过 MTU 的 UDP 包收不到。
+//!
+//! UDP 的内容直接交出去，所以校验和在这里验；TCP 包只改写地址，校验和增量更新，坏包照样是坏的，
+//! 由系统协议栈丢掉。
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -68,6 +71,16 @@ pub fn parse(buf: &[u8]) -> Option<Packet> {
         UDP if segment.len() >= 8 => {
             let udp_len = usize::from(u16_at(segment, 4));
             if udp_len < 8 || udp_len > segment.len() {
+                return None;
+            }
+            // 校验和是 0 表示发送方没算：IPv4 允许，IPv6 不允许（RFC 8200 8.1）
+            let unchecked = u16_at(segment, 6) == 0;
+            let ok = match (src, unchecked) {
+                (IpAddr::V4(_), true) => true,
+                (IpAddr::V6(_), true) => false,
+                _ => l4_checksum_ok(buf, UDP, &segment[..udp_len]),
+            };
+            if !ok {
                 return None;
             }
             Proto::Udp
@@ -164,34 +177,43 @@ fn adjust(sum: u16, old: &[u8], new: &[u8]) -> u16 {
     !(acc as u16)
 }
 
+/// TCP/UDP 的校验和对不对：从头算一遍，包括 IP 伪头（源、目标地址，协议号，长度）。
+fn l4_checksum_ok(buf: &[u8], proto: u8, segment: &[u8]) -> bool {
+    // 地址在 IPv4 头的 12..20，IPv6 头的 8..40
+    let addrs = if buf[0] >> 4 == 4 {
+        &buf[12..20]
+    } else {
+        &buf[8..40]
+    };
+    let pseudo = sum(addrs, u32::from(proto) + segment.len() as u32);
+    fold(sum(segment, pseudo)) == 0xffff
+}
+
+/// 按 16 位累加，最后不满 16 位的补 0。
+fn sum(data: &[u8], mut acc: u32) -> u32 {
+    for c in data.chunks(2) {
+        acc += u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]));
+    }
+    acc
+}
+
+fn fold(mut acc: u32) -> u16 {
+    while acc > 0xffff {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    acc as u16
+}
+
 /// 包里的 IPv4 头和 TCP/UDP 的校验和都对。测试用，从头算一遍，不依赖 [`adjust`]。
 #[cfg(test)]
 pub fn checksums_ok(buf: &[u8]) -> bool {
-    fn sum(data: &[u8], mut acc: u32) -> u32 {
-        for c in data.chunks(2) {
-            acc += u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]));
-        }
-        acc
-    }
-    fn fold(mut acc: u32) -> u16 {
-        while acc > 0xffff {
-            acc = (acc & 0xffff) + (acc >> 16);
-        }
-        acc as u16
-    }
     let p = parse(buf).expect("能解析");
-    let segment = &buf[p.l4..p.len];
     let proto = match p.proto {
         Proto::Tcp => TCP,
         Proto::Udp => UDP,
     };
-    let (addrs, ip_ok) = if p.src.is_ipv4() {
-        (&buf[12..20], fold(sum(&buf[..p.l4], 0)) == 0xffff)
-    } else {
-        (&buf[8..40], true)
-    };
-    let pseudo = sum(addrs, u32::from(proto) + segment.len() as u32);
-    ip_ok && fold(sum(segment, pseudo)) == 0xffff
+    let ip_ok = !p.src.is_ipv4() || fold(sum(&buf[..p.l4], 0)) == 0xffff;
+    ip_ok && l4_checksum_ok(buf, proto, &buf[p.l4..p.len])
 }
 
 #[cfg(test)]
@@ -290,5 +312,24 @@ mod tests {
         let mut padded = packet.clone();
         padded.extend_from_slice(&[0; 4]);
         assert_eq!(parse(&padded).unwrap().len, packet.len());
+    }
+
+    #[test]
+    fn udp_checksum() {
+        let v4 = udp(addr("1.2.3.4:53"), addr("5.6.7.8:53"), b"hello").unwrap();
+        let v6 = udp(addr("[::2]:53"), addr("[::3]:53"), b"hello").unwrap();
+        // 内容被改坏
+        for (packet, at) in [(&v4, 28), (&v6, 48)] {
+            let mut bad = packet.clone();
+            bad[at] ^= 1;
+            assert!(parse(&bad).is_none());
+        }
+        // 校验和写 0：IPv4 表示没算，照收；IPv6 不允许
+        let mut zero = v4.clone();
+        zero[26..28].fill(0);
+        assert!(parse(&zero).is_some());
+        let mut zero = v6.clone();
+        zero[46..48].fill(0);
+        assert!(parse(&zero).is_none());
     }
 }

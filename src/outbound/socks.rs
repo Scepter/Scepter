@@ -6,6 +6,7 @@ use anyhow::{Context, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
+use crate::config::SocksOutboundConfig;
 use crate::dial::{self, Packet, PacketFuture, PacketRecv, PacketSend};
 use crate::dns::{Dns, Server};
 use crate::protocol::socks5;
@@ -34,14 +35,8 @@ enum ServerAddr {
 }
 
 impl Socks {
-    pub fn new(
-        server: &str,
-        server_resolve: Option<&str>,
-        username: Option<&str>,
-        password: Option<&str>,
-        dns: &Dns,
-    ) -> anyhow::Result<Self> {
-        let auth = match (username, password) {
+    pub fn new(config: &SocksOutboundConfig, dns: &Dns) -> anyhow::Result<Self> {
+        let auth = match (&config.username, &config.password) {
             (None, None) => None,
             (Some(username), Some(password)) => {
                 for (name, value) in [("username", username), ("password", password)] {
@@ -50,17 +45,18 @@ impl Socks {
                     }
                 }
                 Some(Auth {
-                    username: username.to_owned(),
-                    password: password.to_owned(),
+                    username: username.clone(),
+                    password: password.clone(),
                 })
             }
             _ => bail!("username 和 password 要一起写"),
         };
+        let server = &config.server;
         let server =
             match Address::parse(server).with_context(|| format!("server `{server}` 不合法"))? {
                 Address::Ip(addr) => ServerAddr::Ip(addr),
                 Address::Domain(name, port) => {
-                    let Some(tag) = server_resolve else {
+                    let Some(tag) = &config.server_resolve else {
                         bail!("server 是域名，需要写 server-resolve 指定用哪个 DNS 服务器解析它");
                     };
                     ServerAddr::Domain {
@@ -118,6 +114,7 @@ impl Socks {
         let socket = Arc::new(dial::udp(relay).await?);
         let send = SocksSend {
             socket: socket.clone(),
+            packet: Vec::new(),
         };
         Ok((Box::new(send), Box::new(SocksRecv { socket, control })))
     }
@@ -131,8 +128,8 @@ impl Socks {
                 port,
                 resolve,
             } => {
-                let resolved = dns.lookup(resolve, name).await?;
-                dial::tcp_any(&resolved.ips, *port).await
+                let (resolved, late) = dns.lookup(resolve, name).await?;
+                dial::tcp_any(&resolved.ips, late, *port).await
             }
         }
     }
@@ -142,14 +139,16 @@ impl Socks {
 struct SocksSend {
     /// 已经 connect 到中继，只收中继发来的包。两端共用。
     socket: Arc<UdpSocket>,
+    /// 拼包用的缓冲，每个包都重用。
+    packet: Vec<u8>,
 }
 
 impl PacketSend for SocksSend {
     fn send_to(&mut self, buf: &[u8], to: &Address) -> io::Result<()> {
-        let packet = socks5::encode_udp(to, buf)?;
+        socks5::encode_udp(&mut self.packet, to, buf)?;
         // 加上包头后超过 UDP 的上限时这里会报错，这个包就丢了：UDP 包不能拆开发
         // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketSend 的约定
-        dial::udp_send_now(&self.socket, &packet, None)
+        dial::udp_send_now(&self.socket, &self.packet, None)
     }
 }
 
@@ -167,8 +166,7 @@ impl PacketRecv for SocksRecv {
                 let n = tokio::select! {
                     received = self.socket.recv(buf) => match received {
                         Ok(n) => n,
-                        // 见 direct 的 recv_from：Windows 上收到"端口不可达"后会报这个错
-                        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                        Err(e) if dial::udp_reset(&e) => continue,
                         Err(e) => return Err(e),
                     },
                     e = closed(&mut self.control) => return Err(e),
@@ -335,7 +333,16 @@ outbounds: []
 route: { final: x }";
         let config = crate::config::Config::parse(text).unwrap();
         let dns = Dns::new(&config.dns, &config.limits).unwrap();
-        let new = |u, p| Socks::new("127.0.0.1:1080", None, u, p, &dns).is_ok();
+        let new = |u: Option<&str>, p: Option<&str>| {
+            let config = SocksOutboundConfig {
+                tag: "s".into(),
+                server: "127.0.0.1:1080".into(),
+                server_resolve: None,
+                username: u.map(Into::into),
+                password: p.map(Into::into),
+            };
+            Socks::new(&config, &dns).is_ok()
+        };
         assert!(new(None, None));
         assert!(new(Some("u"), Some("p")));
         assert!(!new(Some("u"), None));

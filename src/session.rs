@@ -2,10 +2,12 @@
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 
 use crate::dns::Resolved;
+use crate::domain::normalize;
 
 /// 目标地址：可能是 IP，也可能是还没解析的域名。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -25,7 +27,7 @@ impl Address {
         if host.is_empty() {
             bail!("缺少主机名");
         }
-        Ok(Address::from_host(host.to_string(), port))
+        Ok(Address::from_host(host, port))
     }
 
     /// IP 地址统一用它构造：把 IPv4 映射的 IPv6（`::ffff:1.2.3.4`）还原成 IPv4，
@@ -35,11 +37,11 @@ impl Address {
     }
 
     /// 主机名。有的客户端会把 IP 当成域名发过来（比如 socks5 里地址类型写域名、内容是 "1.2.3.4"），
-    /// 这种情况按 IP 处理，不去查 DNS。
-    pub fn from_host(host: String, port: u16) -> Self {
+    /// 这种情况按 IP 处理，不去查 DNS。域名在这里 normalize 一次，路由、DNS 都直接用。
+    pub fn from_host(host: &str, port: u16) -> Self {
         match host.parse::<IpAddr>() {
             Ok(ip) => Address::from_ip(ip, port),
-            Err(_) => Address::Domain(host, port),
+            Err(_) => Address::Domain(normalize(host), port),
         }
     }
 
@@ -82,7 +84,7 @@ impl fmt::Display for Network {
 #[derive(Debug)]
 pub struct Metadata {
     /// 从哪个入站进来（入站的 tag）。DNS 规则和路由规则都可能用到。
-    pub inbound: String,
+    pub inbound: Arc<str>,
     pub network: Network,
     /// 客户端地址。
     pub source: SocketAddr,
@@ -94,7 +96,7 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    pub fn new(inbound: String, network: Network, source: SocketAddr, dst: Address) -> Self {
+    pub fn new(inbound: Arc<str>, network: Network, source: SocketAddr, dst: Address) -> Self {
         Self {
             inbound,
             network,
@@ -119,8 +121,12 @@ mod tests {
         let mapped = Address::parse("[::ffff:127.0.0.1]:80").unwrap();
         assert_eq!(ip(&mapped), Some("127.0.0.1:80".parse().unwrap()));
         // 写成域名的 IP 按 IP 处理
-        let host = Address::from_host("10.0.0.1".into(), 443);
+        let host = Address::from_host("10.0.0.1", 443);
         assert_eq!(ip(&host), Some("10.0.0.1:443".parse().unwrap()));
-        assert!(ip(&Address::parse("example.com:443").unwrap()).is_none());
+        // 域名 normalize
+        assert_eq!(
+            Address::parse("Example.COM.:443").unwrap(),
+            Address::Domain("example.com".into(), 443)
+        );
     }
 }

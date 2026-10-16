@@ -1,6 +1,6 @@
 # 内核代码结构
 
-[dns-design/](dns-design/) 讲的是"配置长什么样、行为是什么"，这篇讲"代码里怎么分工"。
+[design/](design/) 讲的是"配置长什么样、行为是什么"，这篇讲"代码里怎么分工"。
 
 第 1～4 节是现在的样子和要守住的约定；第 5 节是还没有对应功能、但方向已经定下的设计，等功能落地时照着做。
 
@@ -33,7 +33,7 @@ UDP 没有连接，分两层：
   EIM + EIF 合起来就是俗称的 full-cone。范围是同一个会话、同一个来源、同一个出站、同一种 IP 协议：走不同出站的 flow 对外地址不同；direct 的 IPv4、IPv6 共用一个端口，但 IP 自然不同；本机有多个出口时，系统也可能按目标选不同的本地 IP。出口后面还有 NAT（家里的路由器、远端代理）时，最终表现还要看它们，spectra 改变不了。
 
 ```
-入站（socks5 UDP ASSOCIATE）        UdpSession（tunnel/udp.rs）              出站 / DNS
+入站（socks5 UDP ASSOCIATE）        UdpSession（tunnel/udp/）                出站 / DNS
    │  校验来源、去掉包头                 │                                        │
    │── submit(来源, 目标, 数据) ───────▶│ 按来源找映射（没有就建一个任务）          │
    │                                    │  映射里按目标找 flow，新 flow 路由一次    │
@@ -53,7 +53,7 @@ UDP 没有连接，分两层：
 | 生命周期 | 映射 `limits.udp-timeout`（默认 5 分钟，不能少于 RFC 4787 要求的 2 分钟）没有客户端发出的包就结束（回包不续命：full-cone 下谁都能往映射的端口发包，否则外面一直发包就能让映射一直占着名额。RFC 4787 只要求发出的包续命；mihomo 是两个方向都续命、60 秒，sing-box 的 socks 入站两个方向都续命、5 分钟）。只收不发的应用会因此断开。没有通道的映射（通常只有劫持的 DNS，正在路由、建通道、回答查询的除外）在外面不占端口，10 秒就结束：TUN 下系统每个 DNS 查询换一个源端口，等 5 分钟名额很快就满了（sing-box 按协议把 DNS 映射缩到 10 秒，这里按"有没有通道"判断，不用认协议）。flow 空闲 `udp-timeout` 后，下一个包重新路由；flow 满了时先清掉空闲的。通道出错时删掉它和用它的 flow，下一个包重建。socks5 关联在 TCP 控制连接断开，或者客户端 `udp-timeout` 没发 UDP 包（包括一直不发第一个包）时结束。等第一个包的期限和 sing-box 一样；之后 sing-box 两个方向的包都续命，spectra 只算客户端发的 |
 | 时限 | 一个 flow 的路由（含 direct 解析目标）10 秒；建通道另算 10 秒：通道属于整个映射、被很多 flow 共用，不算在某个 flow 头上。所以第一个包最多可能等 20 秒 |
 | 上限 | 整个内核最多 `limits.udp-mappings` 个映射（默认 1024，所有入站共用），满了丢掉新来源的包，不挤掉旧映射（P2P、游戏要保住对外地址）；排队中的包（还没发出、还没交给入站、劫持的 DNS 查询和应答）全内核共用 `limits.udp-buffer` 预算（默认 8 MiB），超出就丢。每个映射最多 1024 个 flow、同时路由 16 个新 flow、同时回答 4 个劫持的 DNS 查询 |
-| 回包地址 | 原样交给客户端：direct 是对方的实际 IP:端口（目标是域名也一样，不写回域名：不少客户端不认域名类型的 UDP 回包，比如 Surge、mihomo、NatTypeTester；共用通道时回包也分不清属于哪个域名）。socks：上游包头里的地址，可能是域名。劫持：原来的目标 |
+| 回包地址 | 原样交给客户端：direct 是对方的实际 IP:端口（目标是域名也一样，不写回域名：不少客户端不认域名类型的 UDP 回包，比如 Surge、mihomo、NatTypeTester；共用通道时回包也分不清属于哪个域名）。socks：上游包头里的地址，可能是域名。劫持：原来的目标。`override` 改写过目标的 flow 独占一个通道（同 sing-box），上面的回包发送方都换成原来的目标（TUN 下系统只认原来的目标）：共用通道上分不清回包属于哪个 flow，目标是域名、经过代理时回包的 IP 也对不上。所以这种 flow 对外不和别的 flow 共用地址，flow 删掉时通道一起关 |
 | direct 选 IP | 按解析结果的顺序（IPv4 在前）用第一个；UDP 没法试连，发出去也不知道对方收没收到。只有本机明确发不出去（网络不可达、协议不支持，比如只有 IPv6 网络）时，flow 换成另一种协议的下一个 IP；只轮换不删，网络恢复后还能换回来。通道是一个双栈 socket，IPv4、IPv6 共用一个端口；本机不支持 IPv6 时退回只有 IPv4 的 socket |
 | TUN | TUN 收到的是原始 IP 包，先变成 TCP 连接和 UDP 包，再交给 Tunnel / `UdpSession`。原始包不进入 Tunnel。TCP 交给系统协议栈：包改写后转给网卡地址上的监听（同 sing-box 的 system 栈）。UDP 直接解析，整个网卡一个 `UdpSession`（EIM），回包以实际发送方为源地址构造后写回（EIF）；发送方是域名、或和客户端不是同一种 IP 时丢掉 |
 
@@ -71,19 +71,22 @@ src/
 │   └── build.rs      结构体 → 运行时对象：解析引用、交叉检查，得到 Tunnel
 ├── session.rs        Address、Metadata（只放数据）
 ├── domain.rs         域名匹配，路由和 DNS 分流表共用
+├── rule.rs           路由规则和 DNS 分流表共有的条件（入站、域名）
 ├── route.rs          匹配规则 → Action（只判断，不执行）
 ├── tunnel/
-│   ├── mod.rs        执行 Action：连出站、转发、劫持 DNS
-│   └── udp.rs        UDP：按来源的映射（UdpSession）、按 flow 路由、按出站共用通道
+│   ├── mod.rs        执行 Action：连出站、转发、劫持 DNS；登记内核起的任务，停止时等它们结束
+│   └── udp/
+│       ├── mod.rs    UdpSession：按来源分给映射，收回包；缓冲预算
+│       └── mapping.rs  一个来源的映射：按 flow 路由、按出站共用通道
 ├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 Packet（PacketSend / PacketRecv）
 ├── protocol/         协议编解码，入站和出站共用（socks5）
 ├── platform.rs       跟操作系统打交道：TunDevice（收发 IP 包的网卡）、桌面上打开网卡
-├── inbound/          入站：监听、握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用；tun 把 IP 包变成连接和包）
+├── inbound/          入站：`bind` 按配置监听；握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用；tun 把 IP 包变成连接和包）
 ├── outbound/         出站：direct、socks
 └── dns/              分流表、缓存、报文、上游（udp）
 ```
 
-功能来了再加文件，不提前建空目录。以后大概会有：`outbound/group/`、`dns/` 下的 doh、fakeip、hosts、`provider/`；`platform.rs` 里还会加 protect、系统 DNS（见 [platform.md](dns-design/platform.md)）。
+功能来了再加文件，不提前建空目录。以后大概会有：`outbound/group/`、`dns/` 下的 doh、fakeip、hosts、`provider/`；`platform.rs` 里还会加 protect、系统 DNS（见 [platform.md](design/platform.md)）。
 
 ---
 
@@ -91,7 +94,7 @@ src/
 
 | 抽象 | 职责 | 不做什么 |
 |---|---|---|
-| `Instance` | 持有入站任务；启动时一次性检查配置和端口 | 不初始化日志、不读文件、不建运行时 |
+| `Instance` | 持有入站任务；启动时一次性检查配置和端口；`stop` 取消入站后等所有登记过的任务（连接、UDP 映射和它的子任务）结束；DNS 查询、连接尝试不另开任务 | 不初始化日志、不读文件、不建运行时 |
 | `config::build` | 把 tag 引用变成对象（路由规则直接拿着 `Arc<Outbound>`），检查引用是否存在 | 运行时不再按字符串查找 |
 | `Metadata` | 一条连接的数据：入站、来源、目标、路由时的解析结果 | 不调 DNS、不做判断 |
 | `Router` | 按顺序匹配，返回 `Action`（`Forward(出站)` 或 `HijackDns`）；途中执行修改类规则（`override`）；需要 IP 时惰性解析 | 不连接、不转发 |
@@ -124,7 +127,6 @@ src/
 | 问题 | 设计 |
 |---|---|
 | 分组 | flow 的第一个包选定**实际节点**后固定不变；通道按实际节点找，不按分组的 tag，否则后来选了别的成员的 flow 会用错通道 |
-| TUN | 同一个来源发往不同目标的包要进同一个映射（一个 `UdpSession` 管整个 TUN），不能每个五元组一个会话，否则不是 EIM；回包要能以没联系过的地址为来源写回 TUN（EIF） |
 | detour | `Packet` 不用改；但 socks 出站的控制连接和发往中继的 UDP 都要接到下一跳上，不只是换一个底层 socket。上游把中继地址回复成 `0.0.0.0` 时，现在用控制连接的 `peer_addr` 补全；经过 detour 后那是第一跳的地址，要改用 socks 节点自己的地址（或它的解析结果） |
 | 流上的通道（UDP over TCP 等） | 照 `dial::Packet` 的约定：`send_to` 不等待，在通道内部排队，队列满了返回 `WouldBlock`，排队的包也要算进 UDP 缓冲预算；后台写失败要让接收端返回错误；读了一半的帧存在接收端自己身上，保证 `recv_from` 可以中途取消 |
 
@@ -157,8 +159,9 @@ DNS 和出站互相依赖（解析节点要 DNS，DNS 走 detour 要出站），
 | 构建 | 新配置（手写 + 各 provider 的片段）在旁边完整跑一遍 `build`，得到新的 `Tunnel`。失败就丢掉，继续用旧的 |
 | 发布 | `Instance` 持有"当前的 `Arc<Tunnel>`"，原子替换 |
 | 使用 | 一条连接开始时取一次，从路由到连接结束都用同一份；旧连接继续用旧的，直到结束 |
-| 跨版本的状态 | 放在 `Tunnel` 外面，不随替换丢失：fake-ip 映射表、DNS 缓存、分组的选中项（按 id）。地址或密码变了的节点，健康状态要重新测 |
-| 入站 | 第一版不随 provider 变化（[providers.md](dns-design/providers.md) 第 3 节） |
+| 跨版本的状态 | 放在 `Tunnel` 外面，不随替换丢失：fake-ip 映射表、DNS 缓存、分组的选中项（按 id）、全局额度（`limits` 的连接、映射名额和 UDP 缓冲预算，现在在 `Tunnel` 里）。地址或密码变了的节点，健康状态要重新测 |
+| 长寿命的 UDP 会话 | 一个 `UdpSession`（整个 TUN、一次 socks5 关联）可能比一次配置活得长，不能只在开始时取一次：新映射按当时的 `Tunnel` 建，已有的映射用到结束 |
+| 入站 | 第一版不随 provider 变化（[providers.md](design/providers.md) 第 3 节） |
 
 DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能换了地址，所以那时要改成用服务器的实际身份（地址 + detour）做 key。
 
@@ -189,10 +192,10 @@ DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能�
 
 | 修改项 | 改什么 | 要注意 |
 |---|---|---|
-| `override` | 目标 | 已实现。UDP 的 flow 仍按客户端原来的目标记（`tunnel/udp.rs`），回包的发送方是实际回包的地址 |
+| `override` | 目标 | 已实现。UDP 的 flow 仍按客户端原来的目标记（`tunnel/udp/mapping.rs`），独占一个通道，回包换回原来的目标 |
 | 嗅探（`sniff`） | 从 TLS SNI / HTTP Host 读出域名，补到连接上 | 要读客户端的数据，而 Router 拿不到流。到时要由 Tunnel 在路由前读好交给 Router，或者让 Router 能请求"读一下"；读到的数据还要原样交给出站 |
 | IPv4/IPv6 策略（README 待定第 10 条） | 这条连接解析时用哪种协议 | 改了以后，已有的解析结果是否作废（约定 3） |
-| 预先解析（`resolve`） | 立即解析目标，结果记到连接上 | 和惰性解析的关系：等于提前把 `ips()` 调一次，可以指定服务器 |
+| 预先解析（`resolve`） | 立即解析目标，结果记到连接上 | 和惰性解析的关系：等于提前让 `Context` 解析一次，可以指定服务器 |
 
 ## 6. 已知的简化
 
@@ -208,3 +211,6 @@ DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能�
 | 同一个域名同时被解析很多次时，每次都单独发查询，占 `dns-inflight` 的名额 | 需要时让同一个域名的并发解析合并成一次 |
 | TUN 的 TCP 转换记录在连接结束后还要留 5 分钟（防止旧连接迟到的包被当成新连接的），个数只受端口空间（约 5.5 万）限制，不受 `tcp-connections` 限制 | 内存紧时再加上限 |
 | 上游 socks5 回复的 UDP 中继地址是域名时不支持 | 用 `server-resolve` 解析 |
+| direct 入站监听 `0.0.0.0` 时，UDP 拿不到客户端实际发往的 IP（和 sing-box 一样），目标记成 `0.0.0.0:端口`，回包从系统选的地址发出 | 需要时用 IP_PKTINFO 拿目标地址、按它回包 |
+| TUN 写网卡在收包循环里就地等，没有单独的写任务：网卡写满时（Windows 的 tun-rs 会重试最多约 5 秒）两个方向一起停；写失败（包太大等）只记 debug 日志，丢掉这个包 | 真遇到写阻塞拖慢收包时再拆出写任务 |
+| TCP 连接没有空闲超时，只开了 keepalive（5 分钟后开始探测，间隔 75 秒，同 sing-box）：对方还在、只是不说话的连接一直占着名额 | 需要时按入站加空闲超时 |

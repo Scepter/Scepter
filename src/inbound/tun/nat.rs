@@ -1,9 +1,9 @@
-//! TCP 的地址转换表：一条"客户端 → 目标"的连接对应一个端口。
+//! TCP 的地址转换表：一条"客户端 → 目标"的连接对应一个端口。IPv4、IPv6 各一张表。
 //!
 //! 客户端的包改写成"网卡的下一个地址:这个端口 → 监听"后交给系统的 TCP 协议栈，
 //! 监听接受连接时、系统回包时，按这个端口找回原来的客户端和目标。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
@@ -13,6 +13,7 @@ use tokio::time::Instant;
 
 /// 连接结束（或者一直没被接受）后，端口至少空闲这么久才换给别的连接：
 /// 比各系统 TIME_WAIT 最长的 4 分钟还长，旧连接迟到的包不会被当成新连接的。
+/// 从开始空闲算起，迟到的包不续期：过了这么久，系统协议栈那边的旧连接早就没了。
 const IDLE: Duration = Duration::from_secs(5 * 60);
 
 const PORTS: RangeInclusive<u16> = 10000..=65535;
@@ -31,25 +32,36 @@ pub struct Nat {
 struct Inner {
     ports: HashMap<Flow, u16>,
     entries: HashMap<u16, Entry>,
-    /// 下次从哪个端口开始找空闲的。轮着用，同一个端口尽量隔久一点再用。
-    next: u16,
+    /// 还没用过的端口从这里往后分，分完了是 None。
+    fresh: Option<u16>,
+    last: u16,
+    /// 开始空闲的端口和时间，按时间先后排队，端口用完后从队头回收。
+    /// 一个端口每开始空闲一次排一次。和表里对不上的是过时的（连接又被接受了、又开始空闲了、
+    /// 端口已经换了人），取到时跳过。
+    idle: VecDeque<(u16, Instant)>,
 }
 
 struct Entry {
     flow: Flow,
-    /// 最后一次有包经过。
-    active: Instant,
     /// 监听接受的连接还没结束。这时不管空闲多久都不回收（比如没开 keepalive 的 SSH）。
     open: bool,
+    /// 开始空闲的时间：建立转换时，或者连接结束时。
+    since: Instant,
 }
 
 impl Nat {
     pub fn new() -> Self {
+        Nat::with_ports(PORTS)
+    }
+
+    fn with_ports(ports: RangeInclusive<u16>) -> Self {
         Nat {
             inner: Mutex::new(Inner {
                 ports: HashMap::new(),
                 entries: HashMap::new(),
-                next: *PORTS.start(),
+                fresh: Some(*ports.start()),
+                last: *ports.end(),
+                idle: VecDeque::new(),
             }),
         }
     }
@@ -60,7 +72,6 @@ impl Nat {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         if let Some(&port) = inner.ports.get(&flow) {
-            inner.entries.get_mut(&port)?.active = now;
             return Some(port);
         }
         if !syn {
@@ -72,19 +83,19 @@ impl Nat {
             port,
             Entry {
                 flow,
-                active: now,
                 open: false,
+                since: now,
             },
         );
+        // 一直没被接受的转换也要能回收，所以建立时就排队
+        inner.queue(port, now);
         Some(port)
     }
 
     /// 系统协议栈回给客户端的包：按端口找回原来的连接。
     pub fn back(&self, port: u16) -> Option<Flow> {
-        let mut inner = self.inner.lock().unwrap();
-        let entry = inner.entries.get_mut(&port)?;
-        entry.active = Instant::now();
-        Some(entry.flow)
+        let inner = self.inner.lock().unwrap();
+        Some(inner.entries.get(&port)?.flow)
     }
 
     /// 监听接受了这个端口上的连接。返回的 [`Open`] 活着时，端口不会换给别人。
@@ -101,27 +112,46 @@ impl Nat {
 }
 
 impl Inner {
-    /// 找一个空闲的端口：没用过的，或者连接已经结束、空闲够久的。旧的转换在这时才删掉，
-    /// 所以表最多有端口数那么大。
+    /// 找一个空闲的端口：先用没用过的，用完了从 `idle` 队头回收空闲够久的。
+    /// 旧的转换在这时才删掉，所以表最多有端口数那么大。
+    ///
+    /// 只看队头：队是按开始空闲的时间排的，队头不够久，后面的也不够久。
     fn allocate(&mut self, now: Instant) -> Option<u16> {
-        for _ in PORTS {
-            let port = self.next;
-            self.next = if port == *PORTS.end() {
-                *PORTS.start()
-            } else {
-                port + 1
-            };
-            match self.entries.get(&port) {
-                None => return Some(port),
-                Some(e) if !e.open && now - e.active > IDLE => {
-                    self.ports.remove(&e.flow);
-                    self.entries.remove(&port);
-                    return Some(port);
-                }
-                Some(_) => {}
+        if let Some(port) = self.fresh {
+            self.fresh = (port < self.last).then(|| port + 1);
+            return Some(port);
+        }
+        while let Some(&(port, since)) = self.idle.front() {
+            if !self.current(port, since) {
+                self.idle.pop_front();
+                continue;
             }
+            if now - since <= IDLE {
+                return None;
+            }
+            self.idle.pop_front();
+            let entry = self.entries.remove(&port).expect("刚检查过");
+            self.ports.remove(&entry.flow);
+            return Some(port);
         }
         None
+    }
+
+    /// 端口从 `since` 开始空闲，排进队尾。过时的排队记录多过端口数时清掉一遍，队不会无限变长。
+    fn queue(&mut self, port: u16, since: Instant) {
+        self.idle.push_back((port, since));
+        if self.idle.len() > 2 * self.entries.len() {
+            let mut idle = std::mem::take(&mut self.idle);
+            idle.retain(|&(port, since)| self.current(port, since));
+            self.idle = idle;
+        }
+    }
+
+    /// 这条排队记录还算数：端口空着，而且就是从这时开始空闲的。
+    fn current(&self, port: u16, since: Instant) -> bool {
+        self.entries
+            .get(&port)
+            .is_some_and(|e| !e.open && e.since == since)
     }
 }
 
@@ -134,9 +164,11 @@ pub struct Open {
 impl Drop for Open {
     fn drop(&mut self) {
         let mut inner = self.nat.inner.lock().unwrap();
+        let now = Instant::now();
         if let Some(entry) = inner.entries.get_mut(&self.port) {
             entry.open = false;
-            entry.active = Instant::now();
+            entry.since = now;
+            inner.queue(self.port, now);
         }
     }
 }
@@ -164,36 +196,49 @@ mod tests {
         assert_eq!(nat.back(port.wrapping_sub(1)), None);
     }
 
-    /// 把所有端口都占上，`first` 是第一个分到的端口。
-    fn fill(nat: &Nat) -> u16 {
-        let first = nat.forward(flow(0), true).unwrap();
-        for i in 1..PORTS.len() {
-            assert!(nat.forward(flow(i as u16), true).is_some());
-        }
-        first
-    }
-
     #[tokio::test(start_paused = true)]
     async fn reuse_only_idle_and_closed() {
-        let nat = Arc::new(Nat::new());
-        let first = fill(&nat);
-        let (_, open) = nat.open(first).unwrap();
+        let nat = Arc::new(Nat::with_ports(1..=3));
+        for i in 1..=3 {
+            assert_eq!(nat.forward(flow(i), true), Some(i));
+        }
+        let (_, open) = nat.open(1).unwrap();
         // 端口满了，没有空闲够久的
-        assert_eq!(nat.forward(flow(u16::MAX), true), None);
+        assert_eq!(nat.forward(flow(10), true), None);
 
-        // 空闲够久，但第一个连接还开着，跳过它用第二个
+        // 空闲够久，但端口 1 的连接还开着，跳过它用端口 2
         tokio::time::advance(IDLE + Duration::from_secs(1)).await;
-        let second = nat.forward(flow(u16::MAX), true).unwrap();
-        assert_eq!(second, first + 1);
-        assert_eq!(nat.back(second), Some(flow(u16::MAX)));
-
-        // 连接结束后还要再空闲够久
-        drop(open);
-        assert_eq!(nat.forward(flow(u16::MAX - 1), true), Some(first + 2));
-        tokio::time::advance(IDLE + Duration::from_secs(1)).await;
-        nat.inner.lock().unwrap().next = first;
-        assert_eq!(nat.forward(flow(u16::MAX - 2), true), Some(first));
+        assert_eq!(nat.forward(flow(11), true), Some(2));
+        assert_eq!(nat.back(2), Some(flow(11)));
         // 旧的转换已经删掉了
-        assert_eq!(nat.forward(flow(0), false), None);
+        assert_eq!(nat.forward(flow(2), false), None);
+
+        // 端口 1 的连接结束后重新排队，排在端口 3、2 后面；还要再空闲够久
+        drop(open);
+        assert_eq!(nat.forward(flow(12), true), Some(3));
+        assert_eq!(nat.forward(flow(13), true), None);
+        tokio::time::advance(IDLE + Duration::from_secs(1)).await;
+        assert_eq!(nat.forward(flow(13), true), Some(2));
+        assert_eq!(nat.forward(flow(14), true), Some(1));
+    }
+
+    /// 迟到的包不续期：队头的端口一直有包经过，也照样回收，不会把表判满。
+    #[tokio::test(start_paused = true)]
+    async fn late_packets_do_not_extend() {
+        let nat = Arc::new(Nat::with_ports(1..=2));
+        assert_eq!(nat.forward(flow(1), true), Some(1));
+        assert_eq!(nat.forward(flow(2), true), Some(2));
+        tokio::time::advance(IDLE + Duration::from_secs(1)).await;
+        assert_eq!(nat.back(1), Some(flow(1)));
+        assert_eq!(nat.forward(flow(1), false), Some(1));
+        assert_eq!(nat.forward(flow(3), true), Some(1));
+
+        // 被接受过又结束的端口，从结束时开始算，排在刚分出去的端口 1 后面
+        let (_, open) = nat.open(2).unwrap();
+        drop(open);
+        assert_eq!(nat.forward(flow(4), true), None);
+        tokio::time::advance(IDLE + Duration::from_secs(1)).await;
+        assert_eq!(nat.forward(flow(4), true), Some(1));
+        assert_eq!(nat.forward(flow(5), true), Some(2));
     }
 }

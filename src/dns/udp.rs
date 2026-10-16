@@ -9,9 +9,17 @@ use crate::dial;
 
 /// 每次尝试（发送加等应答）最多多久。UDP 可能丢包，超时就重发。
 const TIMEOUT: Duration = Duration::from_secs(2);
-const ATTEMPTS: usize = 2;
+const ATTEMPTS: u32 = 2;
+/// 一次查询最多花多久，见 [`super::Dns`] 里的总时限。
+pub const MAX_TIME: Duration = TIMEOUT.saturating_mul(ATTEMPTS);
 
-pub async fn exchange(server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
+/// `parse` 检查并解析应答。它返回 [`io::ErrorKind::InvalidData`] 的包（问题对不上、格式不对）
+/// 当作伪造或者迟到的包丢掉，继续等；返回别的错误说明服务器明确回答了失败，直接返回。
+pub async fn exchange<T>(
+    server: SocketAddr,
+    query: &[u8],
+    parse: impl Fn(&[u8]) -> io::Result<T>,
+) -> io::Result<T> {
     let id = message::id(query);
     // 每次查询用一个新的 socket：本地端口随机，别人更难伪造应答
     let socket = dial::udp(server).await?;
@@ -26,14 +34,19 @@ pub async fn exchange(server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
             loop {
                 let n = socket.recv(&mut buf).await?;
                 // ID 对不上的是迟到的旧应答或者伪造的包，丢掉继续等
-                if message::id(&buf[..n]) == id {
-                    return io::Result::Ok(n);
+                if message::id(&buf[..n]) != id {
+                    continue;
+                }
+                match parse(&buf[..n]) {
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                        tracing::debug!("丢掉 {server} 发来的错误应答: {e}");
+                    }
+                    result => return result,
                 }
             }
         };
-        if let Ok(n) = tokio::time::timeout(TIMEOUT, attempt).await {
-            // 复制出来而不是 truncate：应答通常只有几百字节，不必一直占着 64 KiB 的缓冲
-            return Ok(buf[..n?].to_vec());
+        if let Ok(result) = tokio::time::timeout(TIMEOUT, attempt).await {
+            return result;
         }
     }
     Err(io::Error::new(

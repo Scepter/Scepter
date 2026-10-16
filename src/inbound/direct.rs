@@ -13,7 +13,6 @@
 //!
 //! 没有规则接住时，流量会按目标（也就是自己）直连出去，又连回这个端口，形成环路。
 
-use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -41,7 +40,7 @@ pub async fn bind(tag: &str, listen: SocketAddr) -> anyhow::Result<Listener> {
     Ok(Listener { tcp, udp })
 }
 
-pub async fn serve(tag: String, listener: Listener, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
+pub async fn serve(tag: Arc<str>, listener: Listener, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
     let tcp = super::serve_tcp(&tag, listener.tcp, &tunnel, |stream, peer| {
         handle(stream, peer, tag.clone(), tunnel.clone())
     });
@@ -52,7 +51,7 @@ pub async fn serve(tag: String, listener: Listener, tunnel: Arc<Tunnel>) -> anyh
 async fn handle(
     mut stream: TcpStream,
     peer: SocketAddr,
-    tag: String,
+    tag: Arc<str>,
     tunnel: Arc<Tunnel>,
 ) -> anyhow::Result<()> {
     // 监听 0.0.0.0 时，local_addr 是客户端实际连的那个 IP
@@ -66,18 +65,20 @@ async fn handle(
 
 /// 所有客户端共用一个 [`UdpSession`](crate::tunnel)，每个来源一个映射。
 /// 回包一律从监听的 socket 发出：客户端只认得这个地址。
-async fn serve_udp(tag: &str, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> anyhow::Result<()> {
-    // 监听 0.0.0.0 时，UDP 拿不到客户端实际发往哪个 IP，目标就是 0.0.0.0:端口
+///
+/// 监听 0.0.0.0 时，UDP 拿不到客户端实际发往哪个 IP（要 IP_PKTINFO，sing-box 也没做），目标就是
+/// 0.0.0.0:端口，回包也从系统选的地址发出。只靠路由规则按入站劫持 DNS 时这不影响什么；
+/// 要按目标 IP 分流，或者机器有多个地址、客户端认源地址时，监听具体的 IP。
+async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> anyhow::Result<()> {
     let local = socket.local_addr()?;
     let dst = Address::from_ip(local.ip(), local.port());
-    let mut session = tunnel.udp_session(tag.to_string());
+    let mut session = tunnel.udp_session(tag.clone());
     let mut buf = vec![0u8; dial::MAX_PACKET];
     loop {
         tokio::select! {
             received = socket.recv_from(&mut buf) => match received {
-                Ok((n, source)) => session.submit(source, dst.clone(), buf[..n].to_vec()),
-                // Windows 上，发给客户端的包收到"端口不可达"后会报这个错，socket 还能用
-                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                Ok((n, source)) => session.submit(source, dst.clone(), &buf[..n]),
+                Err(e) if dial::udp_reset(&e) => {}
                 // 和接受 TCP 连接出错一样，不让整个入站退出
                 Err(e) => {
                     tracing::warn!("入站 {tag} 收 UDP 包失败: {e}");

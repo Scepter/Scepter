@@ -11,10 +11,9 @@ use anyhow::{Context, bail};
 use ipnet::IpNet;
 use tokio::sync::Semaphore;
 
-use super::{ActionConfig, Config, InboundConfig, LimitsConfig, MatchConfig, RuleConfig};
+use super::{ActionConfig, Config, InboundConfig, LimitsConfig, MatchConfig, RuleConfig, tun_peer};
 use crate::dial;
 use crate::dns::Dns;
-use crate::inbound::tun;
 use crate::outbound::Outbound;
 use crate::route::{Action, Router, Rule};
 use crate::session::Address;
@@ -69,7 +68,7 @@ pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
             system_dns,
         } = c
         {
-            tun::check_address(address).with_context(|| format!("入站 {tag}"))?;
+            check_tun_address(address).with_context(|| format!("入站 {tag}"))?;
             if *system_dns {
                 rules.push(system_dns_rule(tag, address));
             }
@@ -106,6 +105,10 @@ fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
     if limits.udp_timeout < Duration::from_secs(2 * 60) {
         bail!("limits.udp-timeout 不能少于 2m（RFC 4787 REQ-5）");
     }
+    // 计时器按"现在 + 超时"算，太大会溢出 panic；再长的空闲也没有意义
+    if limits.udp_timeout > Duration::from_secs(24 * 60 * 60) {
+        bail!("limits.udp-timeout 不能超过 24h");
+    }
     if limits.udp_buffer < dial::MAX_PACKET {
         bail!("limits.udp-buffer 至少要 64KiB，否则大的 UDP 包永远排不进去");
     }
@@ -113,11 +116,11 @@ fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
 }
 
 /// TUN 的 `system-dns`：系统按设置把查询发给网卡的下一个地址，这些一定是 DNS 查询，
-/// 所以在所有路由规则前面隐含一条 hijack-dns 规则。`address` 已经过 `tun::check_address` 检查。
+/// 所以在所有路由规则前面隐含一条 hijack-dns 规则。`address` 已经过 [`check_tun_address`] 检查。
 fn system_dns_rule(tag: &str, address: &[IpNet]) -> Rule {
     let ip_cidr = address
         .iter()
-        .map(|net| IpNet::from(tun::next_address(net).expect("检查过")))
+        .map(|net| IpNet::from(tun_peer(net).expect("检查过")))
         .collect();
     let matcher = MatchConfig {
         inbound: vec![tag.to_string()],
@@ -126,6 +129,27 @@ fn system_dns_rule(tag: &str, address: &[IpNet]) -> Rule {
         ..Default::default()
     };
     Rule::new(&matcher, None, Some(Action::HijackDns))
+}
+
+/// 检查 TUN 网卡地址：至少一个，IPv4、IPv6 各最多一个，网段里要有网卡地址的下一个地址。
+fn check_tun_address(address: &[IpNet]) -> anyhow::Result<()> {
+    if address.is_empty() {
+        bail!("address 不能为空");
+    }
+    for (i, net) in address.iter().enumerate() {
+        if address[..i]
+            .iter()
+            .any(|n| n.addr().is_ipv4() == net.addr().is_ipv4())
+        {
+            bail!("address 里 IPv4、IPv6 各最多写一个");
+        }
+        if tun_peer(net).is_none() {
+            bail!(
+                "网段 {net} 里要有网卡地址的下一个地址（TCP 转发要用它，system-dns 也在这个地址上）"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn build_rule(
@@ -184,7 +208,7 @@ route: {route}"
             build_yaml("{ rules: [{ match: { port: 53 }, action: hijack-dns }], final: direct }")
                 .is_ok()
         );
-        // outbound 和 action 必须正好写一个
+        // 什么都不做的规则；outbound 和 action 只能写一个
         assert!(build_yaml("{ rules: [{ match: { port: 53 } }], final: direct }").is_err());
         assert!(
             build_yaml(
@@ -234,7 +258,24 @@ limits: {limits}"
         };
         assert!(build_limits("{ udp-timeout: 2m, udp-buffer: 64KiB }").is_ok());
         assert!(build_limits("{ udp-timeout: 119s }").is_err());
+        assert!(build_limits("{ udp-timeout: 25h }").is_err());
         assert!(build_limits("{ udp-buffer: 32KiB }").is_err());
         assert!(build_limits("{ tcp-connections: 0 }").is_err());
+    }
+
+    #[test]
+    fn tun_address() {
+        let net = |s: &str| s.parse::<IpNet>().unwrap();
+        assert!(check_tun_address(&[net("172.19.0.1/30"), net("fdfe::1/126")]).is_ok());
+        assert!(check_tun_address(&[net("172.19.0.1/30"), net("10.0.0.1/24")]).is_err());
+        assert!(check_tun_address(&[net("172.19.0.1/32")]).is_err());
+        assert!(check_tun_address(&[]).is_err());
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(tun_peer(&net("172.19.0.1/30")), ip("172.19.0.2"));
+        assert_eq!(tun_peer(&net("fdfe::1/126")), ip("fdfe::2"));
+        assert_eq!(tun_peer(&net("172.19.0.0/31")), ip("172.19.0.1"));
+        // 下一个是广播地址，或者已经出了网段
+        assert_eq!(tun_peer(&net("172.19.0.2/30")), None);
+        assert_eq!(tun_peer(&net("172.19.0.1/32")), None);
     }
 }

@@ -9,14 +9,16 @@
 //!   回包以实际的发送方为源地址构造好写回网卡，没联系过的地址也照样写（EIF）。
 //! - 发往 `system-dns` 地址的查询，由 config::build 加在最前面的隐含规则劫持。
 //! - ICMP、分片、IPv6 扩展头不处理（ping 不通，超过 MTU 的 UDP 包收不到）。
+//! - 写网卡就在收包的任务里等，不单独开写任务：网卡的写几乎不会等，单独的写任务要多一层队列、
+//!   每个包多复制一次。写网卡真的卡住时，收包也跟着停，系统会在网卡队列满后丢包，和网卡本身的行为一样。
 //!
-//! 网卡上接管哪些 IP 由系统路由表决定，内核现在不改路由表（docs/dns-design/tun.md 第 4 节）。
+//! 网卡上接管哪些 IP 由系统路由表决定，内核现在不改路由表（docs/design/tun.md 第 4 节）。
 
 mod nat;
 mod packet;
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +29,7 @@ use tokio::task::JoinSet;
 
 use self::nat::{Flow, Nat};
 use self::packet::Proto;
+use crate::config::tun_peer;
 use crate::platform::{self, TunDevice};
 use crate::session::{Address, Metadata, Network};
 use crate::tunnel::Tunnel;
@@ -36,38 +39,6 @@ const MTU: u16 = 1500;
 /// 网卡刚建好时地址可能还没生效（比如还在做重复地址检测），监听会报"地址不可用"，最多再试几次。
 const LISTEN_RETRIES: u32 = 3;
 const LISTEN_RETRY_DELAY: Duration = Duration::from_secs(1);
-
-/// 检查网卡地址：至少一个，IPv4、IPv6 各最多一个，网段里要有网卡地址的下一个地址。
-pub fn check_address(address: &[IpNet]) -> anyhow::Result<()> {
-    if address.is_empty() {
-        bail!("address 不能为空");
-    }
-    for (i, net) in address.iter().enumerate() {
-        if address[..i]
-            .iter()
-            .any(|n| n.addr().is_ipv4() == net.addr().is_ipv4())
-        {
-            bail!("address 里 IPv4、IPv6 各最多写一个");
-        }
-        if next_address(net).is_none() {
-            bail!(
-                "网段 {net} 里要有网卡地址的下一个地址（TCP 转发要用它，system-dns 也在这个地址上）"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// 网段里网卡地址的下一个：转发 TCP 时当作源地址，开了 `system-dns` 时也是 DNS 地址。网段放不下时返回 None。
-pub fn next_address(net: &IpNet) -> Option<IpAddr> {
-    let next = match net {
-        IpNet::V4(n) => IpAddr::V4(Ipv4Addr::from_bits(n.addr().to_bits().checked_add(1)?)),
-        IpNet::V6(n) => IpAddr::V6(Ipv6Addr::from_bits(n.addr().to_bits().checked_add(1)?)),
-    };
-    // IPv4 网段最后一个是广播地址（/31、/32 没有）
-    let broadcast = matches!(net, IpNet::V4(n) if n.prefix_len() < 31 && next == n.broadcast());
-    (net.contains(&next) && !broadcast).then_some(next)
-}
 
 /// 网卡上的一个地址，和在这个地址上接收转发来的 TCP 连接的监听。
 pub struct Iface {
@@ -110,13 +81,12 @@ async fn listen(ip: IpAddr) -> io::Result<TcpListener> {
 }
 
 pub async fn serve<D: TunDevice>(
-    tag: String,
+    tag: Arc<str>,
     device: D,
     ifaces: Vec<Iface>,
     system_dns: bool,
     tunnel: Arc<Tunnel>,
 ) -> anyhow::Result<()> {
-    let nat = Arc::new(Nat::new());
     let mut sides = Vec::new();
     // 这几件事都一直运行，任何一个结束都说明出错了，整个入站随之结束。
     // 任务归 JoinSet 所有，入站被取消时一起中止
@@ -124,38 +94,28 @@ pub async fn serve<D: TunDevice>(
     for Iface { net, listener } in ifaces {
         let side = Side {
             net,
-            peer: next_address(&net).expect("config::build 检查过"),
+            peer: tun_peer(&net).expect("config::build 检查过"),
             port: listener.local_addr()?.port(),
+            nat: Arc::new(Nat::new()),
         };
+        let (peer, nat) = (side.peer, side.nat.clone());
         sides.push(side);
-        let (tag, nat, tunnel) = (tag.clone(), nat.clone(), tunnel.clone());
-        tasks.spawn(async move {
+        let (tag, tunnel) = (tag.clone(), tunnel.clone());
+        tasks.spawn(tunnel.clone().track(async move {
             let (name, limits) = (tag.clone(), tunnel.clone());
-            super::serve_tcp(&name, listener, &limits, move |stream, peer| {
-                handle_tcp(
-                    stream,
-                    peer,
-                    side.peer,
-                    nat.clone(),
-                    tag.clone(),
-                    tunnel.clone(),
-                )
+            super::serve_tcp(&name, listener, &limits, move |stream, from| {
+                handle_tcp(stream, from, peer, nat.clone(), tag.clone(), tunnel.clone())
             })
             .await
-        });
+        }));
     }
-    let stack = Stack {
-        sides,
-        system_dns,
-        nat,
-    };
-    tasks.spawn(forward(tag, device, stack, tunnel));
+    let stack = Stack { sides, system_dns };
+    tasks.spawn(tunnel.track(forward(tag, device, stack, tunnel.clone())));
     tasks.join_next().await.expect("有任务")??;
     bail!("TUN 入站意外结束")
 }
 
 /// 网卡在一种 IP 上的设置。
-#[derive(Clone, Copy)]
 struct Side {
     /// 网卡地址和网段，TCP 监听在网卡地址上。
     net: IpNet,
@@ -163,13 +123,14 @@ struct Side {
     peer: IpAddr,
     /// TCP 监听的端口。
     port: u16,
+    /// 这种 IP 的地址转换表。IPv4、IPv6 各一张，端口各用各的，监听各自按自己的表找回连接。
+    nat: Arc<Nat>,
 }
 
 /// 决定网卡收到的包怎么处理。
 struct Stack {
     sides: Vec<Side>,
     system_dns: bool,
-    nat: Arc<Nat>,
 }
 
 impl Stack {
@@ -185,7 +146,7 @@ impl Stack {
         let listener = SocketAddr::new(side.net.addr(), side.port);
         // 系统协议栈回给客户端的包：改回原来的目标 → 客户端
         if p.src == listener && p.dst.ip() == side.peer {
-            let Some(flow) = self.nat.back(p.dst.port()) else {
+            let Some(flow) = side.nat.back(p.dst.port()) else {
                 return false;
             };
             p.rewrite_tcp(buf, flow.dst, flow.client);
@@ -198,7 +159,7 @@ impl Stack {
             client: p.src,
             dst: p.dst,
         };
-        let Some(port) = self.nat.forward(flow, p.is_syn(buf)) else {
+        let Some(port) = side.nat.forward(flow, p.is_syn(buf)) else {
             return false;
         };
         p.rewrite_tcp(buf, SocketAddr::new(side.peer, port), listener);
@@ -207,7 +168,8 @@ impl Stack {
 
     /// 发往 `dst` 的包能不能转发。
     ///
-    /// 广播、组播、环回、链路本地地址不转发。网卡自己的网段里也没有别的主机：发往那里的包要么是给
+    /// 广播、组播、环回、链路本地地址不转发。IPv4 映射的 IPv6 地址（`::ffff:a.b.c.d`）也不转发：
+    /// 系统不会这样发 IPv6 包，它出现在网卡上多半是想绕过上面这些对 IPv4 地址的检查。网卡自己的网段里也没有别的主机：发往那里的包要么是给
     /// `system-dns` 的查询，要么是广播（比如 Windows 往 172.19.0.3 发的 NetBIOS 广播）或者误发的包，
     /// 后者转出去只会被路由回网卡，形成环路。
     fn allowed(&self, dst: SocketAddr) -> bool {
@@ -221,7 +183,8 @@ impl Stack {
                     || a.is_link_local()
             }
             IpAddr::V6(a) => {
-                a.is_multicast()
+                a.to_ipv4_mapped().is_some()
+                    || a.is_multicast()
                     || a.is_unspecified()
                     || a.is_loopback()
                     || a.is_unicast_link_local()
@@ -236,7 +199,7 @@ impl Stack {
 
 /// 收发网卡上的包：TCP 包改写后写回，UDP 包交给 UdpSession，UdpSession 的回包构造好写回。
 async fn forward<D: TunDevice>(
-    tag: String,
+    tag: Arc<str>,
     device: D,
     stack: Stack,
     tunnel: Arc<Tunnel>,
@@ -260,7 +223,7 @@ async fn forward<D: TunDevice>(
                     Proto::Udp => {
                         if stack.allowed(p.dst) {
                             let dst = Address::from_ip(p.dst.ip(), p.dst.port());
-                            session.submit(p.src, dst, p.payload(&buf).to_vec());
+                            session.submit(p.src, dst, p.payload(&buf));
                         }
                     }
                 }
@@ -294,7 +257,7 @@ async fn handle_tcp(
     peer: SocketAddr,
     peer_ip: IpAddr,
     nat: Arc<Nat>,
-    tag: String,
+    tag: Arc<str>,
     tunnel: Arc<Tunnel>,
 ) -> anyhow::Result<()> {
     if peer.ip() != peer_ip {
@@ -435,29 +398,16 @@ route:
         addr
     }
 
-    /// 假 DNS：一律回答一条 A 记录 127.0.0.1。
+    /// 假 DNS：A 查询回答 127.0.0.1，别的类型回答没有记录。
     fn fake_dns(query: &[u8]) -> Vec<u8> {
         let mut response = query.to_vec();
         response[2] |= 0x80;
-        response[7] = 1;
-        response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+        // 问题的最后 4 字节是类型和类别
+        if query[query.len() - 4..query.len() - 2] == [0, 1] {
+            response[7] = 1;
+            response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+        }
         response
-    }
-
-    #[test]
-    fn address() {
-        let net = |s: &str| s.parse::<IpNet>().unwrap();
-        assert!(check_address(&[net("172.19.0.1/30"), net("fdfe::1/126")]).is_ok());
-        assert!(check_address(&[net("172.19.0.1/30"), net("10.0.0.1/24")]).is_err());
-        assert!(check_address(&[net("172.19.0.1/32")]).is_err());
-        assert!(check_address(&[]).is_err());
-        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
-        assert_eq!(next_address(&net("172.19.0.1/30")), ip("172.19.0.2"));
-        assert_eq!(next_address(&net("fdfe::1/126")), ip("fdfe::2"));
-        assert_eq!(next_address(&net("172.19.0.0/31")), ip("172.19.0.1"));
-        // 下一个是广播地址，或者已经出了网段
-        assert_eq!(next_address(&net("172.19.0.2/30")), None);
-        assert_eq!(next_address(&net("172.19.0.1/32")), None);
     }
 
     #[test]
@@ -466,6 +416,7 @@ route:
             net: net.parse().unwrap(),
             peer: peer.parse().unwrap(),
             port: 1,
+            nat: Arc::new(Nat::new()),
         };
         let stack = |system_dns| Stack {
             sides: vec![
@@ -473,7 +424,6 @@ route:
                 side("fdfe::1/126", "fdfe::2"),
             ],
             system_dns,
-            nat: Arc::new(Nat::new()),
         };
         let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
         let on = stack(true);
@@ -487,6 +437,9 @@ route:
         assert!(!on.allowed(addr("172.19.0.1:53")));
         assert!(!on.allowed(addr("224.0.0.251:5353")));
         assert!(!on.allowed(addr("[ff02::fb]:5353")));
+        // IPv4 映射的 IPv6 地址，不管映射的是什么
+        assert!(!on.allowed(addr("[::ffff:1.1.1.1]:443")));
+        assert!(!on.allowed(addr("[::ffff:127.0.0.1]:443")));
         // 没开 system-dns 时，下一个地址也是网段里的普通地址
         assert!(!stack(false).allowed(addr("172.19.0.2:53")));
     }
@@ -510,11 +463,13 @@ route:
         assert_eq!(&answer[..2], &[0, 7]);
         assert!(answer.ends_with(&[127, 0, 0, 1]));
 
-        // 普通 UDP 按路由直连，回包以实际发送方的地址写回；空包也能来回
+        // 普通 UDP 按路由直连（目标被 override 成了 echo），回包的源地址换回客户端原来的目标，
+        // 否则系统认不出这个回包；空包也能来回
+        let remote = v4(REMOTE, 7);
         for data in [&b"ping"[..], b""] {
-            host.send(udp(client, v4(REMOTE, 7), data)).await;
+            host.send(udp(client, remote, data)).await;
             let (p, packet) = host.next().await;
-            assert_eq!((p.src, p.dst, p.payload(&packet)), (echo, client, data));
+            assert_eq!((p.src, p.dst, p.payload(&packet)), (remote, client, data));
         }
     }
 
@@ -543,7 +498,7 @@ route:
         // 上面的包都没有写回网卡，入站也还在
         host.send(udp(client, remote, b"ping")).await;
         let (p, packet) = host.next().await;
-        assert_eq!((p.src, p.payload(&packet)), (echo, &b"ping"[..]));
+        assert_eq!((p.src, p.payload(&packet)), (remote, &b"ping"[..]));
     }
 
     #[tokio::test]

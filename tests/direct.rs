@@ -2,32 +2,14 @@
 //! - 当 DNS 服务器：查询直接发到入站端口，由 hijack-dns 规则交给 DNS 模块；
 //! - 端口转发：规则带 `override`，把目标改成后端再交给 direct 出站。
 
-use std::net::SocketAddr;
-use std::time::Duration;
+mod common;
 
-use spectra::{Config, Instance};
+use std::net::SocketAddr;
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
-
-/// 假 DNS：A 记录一律回答 127.0.0.1。
-async fn fake_dns() -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = socket.local_addr().unwrap();
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 65535];
-        loop {
-            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
-            let mut response = buf[..n].to_vec();
-            response[2] |= 0x80; // 这是应答
-            response[7] = 1; // 1 条回答
-            response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
-            socket.send_to(&response, from).await.unwrap();
-        }
-    });
-    addr
-}
+use common::{TIMEOUT, dns_query, fake_dns, free_port, server, start};
 
 /// 在同一个端口上起 TCP 和 UDP 的 echo 服务器。
 async fn echo_server() -> SocketAddr {
@@ -53,22 +35,6 @@ async fn echo_server() -> SocketAddr {
     addr
 }
 
-async fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
-}
-
-/// 查询 example.com 的 A 记录。
-fn dns_query() -> Vec<u8> {
-    let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-    for label in ["example", "com"] {
-        q.push(label.len() as u8);
-        q.extend_from_slice(label.as_bytes());
-    }
-    q.extend_from_slice(&[0, 0, 1, 0, 1]);
-    q
-}
-
 fn check_answer(query: &[u8], answer: &[u8]) {
     assert_eq!(answer[..2], query[..2], "ID 要换回客户端的");
     assert_ne!(answer[2] & 0x80, 0, "应该是应答");
@@ -77,7 +43,7 @@ fn check_answer(query: &[u8], answer: &[u8]) {
 
 #[tokio::test]
 async fn serve_dns() {
-    let dns = fake_dns().await;
+    let dns = server(fake_dns).await;
     let port = free_port().await;
     let text = format!(
         "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
@@ -87,9 +53,7 @@ route:
   rules: [{{ match: {{ inbound: dns-in }}, action: hijack-dns }}]
   final: direct"
     );
-    let _instance = Instance::start(Config::parse(&text).unwrap())
-        .await
-        .unwrap();
+    let _instance = start(&text).await;
     let query = dns_query();
 
     // UDP：一个包一个查询
@@ -121,7 +85,7 @@ route:
 
 #[tokio::test]
 async fn port_forward() {
-    let dns = fake_dns().await;
+    let dns = server(fake_dns).await;
     let backend = echo_server().await;
     let port = free_port().await;
     // 第一条先命中，后面同样匹配这个入站的 hijack-dns 不起作用
@@ -135,9 +99,7 @@ route:
     - {{ match: {{ inbound: fwd-in }}, action: hijack-dns }}
   final: direct"
     );
-    let _instance = Instance::start(Config::parse(&text).unwrap())
-        .await
-        .unwrap();
+    let _instance = start(&text).await;
 
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     stream.write_all(b"over tcp").await.unwrap();
@@ -166,7 +128,7 @@ route:
 /// 先改写再劫持，就是这样拆成两条写。
 #[tokio::test]
 async fn override_then_continue() {
-    let dns = fake_dns().await;
+    let dns = server(fake_dns).await;
     let port = free_port().await;
     let dead = free_port().await;
     // 第二条没命中的话会走到 final：一个连不上的 socks 代理，查询不会有回答
@@ -180,9 +142,7 @@ route:
     - {{ match: {{ port: 53 }}, action: hijack-dns }}
   final: dead"
     );
-    let _instance = Instance::start(Config::parse(&text).unwrap())
-        .await
-        .unwrap();
+    let _instance = start(&text).await;
 
     let query = dns_query();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -193,4 +153,45 @@ route:
         .expect("等 UDP 应答超时：改写后没有被后面的规则劫持")
         .unwrap();
     check_answer(&query, &buf[..n]);
+}
+
+/// stop 等所有连接、UDP 映射结束后才返回；返回后连接已经断开，端口也释放了。
+#[tokio::test]
+async fn stop_ends_everything() {
+    let dns = server(fake_dns).await;
+    let backend = echo_server().await;
+    let port = free_port().await;
+    let text = format!(
+        "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
+inbounds: [{{ tag: fwd-in, type: direct, listen: '127.0.0.1:{port}' }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route:
+  rules: [{{ match: {{ inbound: fwd-in }}, outbound: direct, override: '{backend}' }}]
+  final: direct"
+    );
+    let instance = start(&text).await;
+
+    // 一条转发中的 TCP 连接和一个 UDP 映射
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).await.unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(b"ping", ("127.0.0.1", port)).await.unwrap();
+    let mut udp_buf = [0u8; 16];
+    tokio::time::timeout(TIMEOUT, socket.recv_from(&mut udp_buf))
+        .await
+        .expect("等 UDP 回显超时")
+        .unwrap();
+
+    tokio::time::timeout(TIMEOUT, instance.stop())
+        .await
+        .expect("stop 没有结束");
+    let read = tokio::time::timeout(TIMEOUT, stream.read(&mut buf))
+        .await
+        .expect("连接没有断开");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("端口应该已经释放");
 }

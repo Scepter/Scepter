@@ -27,6 +27,7 @@ pub const PASSWORD_VERSION: u8 = 1;
 pub const REPLY_SUCCEEDED: u8 = 0;
 pub const REPLY_GENERAL_FAILURE: u8 = 1;
 pub const REPLY_COMMAND_NOT_SUPPORTED: u8 = 7;
+pub const REPLY_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 8;
 
 const ATYP_IPV4: u8 = 1;
 const ATYP_DOMAIN: u8 = 3;
@@ -35,20 +36,25 @@ const ATYP_IPV6: u8 = 4;
 /// 从流里读一个地址。先按 ATYP 读出整个地址，再交给 [`decode_addr`]，和 UDP 包头共用一份解析。
 pub async fn read_addr<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Address> {
     let mut buf = [0u8; 1 + 1 + 255 + 2];
-    // ATYP 加上地址的第一个字节（域名是长度）
-    r.read_exact(&mut buf[..2]).await?;
-    let len = match buf[0] {
-        ATYP_IPV4 => 1 + 4 + 2,
-        ATYP_IPV6 => 1 + 16 + 2,
-        ATYP_DOMAIN => 1 + 1 + usize::from(buf[1]) + 2,
+    // 先只读 ATYP：不认识的类型不能再多等一个字节，客户端可能正等着错误回复
+    r.read_exact(&mut buf[..1]).await?;
+    // 已经读了多少、一共多长
+    let (read, len) = match buf[0] {
+        ATYP_IPV4 => (1, 1 + 4 + 2),
+        ATYP_IPV6 => (1, 1 + 16 + 2),
+        ATYP_DOMAIN => {
+            r.read_exact(&mut buf[1..2]).await?;
+            (2, 1 + 1 + usize::from(buf[1]) + 2)
+        }
         // 未知类型由 decode_addr 报错
-        _ => 2,
+        _ => (1, 1),
     };
-    r.read_exact(&mut buf[2..len]).await?;
+    r.read_exact(&mut buf[read..len]).await?;
     Ok(decode_addr(&buf[..len])?.0)
 }
 
-/// 从 `buf` 开头解析一个地址，返回地址和它占的字节数。
+/// 从 `buf` 开头解析一个地址，返回地址和它占的字节数。不认识的地址类型返回 [`io::ErrorKind::Unsupported`]，
+/// 入站据此回复 [`REPLY_ADDRESS_TYPE_NOT_SUPPORTED`]。
 pub fn decode_addr(buf: &[u8]) -> io::Result<(Address, usize)> {
     let short = || io::Error::new(io::ErrorKind::UnexpectedEof, "地址不完整");
     let port = |rest: &[u8]| {
@@ -77,11 +83,11 @@ pub fn decode_addr(buf: &[u8]) -> io::Result<(Address, usize)> {
             let domain = rest.get(..len).ok_or_else(short)?;
             let domain = std::str::from_utf8(domain)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "域名不是合法的 UTF-8"))?;
-            let addr = Address::from_host(domain.to_owned(), port(&rest[len..])?);
+            let addr = Address::from_host(domain, port(&rest[len..])?);
             Ok((addr, 1 + 1 + len + 2))
         }
         _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+            io::ErrorKind::Unsupported,
             format!("未知的地址类型 {atyp}"),
         )),
     }
@@ -131,13 +137,13 @@ pub fn decode_udp(packet: &[u8]) -> io::Result<(Address, usize)> {
     Ok((addr, 3 + len))
 }
 
-/// 给数据加上 UDP 报文头。
-pub fn encode_udp(addr: &Address, data: &[u8]) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(3 + 1 + 255 + 2 + data.len());
+/// 给数据加上 UDP 报文头，写进 `buf`（原来的内容清掉）。`buf` 可以重用，不用每个包分配一次。
+pub fn encode_udp(buf: &mut Vec<u8>, addr: &Address, data: &[u8]) -> io::Result<()> {
+    buf.clear();
     buf.extend_from_slice(&[0, 0, 0]);
-    write_addr(&mut buf, addr)?;
+    write_addr(buf, addr)?;
     buf.extend_from_slice(data);
-    Ok(buf)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -147,7 +153,8 @@ mod tests {
     #[test]
     fn udp_header() {
         let addr = Address::parse("example.com:53").unwrap();
-        let packet = encode_udp(&addr, b"hello").unwrap();
+        let mut packet = Vec::new();
+        encode_udp(&mut packet, &addr, b"hello").unwrap();
         let (decoded, start) = decode_udp(&packet).unwrap();
         assert_eq!(decoded.to_string(), "example.com:53");
         assert_eq!(&packet[start..], b"hello");
@@ -162,5 +169,20 @@ mod tests {
         // 地址被截断：域名不完整、端口不完整
         assert!(decode_udp(&packet[..8]).is_err());
         assert!(decode_udp(&packet[..3 + 1 + 1 + 11 + 1]).is_err());
+        // 不认识的地址类型
+        let mut unknown = packet.clone();
+        unknown[3] = 2;
+        let e = decode_udp(&unknown).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// 从流里读：不认识的类型只读一个字节就报错，不多等。
+    #[tokio::test]
+    async fn read_from_stream() {
+        let mut stream: &[u8] = &[3, 1, b'a', 0, 80, 0xff];
+        assert_eq!(read_addr(&mut stream).await.unwrap().to_string(), "a:80");
+        let mut unknown: &[u8] = &[2];
+        let e = read_addr(&mut unknown).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
     }
 }

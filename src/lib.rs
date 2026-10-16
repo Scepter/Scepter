@@ -1,15 +1,15 @@
 //! spectra 内核。
 //!
 //! 内核是一个库，`main.rs` 只是其中一种外壳。以后 iOS/macOS 的 Network Extension、
-//! Android 的 VpnService 都是"App 把内核当库调用"，见 docs/dns-design/platform.md。
+//! Android 的 VpnService 都是"App 把内核当库调用"，见 docs/design/platform.md。
 //! 为了让这条路一直走得通，内核要守住这几条边界：
 //!
 //! - **不初始化日志**：只用 `tracing` 的宏记录，日志输出到哪由外壳决定（NE 里不能写 stdout）。
 //! - **不读文件、不读命令行**：配置以文本传进来，见 [`Config::parse`]。
 //! - **不创建 tokio 运行时**：由调用方提供。以后做 FFI 时，由 FFI 层创建运行时。
 //! - **能被外部停止**：[`Instance::stop`] 要把内核起的任务全部停掉，不能留下后台任务。
-//! - **跟系统打交道的事做成可替换的**：比如以后的 TUN 入站，桌面版自己创建网卡，
-//!   移动端则从平台拿一个 fd。
+//! - **跟系统打交道的事做成可替换的**：比如 TUN 入站，桌面版自己创建网卡，
+//!   移动端则从平台拿一个 fd（见 `platform`）。
 //!
 //! 对外接口保持很小：[`Config`] 和 [`Instance`]。其余模块都是内部实现。
 //! uniffi / C FFI / staticlib 这类导出，等真正需要做 App 时再加一层，不放进内核。
@@ -24,6 +24,7 @@ mod outbound;
 mod platform;
 mod protocol;
 mod route;
+mod rule;
 mod session;
 mod tunnel;
 

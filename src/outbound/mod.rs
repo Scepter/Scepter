@@ -37,21 +37,8 @@ impl Outbound {
                 let direct = Direct::new(resolve, dns);
                 (tag, direct.map(Kind::Direct))
             }
-            OutboundConfig::Socks {
-                tag,
-                server,
-                server_resolve,
-                username,
-                password,
-            } => {
-                let socks = Socks::new(
-                    server,
-                    server_resolve.as_deref(),
-                    username.as_deref(),
-                    password.as_deref(),
-                    dns,
-                );
-                (tag, socks.map(Kind::Socks))
+            OutboundConfig::Socks(config) => {
+                (&config.tag, Socks::new(config, dns).map(Kind::Socks))
             }
         };
         Ok(Outbound {
@@ -67,7 +54,7 @@ impl Outbound {
         }
     }
 
-    /// 建一个 UDP 报文通道。同一个来源经过这个出站的所有 flow 共用它（见 tunnel/udp.rs）。
+    /// 建一个 UDP 报文通道。同一个来源经过这个出站的所有 flow 共用它（见 tunnel/udp/mapping.rs）。
     pub async fn connect_packet(&self, dns: &Dns) -> io::Result<Packet> {
         match &self.kind {
             Kind::Direct(o) => o.connect_packet().await,

@@ -4,71 +4,22 @@
 //! 客户端 ─▶ 实例 B（socks 入站 → socks 出站）─▶ 实例 A（socks 入站 → direct / hijack-dns）─▶ 服务器
 //! ```
 
+mod common;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use spectra::{Config, Instance};
+use spectra::Instance;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpStream, UdpSocket};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
-const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
+use common::{TIMEOUT, dns_query, echo, fake_dns, free_port, server, server_on, start};
 /// 另一个本机地址，用来当"不同 IP 的对方"。Windows、Linux 上整个 127/8 都是本机。
 const LOCAL_2: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
-
-/// 拿一个当前空闲的端口。
-async fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
-}
-
-/// 起一个 UDP 服务器，每收到一个包，用 `respond(数据, 发送方)` 的结果回复。
-async fn server(respond: fn(&[u8], SocketAddr) -> Vec<u8>) -> SocketAddr {
-    server_on(LOCAL, respond).await.unwrap()
-}
-
-/// 在 `ip` 上起一个 [`server`]。这个 IP 不能用时（比如 macOS 默认没有 127.0.0.2）返回 None。
-async fn server_on(ip: Ipv4Addr, respond: fn(&[u8], SocketAddr) -> Vec<u8>) -> Option<SocketAddr> {
-    let socket = UdpSocket::bind((ip, 0)).await.ok()?;
-    let addr = socket.local_addr().unwrap();
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 65535];
-        loop {
-            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
-            socket
-                .send_to(&respond(&buf[..n], from), from)
-                .await
-                .unwrap();
-        }
-    });
-    Some(addr)
-}
-
-/// 原样发回。
-fn echo(data: &[u8], _: SocketAddr) -> Vec<u8> {
-    data.to_vec()
-}
 
 /// 回复它看到的发送方地址，像 STUN 那样。
 fn whoami(_: &[u8], from: SocketAddr) -> Vec<u8> {
     from.to_string().into_bytes()
-}
-
-/// 假 DNS：A 记录一律回答 127.0.0.1，其他类型回答"没有记录"。
-fn fake_dns(query: &[u8], _: SocketAddr) -> Vec<u8> {
-    let mut response = query.to_vec();
-    response[2] |= 0x80; // 这是应答
-    let qtype = u16::from_be_bytes([query[query.len() - 4], query[query.len() - 3]]);
-    if qtype == 1 {
-        response[7] = 1; // 1 条回答
-        // 名字指回问题里的域名，A，IN，TTL 60，4 字节
-        response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
-    }
-    response
-}
-
-async fn start(text: &str) -> Instance {
-    Instance::start(Config::parse(text).unwrap()).await.unwrap()
 }
 
 /// 实例 A：直连，发往 53 端口的劫持成 DNS。
@@ -182,17 +133,6 @@ impl Client {
         self.send(dst, data).await;
         self.recv().await
     }
-}
-
-/// 查询 example.com 的 A 记录。
-fn dns_query() -> Vec<u8> {
-    let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-    for label in ["example", "com"] {
-        q.push(label.len() as u8);
-        q.extend_from_slice(label.as_bytes());
-    }
-    q.extend_from_slice(&[0, 0, 1, 0, 1]);
-    q
 }
 
 #[tokio::test]

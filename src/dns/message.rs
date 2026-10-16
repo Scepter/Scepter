@@ -21,8 +21,12 @@ const FLAG_TRUNCATED: u16 = 0x0200;
 const FLAG_RECURSION_DESIRED: u16 = 0x0100;
 /// 类别：互联网（IN）。
 const CLASS_IN: u16 = 1;
+/// 记录类型：别名。
+const TYPE_CNAME: u16 = 5;
 /// 记录类型：SOA。查不到记录时，服务器用它告诉我们这个"查不到"能缓存多久。
 const TYPE_SOA: u16 = 6;
+/// 编码后的域名最长 255 字节（RFC 1035 2.3.4）。
+const MAX_NAME: usize = 255;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RecordType {
@@ -39,25 +43,65 @@ impl RecordType {
     }
 }
 
+/// 编码后的域名（不压缩），字母都转成小写，可以直接比较：`www.Example.com` → `3 www 7 example 3 com 0`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Name(Vec<u8>);
+
+impl Name {
+    /// `domain` 已经 normalize。
+    fn encode(domain: &str) -> io::Result<Name> {
+        let mut buf = Vec::with_capacity(domain.len() + 2);
+        for label in domain.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                return Err(invalid(format!("域名 `{domain}` 不合法")));
+            }
+            buf.push(label.len() as u8);
+            buf.extend(label.bytes().map(|b| b.to_ascii_lowercase()));
+        }
+        buf.push(0);
+        if buf.len() > MAX_NAME {
+            return Err(invalid(format!("域名 `{domain}` 太长")));
+        }
+        Ok(Name(buf))
+    }
+
+    /// 每个标签，不含最后的空标签。
+    fn labels(&self) -> impl Iterator<Item = &[u8]> {
+        let mut rest = &self.0[..];
+        std::iter::from_fn(move || {
+            let (&len, tail) = rest.split_first()?;
+            if len == 0 {
+                return None;
+            }
+            let (label, tail) = tail.split_at(len.into());
+            rest = tail;
+            Some(label)
+        })
+    }
+
+    /// 本身或者子域名。`a.example.com` 在 `example.com` 下，`badexample.com` 不在。
+    fn is_under(&self, zone: &Name) -> bool {
+        let mut pos = 0;
+        loop {
+            if self.0[pos..] == zone.0[..] {
+                return true;
+            }
+            match self.0[pos] {
+                0 => return false,
+                len => pos += 1 + usize::from(len),
+            }
+        }
+    }
+}
+
 pub fn encode_query(id: u16, domain: &str, rtype: RecordType) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(18 + domain.len());
+    let name = Name::encode(domain)?;
+    let mut buf = Vec::with_capacity(16 + name.0.len());
     buf.extend_from_slice(&id.to_be_bytes());
     buf.extend_from_slice(&FLAG_RECURSION_DESIRED.to_be_bytes());
     // 问题数 1，其余都是 0
     buf.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
-
-    for label in domain.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return Err(invalid(format!("域名 `{domain}` 不合法")));
-        }
-        buf.push(label.len() as u8);
-        buf.extend_from_slice(label.as_bytes());
-    }
-    buf.push(0);
-    if buf.len() - 12 > 255 {
-        return Err(invalid(format!("域名 `{domain}` 太长")));
-    }
-
+    buf.extend_from_slice(&name.0);
     buf.extend_from_slice(&rtype.code().to_be_bytes());
     buf.extend_from_slice(&CLASS_IN.to_be_bytes());
     Ok(buf)
@@ -69,20 +113,31 @@ pub fn id(buf: &[u8]) -> Option<u16> {
 }
 
 /// 报文里的问题：问的是哪个域名的哪种记录。
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Question {
-    /// 原样读出，没有 normalize。
-    pub name: String,
-    pub qtype: u16,
-    pub qclass: u16,
+    name: Name,
+    qtype: u16,
+    qclass: u16,
 }
 
 impl Question {
-    /// 域名不区分大小写。
-    fn same_as(&self, other: &Question) -> bool {
-        self.name.eq_ignore_ascii_case(&other.name)
-            && self.qtype == other.qtype
-            && self.qclass == other.qclass
+    /// 问的域名写成文本（已经 normalize），给分流表和日志用。
+    /// 可见的 ASCII 字符原样写，别的字节写成 `\DDD`（RFC 1035 5.1），不同的名字不会写成同一个文本。
+    pub fn domain(&self) -> String {
+        let mut text = String::new();
+        for label in self.name.labels() {
+            if !text.is_empty() {
+                text.push('.');
+            }
+            for &b in label {
+                if b.is_ascii_graphic() && b != b'\\' {
+                    text.push(char::from(b));
+                } else {
+                    text.push_str(&format!("\\{b:03}"));
+                }
+            }
+        }
+        text
     }
 }
 
@@ -93,7 +148,12 @@ pub fn decode_query(buf: &[u8]) -> io::Result<Question> {
     if header.flags & FLAG_RESPONSE != 0 {
         return Err(invalid("不是查询报文"));
     }
-    r.question(header.questions)
+    let question = r.question(header.questions)?;
+    // 标签里带 `.` 的名字写成文本后会变成另一个域名，按它分流就错了
+    if question.name.labels().any(|l| l.contains(&b'.')) {
+        return Err(invalid("域名的标签里有 `.`"));
+    }
+    Ok(question)
 }
 
 /// 检查上游的应答是不是在回答 `question`。只看头部和问题，回答内容原样交给客户端。
@@ -103,8 +163,8 @@ pub fn check_response(buf: &[u8], question: &Question) -> io::Result<()> {
     if header.flags & FLAG_RESPONSE == 0 {
         return Err(invalid("不是应答报文"));
     }
-    if !r.question(header.questions)?.same_as(question) {
-        return Err(invalid(format!("应答对应的问题不是 {}", question.name)));
+    if r.question(header.questions)? != *question {
+        return Err(invalid(format!("应答对应的问题不是 {}", question.domain())));
     }
     Ok(())
 }
@@ -123,9 +183,11 @@ pub struct Answer {
 
 /// 从应答里取出 `rtype` 类型的 IP。`domain` 是查询时的域名（已 normalize）。
 ///
-/// 先核对应答里的问题是不是我们问的那个，对不上就当作错误的包。
-/// 不检查回答记录的域名：递归服务器会把 CNAME 链和最终的 A/AAAA 一起返回，
-/// 这里直接收下所有对应类型的记录。
+/// 报文本身不对（问题对不上、格式错）时返回 [`io::ErrorKind::InvalidData`]：多半是伪造或者损坏的包，
+/// 收包的一方丢掉它继续等。服务器明确报错（错误码、截断）时是别的错误。
+///
+/// 回答部分从问的域名出发沿着 CNAME 链走，只收链末端的名字的记录，防止应答顺带塞进别的域名的地址。
+/// 记录的先后顺序不要求；链绕成环的应答不对，返回 [`io::ErrorKind::InvalidData`]。
 pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Result<Answer> {
     let mut r = Reader { buf, pos: 0 };
     let header = r.header()?;
@@ -135,48 +197,60 @@ pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Resul
     if flags & FLAG_RESPONSE == 0 {
         return Err(invalid("不是应答报文"));
     }
+    // 问题部分：必须正好是我们问的那一个
+    let expected = Question {
+        name: Name::encode(domain)?,
+        qtype: rtype.code(),
+        qclass: CLASS_IN,
+    };
+    if r.question(header.questions)? != expected {
+        return Err(invalid(format!("应答对应的问题不是 {domain}")));
+    }
     if flags & FLAG_TRUNCATED != 0 {
         // 完整的结果要用 TCP 重新查。还没做 TCP，先报错，也不缓存
         return Err(io::Error::other("应答被截断（暂不支持用 TCP 重查）"));
     }
-
-    // 问题部分：必须正好是我们问的那一个
-    let question = r.question(header.questions)?;
-    let expected = Question {
-        name: domain.to_string(),
-        qtype: rtype.code(),
-        qclass: CLASS_IN,
-    };
-    if !question.same_as(&expected) {
-        return Err(invalid(format!(
-            "应答对应的问题是 {}，不是 {domain}",
-            question.name
-        )));
-    }
-
     match flags & 0x000f {
         // 3 = NXDOMAIN：域名不存在。不算错误，只是没有记录
         0 | 3 => {}
         code => return Err(io::Error::other(format!("服务器返回错误码 {code}"))),
     }
 
-    // 回答部分。TTL 取所有记录（包括 CNAME）里最小的：别名过期了，结果也就不能再用
-    let mut ips = Vec::new();
-    let mut min_ttl = u32::MAX;
+    // 回答部分：先收下 CNAME 和要查的那种记录，再从问的域名出发沿着 CNAME 走到链的末端
+    let mut cnames = Vec::new();
+    let mut records = Vec::new();
     for _ in 0..answers {
         let record = r.record()?;
         if record.class != CLASS_IN {
             continue;
         }
-        min_ttl = min_ttl.min(record.ttl);
-        if record.rtype != rtype.code() {
-            continue; // 比如 CNAME
+        if record.rtype == TYPE_CNAME {
+            cnames.push((r.cname(&record)?, record));
+        } else if record.rtype == rtype.code() {
+            records.push(record);
         }
+    }
+    // TTL 取链上所有记录（包括 CNAME）里最小的：别名过期了，结果也就不能再用。
+    // 有 CNAME 的名字不该再有别的记录（RFC 1034 3.6.2），有也不认
+    let mut name = expected.name;
+    let mut min_ttl = u32::MAX;
+    let mut hops = 0;
+    while let Some((target, record)) = cnames.iter().find(|(_, c)| c.owner == name) {
+        hops += 1;
+        if hops > cnames.len() {
+            return Err(invalid("CNAME 链绕成了环"));
+        }
+        min_ttl = min_ttl.min(record.ttl);
+        name = target.clone();
+    }
+    let mut ips = Vec::new();
+    for record in records.iter().filter(|r| r.owner == name) {
         let ip = match (rtype, record.data.len()) {
             (RecordType::A, 4) => IpAddr::from(<[u8; 4]>::try_from(record.data).unwrap()),
             (RecordType::Aaaa, 16) => IpAddr::from(<[u8; 16]>::try_from(record.data).unwrap()),
             _ => return Err(invalid("记录长度不对")),
         };
+        min_ttl = min_ttl.min(record.ttl);
         ips.push(ip);
     }
     if !ips.is_empty() {
@@ -188,13 +262,13 @@ pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Resul
 
     // 没有记录：能缓存多久由授权部分的 SOA 记录决定（RFC 2308），
     // 取 SOA 记录本身的 TTL 和它数据里最后一个字段 MINIMUM 中较小的。没有 SOA 就不缓存。
+    // SOA 必须是链末端的名字所在的区的，别的区的不认。
     // 回答部分可能有 CNAME 链（别名指向的域名没有这种记录），同样不能超过它们的 TTL
     let mut ttl = None;
     for _ in 0..authorities {
         let record = r.record()?;
-        if record.class == CLASS_IN && record.rtype == TYPE_SOA && record.data.len() >= 4 {
-            let minimum =
-                u32::from_be_bytes(record.data[record.data.len() - 4..].try_into().unwrap());
+        if record.class == CLASS_IN && record.rtype == TYPE_SOA && name.is_under(&record.owner) {
+            let minimum = r.soa_minimum(&record)?;
             ttl = Some(record.ttl.min(sanitize_ttl(minimum)).min(min_ttl));
             break;
         }
@@ -203,9 +277,12 @@ pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Resul
 }
 
 struct Record<'a> {
+    owner: Name,
     rtype: u16,
     class: u16,
     ttl: u32,
+    /// 数据在报文里从哪开始。数据里的域名可能有压缩指针，要按整个报文去读。
+    data_pos: usize,
     data: &'a [u8],
 }
 
@@ -232,13 +309,9 @@ impl<'a> Reader<'a> {
         let data = self
             .buf
             .get(self.pos..self.pos + n)
-            .ok_or_else(|| invalid("报文不完整"))?;
+            .ok_or_else(incomplete)?;
         self.pos += n;
         Ok(data)
-    }
-
-    fn u8(&mut self) -> io::Result<u8> {
-        Ok(self.take(1)?[0])
     }
 
     fn u16(&mut self) -> io::Result<u16> {
@@ -267,7 +340,7 @@ impl<'a> Reader<'a> {
             return Err(invalid(format!("问题数是 {count}，应为 1")));
         }
         Ok(Question {
-            name: self.read_name()?,
+            name: self.name()?,
             qtype: self.u16()?,
             qclass: self.u16()?,
         })
@@ -275,58 +348,105 @@ impl<'a> Reader<'a> {
 
     /// 读一条资源记录：域名 | 类型 | 类别 | TTL | 数据长度 | 数据。
     fn record(&mut self) -> io::Result<Record<'a>> {
-        self.skip_name()?;
+        let owner = self.name()?;
         let rtype = self.u16()?;
         let class = self.u16()?;
         let ttl = sanitize_ttl(self.u32()?);
         let len = self.u16()? as usize;
+        let data_pos = self.pos;
         let data = self.take(len)?;
         Ok(Record {
+            owner,
             rtype,
             class,
             ttl,
+            data_pos,
             data,
         })
     }
 
-    /// 读出问题部分的域名。它紧跟在头部后面，前面没有可以指向的名字，所以不会有压缩指针。
-    fn read_name(&mut self) -> io::Result<String> {
-        let mut labels = Vec::new();
+    /// 读一个域名。可能有压缩指针：剩下的部分和前面某处的域名相同，指针 2 字节，名字到此结束。
+    /// 指针只能往前指，而且一次比一次靠前，这样不会绕成环。
+    fn name(&mut self) -> io::Result<Name> {
+        let mut name = Vec::new();
+        let mut pos = self.pos;
+        // 指针能指向的位置的上限，开始时是名字自己的开头
+        let mut limit = self.pos;
+        // 遇到第一个指针后，读位置停在指针后面
+        let mut end = None;
         loop {
-            let len = self.u8()?;
-            if len == 0 {
-                break;
-            }
-            if len & 0xc0 != 0 {
-                return Err(invalid("问题里的域名格式不对"));
-            }
-            labels.push(String::from_utf8_lossy(self.take(len as usize)?).into_owned());
-        }
-        Ok(labels.join("."))
-    }
-
-    /// 跳过一个域名。我们不需要读出它，只要知道它在哪结束。
-    fn skip_name(&mut self) -> io::Result<()> {
-        loop {
-            let len = self.u8()?;
+            let len = *self.buf.get(pos).ok_or_else(incomplete)?;
             match len & 0xc0 {
-                0x00 if len == 0 => return Ok(()),
                 0x00 => {
-                    self.take(len as usize)?;
+                    let label = self
+                        .buf
+                        .get(pos..pos + 1 + usize::from(len))
+                        .ok_or_else(incomplete)?;
+                    name.extend(label.iter().map(u8::to_ascii_lowercase));
+                    if name.len() > MAX_NAME {
+                        return Err(invalid("域名太长"));
+                    }
+                    pos += label.len();
+                    if len == 0 {
+                        break;
+                    }
                 }
-                // 压缩指针：剩下的部分和前面某处的域名相同，指针共 2 字节，名字到此结束
                 0xc0 => {
-                    self.u8()?;
-                    return Ok(());
+                    let low = *self.buf.get(pos + 1).ok_or_else(incomplete)?;
+                    let target = usize::from(len & 0x3f) << 8 | usize::from(low);
+                    if target >= limit {
+                        return Err(invalid("域名的压缩指针不对"));
+                    }
+                    end.get_or_insert(pos + 2);
+                    limit = target;
+                    pos = target;
                 }
                 _ => return Err(invalid("域名格式不对")),
             }
         }
+        self.pos = end.unwrap_or(pos);
+        Ok(Name(name))
+    }
+
+    /// 读一条记录数据里的内容，数据必须正好用完。
+    fn data<T>(
+        &self,
+        record: &Record,
+        read: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut r = Reader {
+            buf: self.buf,
+            pos: record.data_pos,
+        };
+        let value = read(&mut r)?;
+        if r.pos != record.data_pos + record.data.len() {
+            return Err(invalid("记录数据的长度不对"));
+        }
+        Ok(value)
+    }
+
+    /// CNAME 记录指向的名字。
+    fn cname(&self, record: &Record) -> io::Result<Name> {
+        self.data(record, Self::name)
+    }
+
+    /// SOA 记录的 MINIMUM。数据是 MNAME | RNAME | 5 个 4 字节的数，MINIMUM 是最后一个。
+    fn soa_minimum(&self, record: &Record) -> io::Result<u32> {
+        self.data(record, |r| {
+            r.name()?;
+            r.name()?;
+            r.take(16)?;
+            r.u32()
+        })
     }
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+fn incomplete() -> io::Error {
+    invalid("报文不完整")
 }
 
 #[cfg(test)]
@@ -357,11 +477,15 @@ mod tests {
 
     #[test]
     fn decode() {
-        let mut resp = response(2, 0);
-        // 第一条：CNAME，TTL 10，名字用压缩指针指向问题里的域名（偏移 12）
-        resp.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 10, 0, 2, 0xc0, 12]);
-        // 第二条：A 1.2.3.4，TTL 30
-        resp.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 1, 2, 3, 4]);
+        let mut resp = response(4, 0);
+        // 第一条：CNAME a.bc → x.bc，TTL 10。名字用压缩指针指向问题里的域名（偏移 12），
+        // 数据里的 x.bc 写成 `1 x` 加指向问题里 `bc` 的指针（偏移 14）。数据从偏移 34 开始
+        resp.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 10, 0, 4, 1, b'x', 0xc0, 14]);
+        // 第二条：x.bc 的 A 1.2.3.4，TTL 30
+        resp.extend_from_slice(&[0xc0, 34, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 1, 2, 3, 4]);
+        // 不在链上的名字（bc）和链已经离开的名字（a.bc）的记录不认
+        resp.extend_from_slice(&[0xc0, 14, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 6, 6, 6, 6]);
+        resp.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 6, 6, 6, 6]);
 
         let answer = decode_response(&resp, "a.bc", RecordType::A).unwrap();
         assert_eq!(answer.ips, vec![IpAddr::from([1, 2, 3, 4])]);
@@ -383,7 +507,7 @@ mod tests {
     fn forward() {
         let query = encode_query(0x1234, "A.bc", RecordType::A).unwrap();
         let question = decode_query(&query).unwrap();
-        assert_eq!((question.name.as_str(), question.qtype), ("A.bc", 1));
+        assert_eq!((question.domain().as_str(), question.qtype), ("a.bc", 1));
         // 应答不能当查询
         assert!(decode_query(&response(0, 0)).is_err());
 
@@ -414,14 +538,91 @@ mod tests {
         let answer = decode_response(&resp, "a.bc", RecordType::A).unwrap();
         assert_eq!(answer.ttl, Some(60));
 
-        // 前面有一条 TTL 10 的 CNAME，别名指向的域名没有 A 记录 → 不能超过 10
+        // 前面有一条 TTL 10 的 CNAME a.bc → x.bc，x.bc 没有 A 记录 → 不能超过 10。SOA 是区 bc 的
         let mut resp = response(1, 1);
-        resp.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 10, 0, 2, 0xc0, 12]);
-        resp.extend_from_slice(&[0xc0, 12, 0, 6, 0, 1, 0, 0, 1, 44, 0, 24]);
+        resp.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 10, 0, 4, 1, b'x', 0xc0, 14]);
+        resp.extend_from_slice(&[0xc0, 14, 0, 6, 0, 1, 0, 0, 1, 44, 0, 24]);
         resp.extend_from_slice(&[0xc0, 12, 0xc0, 12]);
         resp.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 60]);
         let answer = decode_response(&resp, "a.bc", RecordType::A).unwrap();
         assert!(answer.ips.is_empty());
         assert_eq!(answer.ttl, Some(10));
+    }
+
+    #[test]
+    fn cname_chain() {
+        // 先是 x.bc 的 A（名字从偏移 22 开始），后是 CNAME a.bc → x.bc（数据里的 x.bc 指回偏移 22）：顺序不要求
+        let mut resp = response(2, 0);
+        resp.extend_from_slice(&[1, b'x', 0xc0, 14, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 1, 2, 3, 4]);
+        resp.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 10, 0, 2, 0xc0, 22]);
+        let answer = decode_response(&resp, "a.bc", RecordType::A).unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([1, 2, 3, 4])]);
+        assert_eq!(answer.ttl, Some(10));
+
+        // 自己指向自己：成环，不能当成"没有记录"去缓存
+        let mut resp = response(1, 0);
+        resp.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 10, 0, 2, 0xc0, 12]);
+        let e = decode_response(&resp, "a.bc", RecordType::A).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// 写成文本时不同的名字不会变成同一个。
+    #[test]
+    fn domain_text() {
+        let mut query = encode_query(1, "a.bc", RecordType::A).unwrap();
+        query[13] = 0xff;
+        assert_eq!(decode_query(&query).unwrap().domain(), r"\255.bc");
+        query[13] = b'\\';
+        assert_eq!(decode_query(&query).unwrap().domain(), r"\092.bc");
+    }
+
+    #[test]
+    fn bad_names() {
+        // 指针指向自己：会绕成环
+        let mut resp = response(1, 0);
+        resp.extend_from_slice(&[0xc0, 22, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 1, 2, 3, 4]);
+        assert!(decode_response(&resp, "a.bc", RecordType::A).is_err());
+        // 指针往后指
+        let mut resp = response(1, 0);
+        resp.extend_from_slice(&[0xc0, 40, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 1, 2, 3, 4]);
+        assert!(decode_response(&resp, "a.bc", RecordType::A).is_err());
+        // 超过 255 字节的名字
+        let mut resp = response(1, 0);
+        for _ in 0..5 {
+            resp.push(63);
+            resp.extend_from_slice(&[b'a'; 63]);
+        }
+        resp.push(0);
+        resp.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 1, 2, 3, 4]);
+        assert!(decode_response(&resp, "a.bc", RecordType::A).is_err());
+        // 编码时同样检查
+        let long = vec!["a".repeat(63); 4].join(".");
+        assert!(encode_query(1, &long, RecordType::A).is_err());
+    }
+
+    #[test]
+    fn bad_soa() {
+        // 数据少一个字段：格式不对
+        let mut resp = response(0, 1);
+        resp.extend_from_slice(&[0xc0, 12, 0, 6, 0, 1, 0, 0, 1, 44, 0, 20]);
+        resp.extend_from_slice(&[0xc0, 12, 0xc0, 12]);
+        resp.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 60]);
+        assert!(decode_response(&resp, "a.bc", RecordType::A).is_err());
+
+        // 别的区（x.a.bc 不是 a.bc 的上级）的 SOA 不认，不缓存
+        let mut resp = response(0, 1);
+        resp.extend_from_slice(&[1, b'x', 0xc0, 12, 0, 6, 0, 1, 0, 0, 1, 44, 0, 24]);
+        resp.extend_from_slice(&[0xc0, 12, 0xc0, 12]);
+        resp.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 60]);
+        let answer = decode_response(&resp, "a.bc", RecordType::A).unwrap();
+        assert_eq!(answer.ttl, None);
+
+        // 上级区 bc 的 SOA 可以
+        let mut resp = response(0, 1);
+        resp.extend_from_slice(&[0xc0, 14, 0, 6, 0, 1, 0, 0, 1, 44, 0, 24]);
+        resp.extend_from_slice(&[0xc0, 12, 0xc0, 12]);
+        resp.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 60]);
+        let answer = decode_response(&resp, "a.bc", RecordType::A).unwrap();
+        assert_eq!(answer.ttl, Some(60));
     }
 }

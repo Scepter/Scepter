@@ -8,15 +8,14 @@
 //! 路由可以修改 Metadata，但不碰网络：执行动作是 Tunnel 的事。
 
 use std::fmt;
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use ipnet::IpNet;
 
 use crate::config::MatchConfig;
 use crate::dns::{Dns, Purpose, Query};
-use crate::domain::{DomainPattern, normalize};
 use crate::outbound::Outbound;
+use crate::rule::{Common, any_of};
 use crate::session::{Address, Metadata};
 
 /// 一条规则命中后做什么。
@@ -42,9 +41,8 @@ pub struct Router {
 }
 
 pub struct Rule {
-    inbound: Vec<String>,
+    common: Common,
     port: Vec<u16>,
-    domain: Vec<DomainPattern>,
     ip_cidr: Vec<IpNet>,
     /// 命中时先把目标改成这个地址（配置里的 `override`）。
     override_dst: Option<Address>,
@@ -99,11 +97,12 @@ impl Context<'_> {
         self.resolve_attempted = false;
     }
 
-    /// 取目标 IP：目标本来就是 IP 就直接用；是域名就解析一次，结果记到 `meta.resolved`。
-    /// 只有规则真正需要 IP 时才会调用，这就是"惰性解析"。解析失败时为空。
-    async fn ips(&mut self) -> Vec<IpAddr> {
+    /// 目标 IP 有没有落在 `nets` 里：目标本来就是 IP 就直接判断；是域名就解析一次，结果记到 `meta.resolved`。
+    /// 只有规则真正需要 IP 时才会调用，这就是"惰性解析"。解析失败时不命中。
+    /// 解析出多个 IP 时，有一个命中就算命中（和 sing-box 一致）。
+    async fn ip_in(&mut self, nets: &[IpNet]) -> bool {
         let domain = match &self.meta.dst {
-            Address::Ip(addr) => return vec![addr.ip()],
+            Address::Ip(addr) => return nets.iter().any(|net| net.contains(&addr.ip())),
             Address::Domain(domain, _) => domain,
         };
         if !self.resolve_attempted {
@@ -118,19 +117,19 @@ impl Context<'_> {
                 Err(e) => tracing::warn!("路由解析 {domain} 失败: {e}"),
             }
         }
-        self.meta
-            .resolved
-            .as_ref()
-            .map_or_else(Vec::new, |r| r.ips.clone())
+        self.meta.resolved.as_ref().is_some_and(|r| {
+            r.ips
+                .iter()
+                .any(|ip| nets.iter().any(|net| net.contains(ip)))
+        })
     }
 }
 
 impl Rule {
     pub fn new(m: &MatchConfig, override_dst: Option<Address>, action: Option<Action>) -> Self {
         Rule {
-            inbound: m.inbound.clone(),
+            common: Common::new(&m.inbound, &m.domain),
             port: m.port.clone(),
-            domain: m.domain.iter().map(|d| DomainPattern::parse(d)).collect(),
             ip_cidr: m.ip_cidr.clone(),
             override_dst,
             action,
@@ -140,32 +139,16 @@ impl Rule {
     async fn matches(&self, ctx: &mut Context<'_>) -> bool {
         let meta = &*ctx.meta;
         // 先判断不需要解析的条件；任何一个不满足就提前返回，不会触发解析
-        if !self.inbound.is_empty() && !self.inbound.contains(&meta.inbound) {
+        let domain = match &meta.dst {
+            Address::Domain(domain, _) => Some(domain.as_str()),
+            Address::Ip(_) => None,
+        };
+        if !self.common.matches(&meta.inbound, domain)
+            || !any_of(&self.port, |&p| p == meta.dst.port())
+        {
             return false;
         }
-        if !self.port.is_empty() && !self.port.contains(&meta.dst.port()) {
-            return false;
-        }
-        if !self.domain.is_empty() {
-            let Address::Domain(domain, _) = &meta.dst else {
-                return false;
-            };
-            let domain = normalize(domain);
-            if !self.domain.iter().any(|p| p.matches(&domain)) {
-                return false;
-            }
-        }
-        // 最后才判断 IP：只有前面的条件都满足，才值得为它解析。
-        // 解析出多个 IP 时，有一个命中就算命中（和 sing-box 一致）
-        if !self.ip_cidr.is_empty() {
-            let ips = ctx.ips().await;
-            if !ips
-                .iter()
-                .any(|ip| self.ip_cidr.iter().any(|net| net.contains(ip)))
-            {
-                return false;
-            }
-        }
-        true
+        // 最后才判断 IP：只有前面的条件都满足，才值得为它解析
+        self.ip_cidr.is_empty() || ctx.ip_in(&self.ip_cidr).await
     }
 }

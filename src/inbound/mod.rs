@@ -5,16 +5,46 @@ pub mod socks;
 pub mod tun;
 
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
+use crate::config::InboundConfig;
+use crate::dial;
 use crate::tunnel::Tunnel;
 
 /// 接受连接出错后等多久再继续。
 const ACCEPT_ERROR_DELAY: Duration = Duration::from_millis(100);
+
+/// 一个监听好的入站，之后一直运行，出错时结束。
+pub type Server = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
+
+/// 按配置监听（打开网卡）。端口被占用、没有权限这类错误在这里返回，而不是等到后台任务里才出错。
+/// 返回的 future 在被 spawn 之前不会运行，丢掉它就释放了监听。
+pub async fn bind(config: InboundConfig, tunnel: Arc<Tunnel>) -> anyhow::Result<Server> {
+    Ok(match config {
+        InboundConfig::Socks { tag, listen } => {
+            let listener = socks::bind(&tag, listen).await?;
+            Box::pin(socks::serve(tag.into(), listener, tunnel))
+        }
+        InboundConfig::Direct { tag, listen } => {
+            let listener = direct::bind(&tag, listen).await?;
+            Box::pin(direct::serve(tag.into(), listener, tunnel))
+        }
+        InboundConfig::Tun {
+            tag,
+            address,
+            system_dns,
+        } => {
+            let (device, ifaces) = tun::open(&tag, &address).await?;
+            Box::pin(tun::serve(tag.into(), device, ifaces, system_dns, tunnel))
+        }
+    })
+}
 
 /// 监听 TCP 端口。和 `serve_tcp` 分开，是为了让"端口被占用"这类错误在启动时就返回给调用方，
 /// 而不是等到后台任务里才出错。
@@ -56,15 +86,16 @@ where
                     tracing::warn!("TCP 连接太多，入站 {tag} 关闭 {peer} 的连接");
                     continue;
                 };
+                dial::configure_tcp(&stream);
                 // 每条连接一个任务，互不影响
                 let conn = handle(stream, peer);
-                conns.spawn(async move {
+                conns.spawn(tunnel.track(async move {
                     if let Err(e) = conn.await {
                         tracing::debug!("{peer} 连接结束: {e:#}");
                     }
                     // 连接结束才还名额
                     drop(permit);
-                });
+                }));
             }
             // 回收已结束的连接任务，否则 JoinSet 会一直攒着它们的结果
             Some(_) = conns.join_next() => {}

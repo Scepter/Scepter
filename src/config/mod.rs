@@ -1,10 +1,10 @@
 //! 配置文件结构。这里只是"把 YAML 读成 Rust 结构体"；
 //! 引用检查和组装运行时对象在 [`build`]。
-//! 字段是 docs/dns-design/config.yaml 的一个最小子集。
+//! 字段是 docs/design/config.yaml 的一个最小子集。
 
 pub(crate) mod build;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -61,6 +61,18 @@ fn default_tun_address() -> Vec<IpNet> {
     vec!["172.19.0.1/30".parse().expect("合法的网段")]
 }
 
+/// TUN 网段里网卡地址的下一个：转发 TCP 时当作源地址，开了 `system-dns` 时也是 DNS 地址。
+/// 网段放不下时返回 None，[`build`] 检查配置时会报错。
+pub fn tun_peer(net: &IpNet) -> Option<IpAddr> {
+    let next = match net {
+        IpNet::V4(n) => IpAddr::V4(Ipv4Addr::from_bits(n.addr().to_bits().checked_add(1)?)),
+        IpNet::V6(n) => IpAddr::V6(Ipv6Addr::from_bits(n.addr().to_bits().checked_add(1)?)),
+    };
+    // IPv4 网段最后一个是广播地址（/31、/32 没有）
+    let broadcast = matches!(net, IpNet::V4(n) if n.prefix_len() < 31 && next == n.broadcast());
+    (net.contains(&next) && !broadcast).then_some(next)
+}
+
 impl InboundConfig {
     pub fn tag(&self) -> &str {
         match self {
@@ -79,17 +91,20 @@ pub enum OutboundConfig {
         #[serde(default)]
         resolve: DirectResolveConfig,
     },
-    /// 上游 socks5 代理，`server` 写成 `host:port`。
-    Socks {
-        tag: String,
-        server: String,
-        /// `server` 是域名时用哪个 DNS 服务器解析它。是域名时必须写。
-        #[serde(rename = "server-resolve")]
-        server_resolve: Option<String>,
-        /// 用户名密码认证（RFC 1929），两个要么都写，要么都不写。
-        username: Option<String>,
-        password: Option<String>,
-    },
+    Socks(SocksOutboundConfig),
+}
+
+/// 上游 socks5 代理，`server` 写成 `host:port`。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct SocksOutboundConfig {
+    pub tag: String,
+    pub server: String,
+    /// `server` 是域名时用哪个 DNS 服务器解析它。是域名时必须写。
+    pub server_resolve: Option<String>,
+    /// 用户名密码认证（RFC 1929），两个要么都写，要么都不写。
+    pub username: Option<String>,
+    pub password: Option<String>,
 }
 
 /// 直连出站拨号时怎么拿到 IP。

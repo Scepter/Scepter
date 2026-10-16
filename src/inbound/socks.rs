@@ -31,7 +31,11 @@ pub async fn bind(tag: &str, listen: SocketAddr) -> anyhow::Result<TcpListener> 
 }
 
 /// socks5 入站（只支持无认证；CONNECT 和 UDP ASSOCIATE）。
-pub async fn serve(tag: String, listener: TcpListener, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
+pub async fn serve(
+    tag: Arc<str>,
+    listener: TcpListener,
+    tunnel: Arc<Tunnel>,
+) -> anyhow::Result<()> {
     super::serve_tcp(&tag, listener, &tunnel, |stream, peer| {
         handle(stream, peer, tag.clone(), tunnel.clone())
     })
@@ -41,7 +45,7 @@ pub async fn serve(tag: String, listener: TcpListener, tunnel: Arc<Tunnel>) -> a
 async fn handle(
     mut stream: TcpStream,
     peer: SocketAddr,
-    tag: String,
+    tag: Arc<str>,
     tunnel: Arc<Tunnel>,
 ) -> anyhow::Result<()> {
     // 握手阶段要有时间限制：否则客户端连上来一个字节都不发，就能一直占着这个连接
@@ -76,7 +80,7 @@ async fn handle(
 async fn associate(
     mut control: TcpStream,
     peer: SocketAddr,
-    tag: String,
+    tag: Arc<str>,
     tunnel: Arc<Tunnel>,
 ) -> anyhow::Result<()> {
     // 绑在控制连接的本地 IP 上（和 sing-box 一样）：入站监听 0.0.0.0 时，
@@ -101,6 +105,7 @@ async fn associate(
     let client_ip = peer.ip().to_canonical();
     let mut session = tunnel.udp_session(tag);
     let mut buf = vec![0u8; dial::MAX_PACKET];
+    let mut packet = Vec::new();
     let mut control_buf = [0u8; 64];
     let timeout = tunnel.udp_timeout();
     let idle = tokio::time::sleep(timeout);
@@ -117,8 +122,7 @@ async fn associate(
             received = socket.recv_from(&mut buf) => {
                 let (n, source) = match received {
                     Ok(received) => received,
-                    // Windows 上，发给客户端的包收到"端口不可达"后会报这个错，socket 还能用
-                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(e) if dial::udp_reset(&e) => continue,
                     Err(e) => return Err(e.into()),
                 };
                 // 只收这个客户端的包，否则谁都能借这个端口往外发。端口不校验，原因见 Request
@@ -128,14 +132,14 @@ async fn associate(
                 }
                 match socks5::decode_udp(&buf[..n]) {
                     Ok((dst, start)) => {
-                        session.submit(source, dst, buf[start..n].to_vec());
+                        session.submit(source, dst, &buf[start..n]);
                         idle.as_mut().reset(Instant::now() + timeout);
                     }
                     Err(e) => tracing::debug!("丢掉 {source} 发来的坏包: {e}"),
                 }
             }
             reply = session.recv() => {
-                let packet = socks5::encode_udp(&reply.from, reply.data())?;
+                socks5::encode_udp(&mut packet, &reply.from, reply.data())?;
                 // 不等 socket 可写：发送缓冲满了就丢，免得在这里卡住、处理不了控制连接和客户端的包
                 if let Err(e) = dial::udp_send_now(&socket, &packet, Some(reply.client)) {
                     tracing::debug!("发回 {} 失败: {e}", reply.client);
@@ -171,17 +175,28 @@ async fn handshake(stream: &mut TcpStream) -> anyhow::Result<Request> {
     if req[0] != socks5::VERSION || req[2] != 0 {
         bail!("请求头不合法: {req:?}");
     }
-    match req[1] {
-        socks5::CMD_CONNECT => Ok(Request::Connect(socks5::read_addr(stream).await?)),
-        socks5::CMD_UDP_ASSOCIATE => {
-            socks5::read_addr(stream).await?;
-            Ok(Request::UdpAssociate)
-        }
+    let request: fn(Address) -> Request = match req[1] {
+        socks5::CMD_CONNECT => Request::Connect,
+        socks5::CMD_UDP_ASSOCIATE => |_| Request::UdpAssociate,
         // BIND(2) 暂不支持
         cmd => {
             reply(stream, socks5::REPLY_COMMAND_NOT_SUPPORTED, &unspecified()).await?;
             bail!("不支持的命令 {cmd}");
         }
+    };
+    match socks5::read_addr(stream).await {
+        Ok(addr) => Ok(request(addr)),
+        // 不认识的地址类型要明确回复（RFC 1928 第 6 节），客户端才知道不是网络问题
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            reply(
+                stream,
+                socks5::REPLY_ADDRESS_TYPE_NOT_SUPPORTED,
+                &unspecified(),
+            )
+            .await?;
+            Err(e.into())
+        }
+        Err(e) => Err(e.into()),
     }
 }
 

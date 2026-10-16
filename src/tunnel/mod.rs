@@ -7,6 +7,8 @@
 //! 以后的连接统计、"关闭所有连接"也放在这里，入站不用各自实现。
 //!
 //! UDP 没有连接，按 flow 处理，见 [`udp`]。
+//!
+//! 内核起的任务都经过 [`Tunnel::track`] 登记，[`Instance::stop`](crate::Instance::stop) 靠它等所有任务真正结束。
 
 mod udp;
 
@@ -16,6 +18,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TrackedFuture;
 
 use crate::config::LimitsConfig;
 use crate::dial::Stream;
@@ -39,6 +43,7 @@ pub struct Tunnel {
     udp_timeout: Duration,
     /// TCP 连接的名额，每条连接拿一个，结束时还回来。
     tcp_connections: Arc<Semaphore>,
+    tasks: TaskTracker,
 }
 
 /// 客户端将要和谁通信。
@@ -59,7 +64,20 @@ impl Tunnel {
             udp_buffer: Arc::new(Semaphore::new(limits.udp_buffer)),
             udp_timeout: limits.udp_timeout,
             tcp_connections: Arc::new(Semaphore::new(limits.tcp_connections)),
+            tasks: TaskTracker::new(),
         }
+    }
+
+    /// 登记一个要放进任务里跑的 future。任务归谁所有、谁来取消还是照旧（JoinSet），
+    /// 这里只负责让 [`shutdown`](Self::shutdown) 能等到它真正结束（被取消的任务也要等它被 drop）。
+    pub fn track<F: Future>(&self, future: F) -> TrackedFuture<F> {
+        self.tasks.track_future(future)
+    }
+
+    /// 等所有登记过的任务结束。调用前要先取消它们（停掉入站），否则会一直等下去。
+    pub async fn shutdown(&self) {
+        self.tasks.close();
+        self.tasks.wait().await;
     }
 
     /// UDP 映射多久没有客户端发出的包就结束，见 [`LimitsConfig::udp_timeout`]。

@@ -6,7 +6,7 @@ use tokio::net::{TcpStream, UdpSocket};
 
 use crate::config::{DirectResolveConfig, POLICY, Reuse};
 use crate::dial::{self, Packet, PacketFuture, PacketRecv, PacketSend};
-use crate::dns::{Dns, Purpose, Query, Server};
+use crate::dns::{Dns, Late, Purpose, Query, Server};
 use crate::session::{Address, Metadata};
 
 /// 直连：本机直接连目标。
@@ -33,9 +33,9 @@ impl Direct {
         match &meta.dst {
             Address::Ip(addr) => dial::tcp(*addr).await,
             Address::Domain(domain, port) => {
-                let ips = self.resolve(tag, meta, dns, domain).await?;
+                let (ips, late) = self.resolve(tag, meta, dns, domain).await?;
                 // 所有 IP 一起竞速，不只连命中规则的那个：规则判断的是这个域名该走哪个出站
-                dial::tcp_any(&ips, *port).await
+                dial::tcp_any(&ips, late, *port).await
             }
         }
     }
@@ -53,7 +53,7 @@ impl Direct {
 
     /// UDP flow 可以发往哪些地址。目标是域名时解析一次，按解析结果的顺序（IPv4 在前）。
     /// flow 只用第一个：UDP 没法像 TCP 那样试连，发出去也不知道对方收没收到。
-    /// 只有本机明确发不出去时（比如没有 IPv4 网络）才换另一种协议的 IP，见 tunnel/udp.rs。
+    /// 只有本机明确发不出去时（比如没有 IPv4 网络）才换另一种协议的 IP，见 tunnel/udp/mapping.rs。
     pub async fn packet_targets(
         &self,
         tag: &str,
@@ -63,7 +63,8 @@ impl Direct {
         match &meta.dst {
             Address::Ip(_) => Ok(vec![meta.dst.clone()]),
             Address::Domain(domain, port) => {
-                let ips = self.resolve(tag, meta, dns, domain).await?;
+                // 没等到的那种不等了：只用第一个，另一种协议的只在发不出去时才换
+                let (ips, _late) = self.resolve(tag, meta, dns, domain).await?;
                 Ok(ips
                     .into_iter()
                     .map(|ip| Address::from_ip(ip, *port))
@@ -73,13 +74,14 @@ impl Direct {
     }
 
     /// 拨号前拿到目标域名的 IP：能复用路由时的解析结果就复用，否则按 `resolve` 设置重新解析。
+    /// 还会返回重新解析时没等到的那种记录，见 [`Dns::lookup`]。
     async fn resolve(
         &self,
         tag: &str,
         meta: &Metadata,
         dns: &Dns,
         domain: &str,
-    ) -> io::Result<Vec<IpAddr>> {
+    ) -> io::Result<(Vec<IpAddr>, Option<Late>)> {
         let query = Query {
             domain,
             inbound: &meta.inbound,
@@ -98,10 +100,11 @@ impl Direct {
             };
             if reuse {
                 tracing::debug!("{domain} 复用路由时 @{} 的解析结果", resolved.server.tag);
-                return Ok(resolved.ips.clone());
+                return Ok((resolved.ips.clone(), None));
             }
         }
-        Ok(dns.lookup(server, domain).await?.ips)
+        let (resolved, late) = dns.lookup(server, domain).await?;
+        Ok((resolved.ips, late))
     }
 }
 
@@ -150,9 +153,7 @@ impl PacketRecv for DirectRecv {
                 return match self.socket.recv_from(buf).await {
                     // from_ip 会把双栈 socket 上的 ::ffff:a.b.c.d 换回 IPv4
                     Ok((n, from)) => Ok((n, Address::from_ip(from.ip(), from.port()))),
-                    // Windows 上，之前发出的包收到"端口不可达"时，下一次 recv 会报这个错。
-                    // 它不代表 socket 坏了，跳过继续收
-                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(e) if dial::udp_reset(&e) => continue,
                     Err(e) => Err(e),
                 };
             }

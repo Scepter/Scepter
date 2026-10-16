@@ -1,4 +1,4 @@
-//! 跟操作系统打交道的能力，见 docs/dns-design/platform.md。
+//! 跟操作系统打交道的能力，见 docs/design/platform.md。
 //!
 //! 现在只有"打开 TUN 网卡"。以后 protect socket、设置系统 DNS 也放在这里；
 //! 移动端（Network Extension、VpnService）由 App 打开网卡，交给内核一个 fd，内核把它包成 [`TunDevice`]。
