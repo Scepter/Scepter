@@ -5,13 +5,18 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
+# 检查 TUN 收到的包；和 netstack-smoltcp 用同一个版本
+etherparse = "0.16"
+futures = "0.3"
 ipnet = { version = "2.12.2", features = ["serde"] }
+netstack-smoltcp = "0.2.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_yaml_ng = "0.10.0"
 socket2 = "0.6.5"
 tokio = { version = "1.53.3", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tun-rs = { version = "2.8.11", features = ["async"] }
 
 [dev-dependencies]
 # 测试用虚拟时间（start_paused）

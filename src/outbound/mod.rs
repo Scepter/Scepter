@@ -41,8 +41,16 @@ impl Outbound {
                 tag,
                 server,
                 server_resolve,
+                username,
+                password,
             } => {
-                let socks = Socks::new(server, server_resolve.as_deref(), dns);
+                let socks = Socks::new(
+                    server,
+                    server_resolve.as_deref(),
+                    username.as_deref(),
+                    password.as_deref(),
+                    dns,
+                );
                 (tag, socks.map(Kind::Socks))
             }
         };

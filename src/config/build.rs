@@ -7,9 +7,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
+use ipnet::IpNet;
 
-use super::{ActionConfig, Config, RuleConfig};
+use super::{ActionConfig, Config, InboundConfig, MatchConfig, RuleConfig};
 use crate::dns::Dns;
+use crate::inbound::tun;
 use crate::outbound::Outbound;
 use crate::route::{Action, Router, Rule};
 use crate::session::Address;
@@ -55,6 +57,19 @@ pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
     }
 
     let mut rules = Vec::new();
+    for c in &config.inbounds {
+        if let InboundConfig::Tun {
+            tag,
+            address,
+            system_dns,
+        } = c
+        {
+            tun::check_address(address).with_context(|| format!("入站 {tag}"))?;
+            if *system_dns {
+                rules.push(system_dns_rule(tag, address)?);
+            }
+        }
+    }
     for (i, c) in config.route.rules.iter().enumerate() {
         let rule = build_rule(c, &outbound, &check_inbound)
             .with_context(|| format!("第 {} 条路由规则", i + 1))?;
@@ -64,6 +79,25 @@ pub fn build(config: &Config) -> anyhow::Result<Tunnel> {
     let router = Router::new(rules, final_outbound);
 
     Ok(Tunnel::new(router, dns))
+}
+
+/// TUN 的 `system-dns`：系统按设置把查询发给网卡的下一个地址，这些一定是 DNS 查询，
+/// 所以在所有路由规则前面隐含一条 hijack-dns 规则。
+fn system_dns_rule(tag: &str, address: &[IpNet]) -> anyhow::Result<Rule> {
+    let mut ip_cidr = Vec::new();
+    for net in address {
+        let ip = tun::dns_address(net).with_context(|| {
+            format!("入站 {tag}：网段 {net} 里没有网卡地址的下一个地址，放不下 system-dns")
+        })?;
+        ip_cidr.push(IpNet::from(ip));
+    }
+    let matcher = MatchConfig {
+        inbound: vec![tag.to_string()],
+        port: vec![53],
+        ip_cidr,
+        ..Default::default()
+    };
+    Ok(Rule::new(&matcher, None, Some(Action::HijackDns)))
 }
 
 fn build_rule(

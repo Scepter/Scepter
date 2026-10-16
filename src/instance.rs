@@ -36,6 +36,16 @@ impl Instance {
                     let listener = inbound::direct::bind(&tag, listen).await?;
                     servers.push(Box::pin(inbound::direct::serve(tag, listener, tunnel)));
                 }
+                InboundConfig::Tun {
+                    tag,
+                    address,
+                    system_dns,
+                } => {
+                    let device = inbound::tun::open(&tag, &address)?;
+                    servers.push(Box::pin(async move {
+                        inbound::tun::serve(tag, device, &address, system_dns, tunnel).await
+                    }));
+                }
             }
         }
         if servers.is_empty() {

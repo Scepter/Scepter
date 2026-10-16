@@ -21,6 +21,7 @@ mod domain;
 mod inbound;
 mod instance;
 mod outbound;
+mod platform;
 mod protocol;
 mod route;
 mod session;

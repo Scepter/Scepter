@@ -18,7 +18,11 @@ pub const CMD_CONNECT: u8 = 1;
 pub const CMD_UDP_ASSOCIATE: u8 = 3;
 
 pub const METHOD_NO_AUTH: u8 = 0;
+pub const METHOD_PASSWORD: u8 = 2;
 pub const METHOD_NONE_ACCEPTABLE: u8 = 0xff;
+
+/// 用户名密码认证（RFC 1929）子协商的版本号，不是 socks 的版本号。
+pub const PASSWORD_VERSION: u8 = 1;
 
 pub const REPLY_SUCCEEDED: u8 = 0;
 pub const REPLY_GENERAL_FAILURE: u8 = 1;

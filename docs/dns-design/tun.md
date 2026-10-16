@@ -12,6 +12,12 @@
 - TUN "接管哪些 IP"暂不设计成固定模式，以后由 **TUN 规则**统一管理。
 - TUN 地址和 fake-ip 地址池是**两回事**，不需要一致，只要求不重叠。
 
+### 现状（第一版）
+
+- 已实现：打开网卡（`tun-rs`，Windows 要 wintun.dll）→ 用户态协议栈（`netstack-smoltcp`）→ TCP/UDP 交给 Tunnel；`system-dns` 是在所有路由规则前面隐含一条 `match: { inbound: 本入站, ip-cidr: 下一个地址, port: 53 }, action: hijack-dns`。
+- 网卡由 `platform::TunDevice` 抽象（收发 IP 包），移动端把 App 交来的 fd 包成它，协议栈不用改。
+- 还没做：改系统路由表（现在只有网卡自己的网段和手动加的路由会进来，所以不会形成环路）、把系统 DNS 设置成 `system-dns` 地址、出站 socket 绑定物理网卡（防环路，接管默认路由前必须做）、ICMP。
+
 ---
 
 ## 2. 两种"DNS 劫持"

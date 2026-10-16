@@ -55,7 +55,7 @@ UDP 没有连接，分两层：
 | 上限 | 整个内核最多 256 个映射（所有入站共用）；排队中的包（还没发出、还没交给入站、劫持的 DNS 查询和应答）全内核共用 8 MiB 预算，超出就丢。每个映射最多 1024 个 flow、同时路由 16 个新 flow、同时回答 4 个劫持的 DNS 查询 |
 | 回包地址 | 原样交给客户端：direct 是对方的实际 IP:端口（目标是域名也一样，不写回域名：不少客户端不认域名类型的 UDP 回包，比如 Surge、mihomo、NatTypeTester；共用通道时回包也分不清属于哪个域名）。socks：上游包头里的地址，可能是域名。劫持：原来的目标 |
 | direct 选 IP | 按解析结果的顺序（IPv4 在前）用第一个；UDP 没法试连，发出去也不知道对方收没收到。只有本机明确发不出去（网络不可达、协议不支持，比如只有 IPv6 网络）时，flow 换成另一种协议的下一个 IP；只轮换不删，网络恢复后还能换回来。通道是一个双栈 socket，IPv4、IPv6 共用一个端口；本机不支持 IPv6 时退回只有 IPv4 的 socket |
-| TUN | TUN 收到的是原始 IP 包，由协议栈先变成 TCP 流和 UDP 包，再交给 Tunnel / `UdpSession`。原始包不进入 Tunnel（要守住的边界见 5.1） |
+| TUN | TUN 收到的是原始 IP 包，由用户态协议栈（netstack-smoltcp）先变成 TCP 流和 UDP 包，再交给 Tunnel / `UdpSession`。原始包不进入 Tunnel。整个网卡一个 `UdpSession`（EIM），回包以实际发送方为源地址写回（EIF）；发送方是域名、或和客户端不是同一种 IP 时丢掉 |
 
 ---
 
@@ -77,12 +77,13 @@ src/
 │   └── udp.rs        UDP：按来源的映射（UdpSession）、按 flow 路由、按出站共用通道
 ├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 Packet（PacketSend / PacketRecv）
 ├── protocol/         协议编解码，入站和出站共用（socks5）
-├── inbound/          入站：监听、握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用）
+├── platform.rs       跟操作系统打交道：TunDevice（收发 IP 包的网卡）、桌面上打开网卡
+├── inbound/          入站：监听、握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用；tun 经协议栈变成流和包）
 ├── outbound/         出站：direct、socks
 └── dns/              分流表、缓存、报文、上游（udp）
 ```
 
-功能来了再加文件，不提前建空目录。以后大概会有：`inbound/tun.rs`、`outbound/group/`、`dns/` 下的 doh、fakeip、hosts、`platform.rs`（打开网卡、protect、系统 DNS，见 [platform.md](dns-design/platform.md)）、`provider/`。
+功能来了再加文件，不提前建空目录。以后大概会有：`outbound/group/`、`dns/` 下的 doh、fakeip、hosts、`provider/`；`platform.rs` 里还会加 protect、系统 DNS（见 [platform.md](dns-design/platform.md)）。
 
 ---
 

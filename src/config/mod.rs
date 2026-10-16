@@ -40,12 +40,29 @@ pub enum InboundConfig {
         tag: String,
         listen: SocketAddr,
     },
+    /// TUN 网卡：接管路由到这块网卡上的所有 TCP/UDP 流量。接管哪些 IP 由系统路由表决定，内核暂不修改。
+    Tun {
+        tag: String,
+        /// 网卡自己的地址，IPv4、IPv6 各最多一个。
+        #[serde(default = "default_tun_address", deserialize_with = "one_or_many")]
+        address: Vec<IpNet>,
+        /// 发往 `address` 下一个地址 53 端口的查询直接交给 DNS 模块（隐含一条最前面的 hijack-dns 规则）。
+        /// 把系统 DNS 设置成这个地址的部分还没做，现在要手动设置。
+        #[serde(default, rename = "system-dns")]
+        system_dns: bool,
+    },
+}
+
+fn default_tun_address() -> Vec<IpNet> {
+    vec!["172.19.0.1/30".parse().expect("合法的网段")]
 }
 
 impl InboundConfig {
     pub fn tag(&self) -> &str {
         match self {
-            InboundConfig::Socks { tag, .. } | InboundConfig::Direct { tag, .. } => tag,
+            InboundConfig::Socks { tag, .. }
+            | InboundConfig::Direct { tag, .. }
+            | InboundConfig::Tun { tag, .. } => tag,
         }
     }
 }
@@ -65,6 +82,9 @@ pub enum OutboundConfig {
         /// `server` 是域名时用哪个 DNS 服务器解析它。是域名时必须写。
         #[serde(rename = "server-resolve")]
         server_resolve: Option<String>,
+        /// 用户名密码认证（RFC 1929），两个要么都写，要么都不写。
+        username: Option<String>,
+        password: Option<String>,
     },
 }
 

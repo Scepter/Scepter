@@ -2,6 +2,7 @@
 
 pub mod direct;
 pub mod socks;
+pub mod tun;
 
 use std::net::SocketAddr;
 use std::time::Duration;

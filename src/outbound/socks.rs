@@ -11,9 +11,16 @@ use crate::dns::{Dns, Server};
 use crate::protocol::socks5;
 use crate::session::{Address, Metadata};
 
-/// 上游 socks5 代理（只支持无认证；CONNECT 和 UDP ASSOCIATE）。
+/// 上游 socks5 代理（无认证或用户名密码认证；CONNECT 和 UDP ASSOCIATE）。
 pub struct Socks {
     server: ServerAddr,
+    auth: Option<Auth>,
+}
+
+/// 用户名密码认证（RFC 1929）。两个都是 1 到 255 字节。
+struct Auth {
+    username: String,
+    password: String,
 }
 
 /// 代理服务器的地址。是域名时，必须指定用哪个 DNS 服务器解析它（`server-resolve`）。
@@ -27,7 +34,28 @@ enum ServerAddr {
 }
 
 impl Socks {
-    pub fn new(server: &str, server_resolve: Option<&str>, dns: &Dns) -> anyhow::Result<Self> {
+    pub fn new(
+        server: &str,
+        server_resolve: Option<&str>,
+        username: Option<&str>,
+        password: Option<&str>,
+        dns: &Dns,
+    ) -> anyhow::Result<Self> {
+        let auth = match (username, password) {
+            (None, None) => None,
+            (Some(username), Some(password)) => {
+                for (name, value) in [("username", username), ("password", password)] {
+                    if value.is_empty() || value.len() > 255 {
+                        bail!("{name} 要在 1 到 255 字节之间");
+                    }
+                }
+                Some(Auth {
+                    username: username.to_owned(),
+                    password: password.to_owned(),
+                })
+            }
+            _ => bail!("username 和 password 要一起写"),
+        };
         let server =
             match Address::parse(server).with_context(|| format!("server `{server}` 不合法"))? {
                 Address::Ip(addr) => ServerAddr::Ip(addr),
@@ -42,12 +70,18 @@ impl Socks {
                     }
                 }
             };
-        Ok(Socks { server })
+        Ok(Socks { server, auth })
     }
 
     pub async fn connect(&self, meta: &Metadata, dns: &Dns) -> io::Result<TcpStream> {
         let mut stream = self.connect_server(dns).await?;
-        handshake(&mut stream, socks5::CMD_CONNECT, &meta.dst).await?;
+        handshake(
+            &mut stream,
+            self.auth.as_ref(),
+            socks5::CMD_CONNECT,
+            &meta.dst,
+        )
+        .await?;
         Ok(stream)
     }
 
@@ -57,7 +91,14 @@ impl Socks {
         let mut control = self.connect_server(dns).await?;
         // 我们还不知道自己会从哪个地址发 UDP 包，按 RFC 1928 第 6 节填 0.0.0.0:0
         let unknown = Address::Ip((Ipv4Addr::UNSPECIFIED, 0).into());
-        let relay = match handshake(&mut control, socks5::CMD_UDP_ASSOCIATE, &unknown).await? {
+        let relay = match handshake(
+            &mut control,
+            self.auth.as_ref(),
+            socks5::CMD_UDP_ASSOCIATE,
+            &unknown,
+        )
+        .await?
+        {
             Address::Ip(addr) if addr.port() == 0 => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -163,17 +204,26 @@ async fn closed<S: AsyncRead + Unpin>(control: &mut S) -> io::Error {
 /// 不要求是 TCP：以后经过 detour 或 TLS 的流也能用。
 async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
+    auth: Option<&Auth>,
     cmd: u8,
     dst: &Address,
 ) -> io::Result<Address> {
-    // 1. 握手：版本 5，支持 1 种认证方式：无认证
-    stream
-        .write_all(&[socks5::VERSION, 1, socks5::METHOD_NO_AUTH])
-        .await?;
+    // 1. 协商认证方式：配了用户名密码就只提供这一种，没配就只提供无认证
+    let method = match auth {
+        Some(_) => socks5::METHOD_PASSWORD,
+        None => socks5::METHOD_NO_AUTH,
+    };
+    stream.write_all(&[socks5::VERSION, 1, method]).await?;
     let mut resp = [0u8; 2];
     stream.read_exact(&mut resp).await?;
-    if resp != [socks5::VERSION, socks5::METHOD_NO_AUTH] {
-        return Err(io::Error::other("上游 socks5 不接受无认证"));
+    if resp != [socks5::VERSION, method] {
+        return Err(io::Error::other(match auth {
+            Some(_) => "上游 socks5 不接受用户名密码认证",
+            None => "上游 socks5 不接受无认证，需要配置 username 和 password",
+        }));
+    }
+    if let Some(auth) = auth {
+        authenticate(stream, auth).await?;
     }
 
     // 2. 请求：CONNECT 时目标是域名就原样发给上游，由上游解析
@@ -198,4 +248,96 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         )));
     }
     Ok(bound)
+}
+
+/// 用户名密码认证（RFC 1929）：VER(1) ULEN(1) UNAME PLEN(1) PASSWD，回复 VER(1) STATUS(1)，STATUS 为 0 是成功。
+async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    auth: &Auth,
+) -> io::Result<()> {
+    let mut req = vec![socks5::PASSWORD_VERSION];
+    // 长度在 Socks::new 里检查过，不超过 255
+    for field in [&auth.username, &auth.password] {
+        req.push(field.len() as u8);
+        req.extend_from_slice(field.as_bytes());
+    }
+    stream.write_all(&req).await?;
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await?;
+    if resp[0] != socks5::PASSWORD_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("上游 socks5 认证回复的版本号不对: {}", resp[0]),
+        ));
+    }
+    if resp[1] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "上游 socks5 拒绝了用户名密码",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 假的上游：要求用户名密码，校验通过后回复 CONNECT 成功。返回它收到的用户名和密码。
+    async fn fake_server(mut s: tokio::io::DuplexStream, accept: bool) -> (String, String) {
+        let mut head = [0u8; 3];
+        s.read_exact(&mut head).await.unwrap();
+        assert_eq!(head, [5, 1, socks5::METHOD_PASSWORD]);
+        s.write_all(&[5, socks5::METHOD_PASSWORD]).await.unwrap();
+        assert_eq!(s.read_u8().await.unwrap(), socks5::PASSWORD_VERSION);
+        let mut fields = Vec::new();
+        for _ in 0..2 {
+            let len = s.read_u8().await.unwrap();
+            let mut buf = vec![0u8; len.into()];
+            s.read_exact(&mut buf).await.unwrap();
+            fields.push(String::from_utf8(buf).unwrap());
+        }
+        let pass = fields.pop().unwrap();
+        let user = fields.pop().unwrap();
+        s.write_all(&[socks5::PASSWORD_VERSION, if accept { 0 } else { 1 }])
+            .await
+            .unwrap();
+        if accept {
+            let mut req = [0u8; 3];
+            s.read_exact(&mut req).await.unwrap();
+            socks5::read_addr(&mut s).await.unwrap();
+            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        }
+        (user, pass)
+    }
+
+    #[tokio::test]
+    async fn password_auth() {
+        let auth = Auth {
+            username: "user".into(),
+            password: "secret".into(),
+        };
+        let dst = Address::parse("example.com:80").unwrap();
+        for accept in [true, false] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let server = tokio::spawn(fake_server(server, accept));
+            let result = handshake(&mut client, Some(&auth), socks5::CMD_CONNECT, &dst).await;
+            assert_eq!(result.is_ok(), accept);
+            assert_eq!(server.await.unwrap(), ("user".into(), "secret".into()));
+        }
+    }
+
+    #[test]
+    fn auth_config() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds: []
+route: { final: x }";
+        let dns = Dns::new(&crate::config::Config::parse(text).unwrap().dns).unwrap();
+        let new = |u, p| Socks::new("127.0.0.1:1080", None, u, p, &dns).is_ok();
+        assert!(new(None, None));
+        assert!(new(Some("u"), Some("p")));
+        assert!(!new(Some("u"), None));
+        assert!(!new(Some(""), Some("p")));
+    }
 }
