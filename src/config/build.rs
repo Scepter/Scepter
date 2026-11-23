@@ -23,7 +23,18 @@ use crate::session::Address;
 use crate::tunnel::Tunnel;
 
 /// `dialer` 是内核建向外 socket 的地方，交给 DNS 和出站。
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub fn build(config: &Config, dialer: &Dialer) -> anyhow::Result<Tunnel> {
+    build_with(config, dialer, false)
+}
+
+/// 托管模式（见 `Instance::start_hosted`）：网卡、路由、DNS 都由 App 设置。
+/// 要正好一个 TUN 入站，而且不能开 `auto-route`（`strict-route`、`route-exclude` 要和它一起用）。
+pub fn build_hosted(config: &Config, dialer: &Dialer) -> anyhow::Result<Tunnel> {
+    build_with(config, dialer, true)
+}
+
+fn build_with(config: &Config, dialer: &Dialer, hosted: bool) -> anyhow::Result<Tunnel> {
     check_limits(&config.limits)?;
 
     let mut inbounds = HashSet::new();
@@ -73,8 +84,11 @@ pub fn build(config: &Config, dialer: &Dialer) -> anyhow::Result<Tunnel> {
             _ => None,
         })
         .collect();
+    if hosted && tuns.len() != 1 {
+        bail!("托管模式下要正好一个 TUN 入站（网卡由 App 打开）");
+    }
     for tun in &tuns {
-        check_tun(tun).with_context(|| format!("入站 {}", tun.tag))?;
+        check_tun(tun, hosted).with_context(|| format!("入站 {}", tun.tag))?;
         if tun.system_dns {
             rules.push(system_dns_rule(&tun.tag, &tun.address));
         }
@@ -143,9 +157,16 @@ fn system_dns_rule(tag: &str, address: &[IpNet]) -> Rule {
     Rule::new(&matcher, None, Some(Action::HijackDns))
 }
 
-/// 检查 TUN 入站的设置。
-fn check_tun(tun: &TunConfig) -> anyhow::Result<()> {
+/// 检查 TUN 入站的设置。`hosted`：托管模式，路由、DNS 由 App 按内核给的设置（`Config::hosted_tun`）装进系统。
+fn check_tun(tun: &TunConfig, hosted: bool) -> anyhow::Result<()> {
     check_tun_address(&tun.address)?;
+    // 网卡接不住的流量不让走，NE 里要靠 includeAllNetworks 之类的开关，还没做
+    if hosted && tun.strict_route {
+        bail!("托管模式下还不支持 strict-route");
+    }
+    if !hosted && !cfg!(desktop) {
+        bail!("这个系统上内核不能自己打开 TUN 网卡，要由 App 打开后交给内核");
+    }
     // IPv6 要求链路至少 1280；IPv4 也用这个下限，分片重组按它估算分片数
     if tun.mtu < 1280 {
         bail!("mtu 至少要 1280");
@@ -158,7 +179,8 @@ fn check_tun(tun: &TunConfig) -> anyhow::Result<()> {
             bail!("strict-route 要和 auto-route 一起用");
         }
     }
-    if cfg!(target_os = "macos") && tun.system_dns {
+    // 托管模式下系统 DNS 由 App 设置（NEDNSSettings），内核只负责回答
+    if !hosted && cfg!(target_os = "macos") && tun.system_dns {
         bail!("macOS 上还不支持 system-dns");
     }
     for net in &tun.route_exclude {
@@ -311,6 +333,21 @@ limits: {limits}"
         assert!(build_limits("{ tcp-connections: 0 }").is_err());
     }
 
+    /// 桌面以外的系统上，内核不能自己打开网卡（托管模式的检查见 config 的 `hosted_tun` 测试）。
+    #[cfg(not(desktop))]
+    #[test]
+    fn tun_needs_host() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: [{ tag: t, type: tun }]
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }";
+        let config = Config::parse(text).unwrap();
+        assert!(build(&config, &Dialer::default()).is_err());
+        assert!(super::build_hosted(&config, &Dialer::default()).is_ok());
+    }
+
+    /// 桌面模式（内核自己打开网卡）。其他系统上桌面模式的 TUN 都会被拒绝。
+    #[cfg(desktop)]
     #[test]
     fn tun_options() {
         let build_tuns = |tuns: &str| {

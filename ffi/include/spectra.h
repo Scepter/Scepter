@@ -1,0 +1,80 @@
+// spectra 内核的 C 接口，给 iOS / macOS 的 Network Extension 用（spectra_start / spectra_stop 只在 Apple 系统上有）。
+//
+// 约定：
+// - 传进来的字符串都是以 NUL 结尾的 UTF-8，只在调用期间有效（内核会自己复制）。
+// - 返回的 `char *`（包括写进 `*err` 的错误）只读，不要修改；用原来的指针调用 spectra_string_free 释放一次。
+// - `err` 可以是 NULL（不要错误信息）。成功时 `*err` 被置成 NULL。
+// - Rust 的 panic 不会穿过这些函数：有 `err` 参数的函数把它当成错误返回，其他函数忽略它。
+// - spectra_start / spectra_stop 会阻塞，要在普通线程（比如 GCD 的后台队列）上调用，
+//   不能在主线程、内核的回调里、或者别的 tokio 运行时的任务里调用。
+#ifndef SPECTRA_H
+#define SPECTRA_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// 日志级别。
+#define SPECTRA_LOG_ERROR 1
+#define SPECTRA_LOG_WARN 2
+#define SPECTRA_LOG_INFO 3
+#define SPECTRA_LOG_DEBUG 4
+#define SPECTRA_LOG_TRACE 5
+
+// 日志回调。会在内核的多个线程上并发调用；`msg` 只在回调期间有效，要用就复制。
+// 回调里不要做慢的事（比如同步写盘），会拖住内核的工作线程；也不要在回调里调用 spectra_set_logger（会死锁）。
+typedef void (*spectra_log_fn)(void *ctx, int32_t level, const char *msg);
+
+// 内核运行中因为出错而自己停下时调用，最多一次，在内核的线程上调用。`msg` 只在回调期间有效。
+// 调用 spectra_stop 主动停止时不会调用。可能在 spectra_start 返回之前就被调用（刚启动就出错）。
+// 回调里只能把"要停止"的消息投递出去（比如 cancelTunnelWithError，或者 dispatch 到别的队列）然后马上返回，
+// 不能在回调里调用 spectra_stop：它要等内核的线程结束，而回调就在内核的线程上，会永远等下去。
+typedef void (*spectra_exit_fn)(void *ctx, const char *msg);
+
+// 设置日志回调。全局只有一个，可以重复调用替换；`log` 为 NULL 时不再输出日志。
+// `filter` 是 RUST_LOG 的写法（比如 "info"、"spectra=debug"），NULL 时用 "info"。
+// 进程里已经有别的 tracing subscriber 时装不上，回调不会被调用；过滤规则同时会设置 Rust `log` crate 的全局级别
+// （只影响同一进程里也用 Rust `log` 的代码）。
+// 它会等正在进行的回调都结束才返回，返回后旧的 `ctx` 不会再被用到。
+void spectra_set_logger(spectra_log_fn log, void *ctx, const char *filter);
+
+// 检查配置，返回 NE 需要的网卡设置（JSON）。失败返回 NULL，错误写进 *err。
+// 配置里必须正好有一个 tun 入站，而且不能开 strict-route（托管模式下还不支持）。
+// {"ipv4":{"address":"172.19.0.1","prefix":30,
+//          "routes":[{"address":"0.0.0.0","prefix":0}],
+//          "exclude":[{"address":"192.168.0.0","prefix":16}]},
+//  "ipv6":null,
+//  "mtu":1500,
+//  "dns":["172.19.0.2"]}
+// ipv4 / ipv6：网卡没有这种 IP 的地址时是 null。routes 是要进网卡的路由（includedRoutes），
+// exclude 是不进网卡的网段（excludedRoutes）：开了 auto-route 时 routes 是这种 IP 的默认路由、
+// exclude 来自 route-exclude；没开时都是空数组，只有网卡自己的网段进来，和桌面上一样。
+// dns 只有开了 system-dns 时才有（网卡地址的下一个），否则是空数组。
+char *spectra_tun_settings(const char *config, char **err);
+
+// 找出 NE 打开的 utun 控制 socket，返回它的 fd（仍归 NE，不要关）。在 setTunnelNetworkSettings 完成后调用。
+// 进程里的 utun 控制 socket 不是正好一个时失败，返回 -1，错误写进 *err。只在 Apple 系统上有。
+int32_t spectra_find_utun(char **err);
+
+typedef struct spectra_instance spectra_instance;
+
+// 启动内核。`tun_fd` 是 NE 的 utun fd（spectra_find_utun 找到的）：内核复制一份自己用（FD_CLOEXEC），原来的 fd 仍归调用方。
+// 运行期间调用方不能再从这个 fd 收包（副本和它共用收包队列），也不要改它的非阻塞设置。
+// 返回时所有入站都已经监听好，入站任务已经开始运行（马上开始收包）。失败返回 NULL，错误写进 *err。
+// `on_exit` 可以是 NULL；`exit_ctx` 要一直有效，直到这个 instance 的 spectra_stop 返回。
+spectra_instance *spectra_start(const char *config, int32_t tun_fd, spectra_exit_fn on_exit,
+                                void *exit_ctx, char **err);
+
+// 停止并等它真正结束，然后释放 `instance`。会阻塞，不要在主线程调用。
+// 内核已经因为出错停下（on_exit 已调用）时也要调用它来释放（在 on_exit 之外的线程上）。每个 instance 只能调用一次。
+void spectra_stop(spectra_instance *instance);
+
+void spectra_string_free(char *s);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

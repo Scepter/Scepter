@@ -76,6 +76,7 @@ impl Tunnel {
     /// 关闭所有正在转发的连接和 UDP 映射。默认网卡换了时调用（和 sing-box 一样）：
     /// 它们的 socket 绑的还是旧网卡、用的还是旧地址，留着只会一直卡到超时。
     /// 客户端会重连，UDP 的下一个包重新建映射；还在建立中的连接不管，它们有自己的时限。
+    #[cfg_attr(not(desktop), allow(dead_code))]
     pub fn reset(&self) {
         self.resets.send_replace(());
     }

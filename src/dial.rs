@@ -92,6 +92,7 @@ impl std::fmt::Debug for Dialer {
 }
 
 impl Dialer {
+    #[cfg_attr(not(desktop), allow(dead_code))]
     pub fn new(protect: Arc<dyn Protect>) -> Self {
         Dialer {
             protect: Some(protect),

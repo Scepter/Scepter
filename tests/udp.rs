@@ -3,6 +3,7 @@
 //! ```text
 //! 客户端 ─▶ 实例 B（socks 入站 → socks 出站）─▶ 实例 A（socks 入站 → direct / hijack-dns）─▶ 服务器
 //! ```
+#![cfg(desktop)]
 
 mod common;
 

@@ -30,6 +30,79 @@ impl Config {
     }
 }
 
+/// 托管模式下 App 要给网卡做的设置（iOS 上是 NEPacketTunnelNetworkSettings）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedTun {
+    /// 网卡地址和网段，IPv4、IPv6 各最多一个。
+    pub address: Vec<IpNet>,
+    pub mtu: u16,
+    /// 开了 `system-dns` 时，系统 DNS 要设成这些地址（网卡地址的下一个）；没开时为空。
+    pub dns: Vec<IpAddr>,
+    /// 要进网卡的路由。开了 `auto-route` 时是 `address` 里有的那种 IP 的默认路由，没开时为空
+    /// （只有网卡自己的网段进来，和桌面上一样）。
+    pub routes: Vec<IpNet>,
+    /// 不进网卡的网段：`route-exclude` 里 `address` 有的那种 IP 的部分。没开 `auto-route` 时为空。
+    pub route_exclude: Vec<IpNet>,
+}
+
+impl Config {
+    /// 按托管模式检查整份配置（和 `Instance::start_hosted` 启动时的检查一样），
+    /// 返回 App 要给网卡做的设置。App 在打开网卡之前调用。
+    pub fn hosted_tun(&self) -> anyhow::Result<HostedTun> {
+        build::build_hosted(self, &Default::default())?;
+        let tun = self
+            .inbounds
+            .iter()
+            .find_map(|i| match i {
+                InboundConfig::Tun(tun) => Some(tun),
+                _ => None,
+            })
+            .expect("build_hosted 检查过正好一个 TUN 入站");
+        let dns = if tun.system_dns {
+            tun.address
+                .iter()
+                .map(|net| tun_peer(net).expect("build_hosted 检查过"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let has_family = |net: &IpNet| {
+            tun.address
+                .iter()
+                .any(|a| a.addr().is_ipv4() == net.addr().is_ipv4())
+        };
+        let (routes, route_exclude) = if tun.auto_route {
+            let routes = tun
+                .address
+                .iter()
+                .map(|net| {
+                    let any = match net {
+                        IpNet::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                        IpNet::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    };
+                    IpNet::new(any, 0).expect("前缀 0 合法")
+                })
+                .collect();
+            let exclude = tun
+                .route_exclude
+                .iter()
+                .copied()
+                .filter(has_family)
+                .collect();
+            (routes, exclude)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Ok(HostedTun {
+            address: tun.address.clone(),
+            mtu: tun.mtu,
+            dns,
+            routes,
+            route_exclude,
+        })
+    }
+}
+
 /// `type` 字段决定是哪一种入站。
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
@@ -58,11 +131,13 @@ pub struct TunConfig {
     #[serde(default = "default_tun_address", deserialize_with = "one_or_many")]
     pub address: Vec<IpNet>,
     /// 把系统 DNS 设成 `address` 的下一个地址，发往那里 53 端口的查询直接交给 DNS 模块
-    /// （隐含一条最前面的 hijack-dns 规则）。macOS 上还不支持。
+    /// （隐含一条最前面的 hijack-dns 规则）。macOS 上内核自己打开网卡时还不支持；
+    /// 托管模式下由 App 设置系统 DNS（iOS 上是 NEDNSSettings）。
     #[serde(default)]
     pub system_dns: bool,
     /// 把系统的默认路由指向网卡，`address` 里有的那种 IP 全部进网卡（本机网段除外）。
     /// 内核自己连出去的 socket 会绑定物理网卡（Linux 上是打标记），不会绕回网卡。
+    /// 托管模式下由 App 按 [`Config::hosted_tun`] 给的路由装进系统，NE 进程自己的 socket 本来就不进隧道。
     #[serde(default)]
     pub auto_route: bool,
     /// 开了 `auto-route` 时不进网卡的网段。
@@ -422,5 +497,67 @@ outbounds: [{ tag: d, type: direct }]"
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn hosted_tun() {
+        let config = |inbounds: &str| {
+            Config::parse(&format!(
+                "dns: {{ servers: [{{ tag: d, address: 'udp://1.1.1.1' }}], final: d }}
+inbounds: {inbounds}
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ final: direct }}"
+            ))
+            .unwrap()
+        };
+        let tun = config(
+            "[{ tag: t, type: tun, system-dns: true, mtu: 1500, address: [10.0.0.1/30, 'fd00::1/126'] }]",
+        )
+        .hosted_tun()
+        .unwrap();
+        assert_eq!(tun.mtu, 1500);
+        assert_eq!(
+            tun.dns,
+            vec![
+                "10.0.0.2".parse::<IpAddr>().unwrap(),
+                "fd00::2".parse().unwrap()
+            ]
+        );
+        assert!(tun.routes.is_empty(), "没开 auto-route 时不装路由");
+        let tun = config("[{ tag: t, type: tun }]").hosted_tun().unwrap();
+        assert_eq!(tun.address, default_tun_address());
+        assert!(tun.dns.is_empty(), "没开 system-dns");
+
+        // auto-route：只给 address 有的那种 IP 装默认路由，route-exclude 也只留这种 IP 的
+        let tun = config(
+            "[{ tag: t, type: tun, auto-route: true, route-exclude: [192.168.0.0/16, 'fd00::/8'] }]",
+        )
+        .hosted_tun()
+        .unwrap();
+        let nets = |v: &[&str]| {
+            v.iter()
+                .map(|n| n.parse::<IpNet>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tun.routes, nets(&["0.0.0.0/0"]));
+        assert_eq!(tun.route_exclude, nets(&["192.168.0.0/16"]));
+        let tun = config(
+            "[{ tag: t, type: tun, auto-route: true, address: [10.0.0.1/30, 'fd00::1/126'] }]",
+        )
+        .hosted_tun()
+        .unwrap();
+        assert_eq!(tun.routes, nets(&["0.0.0.0/0", "::/0"]));
+
+        for bad in [
+            "[]",
+            "[{ tag: t, type: tun }, { tag: u, type: tun, address: 10.1.0.1/30 }]",
+            "[{ tag: t, type: tun, auto-route: true, strict-route: true }]",
+            "[{ tag: t, type: tun, route-exclude: 192.168.0.0/16 }]",
+        ] {
+            assert!(config(bad).hosted_tun().is_err(), "{bad}");
+        }
+        // 托管模式下 TUN 之外的入站照常可以有
+        let mixed = "[{ tag: t, type: tun }, { tag: s, type: socks, listen: '127.0.0.1:1080' }]";
+        assert!(config(mixed).hosted_tun().is_ok());
     }
 }

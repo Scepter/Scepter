@@ -4,10 +4,14 @@ use std::sync::Arc;
 
 use tokio::task::JoinSet;
 
-use crate::config::{self, Config, InboundConfig};
+#[cfg(desktop)]
+use crate::config::InboundConfig;
+use crate::config::{self, Config};
 use crate::dial::Dialer;
+use crate::inbound::{self, Server};
+#[cfg(desktop)]
+use crate::platform;
 use crate::tunnel::Tunnel;
-use crate::{inbound, platform};
 
 /// 一个正在运行的内核实例。
 ///
@@ -17,6 +21,7 @@ pub struct Instance {
     /// 入站，还有开了自动路由时的网络监控。
     tasks: JoinSet<anyhow::Result<()>>,
     /// TUN 入站对系统的修改（路由、DNS、防火墙），drop 时撤销。
+    #[cfg(desktop)]
     takeovers: Vec<platform::Takeover>,
 }
 
@@ -24,6 +29,7 @@ impl Instance {
     /// 按配置启动。必须在 tokio 运行时里调用。
     ///
     /// 配置错误、端口被占用等问题会在这里直接返回，而不是启动后才在后台报错。
+    #[cfg(desktop)]
     pub async fn start(config: Config) -> anyhow::Result<Self> {
         // 开了 auto-route，系统的默认路由会指向 TUN，内核自己的 socket 要绑定物理网卡才不会绕回来
         let auto_route = config
@@ -52,10 +58,7 @@ impl Instance {
             takeovers.extend(takeover);
         }
 
-        let mut tasks = JoinSet::new();
-        for server in servers {
-            tasks.spawn(tunnel.track(server));
-        }
+        let mut tasks = spawn(&tunnel, servers);
         if let Some(network) = network {
             // 默认网卡换了时关掉所有连接和 UDP 映射（同 sing-box）。监控出错不影响别的，只是不再重置
             let tunnel_ = tunnel.clone();
@@ -70,6 +73,34 @@ impl Instance {
             tunnel,
             tasks,
             takeovers,
+        })
+    }
+
+    /// 托管模式：App 打开网卡、设置好路由和 DNS（iOS / macOS 的 Network Extension），
+    /// 把网卡的 fd 交给内核。内核复制一份自己用，`tun_fd` 仍归调用方；运行期间调用方不能再从它收包
+    /// （副本和它共用收包队列），也不要改它的非阻塞设置。必须在 tokio 运行时里调用。
+    ///
+    /// 配置要能通过 [`Config::hosted_tun`] 的检查。内核自己的 socket 不做防回环处理：
+    /// Network Extension 进程自己建的 socket 本来就不走隧道（没开 `includeAllNetworks` 时）。
+    /// 返回时所有入站都已经监听好，入站任务已经开始运行。
+    ///
+    /// 只支持 Apple 系统（iOS、macOS）：tun-rs 对交来的 fd 有要求（Linux 上要是 `IFF_NO_PI` 的 TUN），
+    /// Apple 上内核会先确认它是 utun；Android 的 VpnService 以后再加。
+    #[cfg(target_vendor = "apple")]
+    pub async fn start_hosted(
+        config: Config,
+        tun_fd: std::os::fd::BorrowedFd<'_>,
+    ) -> anyhow::Result<Self> {
+        let tunnel = Arc::new(config::build::build_hosted(&config, &Dialer::default())?);
+        let mut servers = Vec::new();
+        for inbound in config.inbounds {
+            servers.push(inbound::bind_hosted(inbound, tunnel.clone(), tun_fd).await?);
+        }
+        Ok(Instance {
+            tasks: spawn(&tunnel, servers),
+            tunnel,
+            #[cfg(desktop)]
+            takeovers: Vec::new(),
         })
     }
 
@@ -89,9 +120,19 @@ impl Instance {
     ///
     /// 先撤销对系统的修改（路由不再指向 TUN），再停入站。
     pub async fn stop(mut self) {
+        #[cfg(desktop)]
         self.takeovers.clear();
         self.tasks.shutdown().await;
         self.tunnel.shutdown().await;
         tracing::info!("已停止");
     }
+}
+
+/// 开始运行已经监听好的入站。
+fn spawn(tunnel: &Tunnel, servers: Vec<Server>) -> JoinSet<anyhow::Result<()>> {
+    let mut tasks = JoinSet::new();
+    for server in servers {
+        tasks.spawn(tunnel.track(server));
+    }
+    tasks
 }

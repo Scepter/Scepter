@@ -1,9 +1,18 @@
 //! 命令行外壳：负责日志、读配置文件、处理退出信号。内核逻辑都在 lib.rs 里。
 //! 这里不要加内核功能，App 等其他外壳用不到 main.rs。
 
+#[cfg(desktop)]
 use anyhow::Context;
+#[cfg(desktop)]
 use tracing_subscriber::EnvFilter;
 
+/// iOS 这类系统上内核只能当库用（托管模式），命令行外壳没有意义。
+#[cfg(not(desktop))]
+fn main() {
+    eprintln!("这个系统上内核只能由 App 当库调用");
+}
+
+#[cfg(desktop)]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // 日志级别用环境变量 RUST_LOG 控制，默认 info；看解析细节用 RUST_LOG=spectra=debug
@@ -30,6 +39,7 @@ async fn main() -> anyhow::Result<()> {
 
 /// 等退出信号，返回信号的名字：Ctrl+C，Unix 上还有 SIGTERM（systemd、kill 的默认信号），
 /// Windows 上还有关闭控制台窗口、注销和关机（系统只等几秒，停不完也比不改回路由好）。
+#[cfg(desktop)]
 async fn exit_signal() -> anyhow::Result<&'static str> {
     #[cfg(unix)]
     {

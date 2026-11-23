@@ -12,6 +12,8 @@
 //! - 写网卡就在收包的任务里等，不单独开写任务：网卡的写几乎不会等，单独的写任务要多一层队列、
 //!   每个包多复制一次。写网卡真的卡住时，收包也跟着停，系统会在网卡队列满后丢包，和网卡本身的行为一样。
 //!
+//! 托管模式（iOS / macOS 的 Network Extension）下网卡由 App 打开，见 [`adopt`]。
+//!
 //! 网卡上接管哪些 IP 由系统路由表决定。开了 `auto-route` 时内核改路由表，把默认路由指向网卡，
 //! 退出时改回来（[`platform::Takeover`]，docs/design/tun.md 第 4 节）。
 
@@ -64,6 +66,7 @@ impl Iface {
 /// 打开网卡、在网卡地址上监听，再按配置改系统设置（路由、DNS、防火墙）。和 `serve` 分开，
 /// 是为了让"没有权限"这类错误在启动时就返回。中途失败时，已经做的修改随返回值撤销。
 /// `config` 已由 config::build 检查过；开了 `auto-route` 时 `network` 一定有。
+#[cfg(desktop)]
 pub async fn open(
     config: &TunConfig,
     network: Option<&platform::Network>,
@@ -74,17 +77,13 @@ pub async fn open(
         format!("入站 {tag} 打开 TUN 网卡失败（需要管理员权限，Windows 还要 wintun.dll）")
     })?;
     let device = Arc::new(device);
-    let mut ifaces = Vec::new();
-    for &net in address {
-        let iface = match listen(net.addr()).await {
-            Ok(listener) => Iface::new(net, listener),
-            Err(e) => Err(e),
-        };
-        ifaces
-            .push(iface.with_context(|| {
-                format!("入站 {tag} 在网卡地址 {} 上监听 TCP 失败", net.addr())
-            })?);
-    }
+    #[cfg(target_vendor = "apple")]
+    let bind_to = device
+        .if_index()
+        .with_context(|| format!("入站 {tag} 读取 TUN 网卡序号失败"))?;
+    #[cfg(not(target_vendor = "apple"))]
+    let bind_to = ();
+    let ifaces = listen_all(config, bind_to).await?;
     // 先监听再改路由：路由改好时，转进来的连接已经有地方接
     let takeover = platform::Takeover::new(&device, config, network)
         .with_context(|| format!("入站 {tag} 设置系统路由、DNS 失败"))?;
@@ -100,10 +99,64 @@ pub async fn open(
     Ok((device, ifaces, takeover))
 }
 
-async fn listen(ip: IpAddr) -> io::Result<TcpListener> {
+/// 托管模式：网卡由 App 打开（Network Extension 交来的 fd），路由、DNS 也由 App 设置，
+/// 这里只在网卡地址上监听。`config` 已由 config::build 按托管模式检查过。
+#[cfg(target_vendor = "apple")]
+pub async fn adopt(
+    config: &TunConfig,
+    fd: std::os::fd::BorrowedFd<'_>,
+) -> anyhow::Result<(Arc<tun_rs::AsyncDevice>, Vec<Iface>)> {
+    use std::os::fd::AsRawFd;
+    let tag = &config.tag;
+    // 先确认是 utun 再接管：接管会把 fd 设成非阻塞，副本和调用方的 fd 共用这个设置
+    let (name, bind_to) = platform::utun_interface(fd)
+        .with_context(|| format!("入站 {tag} 交来的 fd {} 不是 utun 网卡", fd.as_raw_fd()))?;
+    let device = platform::adopt_tun(fd).with_context(|| {
+        format!(
+            "入站 {tag} 接管 App 交来的 TUN 网卡（fd {}）失败",
+            fd.as_raw_fd()
+        )
+    })?;
+    let ifaces = listen_all(config, bind_to).await?;
+    tracing::info!(
+        "入站 {tag} 接管 App 的 TUN 网卡 {name}，地址 {:?}",
+        config.address
+    );
+    Ok((Arc::new(device), ifaces))
+}
+
+/// 转发来的 TCP 连接的监听绑在哪块网卡上：Apple 系统上是 TUN 网卡的序号，其他系统不绑。
+///
+/// Apple 系统上要绑（`IP_BOUND_IF`），和 sing-box 一样（sing-tun 的 `ForwarderBindInterface`）：
+/// 不绑的话，iOS 的 Network Extension 里改写后写回网卡的 SYN 得不到回应（真机上只看到客户端不停重传 SYN）。
+#[cfg(target_vendor = "apple")]
+type BindTo = u32;
+#[cfg(not(target_vendor = "apple"))]
+type BindTo = ();
+
+/// 在每个网卡地址上监听转发来的 TCP 连接。
+async fn listen_all(config: &TunConfig, bind_to: BindTo) -> anyhow::Result<Vec<Iface>> {
+    let mut ifaces = Vec::new();
+    for &net in &config.address {
+        let iface = match listen(net.addr(), bind_to).await {
+            Ok(listener) => Iface::new(net, listener),
+            Err(e) => Err(e),
+        };
+        ifaces.push(iface.with_context(|| {
+            format!(
+                "入站 {} 在网卡地址 {} 上监听 TCP 失败",
+                config.tag,
+                net.addr()
+            )
+        })?);
+    }
+    Ok(ifaces)
+}
+
+async fn listen(ip: IpAddr, bind_to: BindTo) -> io::Result<TcpListener> {
     let mut retries = LISTEN_RETRIES;
     loop {
-        match TcpListener::bind((ip, 0)).await {
+        match bind_listener(ip, bind_to).await {
             Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable && retries > 0 => {
                 retries -= 1;
                 tokio::time::sleep(LISTEN_RETRY_DELAY).await;
@@ -111,6 +164,30 @@ async fn listen(ip: IpAddr) -> io::Result<TcpListener> {
             result => return result,
         }
     }
+}
+
+/// 在 `ip` 的随机端口上监听，绑在网卡 `if_index` 上。其他设置和 tokio 的 `TcpListener::bind` 一样。
+#[cfg(target_vendor = "apple")]
+async fn bind_listener(ip: IpAddr, if_index: BindTo) -> io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let addr = SocketAddr::new(ip, 0);
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    let index = std::num::NonZeroU32::new(if_index);
+    if ip.is_ipv4() {
+        socket.bind_device_by_index_v4(index)?;
+    } else {
+        socket.bind_device_by_index_v6(index)?;
+    }
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(128)?;
+    TcpListener::from_std(socket.into())
+}
+
+#[cfg(not(target_vendor = "apple"))]
+async fn bind_listener(ip: IpAddr, (): BindTo) -> io::Result<TcpListener> {
+    TcpListener::bind((ip, 0)).await
 }
 
 /// `config` 只用来取 `system-dns` 和 `mtu`。
@@ -406,7 +483,9 @@ route:
   final: direct"
             );
             let mut config = Config::parse(&text).unwrap();
-            let tunnel = Arc::new(config::build::build(&config, &Default::default()).unwrap());
+            // 假网卡由测试交给入站，和托管模式一样（桌面模式在 macOS 上不支持 system-dns）
+            let tunnel =
+                Arc::new(config::build::build_hosted(&config, &Default::default()).unwrap());
             let Some(InboundConfig::Tun(config)) = config.inbounds.pop() else {
                 unreachable!()
             };

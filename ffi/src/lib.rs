@@ -1,0 +1,488 @@
+//! spectra 内核的 C 接口，给 iOS / macOS 的 Network Extension 用。接口说明和约定见 `include/spectra.h`。
+//!
+//! 内核本身不初始化日志、不建运行时（见 spectra 的 lib.rs），这两件事在这一层做：
+//! - 日志：全局装一个 tracing subscriber，每条日志格式化好后交给 App 设置的回调。
+//! - 运行时：每个实例一个 tokio 多线程运行时（2 个工作线程，NE 的内存很紧），停止时一起销毁。
+
+use std::cell::Cell;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::sync::{Mutex, OnceLock, RwLock};
+
+use anyhow::{Context, anyhow};
+use ipnet::IpNet;
+use tracing::Level;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::{EnvFilter, Registry, reload};
+
+pub type LogFn = extern "C" fn(ctx: *mut c_void, level: i32, msg: *const c_char);
+
+// ---------- 日志 ----------
+
+/// App 设置的日志回调。`ctx` 存成整数：裸指针不是 Send / Sync，指向什么、能不能跨线程用由 App 保证。
+#[derive(Clone, Copy)]
+struct Sink {
+    log: LogFn,
+    ctx: usize,
+}
+
+/// 读锁在回调期间一直拿着：[`spectra_set_logger`] 替换回调时拿写锁，等正在进行的回调都结束才返回，
+/// 所以它返回后旧的 `ctx` 不会再被用到。
+static SINK: RwLock<Option<Sink>> = RwLock::new(None);
+/// 全局 subscriber 只能装一次，之后只换过滤规则。
+static FILTER: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
+/// [`spectra_set_logger`] 整个过程串行：换回调和换过滤规则要一起生效。
+static SET_LOGGER: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// 这个线程正在执行日志回调。回调里再产生的日志（比如回调调用了会报错的 FFI 函数）直接丢掉：
+    /// 再去拿 SINK 的读锁，碰上排队等写锁的 set_logger 就会死锁。
+    static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 每条日志一个 writer：fmt 层把整条日志写进来，drop 时交给回调。
+struct CallbackWriter {
+    level: i32,
+    buf: Vec<u8>,
+}
+
+impl io::Write for CallbackWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for CallbackWriter {
+    fn drop(&mut self) {
+        if IN_CALLBACK.get() {
+            return;
+        }
+        let Ok(sink) = SINK.read() else { return };
+        let Some(sink) = *sink else { return };
+        while self.buf.last() == Some(&b'\n') {
+            self.buf.pop();
+        }
+        let msg = to_cstring(std::mem::take(&mut self.buf));
+        IN_CALLBACK.set(true);
+        (sink.log)(sink.ctx as *mut c_void, self.level, msg.as_ptr());
+        IN_CALLBACK.set(false);
+    }
+}
+
+struct CallbackMakeWriter;
+
+impl<'a> MakeWriter<'a> for CallbackMakeWriter {
+    type Writer = CallbackWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        CallbackWriter {
+            level: 3,
+            buf: Vec::new(),
+        }
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        let level = match *meta.level() {
+            Level::ERROR => 1,
+            Level::WARN => 2,
+            Level::INFO => 3,
+            Level::DEBUG => 4,
+            Level::TRACE => 5,
+        };
+        CallbackWriter {
+            level,
+            buf: Vec::new(),
+        }
+    }
+}
+
+fn parse_filter(filter: Option<&str>) -> EnvFilter {
+    let text = filter.unwrap_or("info");
+    EnvFilter::try_new(text).unwrap_or_else(|e| {
+        // 这时还没有可用的日志，只能写 stderr；NE 里会进系统日志
+        eprintln!("日志过滤规则 `{text}` 写错了（{e}），改用 info");
+        EnvFilter::new("info")
+    })
+}
+
+/// 第一次调用时装上全局 subscriber，以后只换过滤规则。
+fn install_logger(filter: EnvFilter) {
+    if let Some(handle) = FILTER.get() {
+        let _ = handle.reload(filter);
+        return;
+    }
+    let (filter, handle) = reload::Layer::new(filter);
+    let fmt = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .without_time()
+        .with_level(false)
+        .with_target(false)
+        .with_writer(CallbackMakeWriter);
+    // 只装 tracing 的 subscriber，不接管 `log`（try_init 会顺带装 LogTracer，宿主已经有 log 的 logger 时，
+    // 它在 subscriber 装好之后才失败，过滤规则就再也换不了）。别的代码已经装过 subscriber 时装不上，只能用别人的
+    let subscriber = tracing_subscriber::registry().with(filter).with(fmt);
+    if tracing::subscriber::set_global_default(subscriber).is_ok() {
+        let _ = FILTER.set(handle);
+        // panic 的信息也进日志，否则在 NE 里只能去翻系统日志
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            tracing::error!("内核 panic: {info}");
+            default(info);
+        }));
+    }
+}
+
+/// # Safety
+/// `ctx` 由调用方保证在回调期间可用；`filter` 为 NULL 或指向 NUL 结尾的字符串。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spectra_set_logger(
+    log: Option<LogFn>,
+    ctx: *mut c_void,
+    filter: *const c_char,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: 调用方保证
+        let filter = unsafe { opt_str(filter) }.ok().flatten();
+        let filter = parse_filter(filter);
+        let _serial = SET_LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+        *SINK.write().unwrap_or_else(|e| e.into_inner()) = log.map(|log| Sink {
+            log,
+            ctx: ctx as usize,
+        });
+        install_logger(filter);
+    }));
+}
+
+// ---------- 网卡设置 ----------
+
+/// # Safety
+/// `config` 指向 NUL 结尾的字符串；`err` 为 NULL 或可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spectra_tun_settings(
+    config: *const c_char,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    let result = guard(|| {
+        // SAFETY: 调用方保证
+        let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
+        let tun = spectra::Config::parse(text)?.hosted_tun()?;
+        let nets = |nets: &[IpNet], v6: bool| -> Vec<serde_json::Value> {
+            nets.iter()
+                .filter(|n| n.addr().is_ipv6() == v6)
+                .map(|n| serde_json::json!({ "address": n.addr().to_string(), "prefix": n.prefix_len() }))
+                .collect()
+        };
+        // 每种 IP 一个对象，网卡没有这种 IP 的地址时是 null
+        let family = |v6: bool| -> serde_json::Value {
+            let Some(address) = tun.address.iter().find(|n| n.addr().is_ipv6() == v6) else {
+                return serde_json::Value::Null;
+            };
+            serde_json::json!({
+                "address": address.addr().to_string(),
+                "prefix": address.prefix_len(),
+                "routes": nets(&tun.routes, v6),
+                "exclude": nets(&tun.route_exclude, v6),
+            })
+        };
+        let json = serde_json::json!({
+            "ipv4": family(false),
+            "ipv6": family(true),
+            "mtu": tun.mtu,
+            "dns": tun.dns.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        });
+        Ok(to_cstring(json.to_string().into_bytes()).into_raw())
+    });
+    // SAFETY: 调用方保证
+    unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+}
+
+// ---------- utun ----------
+
+/// # Safety
+/// `err` 为 NULL 或可写。
+#[cfg(target_vendor = "apple")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spectra_find_utun(err: *mut *mut c_char) -> i32 {
+    let result = guard(|| spectra::find_utun().context("查找 utun 网卡失败"));
+    // SAFETY: 调用方保证
+    unsafe { finish(result, err) }.unwrap_or(-1)
+}
+
+// ---------- 实例 ----------
+
+/// 内核实例。托管模式只支持 Apple 系统（见 `Instance::start_hosted`）。
+#[cfg(target_vendor = "apple")]
+mod instance {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use tokio::runtime::Runtime;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    /// 停止时等运行时里剩下的任务（比如阻塞的 DNS 解析）多久。内核的任务在这之前已经全部结束。
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+    pub type ExitFn = extern "C" fn(ctx: *mut c_void, msg: *const c_char);
+
+    /// App 拿到的句柄。
+    pub struct Instance {
+        runtime: Runtime,
+        /// 发送（或者 drop）就让内核停下。
+        stop: oneshot::Sender<()>,
+        /// 内核停干净后收到。
+        done: mpsc::Receiver<()>,
+    }
+
+    /// 内核自己停下时通知 App。
+    struct Exit {
+        on_exit: Option<ExitFn>,
+        ctx: usize,
+    }
+
+    impl Exit {
+        fn call(&self, msg: &str) {
+            if let Some(on_exit) = self.on_exit {
+                let msg = to_cstring(msg.as_bytes().to_vec());
+                on_exit(self.ctx as *mut c_void, msg.as_ptr());
+            }
+        }
+    }
+
+    /// # Safety
+    /// `config` 指向 NUL 结尾的字符串；`tun_fd` 是打开的 fd，调用期间有效；`err` 为 NULL 或可写；
+    /// `exit_ctx` 由调用方保证在 `on_exit` 调用期间可用。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn spectra_start(
+        config: *const c_char,
+        tun_fd: i32,
+        on_exit: Option<ExitFn>,
+        exit_ctx: *mut c_void,
+        err: *mut *mut c_char,
+    ) -> *mut Instance {
+        let exit = Exit {
+            on_exit,
+            ctx: exit_ctx as usize,
+        };
+        let result = guard(|| {
+            // SAFETY: 调用方保证
+            let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
+            let config = spectra::Config::parse(text)?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("spectra")
+                .enable_all()
+                .build()
+                .context("创建 tokio 运行时失败")?;
+            if tun_fd < 0 {
+                anyhow::bail!("tun_fd {tun_fd} 无效");
+            }
+            // SAFETY: 调用方保证 fd 在调用期间打开；内核只在启动时复制它
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(tun_fd) };
+            let instance = runtime.block_on(spectra::Instance::start_hosted(config, fd))?;
+            let (stop, mut stopped) = oneshot::channel();
+            let (done_tx, done) = mpsc::channel();
+            runtime.spawn(async move {
+                let mut instance = instance;
+                // None：App 要求停止。两边同时就绪时算 App 要求的
+                let failed = tokio::select! {
+                    biased;
+                    _ = &mut stopped => None,
+                    result = instance.wait() => Some(result),
+                };
+                instance.stop().await;
+                // 停的过程中 App 也要求停止了（收到了，或者句柄已经释放），就不再通知
+                let requested =
+                    !matches!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                if let Some(result) = failed.filter(|_| !requested) {
+                    let msg = match result {
+                        Err(e) => format!("{e:#}"),
+                        Ok(()) => "所有入站都结束了".to_string(),
+                    };
+                    tracing::error!("内核出错停止: {msg}");
+                    exit.call(&msg);
+                }
+                let _ = done_tx.send(());
+            });
+            Ok(Box::into_raw(Box::new(Instance {
+                runtime,
+                stop,
+                done,
+            })))
+        });
+        // SAFETY: 调用方保证
+        unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+    }
+
+    /// # Safety
+    /// `instance` 是 [`spectra_start`] 返回的、还没 stop 过的句柄，或者 NULL。不能在内核的线程上调用（比如 on_exit 里）。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn spectra_stop(instance: *mut Instance) {
+        if instance.is_null() {
+            return;
+        }
+        // SAFETY: 调用方保证是 spectra_start 返回的、只 stop 一次
+        let instance = unsafe { Box::from_raw(instance) };
+        let _ = catch_unwind(AssertUnwindSafe(move || {
+            let Instance {
+                runtime,
+                stop,
+                done,
+            } = *instance;
+            // 内核已经自己停下时收不到，不要紧
+            let _ = stop.send(());
+            // 停止的任务 panic 时发送端被丢掉，recv 返回错误，也算结束
+            let _ = done.recv();
+            runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+            tracing::info!("内核已停止");
+        }));
+    }
+}
+
+/// # Safety
+/// `s` 是本库返回的字符串，或者 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spectra_string_free(s: *mut c_char) {
+    if !s.is_null() {
+        // SAFETY: 调用方保证是 CString::into_raw 得来的
+        drop(unsafe { CString::from_raw(s) });
+    }
+}
+
+// ---------- 工具 ----------
+
+/// 把 panic 也变成错误，不让它穿过 C 边界。出错时记日志（也在保护范围里）。
+fn guard<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let result = f();
+        if let Err(e) = &result {
+            tracing::error!("{e:#}");
+        }
+        result
+    }))
+    .unwrap_or_else(|panic| {
+        let msg = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "未知原因".into());
+        Err(anyhow!("内核 panic: {msg}"))
+    })
+}
+
+/// 成功时清空 `*err` 返回值；失败时把错误写进 `*err`，返回 None。不记日志、不会 panic（在 guard 外面调用）。
+///
+/// # Safety
+/// `err` 为 NULL 或可写。
+unsafe fn finish<T>(result: anyhow::Result<T>, err: *mut *mut c_char) -> Option<T> {
+    let (value, message) = match result {
+        Ok(value) => (Some(value), ptr::null_mut()),
+        Err(e) => (None, to_cstring(format!("{e:#}").into_bytes()).into_raw()),
+    };
+    if !err.is_null() {
+        // SAFETY: 调用方保证可写
+        unsafe { *err = message };
+    } else if !message.is_null() {
+        // SAFETY: 刚 into_raw 得来
+        drop(unsafe { CString::from_raw(message) });
+    }
+    value
+}
+
+/// # Safety
+/// `s` 为 NULL 或指向 NUL 结尾的字符串。
+unsafe fn opt_str<'a>(s: *const c_char) -> anyhow::Result<Option<&'a str>> {
+    if s.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: 调用方保证
+    let s = unsafe { CStr::from_ptr(s) };
+    s.to_str().map(Some).context("字符串不是 UTF-8")
+}
+
+/// 中间的 NUL 换成空格，这样一定能转成 C 字符串。
+fn to_cstring(mut bytes: Vec<u8>) -> CString {
+    for b in &mut bytes {
+        if *b == 0 {
+            *b = b' ';
+        }
+    }
+    CString::new(bytes).expect("已经去掉 NUL")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONFIG: &str = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: [{ tag: t, type: tun, system-dns: true, mtu: 1500, auto-route: true, route-exclude: [192.168.0.0/16, 'fd00::/8'] }]
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }";
+
+    fn take(s: *mut c_char) -> String {
+        assert!(!s.is_null());
+        let text = unsafe { CStr::from_ptr(s) }.to_str().unwrap().to_string();
+        unsafe { spectra_string_free(s) };
+        text
+    }
+
+    #[test]
+    fn tun_settings() {
+        let config = CString::new(CONFIG).unwrap();
+        let mut err = ptr::dangling_mut::<c_char>();
+        let json = unsafe { spectra_tun_settings(config.as_ptr(), &mut err) };
+        assert!(err.is_null(), "成功时清空 err");
+        let json: serde_json::Value = serde_json::from_str(&take(json)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "ipv4": {
+                    "address": "172.19.0.1",
+                    "prefix": 30,
+                    "routes": [{ "address": "0.0.0.0", "prefix": 0 }],
+                    "exclude": [{ "address": "192.168.0.0", "prefix": 16 }],
+                },
+                "ipv6": null,
+                "mtu": 1500,
+                "dns": ["172.19.0.2"],
+            })
+        );
+
+        let bad = CString::new(CONFIG.replace("auto-route: true", "strict-route: true")).unwrap();
+        let json = unsafe { spectra_tun_settings(bad.as_ptr(), &mut err) };
+        assert!(json.is_null());
+        assert!(take(err).contains("strict-route"));
+        // err 为 NULL 时不写
+        assert!(unsafe { spectra_tun_settings(ptr::null(), ptr::null_mut()) }.is_null());
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn start_bad_fd() {
+        use super::instance::{spectra_start, spectra_stop};
+        let config = CString::new(CONFIG).unwrap();
+        let mut err = ptr::null_mut();
+        let instance =
+            unsafe { spectra_start(config.as_ptr(), -1, None, ptr::null_mut(), &mut err) };
+        assert!(instance.is_null());
+        assert!(take(err).contains("tun_fd -1"));
+        unsafe { spectra_stop(ptr::null_mut()) };
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn find_utun_without_ne() {
+        let mut err = ptr::null_mut();
+        assert_eq!(unsafe { spectra_find_utun(&mut err) }, -1);
+        assert!(take(err).contains("utun"));
+    }
+}

@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 
 use crate::config::InboundConfig;
 use crate::dial;
+#[cfg(desktop)]
 use crate::platform;
 use crate::tunnel::Tunnel;
 
@@ -27,25 +28,53 @@ pub type Server = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
 /// 按配置监听（打开网卡）。端口被占用、没有权限这类错误在这里返回，而不是等到后台任务里才出错。
 /// 返回的 future 在被 spawn 之前不会运行，丢掉它就释放了监听。
 /// TUN 入站还返回它对系统的修改（[`platform::Takeover`]），drop 时撤销；开了 `auto-route` 时要传 `network`。
+#[cfg(desktop)]
 pub async fn bind(
     config: InboundConfig,
     tunnel: Arc<Tunnel>,
     network: Option<&platform::Network>,
 ) -> anyhow::Result<(Server, Option<platform::Takeover>)> {
     Ok(match config {
-        InboundConfig::Socks { tag, listen } => {
-            let listener = socks::bind(&tag, listen).await?;
-            (Box::pin(socks::serve(tag.into(), listener, tunnel)), None)
-        }
-        InboundConfig::Direct { tag, listen } => {
-            let listener = direct::bind(&tag, listen).await?;
-            (Box::pin(direct::serve(tag.into(), listener, tunnel)), None)
-        }
         InboundConfig::Tun(config) => {
             let (device, ifaces, takeover) = tun::open(&config, network).await?;
             let server = async move { tun::serve(&config, device, ifaces, tunnel).await };
             (Box::pin(server), Some(takeover))
         }
+        config => (bind_listener(config, tunnel).await?, None),
+    })
+}
+
+/// 托管模式：TUN 入站接过 App 交来的网卡 `tun_fd`，不改系统设置；其他入站照常监听。
+/// 配置已由 config::build 按托管模式检查过（正好一个 TUN 入站）。
+#[cfg(target_vendor = "apple")]
+pub async fn bind_hosted(
+    config: InboundConfig,
+    tunnel: Arc<Tunnel>,
+    tun_fd: std::os::fd::BorrowedFd<'_>,
+) -> anyhow::Result<Server> {
+    match config {
+        InboundConfig::Tun(config) => {
+            let (device, ifaces) = tun::adopt(&config, tun_fd).await?;
+            Ok(Box::pin(async move {
+                tun::serve(&config, device, ifaces, tunnel).await
+            }))
+        }
+        config => bind_listener(config, tunnel).await,
+    }
+}
+
+/// 监听端口的入站（socks、direct）。
+async fn bind_listener(config: InboundConfig, tunnel: Arc<Tunnel>) -> anyhow::Result<Server> {
+    Ok(match config {
+        InboundConfig::Socks { tag, listen } => {
+            let listener = socks::bind(&tag, listen).await?;
+            Box::pin(socks::serve(tag.into(), listener, tunnel))
+        }
+        InboundConfig::Direct { tag, listen } => {
+            let listener = direct::bind(&tag, listen).await?;
+            Box::pin(direct::serve(tag.into(), listener, tunnel))
+        }
+        InboundConfig::Tun(config) => anyhow::bail!("入站 {} 不是监听端口的入站", config.tag),
     })
 }
 

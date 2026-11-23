@@ -28,9 +28,27 @@
 
 | 能力 | 代码 | 说明 |
 |---|---|---|
-| 收发 IP 包 | `TunDevice` | 桌面上是 tun-rs 的网卡，测试里是假网卡，移动端以后包 App 交来的 fd |
+| 收发 IP 包 | `TunDevice` | 桌面上是 tun-rs 的网卡，测试里是假网卡，托管模式下是 App 交来的 fd 的副本（`adopt_tun`） |
 | 保护 socket | `Network`，实现 `dial::Protect` | 只在开了 `auto-route` 时创建，交给 `Dialer`。Windows、macOS 绑默认网卡（`monitor.rs`），Linux 打标记。它还监控默认网卡，换了时让 `Tunnel` 关掉已有的连接和 UDP 映射（`Instance` 里一个单独的任务）。Android 以后换成调 App 的 `protect(fd)` |
 | 对系统的修改 | `Takeover` | TUN 打开后创建：路由、系统 DNS、Windows 防火墙。由几部分组成，各自 drop 时撤销，所以中途失败也会撤销已经做的。`Instance::stop` 先撤销它，再停入站 |
 | 算路由、挑网卡 | `net.rs` | 不碰系统，三个平台共用，有单元测试 |
 
 各平台的做法见 [tun.md](tun.md) 第 4 节。移动端的 App 自己设置路由和 DNS，不用 `Takeover`。
+
+### 托管模式（iOS / macOS 的 Network Extension）
+
+`Instance::start_hosted(config, fd)`：网卡由 App 打开，路由、系统 DNS 由 App 装进系统，内核只复制一份 fd
+（`F_DUPFD_CLOEXEC`）来收发包。`Config::hosted_tun` 做同样的检查，返回 App 要给网卡做的设置（地址、MTU、DNS、
+要进和不进网卡的路由）。哪些流量进隧道由内核按配置决定，`auto-route`、`route-exclude` 的含义和桌面上一样，
+App 只负责装（iOS 上是 `includedRoutes`、`excludedRoutes`）；`strict-route` 托管模式下还不支持。
+
+- NE 不直接给 utun 的 fd，要扫一遍进程的 fd 找 utun 控制 socket（`platform::find_utun`，C 接口 `spectra_find_utun`）。
+  识别 utun 的结构和常量只在 `platform/apple.rs` 写一份，接管时还会用同样的方法再确认一次交来的 fd。
+
+- 只在 `cfg(desktop)`（Linux、macOS、Windows，见 build.rs）上有 `open_tun`、`Takeover`、`Network`；iOS 只能走托管模式。
+- 不建 `Network`：Network Extension 进程自己的 socket 本来就不走隧道（不开 `includeAllNetworks`）。
+- 转发 TCP 用的监听要绑在 utun 上（`IP_BOUND_IF`，同 sing-tun 的 `ForwarderBindInterface`）。不绑的话，
+  iOS 上改写后写回网卡的 SYN 得不到回应，TCP 全部不通（真机验证过）。
+- C 接口在 `ffi/`（头文件 `ffi/include/spectra.h`），iOS App 在 `apple/`。
+- 已知缺陷：网卡只配了 IPv4 时，IPv6 流量不进隧道，直接从物理网卡出去（相当于没有 `strict-route`）。
+  托管模式下 IPv6 也还没在真机上验证过（没有测试环境）。见 `apple/README.md` 的"已知缺陷"和"待真机验证"。

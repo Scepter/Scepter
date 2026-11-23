@@ -139,7 +139,7 @@ sing-box 在 TUN 层也会提前判定（`route/route.go` 的 `PreMatchHijackDNS
 | | 改路由 | 防回环 | `system-dns` |
 |---|---|---|---|
 | Windows | 0.0.0.0/0、::/0 挂在 TUN 上，路由和网卡跃点数 0 | 绑定默认网卡（`IP_UNICAST_IF`），发往本机网段的绑那块网卡 | 网卡的 DNS 设成下一个地址 |
-| macOS | 两个 /1 指向 TUN（比默认路由具体，不动原来的默认路由） | 同上（`IP_BOUND_IF`） | 还不支持，配置时报错 |
+| macOS | 两个 /1 指向 TUN（比默认路由具体，不动原来的默认路由） | 同上（`IP_BOUND_IF`） | 还不支持，配置时报错（托管模式下由 App 设置） |
 | Linux | 单独的路由表 2022 + 策略路由规则（`ip rule`） | socket 打标记 0x2022，第一条规则让它跳过 TUN | systemd-resolved（`resolvectl`），没有时报错 |
 
 - 默认网卡跟着系统走（换 Wi-Fi、插网线）：有一个任务等系统的通知，网络变了就重新读（Linux 读 main 表的默认路由），之后建的 socket 绑新网卡。

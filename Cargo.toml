@@ -51,3 +51,6 @@ windows-sys = { version = "0.61", features = [
 [patch.crates-io]
 # Windows 上新加的地址不等重复地址检测（DAD），建好网卡就能监听；上游合并后删掉
 tun-rs = { git = "https://github.com/Scepter/tun-rs.git", rev = "2a08c00d5eba9e81b386ba5473018e94f57059bd" }
+
+[workspace]
+members = ["ffi"]

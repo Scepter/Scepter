@@ -1,6 +1,7 @@
 //! direct 入站的两种用法：
 //! - 当 DNS 服务器：查询直接发到入站端口，由 hijack-dns 规则交给 DNS 模块；
 //! - 端口转发：规则带 `override`，把目标改成后端再交给 direct 出站。
+#![cfg(desktop)]
 
 mod common;
 
