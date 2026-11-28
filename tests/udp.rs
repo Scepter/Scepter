@@ -11,17 +11,14 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use spectra::Instance;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 
-use common::{TIMEOUT, dns_query, echo, fake_dns, free_port, server, server_on, start};
+use common::{
+    Client, dns_query, domain_addr, echo, fake_dns, free_port, ip_addr, server, server_on, start,
+    whoami,
+};
 /// 另一个本机地址，用来当"不同 IP 的对方"。Windows、Linux 上整个 127/8 都是本机。
 const LOCAL_2: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
-
-/// 回复它看到的发送方地址，像 STUN 那样。
-fn whoami(_: &[u8], from: SocketAddr) -> Vec<u8> {
-    from.to_string().into_bytes()
-}
 
 /// 实例 A：直连，发往 53 端口的劫持成 DNS。
 async fn start_a(dns: SocketAddr, port: u16) -> Instance {
@@ -48,92 +45,6 @@ route: {{ final: proxy }}"
     ))
     .await;
     (port_a, port_b, a, b)
-}
-
-/// socks5 地址：ATYP + 地址 + 端口。
-fn ip_addr(addr: SocketAddr) -> Vec<u8> {
-    let SocketAddr::V4(addr) = addr else {
-        unreachable!()
-    };
-    let mut out = vec![1];
-    out.extend_from_slice(&addr.ip().octets());
-    out.extend_from_slice(&addr.port().to_be_bytes());
-    out
-}
-
-fn domain_addr(domain: &str, port: u16) -> Vec<u8> {
-    let mut out = vec![3, domain.len() as u8];
-    out.extend_from_slice(domain.as_bytes());
-    out.extend_from_slice(&port.to_be_bytes());
-    out
-}
-
-/// 一个最简单的 socks5 UDP 客户端。
-struct Client {
-    /// 控制连接，关联期间要一直开着。
-    _control: TcpStream,
-    socket: UdpSocket,
-    relay: SocketAddr,
-}
-
-impl Client {
-    async fn associate(proxy: u16) -> Client {
-        let mut control = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
-        control.write_all(&[5, 1, 0]).await.unwrap();
-        let mut resp = [0u8; 2];
-        control.read_exact(&mut resp).await.unwrap();
-        assert_eq!(resp, [5, 0]);
-        // UDP ASSOCIATE，客户端地址填 0.0.0.0:0
-        control
-            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-            .await
-            .unwrap();
-        let mut reply = [0u8; 10];
-        control.read_exact(&mut reply).await.unwrap();
-        assert_eq!(reply[..4], [5, 0, 0, 1], "关联失败或中继地址不是 IPv4");
-        let ip = Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]);
-        let port = u16::from_be_bytes([reply[8], reply[9]]);
-        Client {
-            _control: control,
-            socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
-            relay: (ip, port).into(),
-        }
-    }
-
-    /// 发一个包给 `dst`（socks5 地址）。
-    async fn send(&self, dst: &[u8], data: &[u8]) {
-        let mut packet = vec![0, 0, 0];
-        packet.extend_from_slice(dst);
-        packet.extend_from_slice(data);
-        self.socket.send_to(&packet, self.relay).await.unwrap();
-    }
-
-    /// 等一个回包，返回它的发送方（socks5 地址）和数据。超时返回 None。
-    async fn try_recv(&self, timeout: Duration) -> Option<(Vec<u8>, Vec<u8>)> {
-        let mut buf = vec![0u8; 65535];
-        let (n, from) = tokio::time::timeout(timeout, self.socket.recv_from(&mut buf))
-            .await
-            .ok()?
-            .unwrap();
-        assert_eq!(from, self.relay, "回包要从中继发来");
-        assert_eq!(buf[..3], [0, 0, 0]);
-        let addr_len = match buf[3] {
-            1 => 1 + 4 + 2,
-            3 => 1 + 1 + buf[4] as usize + 2,
-            atyp => panic!("回包的地址类型 {atyp}"),
-        };
-        Some((buf[3..3 + addr_len].to_vec(), buf[3 + addr_len..n].to_vec()))
-    }
-
-    async fn recv(&self) -> (Vec<u8>, Vec<u8>) {
-        self.try_recv(TIMEOUT).await.expect("等回包超时")
-    }
-
-    /// 发一个包，等回包。
-    async fn exchange(&self, dst: &[u8], data: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        self.send(dst, data).await;
-        self.recv().await
-    }
 }
 
 #[tokio::test]

@@ -69,8 +69,8 @@ impl Purpose<'_> {
 pub struct Query<'a> {
     /// 已经 normalize（[`Address`](crate::session::Address) 构造时做了）。
     pub domain: &'a str,
-    /// 连接或查询从哪个入站进来。
-    pub inbound: &'a str,
+    /// 连接或查询从哪个入站进来。内核自己拨号（健康检查）时为 None，写了 `inbound` 条件的规则不命中。
+    pub inbound: Option<&'a str>,
     pub purpose: Purpose<'a>,
 }
 
@@ -236,7 +236,7 @@ impl Dns {
         let domain = question.domain();
         let query = Query {
             domain: &domain,
-            inbound,
+            inbound: Some(inbound),
             purpose: Purpose::Client,
         };
         let server = self.pick(&query);
@@ -473,21 +473,28 @@ dns:
       server: local
     - match: { purpose: [dial], outbound: [direct] }
       server: local
+    - match: { inbound: socks-in, domain: probe.test }
+      server: local
   final: remote
 "#);
-        let pick = |domain, purpose| {
+        let query = |domain, inbound, purpose| {
             let q = Query {
                 domain,
-                inbound: "socks-in",
+                inbound,
                 purpose,
             };
             dns.pick(&q).tag.clone()
         };
+        let pick = |domain, purpose| query(domain, Some("socks-in"), purpose);
         assert_eq!(pick("a.example.cn", Purpose::Route), "local");
         assert_eq!(pick("x.com", Purpose::Route), "remote");
         assert_eq!(pick("x.com", Purpose::Dial("direct")), "local");
         assert_eq!(pick("x.com", Purpose::Dial("proxy")), "remote");
         assert_eq!(pick("x.com", Purpose::Client), "remote");
+        // 内核自己拨号（健康检查）没有入站：写了 inbound 条件的规则不命中
+        assert_eq!(pick("probe.test", Purpose::Dial("proxy")), "local");
+        assert_eq!(query("probe.test", None, Purpose::Dial("proxy")), "remote");
+        assert_eq!(query("x.com", None, Purpose::Dial("direct")), "local");
     }
 
     /// 一种先查到 IP 时，另一种最多再等 LATE_FAMILY_WAIT；先回来的是空结果时照常等。

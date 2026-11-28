@@ -237,6 +237,8 @@ mod instance {
     /// App 拿到的句柄。
     pub struct Instance {
         runtime: Runtime,
+        /// 查看、切换分组。内核本身被移进了等待它结束的任务里。
+        control: spectra::Control,
         /// 发送（或者 drop）就让内核停下。
         stop: oneshot::Sender<()>,
         /// 内核停干净后收到。
@@ -258,12 +260,25 @@ mod instance {
         }
     }
 
+    /// 启动时恢复的分组选择。宿主保存的文件坏了当作没有（docs/design/groups.md 第 7 节），不让内核起不来。
+    pub(crate) fn parse_selections(text: Option<&str>) -> spectra::Selections {
+        let Some(text) = text else {
+            return spectra::Selections::new();
+        };
+        serde_json::from_str(text).unwrap_or_else(|e| {
+            tracing::warn!("保存的分组选择格式不对，忽略: {e}");
+            spectra::Selections::new()
+        })
+    }
+
     /// # Safety
-    /// `config` 指向 NUL 结尾的字符串；`tun_fd` 是打开的 fd，调用期间有效；`err` 为 NULL 或可写；
+    /// `config` 指向 NUL 结尾的字符串；`selections` 为 NULL 或指向 NUL 结尾的字符串；
+    /// `tun_fd` 是打开的 fd，调用期间有效；`err` 为 NULL 或可写；
     /// `exit_ctx` 由调用方保证在 `on_exit` 调用期间可用。
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn spectra_start(
         config: *const c_char,
+        selections: *const c_char,
         tun_fd: i32,
         on_exit: Option<ExitFn>,
         exit_ctx: *mut c_void,
@@ -277,6 +292,8 @@ mod instance {
             // SAFETY: 调用方保证
             let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
             let config = spectra::Config::parse(text)?;
+            // SAFETY: 调用方保证
+            let selections = parse_selections(unsafe { opt_str(selections) }?);
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .thread_name("spectra")
@@ -288,7 +305,9 @@ mod instance {
             }
             // SAFETY: 调用方保证 fd 在调用期间打开；内核只在启动时复制它
             let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(tun_fd) };
-            let instance = runtime.block_on(spectra::Instance::start_hosted(config, fd))?;
+            let instance =
+                runtime.block_on(spectra::Instance::start_hosted(config, fd, &selections))?;
+            let control = instance.control();
             let (stop, mut stopped) = oneshot::channel();
             let (done_tx, done) = mpsc::channel();
             runtime.spawn(async move {
@@ -315,12 +334,83 @@ mod instance {
             });
             Ok(Box::into_raw(Box::new(Instance {
                 runtime,
+                control,
                 stop,
                 done,
             })))
         });
         // SAFETY: 调用方保证
         unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+    }
+
+    /// 所有分组的状态，JSON 数组，内层的分组在前。只读内存，不等网络。格式见 `include/spectra.h`。
+    ///
+    /// # Safety
+    /// `instance` 是 [`spectra_start`] 返回的、还没 stop 过的句柄。同一个句柄上的 `spectra_groups`、
+    /// `spectra_select`、`spectra_probe`、`spectra_stop` 由调用方串行，`spectra_stop` 之后句柄失效。
+    /// `err` 为 NULL 或可写。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn spectra_groups(
+        instance: *const Instance,
+        err: *mut *mut c_char,
+    ) -> *mut c_char {
+        let result = guard(|| {
+            // SAFETY: 调用方保证
+            let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
+            let json = serde_json::to_vec(&instance.control.groups())?;
+            Ok(to_cstring(json).into_raw())
+        });
+        // SAFETY: 调用方保证
+        unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+    }
+
+    /// 把 selector 分组 `group` 切换到它的直接成员 `member`。成功返回 0，失败返回 -1。只写内存，不等网络。
+    /// 之后的连接用新选择，已有的不受影响。内核不保存选择，App 要自己记下来，下次传给 [`spectra_start`]。
+    ///
+    /// # Safety
+    /// 同 [`spectra_groups`]；`group`、`member` 指向 NUL 结尾的字符串。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn spectra_select(
+        instance: *const Instance,
+        group: *const c_char,
+        member: *const c_char,
+        err: *mut *mut c_char,
+    ) -> i32 {
+        let result = guard(|| {
+            // SAFETY: 调用方保证
+            let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
+            // SAFETY: 调用方保证
+            let group = unsafe { opt_str(group) }?.context("group 是 NULL")?;
+            // SAFETY: 调用方保证
+            let member = unsafe { opt_str(member) }?.context("member 是 NULL")?;
+            instance.control.select(group, member)?;
+            Ok(0)
+        });
+        // SAFETY: 调用方保证
+        unsafe { finish(result, err) }.unwrap_or(-1)
+    }
+
+    /// 立即测一个分组（按它的测试条件，selector 用默认的）。放进队列就返回 0，失败返回 -1。
+    /// 结果之后从 [`spectra_groups`] 读。
+    ///
+    /// # Safety
+    /// 同 [`spectra_groups`]；`group` 指向 NUL 结尾的字符串。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn spectra_probe(
+        instance: *const Instance,
+        group: *const c_char,
+        err: *mut *mut c_char,
+    ) -> i32 {
+        let result = guard(|| {
+            // SAFETY: 调用方保证
+            let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
+            // SAFETY: 调用方保证
+            let group = unsafe { opt_str(group) }?.context("group 是 NULL")?;
+            instance.control.probe(group)?;
+            Ok(0)
+        });
+        // SAFETY: 调用方保证
+        unsafe { finish(result, err) }.unwrap_or(-1)
     }
 
     /// # Safety
@@ -335,6 +425,7 @@ mod instance {
         let _ = catch_unwind(AssertUnwindSafe(move || {
             let Instance {
                 runtime,
+                control: _,
                 stop,
                 done,
             } = *instance;
@@ -471,11 +562,40 @@ route: { final: direct }";
         use super::instance::{spectra_start, spectra_stop};
         let config = CString::new(CONFIG).unwrap();
         let mut err = ptr::null_mut();
-        let instance =
-            unsafe { spectra_start(config.as_ptr(), -1, None, ptr::null_mut(), &mut err) };
+        let instance = unsafe {
+            spectra_start(
+                config.as_ptr(),
+                ptr::null(),
+                -1,
+                None,
+                ptr::null_mut(),
+                &mut err,
+            )
+        };
         assert!(instance.is_null());
         assert!(take(err).contains("tun_fd -1"));
         unsafe { spectra_stop(ptr::null_mut()) };
+    }
+
+    /// 保存的选择坏了不影响启动；NULL 句柄报错而不是崩溃。
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn groups_api() {
+        use super::instance::{parse_selections, spectra_groups, spectra_select};
+        assert!(parse_selections(None).is_empty());
+        assert!(parse_selections(Some("not json")).is_empty());
+        assert!(parse_selections(Some("[1]")).is_empty());
+        let selections = parse_selections(Some(r#"{"proxy": "hk"}"#));
+        assert_eq!(selections["proxy"], "hk");
+
+        let mut err = ptr::null_mut();
+        assert!(unsafe { spectra_groups(ptr::null(), &mut err) }.is_null());
+        assert!(take(err).contains("NULL"));
+        let (group, member) = (CString::new("proxy").unwrap(), CString::new("hk").unwrap());
+        let result =
+            unsafe { spectra_select(ptr::null(), group.as_ptr(), member.as_ptr(), &mut err) };
+        assert_eq!(result, -1);
+        assert!(take(err).contains("NULL"));
     }
 
     #[cfg(target_vendor = "apple")]

@@ -484,8 +484,10 @@ route:
             );
             let mut config = Config::parse(&text).unwrap();
             // 假网卡由测试交给入站，和托管模式一样（桌面模式在 macOS 上不支持 system-dns）
-            let tunnel =
-                Arc::new(config::build::build_hosted(&config, &Default::default()).unwrap());
+            let tunnel = Arc::new(
+                config::build::build_hosted(&config, &Default::default(), &Default::default())
+                    .unwrap(),
+            );
             let Some(InboundConfig::Tun(config)) = config.inbounds.pop() else {
                 unreachable!()
             };

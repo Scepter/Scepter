@@ -49,7 +49,7 @@ impl Config {
     /// 按托管模式检查整份配置（和 `Instance::start_hosted` 启动时的检查一样），
     /// 返回 App 要给网卡做的设置。App 在打开网卡之前调用。
     pub fn hosted_tun(&self) -> anyhow::Result<HostedTun> {
-        build::build_hosted(self, &Default::default())?;
+        build::build_hosted(self, &Default::default(), &Default::default())?;
         let tun = self
             .inbounds
             .iter()
@@ -193,6 +193,94 @@ pub enum OutboundConfig {
         resolve: DirectResolveConfig,
     },
     Socks(SocksOutboundConfig),
+    /// 手动选择的分组，见 docs/design/groups.md。
+    Selector(SelectorConfig),
+    /// 选延迟最低的成员。
+    UrlTest(AutoGroupConfig),
+    /// 按顺序用第一个可用的成员。
+    Fallback(AutoGroupConfig),
+    /// 每条新连接、每个新 UDP flow 轮流用可用的成员。
+    LoadBalance(AutoGroupConfig),
+}
+
+impl OutboundConfig {
+    pub fn tag(&self) -> &str {
+        match self {
+            OutboundConfig::Direct { tag, .. } => tag,
+            OutboundConfig::Socks(c) => &c.tag,
+            OutboundConfig::Selector(c) => &c.tag,
+            OutboundConfig::UrlTest(c)
+            | OutboundConfig::Fallback(c)
+            | OutboundConfig::LoadBalance(c) => &c.tag,
+        }
+    }
+
+    /// 分组的成员（点名的 tag，按书写顺序）。不是分组时为 None。
+    pub fn members(&self) -> Option<&[String]> {
+        match self {
+            OutboundConfig::Selector(c) => Some(&c.members),
+            OutboundConfig::UrlTest(c)
+            | OutboundConfig::Fallback(c)
+            | OutboundConfig::LoadBalance(c) => Some(&c.members),
+            OutboundConfig::Direct { .. } | OutboundConfig::Socks(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct SelectorConfig {
+    pub tag: String,
+    /// 点名的出站，可以是分组，可以写在后面。重复的按第一次出现保留。
+    pub members: Vec<String>,
+    /// 没有保存过选择时用哪个，必须是直接成员。不写就是第一个。
+    pub default: Option<String>,
+}
+
+/// url-test、fallback 和 load-balance：按健康检查的结果自动选（docs/design/groups.md 第 4、6 节）。
+/// 两者字段相同，只有 url-test 能写 `tolerance`（build 检查）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AutoGroupConfig {
+    pub tag: String,
+    pub members: Vec<String>,
+    /// 测试地址，现在只支持 `http://`。
+    #[serde(default = "default_test_url")]
+    pub url: String,
+    /// 测试地址正常返回的状态码。
+    #[serde(default = "default_expect")]
+    pub expect: u16,
+    #[serde(default = "default_interval", deserialize_with = "duration_ms")]
+    pub interval: Duration,
+    /// 一次测试最多等多久，从开始拨号到收到状态行。
+    #[serde(default = "default_test_timeout", deserialize_with = "duration_ms")]
+    pub timeout: Duration,
+    /// 多久没有新连接经过它就停止定时测试。
+    #[serde(default = "default_idle", deserialize_with = "duration_ms")]
+    pub idle: Duration,
+    /// url-test：新的最快成员要比现在用的快这么多才换。默认 50ms。
+    #[serde(default, deserialize_with = "opt_duration_ms")]
+    pub tolerance: Option<Duration>,
+}
+
+pub fn default_test_url() -> String {
+    "http://www.gstatic.com/generate_204".into()
+}
+
+pub fn default_expect() -> u16 {
+    204
+}
+
+pub fn default_interval() -> Duration {
+    Duration::from_secs(5 * 60)
+}
+
+pub fn default_test_timeout() -> Duration {
+    Duration::from_secs(5)
+}
+
+fn default_idle() -> Duration {
+    Duration::from_secs(30 * 60)
 }
 
 /// 上游 socks5 代理，`server` 写成 `host:port`。
@@ -375,6 +463,12 @@ pub struct LimitsConfig {
     /// 所有入站最多同时处理多少条 TCP 连接（包括 socks5 UDP 关联的控制连接、TUN 接管的连接），
     /// 满了直接关闭新连接。
     pub tcp_connections: usize,
+    /// 最多同时有多少个 UDP 通道（所有映射一起）。一个映射经过几个节点就有几个通道，
+    /// 每个是一个 socket 和一块 64 KiB 的收包缓冲（socks 节点还有一条控制连接）。
+    /// 满了新 flow 建不了通道，丢掉它的包，已有的不受影响。切换分组、load-balance 都会让一个映射用到更多节点。
+    pub udp_channels: usize,
+    /// 分组的健康检查最多同时进行几个（每个是一次经过节点的 HTTP 请求）。
+    pub probes: usize,
 }
 
 impl Default for LimitsConfig {
@@ -386,6 +480,8 @@ impl Default for LimitsConfig {
             dns_cache: 4096,
             dns_inflight: 128,
             tcp_connections: 1024,
+            udp_channels: 2048,
+            probes: 4,
         }
     }
 }
@@ -407,6 +503,28 @@ fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
     )
     .and_then(|n| usize::try_from(n).ok())
     .ok_or_else(|| D::Error::custom(format!("大小 `{text}` 要写成 512KiB、8MiB 这样")))
+}
+
+/// 可以写到毫秒的时长：`50ms`、`5s`、`5m`、`1h`。
+fn duration_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    with_unit(
+        &text,
+        &[
+            ("ms", 1),
+            ("s", 1000),
+            ("m", 60 * 1000),
+            ("h", 60 * 60 * 1000),
+        ],
+    )
+    .map(Duration::from_millis)
+    .ok_or_else(|| D::Error::custom(format!("时长 `{text}` 要写成 50ms、5s、5m、1h 这样")))
+}
+
+fn opt_duration_ms<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    duration_ms(deserializer).map(Some)
 }
 
 /// "数字 + 单位"换算成最小单位。单位不认识、数字不合法或者溢出时返回 None。

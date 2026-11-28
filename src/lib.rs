@@ -11,13 +11,15 @@
 //! - **跟系统打交道的事做成可替换的**：比如 TUN 入站，桌面版自己创建网卡（`Instance::start`），
 //!   托管模式从 App 拿一个 fd（`Instance::start_hosted`，App 先用 [`Config::hosted_tun`] 拿到网卡设置）。
 //!
-//! 对外接口保持很小：[`Config`] 和 [`Instance`]。其余模块都是内部实现。
+//! 对外接口保持很小：[`Config`]、[`Instance`]，和运行中切换分组用的 [`Control`]。其余模块都是内部实现。
 //! C 接口和 staticlib 在单独的 `ffi/` crate 里，不放进内核。
 
 pub mod config;
+mod control;
 mod dial;
 mod dns;
 mod domain;
+mod health;
 mod inbound;
 mod instance;
 mod outbound;
@@ -29,6 +31,7 @@ mod session;
 mod tunnel;
 
 pub use crate::config::Config;
+pub use crate::control::{Control, GroupInfo, MemberInfo, Selections};
 pub use crate::instance::Instance;
 #[cfg(target_vendor = "apple")]
 pub use crate::platform::find_utun;

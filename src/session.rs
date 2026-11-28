@@ -95,7 +95,26 @@ pub struct Metadata {
     pub resolved: Option<Resolved>,
 }
 
+/// 出站拨号要的信息。正常流量从 [`Metadata`] 来（[`Metadata::dial`]）；
+/// 内核自己发起的拨号（健康检查）没有入站、也没有路由时的解析结果。
+#[derive(Clone, Copy)]
+pub struct Dial<'a> {
+    pub dst: &'a Address,
+    /// 从哪个入站进来。内核自己拨号时为 None，带 `inbound` 条件的 DNS 规则不会命中它。
+    pub inbound: Option<&'a str>,
+    /// 路由时的解析结果，见 [`Metadata::resolved`]。
+    pub resolved: Option<&'a Resolved>,
+}
+
 impl Metadata {
+    pub fn dial(&self) -> Dial<'_> {
+        Dial {
+            dst: &self.dst,
+            inbound: Some(&self.inbound),
+            resolved: self.resolved.as_ref(),
+        }
+    }
+
     pub fn new(inbound: Arc<str>, network: Network, source: SocketAddr, dst: Address) -> Self {
         Self {
             inbound,

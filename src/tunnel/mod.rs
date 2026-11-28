@@ -26,6 +26,8 @@ use tokio_util::task::task_tracker::TrackedFuture;
 use crate::config::LimitsConfig;
 use crate::dial::Stream;
 use crate::dns::Dns;
+use crate::health::{Checker, Key};
+use crate::outbound::{Group, Picked};
 use crate::route::{Action, Router};
 use crate::session::Metadata;
 
@@ -38,16 +40,32 @@ const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Tunnel {
     router: Router,
     dns: Dns,
+    /// 所有分组，内层的在前（依赖顺序）。给 [`Control`](crate::Control) 和健康检查的调度器用。
+    groups: Vec<Arc<Group>>,
+    /// 健康表，和分组交给调度器的请求。
+    checker: Arc<Checker>,
+    /// 同时最多几个健康检查（`limits.probes`）。
+    probe_limit: usize,
     /// UDP NAT 映射的名额，每个映射拿一个，结束时还回来。
     udp_mappings: Arc<Semaphore>,
     /// UDP 排队缓冲的预算，一个字节一个名额。
     udp_buffer: Arc<Semaphore>,
+    /// UDP 通道的名额（所有映射一起），每个通道拿一个，删掉时还回来。
+    udp_channels: Arc<Semaphore>,
     udp_timeout: Duration,
     /// TCP 连接的名额，每条连接拿一个，结束时还回来。
     tcp_connections: Arc<Semaphore>,
     tasks: TaskTracker,
     /// [`reset`](Self::reset) 时发一次，正在转发的连接、UDP 映射收到后结束。
     resets: watch::Sender<()>,
+}
+
+/// 路由并选到节点的结果。
+enum Target {
+    /// 交给这个节点（已经从分组里选出来了，`Picked` 里还有经过的分组）。
+    Forward(Picked),
+    /// 被劫持的 DNS 查询，由 DNS 模块回答。
+    Dns,
 }
 
 /// 客户端将要和谁通信。
@@ -60,12 +78,22 @@ pub enum Peer {
 
 impl Tunnel {
     /// 组装和校验在 config::build 里做。
-    pub fn new(router: Router, dns: Dns, limits: &LimitsConfig) -> Self {
+    pub fn new(
+        router: Router,
+        dns: Dns,
+        groups: Vec<Arc<Group>>,
+        checker: Arc<Checker>,
+        limits: &LimitsConfig,
+    ) -> Self {
         Tunnel {
             router,
             dns,
+            groups,
+            checker,
+            probe_limit: limits.probes,
             udp_mappings: Arc::new(Semaphore::new(limits.udp_mappings)),
             udp_buffer: Arc::new(Semaphore::new(limits.udp_buffer)),
+            udp_channels: Arc::new(Semaphore::new(limits.udp_channels)),
             udp_timeout: limits.udp_timeout,
             tcp_connections: Arc::new(Semaphore::new(limits.tcp_connections)),
             tasks: TaskTracker::new(),
@@ -102,6 +130,22 @@ impl Tunnel {
         self.tasks.wait().await;
     }
 
+    pub fn groups(&self) -> &[Arc<Group>] {
+        &self.groups
+    }
+
+    pub fn checker(&self) -> &Arc<Checker> {
+        &self.checker
+    }
+
+    pub fn dns(&self) -> &Dns {
+        &self.dns
+    }
+
+    pub fn probe_limit(&self) -> usize {
+        self.probe_limit
+    }
+
     /// UDP 映射多久没有客户端发出的包就结束，见 [`LimitsConfig::udp_timeout`]。
     pub fn udp_timeout(&self) -> Duration {
         self.udp_timeout
@@ -114,27 +158,58 @@ impl Tunnel {
 
     /// 整个过程（路由时的解析、出站的解析、TCP 连接、代理握手）共用一个时限。
     pub async fn connect(&self, meta: &mut Metadata) -> io::Result<Peer> {
-        match tokio::time::timeout(CONNECT_TIMEOUT, self.route_and_connect(meta)).await {
-            Ok(result) => result,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("连接 {} 超时", meta.dst),
-            )),
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let timed_out = |meta: &Metadata| {
+            io::Error::new(io::ErrorKind::TimedOut, format!("连接 {} 超时", meta.dst))
+        };
+        let target = match tokio::time::timeout_at(deadline, self.route(meta)).await {
+            Ok(target) => target?,
+            Err(_) => return Err(timed_out(meta)),
+        };
+        let picked = match target {
+            Target::Forward(picked) => picked,
+            Target::Dns => return Ok(Peer::Dns),
+        };
+        // 拨号和路由分开限时：拨号超时也要知道是哪个节点，见下面
+        let result =
+            match tokio::time::timeout_at(deadline, picked.node.connect(meta.dial(), &self.dns))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(timed_out(meta)),
+            };
+        if result.is_err() {
+            // 节点可能坏了：经过的自动分组按自己的条件测它一次（有频率限制）。
+            // 不直接标记不通，一个目标连不上不代表节点坏了
+            for group in picked.groups.iter().filter(|g| g.is_auto()) {
+                self.checker.passive(Key {
+                    node: picked.node.clone(),
+                    condition: group.condition().clone(),
+                });
+            }
         }
+        result.map(Peer::Remote)
     }
 
-    async fn route_and_connect(&self, meta: &mut Metadata) -> io::Result<Peer> {
-        match self.route(meta).await {
-            Action::Forward(outbound) => Ok(Peer::Remote(outbound.connect(meta, &self.dns).await?)),
-            Action::HijackDns => Ok(Peer::Dns),
-        }
-    }
-
-    /// 路由并记一条日志。TCP 连接和 UDP flow 共用。
-    async fn route(&self, meta: &mut Metadata) -> &Action {
+    /// 路由，是分组的话选到节点，记一条日志。TCP 连接和 UDP flow 共用。
+    /// 只在这里选一次：之后拨号、建 UDP 通道、解析目标都用选出来的节点，期间切换选择也不影响它
+    /// （docs/design/groups.md 3.1）。
+    async fn route(&self, meta: &mut Metadata) -> io::Result<Target> {
         // 规则可能改写目标（override），日志里两个都要
         let original = meta.dst.clone();
-        let action = self.router.route(meta, &self.dns).await;
+        let (target, action) = match self.router.route(meta, &self.dns).await {
+            Action::Forward(outbound) => match outbound.pick() {
+                Ok(picked) => {
+                    let action = picked.to_string();
+                    (Ok(Target::Forward(picked)), action)
+                }
+                Err(e) => {
+                    let action = format!("{} ({e})", outbound.tag());
+                    (Err(e), action)
+                }
+            },
+            Action::HijackDns => (Ok(Target::Dns), "hijack-dns".to_string()),
+        };
         let m = &*meta;
         let dst = if m.dst == original {
             original.to_string()
@@ -157,7 +232,7 @@ impl Tunnel {
                 m.source
             ),
         }
-        action
+        target
     }
 
     /// 在客户端和对端之间转发，直到连接结束。

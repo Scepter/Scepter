@@ -10,7 +10,7 @@ use crate::config::SocksOutboundConfig;
 use crate::dial::{self, Dialer, Packet, PacketFuture, PacketRecv, PacketSend};
 use crate::dns::{Dns, Server};
 use crate::protocol::socks5;
-use crate::session::{Address, Metadata};
+use crate::session::Address;
 
 /// 上游 socks5 代理（无认证或用户名密码认证；CONNECT 和 UDP ASSOCIATE）。
 pub struct Socks {
@@ -74,15 +74,9 @@ impl Socks {
         })
     }
 
-    pub async fn connect(&self, meta: &Metadata, dns: &Dns) -> io::Result<TcpStream> {
+    pub async fn connect(&self, dst: &Address, dns: &Dns) -> io::Result<TcpStream> {
         let mut stream = self.connect_server(dns).await?;
-        handshake(
-            &mut stream,
-            self.auth.as_ref(),
-            socks5::CMD_CONNECT,
-            &meta.dst,
-        )
-        .await?;
+        handshake(&mut stream, self.auth.as_ref(), socks5::CMD_CONNECT, dst).await?;
         Ok(stream)
     }
 

@@ -64,6 +64,27 @@ outbounds:
     # username: user            # 用户名密码认证，两个要么都写，要么都不写
     # password: pass
 
+  # 分组：自己不拨号，从成员里挑一个（详见 docs/design/groups.md）
+  # selector 手动选择：成员可以是分组，可以写在后面；路由规则、final 可以写分组，DNS 规则的 outbound 不行
+  # 切换后新连接走新成员，已有的连接不受影响。现在只能经 iOS App（或嵌入内核的程序）切换
+  - tag: select
+    type: selector
+    members: [proxy, direct]
+    default: proxy              # 不写就是第一个成员
+
+  # url-test 选延迟最低的，fallback 按顺序用第一个可用的，load-balance 每条新连接轮流用可用的
+  # （字段相同，tolerance 只有 url-test 有）。它们的成员不能经过 load-balance
+  # 没有新连接经过它超过 idle 时不测；健康检查经过成员拨到 url，发 HEAD，状态码要等于 expect
+  # - tag: auto
+  #   type: url-test
+  #   members: [proxy, proxy-b]
+  #   url: http://www.gstatic.com/generate_204   # 以下都是默认值；现在只支持 http://
+  #   expect: 204
+  #   interval: 5m
+  #   timeout: 5s
+  #   tolerance: 50ms
+  #   idle: 30m
+
   # server 写成域名时要加 server-resolve，指定用哪个 DNS 服务器解析它
   # - tag: proxy-b
   #   type: socks
@@ -92,7 +113,7 @@ route:
     # 目标是域名时，走到这条才会解析（purpose=route，前面的规则命中就不解析）
     - match: { ip-cidr: [127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, "fc00::/7"] }
       outbound: direct
-  final: proxy                  # 都没命中时用这个
+  final: select                 # 都没命中时用这个（可以是分组）
 
 # 资源上限，整个内核共用，不写就用默认值（下面写的就是默认值）
 # 内存紧的环境（比如 iOS）调小，括号里是参考起点。时长写 30s/5m/1h，大小写 KiB/MiB/GiB
@@ -103,3 +124,5 @@ route:
 #   dns-cache: 4096           # DNS 缓存条数（1024）
 #   dns-inflight: 128         # 同时在等上游回答的 DNS 查询数，满了排队等（32）
 #   tcp-connections: 1024     # 同时处理的 TCP 连接数，满了新连接直接关闭（128）
+#   udp-channels: 2048        # UDP 通道总数（每个映射经过几个节点就几个），满了新 flow 丢包（768）
+#   probes: 4                 # 分组的健康检查同时进行几个（2）

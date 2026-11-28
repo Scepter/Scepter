@@ -7,7 +7,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use crate::config::{DirectResolveConfig, POLICY, Reuse};
 use crate::dial::{self, Dialer, Packet, PacketFuture, PacketRecv, PacketSend};
 use crate::dns::{Dns, Late, Purpose, Query, Server};
-use crate::session::{Address, Metadata};
+use crate::session::{Address, Dial};
 
 /// 直连：本机直接连目标。
 pub struct Direct {
@@ -31,11 +31,11 @@ impl Direct {
     }
 
     /// `tag` 是这个出站自己的 tag，DNS 分流表用它判断"哪个出站在问"。
-    pub async fn connect(&self, tag: &str, meta: &Metadata, dns: &Dns) -> io::Result<TcpStream> {
-        match &meta.dst {
+    pub async fn connect(&self, tag: &str, dial: Dial<'_>, dns: &Dns) -> io::Result<TcpStream> {
+        match dial.dst {
             Address::Ip(addr) => self.dialer.tcp(*addr).await,
             Address::Domain(domain, port) => {
-                let (ips, late) = self.resolve(tag, meta, dns, domain).await?;
+                let (ips, late) = self.resolve(tag, dial, dns, domain).await?;
                 // 所有 IP 一起竞速，不只连命中规则的那个：规则判断的是这个域名该走哪个出站
                 self.dialer.tcp_any(&ips, late, *port).await
             }
@@ -59,14 +59,14 @@ impl Direct {
     pub async fn packet_targets(
         &self,
         tag: &str,
-        meta: &Metadata,
+        dial: Dial<'_>,
         dns: &Dns,
     ) -> io::Result<Vec<Address>> {
-        match &meta.dst {
-            Address::Ip(_) => Ok(vec![meta.dst.clone()]),
+        match dial.dst {
+            Address::Ip(_) => Ok(vec![dial.dst.clone()]),
             Address::Domain(domain, port) => {
                 // 没等到的那种不等了：只用第一个，另一种协议的只在发不出去时才换
-                let (ips, _late) = self.resolve(tag, meta, dns, domain).await?;
+                let (ips, _late) = self.resolve(tag, dial, dns, domain).await?;
                 Ok(ips
                     .into_iter()
                     .map(|ip| Address::from_ip(ip, *port))
@@ -80,13 +80,13 @@ impl Direct {
     async fn resolve(
         &self,
         tag: &str,
-        meta: &Metadata,
+        dial: Dial<'_>,
         dns: &Dns,
         domain: &str,
     ) -> io::Result<(Vec<IpAddr>, Option<Late>)> {
         let query = Query {
             domain,
-            inbound: &meta.inbound,
+            inbound: dial.inbound,
             purpose: Purpose::Dial(tag),
         };
         // 先算出"这次该问谁"，再和路由时的 resolved_by 比较
@@ -94,7 +94,7 @@ impl Direct {
             Some(server) => server,
             None => dns.pick(&query),
         };
-        if let Some(resolved) = &meta.resolved {
+        if let Some(resolved) = dial.resolved {
             let reuse = match self.reuse {
                 Reuse::Always => true,
                 Reuse::Never => false,

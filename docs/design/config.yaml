@@ -156,7 +156,7 @@ outbounds:
     password: pass
 
   # ---------- 分组：本身也是出站，只是“从几条路线里挑一条” ----------
-  # 分组的策略参数还没设计，这里只演示 members（详见 providers.md 第 6 节）
+  # 种类和参数见 groups.md 第 2 节；这里主要演示 members（详见 providers.md 第 6 节）
   # members 的每一项：
   #   字符串 = 点名一个手写条目（可以是分组）
   #   映射   = 查询，在所有非分组出站中挑选

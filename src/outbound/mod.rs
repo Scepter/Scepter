@@ -1,27 +1,83 @@
 //! 出站：把连接真正发出去。
 //!
-//! 种类用 enum 而不是 trait：出站种类是内核自己定的，enum 写起来最简单，
+//! 出站分两种（[`Outbound`]）：真正拨号的节点（[`Node`]），和从成员里挑一个的分组（[`Group`]）。
+//! 路由的结果可以是分组，执行时先用 [`Outbound::pick`] 一路选到节点，拨号只在节点上进行，
+//! 见 docs/design/groups.md。
+//!
+//! 节点的种类用 enum 而不是 trait：种类是内核自己定的，enum 写起来最简单，
 //! 也不用处理 async trait 的装箱问题。种类多了以后再考虑换。
 //! 返回值是通用的 [`Stream`]：以后的 TLS、代理协议、detour 都不是 `TcpStream`。
 //! UDP 返回的是 [`Packet`]，和流分开：要保留报文边界，每个包都带地址。
 
 mod direct;
+mod group;
 mod socks;
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::Context;
 
 use crate::config::OutboundConfig;
 use crate::dial::{Dialer, Packet, Stream};
 use crate::dns::Dns;
-use crate::session::{Address, Metadata};
+use crate::session::{Address, Dial};
 
 pub use direct::Direct;
+pub use group::{
+    Group, GroupInfo, GroupSpec, Kind as GroupKind, MemberInfo, Picked, initial_selection,
+};
 pub use socks::Socks;
 
-pub struct Outbound {
+/// 路由的结果、分组的成员都是它。clone 只是复制一个 `Arc`。
+#[derive(Clone)]
+pub enum Outbound {
+    Node(Arc<Node>),
+    Group(Arc<Group>),
+}
+
+impl Outbound {
+    pub fn tag(&self) -> &str {
+        match self {
+            Outbound::Node(node) => &node.tag,
+            Outbound::Group(group) => group.tag(),
+        }
+    }
+
+    /// 选到实际拨号的节点。一条 TCP 连接、一个 UDP flow 只调用一次，之后只用选出来的节点，
+    /// 期间切换选择也不影响它。只读内存里的状态，不等网络。
+    pub fn pick(&self) -> io::Result<Picked> {
+        let mut groups = Vec::new();
+        let mut current = self.clone();
+        // build 检查过不成环，一定会走到节点
+        loop {
+            match current {
+                Outbound::Node(node) => return Ok(Picked { node, groups }),
+                Outbound::Group(group) => {
+                    current = group.choose()?;
+                    groups.push(group);
+                }
+            }
+        }
+    }
+}
+
+impl Outbound {
+    /// 现在选中的节点。只读：不算"用到"分组，面板、重新计算、健康检查用它。
+    pub fn peek_node(&self) -> Arc<Node> {
+        let mut current = self.clone();
+        loop {
+            match current {
+                Outbound::Node(node) => return node,
+                Outbound::Group(group) => current = group.peek(),
+            }
+        }
+    }
+}
+
+/// 真正拨号的出站。
+pub struct Node {
     pub tag: String,
     kind: Kind,
 }
@@ -31,7 +87,8 @@ enum Kind {
     Socks(Socks),
 }
 
-impl Outbound {
+impl Node {
+    /// `config` 不能是分组，分组在 config::build 里单独建。
     pub fn new(config: &OutboundConfig, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
         let (tag, kind) = match config {
             OutboundConfig::Direct { tag, resolve } => {
@@ -42,17 +99,23 @@ impl Outbound {
                 &config.tag,
                 Socks::new(config, dns, dialer).map(Kind::Socks),
             ),
+            OutboundConfig::Selector(_)
+            | OutboundConfig::UrlTest(_)
+            | OutboundConfig::Fallback(_)
+            | OutboundConfig::LoadBalance(_) => {
+                unreachable!("分组 {} 不是节点", config.tag())
+            }
         };
-        Ok(Outbound {
+        Ok(Node {
             tag: tag.clone(),
             kind: kind.with_context(|| format!("出站 {tag} 配置错误"))?,
         })
     }
 
-    pub async fn connect(&self, meta: &Metadata, dns: &Dns) -> io::Result<Stream> {
+    pub async fn connect(&self, dial: Dial<'_>, dns: &Dns) -> io::Result<Stream> {
         match &self.kind {
-            Kind::Direct(o) => Ok(Box::new(o.connect(&self.tag, meta, dns).await?)),
-            Kind::Socks(o) => Ok(Box::new(o.connect(meta, dns).await?)),
+            Kind::Direct(o) => Ok(Box::new(o.connect(&self.tag, dial, dns).await?)),
+            Kind::Socks(o) => Ok(Box::new(o.connect(dial.dst, dns).await?)),
         }
     }
 
@@ -67,10 +130,10 @@ impl Outbound {
 
     /// 一个 UDP flow 的包可以发往哪些地址，按优先顺序，至少一个。direct 要先把域名解析成 IP；
     /// 代理原样把域名交给上游。
-    pub async fn packet_targets(&self, meta: &Metadata, dns: &Dns) -> io::Result<Vec<Address>> {
+    pub async fn packet_targets(&self, dial: Dial<'_>, dns: &Dns) -> io::Result<Vec<Address>> {
         match &self.kind {
-            Kind::Direct(o) => o.packet_targets(&self.tag, meta, dns).await,
-            Kind::Socks(_) => Ok(vec![meta.dst.clone()]),
+            Kind::Direct(o) => o.packet_targets(&self.tag, dial, dns).await,
+            Kind::Socks(_) => Ok(vec![dial.dst.clone()]),
         }
     }
 }

@@ -5,7 +5,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use spectra::{Config, Instance};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 pub const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -72,4 +73,134 @@ pub fn dns_query() -> Vec<u8> {
     }
     q.extend_from_slice(&[0, 0, 1, 0, 1]);
     q
+}
+
+/// 回复它看到的发送方地址，像 STUN 那样。
+pub fn whoami(_: &[u8], from: SocketAddr) -> Vec<u8> {
+    from.to_string().into_bytes()
+}
+
+/// socks5 地址：ATYP + 地址 + 端口。
+pub fn ip_addr(addr: SocketAddr) -> Vec<u8> {
+    let SocketAddr::V4(addr) = addr else {
+        unreachable!()
+    };
+    let mut out = vec![1];
+    out.extend_from_slice(&addr.ip().octets());
+    out.extend_from_slice(&addr.port().to_be_bytes());
+    out
+}
+
+pub fn domain_addr(domain: &str, port: u16) -> Vec<u8> {
+    let mut out = vec![3, domain.len() as u8];
+    out.extend_from_slice(domain.as_bytes());
+    out.extend_from_slice(&port.to_be_bytes());
+    out
+}
+
+/// 一个最简单的 socks5 UDP 客户端。
+pub struct Client {
+    /// 控制连接，关联期间要一直开着。
+    _control: TcpStream,
+    socket: UdpSocket,
+    relay: SocketAddr,
+}
+
+impl Client {
+    pub async fn associate(proxy: u16) -> Client {
+        let mut control = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
+        control.write_all(&[5, 1, 0]).await.unwrap();
+        let mut resp = [0u8; 2];
+        control.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [5, 0]);
+        // UDP ASSOCIATE，客户端地址填 0.0.0.0:0
+        control
+            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        control.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[..4], [5, 0, 0, 1], "关联失败或中继地址不是 IPv4");
+        let ip = Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]);
+        let port = u16::from_be_bytes([reply[8], reply[9]]);
+        Client {
+            _control: control,
+            socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            relay: (ip, port).into(),
+        }
+    }
+
+    /// 发一个包给 `dst`（socks5 地址）。
+    pub async fn send(&self, dst: &[u8], data: &[u8]) {
+        let mut packet = vec![0, 0, 0];
+        packet.extend_from_slice(dst);
+        packet.extend_from_slice(data);
+        self.socket.send_to(&packet, self.relay).await.unwrap();
+    }
+
+    /// 等一个回包，返回它的发送方（socks5 地址）和数据。超时返回 None。
+    pub async fn try_recv(&self, timeout: Duration) -> Option<(Vec<u8>, Vec<u8>)> {
+        let mut buf = vec![0u8; 65535];
+        let (n, from) = tokio::time::timeout(timeout, self.socket.recv_from(&mut buf))
+            .await
+            .ok()?
+            .unwrap();
+        assert_eq!(from, self.relay, "回包要从中继发来");
+        assert_eq!(buf[..3], [0, 0, 0]);
+        let addr_len = match buf[3] {
+            1 => 1 + 4 + 2,
+            3 => 1 + 1 + buf[4] as usize + 2,
+            atyp => panic!("回包的地址类型 {atyp}"),
+        };
+        Some((buf[3..3 + addr_len].to_vec(), buf[3 + addr_len..n].to_vec()))
+    }
+
+    pub async fn recv(&self) -> (Vec<u8>, Vec<u8>) {
+        self.try_recv(TIMEOUT).await.expect("等回包超时")
+    }
+
+    /// 发一个包，等回包。
+    pub async fn exchange(&self, dst: &[u8], data: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        self.send(dst, data).await;
+        self.recv().await
+    }
+}
+
+/// 接受连接，先回 `name`，之后原样发回。
+pub async fn name_server(name: u8) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                stream.write_all(&[name]).await.unwrap();
+                let (mut r, mut w) = stream.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    addr
+}
+
+/// 经过 socks5 代理 `proxy` 连到 127.0.0.1:7，返回连接和对面报的名字。
+pub async fn connect_named(proxy: u16) -> (TcpStream, u8) {
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [5, 0]);
+    stream
+        .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 7])
+        .await
+        .unwrap();
+    let mut reply = [0u8; 10];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0, "CONNECT 失败");
+    let mut name = [0u8; 1];
+    tokio::time::timeout(TIMEOUT, stream.read_exact(&mut name))
+        .await
+        .expect("等名字超时")
+        .unwrap();
+    (stream, name[0])
 }

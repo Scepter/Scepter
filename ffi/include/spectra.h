@@ -1,4 +1,5 @@
-// spectra 内核的 C 接口，给 iOS / macOS 的 Network Extension 用（spectra_start / spectra_stop 只在 Apple 系统上有）。
+// spectra 内核的 C 接口，给 iOS / macOS 的 Network Extension 用（spectra_start / spectra_stop / spectra_groups /
+// spectra_select / spectra_probe 只在 Apple 系统上有）。
 //
 // 约定：
 // - 传进来的字符串都是以 NUL 结尾的 UTF-8，只在调用期间有效（内核会自己复制）。
@@ -64,8 +65,37 @@ typedef struct spectra_instance spectra_instance;
 // 运行期间调用方不能再从这个 fd 收包（副本和它共用收包队列），也不要改它的非阻塞设置。
 // 返回时所有入站都已经监听好，入站任务已经开始运行（马上开始收包）。失败返回 NULL，错误写进 *err。
 // `on_exit` 可以是 NULL；`exit_ctx` 要一直有效，直到这个 instance 的 spectra_stop 返回。
-spectra_instance *spectra_start(const char *config, int32_t tun_fd, spectra_exit_fn on_exit,
-                                void *exit_ctx, char **err);
+//
+// `selections` 是上次保存的分组选择，JSON 对象 {"分组 tag": "成员 tag"}，可以是 NULL。
+// 在入站开始收包之前生效。分组或成员已经不在配置里的项忽略（成员不在时回到 default / 第一个），
+// 格式不对时整个忽略，都只记一条警告，不会让启动失败。只应当保存用户自己切换过的分组，见 spectra_select。
+spectra_instance *spectra_start(const char *config, const char *selections, int32_t tun_fd,
+                                spectra_exit_fn on_exit, void *exit_ctx, char **err);
+
+// 同一个 instance 上的 spectra_groups、spectra_select、spectra_probe、spectra_stop 必须由调用方串行
+// （比如都放在同一个串行队列上），spectra_stop 之后 instance 失效。内核因为出错自己停下后（on_exit 之后），
+// 在 spectra_stop 之前仍然可以调用。它们只读写内存，不等网络（耗时和分组的成员数成正比，还会写日志），
+// 可以在任何线程上调用（内核的回调里除外）。
+
+// 所有分组的状态，JSON 数组，内层的分组在前。失败返回 NULL，错误写进 *err。
+// [{"tag":"auto","type":"url-test","selected":"hk",
+//   "members":[{"tag":"hk","state":"up","delay_ms":120,"error":null},
+//              {"tag":"jp","state":"down","delay_ms":null,"error":"超时"}]}]
+// type 是 selector、url-test、fallback 或 load-balance。members 是直接成员，按配置顺序；selected 是现在用的
+// 直接成员（load-balance 每条新连接换一个，是读取时下一条连接会用的那个）。只有 selector 能用 spectra_select 切换。
+// state 按这个分组的测试条件（selector 用默认的）：up（delay_ms 是延迟）、down（error 是原因）、
+// unknown（没测过，或者结果过期了）。成员是分组时，看它现在选中的节点。
+char *spectra_groups(const spectra_instance *instance, char **err);
+
+// 把 selector 分组 `group` 切换到它的直接成员 `member`。成功返回 0，失败返回 -1，错误写进 *err。
+// 之后的连接用新选择，已有的连接不受影响。内核不保存选择：成功后由 App 记下 {group: member}，
+// 下次传给 spectra_start。
+int32_t spectra_select(const spectra_instance *instance, const char *group, const char *member,
+                       char **err);
+
+// 立即测一个分组：它每个直接成员现在选中的节点，按它的测试条件（selector 用默认的）。
+// 放进队列就返回 0，失败返回 -1，错误写进 *err。这个分组正在测时不重复测。结果之后从 spectra_groups 读。
+int32_t spectra_probe(const spectra_instance *instance, const char *group, char **err);
 
 // 停止并等它真正结束，然后释放 `instance`。会阻塞，不要在主线程调用。
 // 内核已经因为出错停下（on_exit 已调用）时也要调用它来释放（在 on_exit 之外的线程上）。每个 instance 只能调用一次。

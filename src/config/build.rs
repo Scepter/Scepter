@@ -13,11 +13,14 @@ use ipnet::IpNet;
 use tokio::sync::Semaphore;
 
 use super::{
-    ActionConfig, Config, InboundConfig, LimitsConfig, MatchConfig, RuleConfig, TunConfig, tun_peer,
+    ActionConfig, AutoGroupConfig, Config, InboundConfig, LimitsConfig, MatchConfig,
+    OutboundConfig, RuleConfig, TunConfig, tun_peer,
 };
+use crate::control::Selections;
 use crate::dial::{self, Dialer};
 use crate::dns::Dns;
-use crate::outbound::Outbound;
+use crate::health::{Checker, Condition, TestUrl};
+use crate::outbound::{Group, GroupKind, GroupSpec, Node, Outbound, initial_selection};
 use crate::route::{Action, Router, Rule};
 use crate::session::Address;
 use crate::tunnel::Tunnel;
@@ -25,16 +28,26 @@ use crate::tunnel::Tunnel;
 /// `dialer` 是内核建向外 socket 的地方，交给 DNS 和出站。
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn build(config: &Config, dialer: &Dialer) -> anyhow::Result<Tunnel> {
-    build_with(config, dialer, false)
+    build_with(config, dialer, &Selections::new(), false)
 }
 
 /// 托管模式（见 `Instance::start_hosted`）：网卡、路由、DNS 都由 App 设置。
 /// 要正好一个 TUN 入站，而且不能开 `auto-route`（`strict-route`、`route-exclude` 要和它一起用）。
-pub fn build_hosted(config: &Config, dialer: &Dialer) -> anyhow::Result<Tunnel> {
-    build_with(config, dialer, true)
+/// `selections` 是启动时恢复的分组选择，见 [`Selections`]。
+pub fn build_hosted(
+    config: &Config,
+    dialer: &Dialer,
+    selections: &Selections,
+) -> anyhow::Result<Tunnel> {
+    build_with(config, dialer, selections, true)
 }
 
-fn build_with(config: &Config, dialer: &Dialer, hosted: bool) -> anyhow::Result<Tunnel> {
+fn build_with(
+    config: &Config,
+    dialer: &Dialer,
+    selections: &Selections,
+    hosted: bool,
+) -> anyhow::Result<Tunnel> {
     check_limits(&config.limits)?;
 
     let mut inbounds = HashSet::new();
@@ -53,13 +66,9 @@ fn build_with(config: &Config, dialer: &Dialer, hosted: bool) -> anyhow::Result<
 
     let dns = Dns::new(&config.dns, &config.limits, dialer)?;
 
-    let mut outbounds = HashMap::new();
-    for c in &config.outbounds {
-        let outbound = Arc::new(Outbound::new(c, &dns, dialer)?);
-        if let Some(old) = outbounds.insert(outbound.tag.clone(), outbound) {
-            bail!("出站 tag `{}` 重复", old.tag);
-        }
-    }
+    let checker = Arc::new(Checker::default());
+    let (outbounds, groups) =
+        build_outbounds(&config.outbounds, &dns, dialer, selections, &checker)?;
     let outbound = |tag: &str| {
         outbounds
             .get(tag)
@@ -67,9 +76,15 @@ fn build_with(config: &Config, dialer: &Dialer, hosted: bool) -> anyhow::Result<
             .with_context(|| format!("出站 `{tag}` 不存在"))
     };
 
-    // DNS 分流表里的出站、入站只是用来比较的名字，但写错了同样要报出来
+    // DNS 分流表里的出站、入站只是用来比较的名字，但写错了同样要报出来。
+    // 出站条件比较的是实际拨号的节点，写分组永远不会命中（docs/design/groups.md 第 5 节）
     for tag in dns.outbound_tags() {
-        outbound(tag).context("DNS 规则引用了不存在的出站")?;
+        match outbound(tag).context("DNS 规则引用了不存在的出站")? {
+            Outbound::Node(_) => {}
+            Outbound::Group(_) => {
+                bail!("DNS 规则的 outbound 要写实际拨号的节点，`{tag}` 是分组")
+            }
+        }
     }
     for tag in dns.inbound_tags() {
         check_inbound(tag)?;
@@ -108,7 +123,235 @@ fn build_with(config: &Config, dialer: &Dialer, hosted: bool) -> anyhow::Result<
     let final_outbound = outbound(&config.route.final_outbound).context("route.final")?;
     let router = Router::new(rules, final_outbound);
 
-    Ok(Tunnel::new(router, dns, &config.limits))
+    Ok(Tunnel::new(router, dns, groups, checker, &config.limits))
+}
+
+/// 分组最多嵌套几层（只有节点的分组是 1 层）。实际配置很少超过 3 层；限制它是为了建分组的递归不会耗尽栈：
+/// 预检（`Config::hosted_tun`）也走这里，栈溢出没法当成配置错误返回给 App。
+const MAX_GROUP_DEPTH: usize = 16;
+
+/// 所有出站（按 tag），和其中的分组（依赖顺序）。
+type Outbounds = (HashMap<String, Outbound>, Vec<Arc<Group>>);
+
+/// 建出所有出站。分组可以点名写在后面的出站，所以先建节点，再按依赖顺序建分组，
+/// 返回的分组列表也是这个顺序（内层在前）。成员图成环时报错，给出整条环。
+fn build_outbounds(
+    configs: &[OutboundConfig],
+    dns: &Dns,
+    dialer: &Dialer,
+    selections: &Selections,
+    checker: &Arc<Checker>,
+) -> anyhow::Result<Outbounds> {
+    let mut by_tag = HashMap::new();
+    for c in configs {
+        let tag = c.tag();
+        // id 按第一个 `/` 切分 provider 和 tag（docs/design/providers.md 5.2）
+        if tag.contains('/') {
+            bail!("出站 tag `{tag}` 不能包含 `/`");
+        }
+        // YAML 的转义能写出 NUL。经过 C 字符串（FFI 的 spectra_select）时会被截断，可能切到别的成员
+        if tag.contains('\0') {
+            bail!("出站 tag `{}` 不能包含 NUL", tag.escape_debug());
+        }
+        if by_tag.insert(tag, c).is_some() {
+            bail!("出站 tag `{tag}` 重复");
+        }
+    }
+
+    let mut built = HashMap::new();
+    for c in configs.iter().filter(|c| c.members().is_none()) {
+        let node = Node::new(c, dns, dialer)?;
+        built.insert(c.tag().to_string(), Outbound::Node(Arc::new(node)));
+    }
+    let mut builder = GroupBuilder {
+        by_tag,
+        built,
+        depths: HashMap::new(),
+        groups: Vec::new(),
+        path: Vec::new(),
+        selections,
+        checker,
+        manual: Arc::new(Condition::default_for_manual()),
+        reaches_lb: HashMap::new(),
+    };
+    for c in configs.iter().filter(|c| c.members().is_some()) {
+        builder.build(c.tag())?;
+    }
+    for group in selections.keys() {
+        if !builder.groups.iter().any(|g| g.tag() == group) {
+            tracing::debug!("保存的选择里的分组 `{group}` 已经不在配置里，忽略");
+        }
+    }
+    Ok((builder.built, builder.groups))
+}
+
+/// 深度优先建分组：成员是还没建好的分组时先建它。
+struct GroupBuilder<'a> {
+    by_tag: HashMap<&'a str, &'a OutboundConfig>,
+    /// 建好的节点和分组。
+    built: HashMap<String, Outbound>,
+    /// 建好的分组有几层（见 [`MAX_GROUP_DEPTH`]）。按层数检查，结果和分组的书写顺序无关。
+    depths: HashMap<&'a str, usize>,
+    /// 建好的分组，内层在前。
+    groups: Vec<Arc<Group>>,
+    /// 正在建的分组，从外到内。再次遇到其中一个就是成环。
+    path: Vec<&'a str>,
+    selections: &'a Selections,
+    checker: &'a Arc<Checker>,
+    /// selector 手动测试用的默认测试条件，所有 selector 共用一份。
+    manual: Arc<Condition>,
+    /// 建好的分组里，经过（或者本身就是）load-balance 的，值是那个 load-balance 的 tag。
+    reaches_lb: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> GroupBuilder<'a> {
+    fn build(&mut self, tag: &'a str) -> anyhow::Result<Outbound> {
+        if let Some(outbound) = self.built.get(tag) {
+            return Ok(outbound.clone());
+        }
+        if let Some(start) = self.path.iter().position(|&t| t == tag) {
+            let mut cycle = self.path[start..].to_vec();
+            cycle.push(tag);
+            bail!("分组成环：{}", cycle.join(" → "));
+        }
+        let config = self.by_tag[tag];
+        let names = config.members().expect("节点都已经建好了");
+        self.path.push(tag);
+        // 正在建的这一串已经超过上限，它们里最外层的那个一定超过了；先停下，不再往深处递归
+        if self.path.len() > MAX_GROUP_DEPTH {
+            bail!(
+                "分组嵌套超过 {MAX_GROUP_DEPTH} 层：{}",
+                self.path.join(" → ")
+            );
+        }
+        let mut members: Vec<Outbound> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut depth = 1;
+        for name in names {
+            // 重复的按第一次出现保留（docs/design/providers.md 6.2）
+            if !seen.insert(name.as_str()) {
+                continue;
+            }
+            if !self.by_tag.contains_key(name.as_str()) {
+                bail!("分组 {tag} 的成员 `{name}` 不存在");
+            }
+            members.push(self.build(name)?);
+            if let Some(d) = self.depths.get(name.as_str()) {
+                depth = depth.max(d + 1);
+            }
+        }
+        self.path.pop();
+        if depth > MAX_GROUP_DEPTH {
+            bail!("分组 {tag} 嵌套超过 {MAX_GROUP_DEPTH} 层");
+        }
+        if members.is_empty() {
+            bail!("分组 {tag} 的 members 不能为空");
+        }
+        self.depths.insert(tag, depth);
+        // 自动分组按成员"现在的叶节点"评分，load-balance 没有固定的叶节点（下一次就轮到别的了），
+        // 所以自动分组经任何路径点名到 load-balance 都不行；selector → load-balance 可以
+        let lb_member = seen
+            .iter()
+            .find_map(|&m| self.reaches_lb.get(m).map(|&lb| (m, lb)));
+        let is_lb = matches!(config, OutboundConfig::LoadBalance(_));
+        if let Some((member, lb)) = lb_member {
+            if !matches!(config, OutboundConfig::Selector(_)) {
+                bail!(
+                    "分组 {tag}：自动选择的分组不能经过 load-balance（成员 `{member}` 经过 `{lb}`），它没有固定的节点可以评分"
+                );
+            }
+            self.reaches_lb.insert(tag, lb);
+        } else if is_lb {
+            self.reaches_lb.insert(tag, tag);
+        }
+        let group = self
+            .group(tag, config, members)
+            .with_context(|| format!("分组 {tag}"))?;
+        let group = Arc::new(group);
+        self.groups.push(group.clone());
+        let outbound = Outbound::Group(group);
+        self.built.insert(tag.to_string(), outbound.clone());
+        Ok(outbound)
+    }
+
+    /// 按种类检查参数，建出分组。成员已经展开好。
+    fn group(
+        &self,
+        tag: &str,
+        config: &OutboundConfig,
+        members: Vec<Outbound>,
+    ) -> anyhow::Result<Group> {
+        let (selected, kind, condition, interval) = match config {
+            OutboundConfig::Selector(c) => {
+                let saved = self.selections.get(tag).map(String::as_str);
+                let selected = initial_selection(tag, &members, c.default.as_deref(), saved)?;
+                let interval = crate::config::default_interval();
+                (selected, GroupKind::Selector, self.manual.clone(), interval)
+            }
+            OutboundConfig::UrlTest(c) => {
+                let tolerance = c.tolerance.unwrap_or(Duration::from_millis(50));
+                let kind = GroupKind::UrlTest {
+                    idle: c.idle,
+                    tolerance,
+                };
+                (0, kind, Arc::new(auto_condition(c)?), c.interval)
+            }
+            OutboundConfig::Fallback(c) => {
+                if c.tolerance.is_some() {
+                    bail!("tolerance 只有 url-test 能写");
+                }
+                let kind = GroupKind::Fallback { idle: c.idle };
+                (0, kind, Arc::new(auto_condition(c)?), c.interval)
+            }
+            OutboundConfig::LoadBalance(c) => {
+                if c.tolerance.is_some() {
+                    bail!("tolerance 只有 url-test 能写");
+                }
+                let kind = GroupKind::LoadBalance { idle: c.idle };
+                (0, kind, Arc::new(auto_condition(c)?), c.interval)
+            }
+            OutboundConfig::Direct { .. } | OutboundConfig::Socks(_) => unreachable!("不是分组"),
+        };
+        Ok(Group::new(GroupSpec {
+            tag: tag.to_string(),
+            id: self.groups.len(),
+            members,
+            selected,
+            kind,
+            condition,
+            interval,
+            checker: self.checker.clone(),
+        }))
+    }
+}
+
+/// 检查自动分组的测试参数，得到测试条件。
+fn auto_condition(c: &AutoGroupConfig) -> anyhow::Result<Condition> {
+    for (name, value) in [
+        ("interval", c.interval),
+        ("timeout", c.timeout),
+        ("idle", c.idle),
+    ] {
+        if value.is_zero() {
+            bail!("{name} 不能是 0");
+        }
+    }
+    if c.timeout > c.interval {
+        bail!("timeout 不能超过 interval");
+    }
+    // 计时用毫秒加减，太大会溢出；再长也没有意义
+    let max = Duration::from_secs(7 * 24 * 60 * 60);
+    if c.interval > max || c.idle > max {
+        bail!("interval、idle 不能超过 7 天");
+    }
+    if !(200..=599).contains(&c.expect) {
+        bail!("expect 要是 200 到 599 之间的状态码");
+    }
+    Ok(Condition {
+        url: TestUrl::parse(&c.url).context("url")?,
+        expect: c.expect,
+        timeout: c.timeout,
+    })
 }
 
 fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
@@ -118,6 +361,8 @@ fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
         ("dns-cache", limits.dns_cache),
         ("dns-inflight", limits.dns_inflight),
         ("tcp-connections", limits.tcp_connections),
+        ("udp-channels", limits.udp_channels),
+        ("probes", limits.probes),
     ];
     for (name, n) in counts {
         if n == 0 {
@@ -224,7 +469,7 @@ fn check_tun_address(address: &[IpNet]) -> anyhow::Result<()> {
 
 fn build_rule(
     c: &RuleConfig,
-    outbound: &impl Fn(&str) -> anyhow::Result<Arc<Outbound>>,
+    outbound: &impl Fn(&str) -> anyhow::Result<Outbound>,
     check_inbound: &impl Fn(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<Rule> {
     for tag in &c.matcher.inbound {
@@ -318,6 +563,234 @@ route: {route}"
         );
     }
 
+    fn build_groups(outbounds: &str, selections: &[(&str, &str)]) -> anyhow::Result<Tunnel> {
+        let text = format!(
+            "dns:
+  servers: [{{ tag: d, address: 'udp://1.1.1.1' }}]
+  rules: [{{ match: {{ outbound: direct }}, server: d }}]
+  final: d
+inbounds: []
+outbounds: {outbounds}
+route: {{ final: direct }}"
+        );
+        let selections = selections
+            .iter()
+            .map(|(g, m)| (g.to_string(), m.to_string()))
+            .collect();
+        build_with(
+            &Config::parse(&text)?,
+            &Dialer::default(),
+            &selections,
+            false,
+        )
+    }
+
+    fn selected(tunnel: &Tunnel) -> Vec<(String, String)> {
+        tunnel
+            .groups()
+            .iter()
+            .map(|g| {
+                let info = g.info();
+                (info.tag, info.selected)
+            })
+            .collect()
+    }
+
+    fn error(result: anyhow::Result<Tunnel>) -> String {
+        format!("{:#}", result.err().expect("应当报错"))
+    }
+
+    #[test]
+    fn groups() {
+        // 点名写在后面的分组；按依赖顺序排列，内层在前；没被路由引用的分组也在
+        let tunnel = build_groups(
+            "[{ tag: proxy, type: selector, members: [auto, direct] },
+              { tag: auto, type: selector, members: [b, direct, b], default: direct },
+              { tag: b, type: direct },
+              { tag: direct, type: direct }]",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            selected(&tunnel),
+            [
+                ("auto".into(), "direct".into()),
+                ("proxy".into(), "auto".into())
+            ]
+        );
+        // 重复的成员只留第一个
+        let members: Vec<_> = tunnel.groups()[0]
+            .info()
+            .members
+            .into_iter()
+            .map(|m| m.tag)
+            .collect();
+        assert_eq!(members, ["b", "direct"]);
+
+        // 成环，包括没选中的分支、指向自己
+        let e = error(build_groups(
+            "[{ tag: a, type: selector, members: [direct, b] },
+              { tag: b, type: selector, members: [c] },
+              { tag: c, type: selector, members: [a] },
+              { tag: direct, type: direct }]",
+            &[],
+        ));
+        assert!(e.contains("a → b → c → a"), "{e}");
+        let e = error(build_groups(
+            "[{ tag: a, type: selector, members: [a] }, { tag: direct, type: direct }]",
+            &[],
+        ));
+        assert!(e.contains("a → a"), "{e}");
+
+        for (outbounds, want) in [
+            ("[{ tag: a, type: selector, members: [x] }]", "不存在"),
+            ("[{ tag: a, type: selector, members: [] }]", "不能为空"),
+            (
+                "[{ tag: a, type: selector, members: [direct], default: b }, { tag: b, type: direct }]",
+                "default",
+            ),
+            ("[{ tag: a/b, type: direct }]", "/"),
+            ("[{ tag: \"a\\0b\", type: direct }]", "NUL"),
+            (
+                "[{ tag: a, type: direct }, { tag: a, type: selector, members: [a] }]",
+                "重复",
+            ),
+        ] {
+            let outbounds = format!("[{{ tag: direct, type: direct }}, {}", &outbounds[1..]);
+            let e = error(build_groups(&outbounds, &[]));
+            assert!(e.contains(want), "{outbounds}: {e}");
+        }
+    }
+
+    /// 嵌套层数有上限，和书写顺序无关；很深的链也不会让构建耗尽栈。
+    #[test]
+    fn group_depth() {
+        // g1 → g2 → … → gN → direct
+        let chain = |n: usize, reversed: bool| {
+            let mut items: Vec<String> = (1..=n)
+                .map(|i| {
+                    let next = if i == n {
+                        "direct".to_string()
+                    } else {
+                        format!("g{}", i + 1)
+                    };
+                    format!("{{ tag: g{i}, type: selector, members: [{next}] }}")
+                })
+                .collect();
+            if reversed {
+                items.reverse();
+            }
+            items.push("{ tag: direct, type: direct }".into());
+            format!("[{}]", items.join(", "))
+        };
+        for reversed in [false, true] {
+            assert!(build_groups(&chain(MAX_GROUP_DEPTH, reversed), &[]).is_ok());
+            let e = error(build_groups(&chain(MAX_GROUP_DEPTH + 1, reversed), &[]));
+            assert!(e.contains("嵌套"), "{e}");
+            // 平铺写的一长串前向引用：报错而不是栈溢出
+            let e = error(build_groups(&chain(10_000, reversed), &[]));
+            assert!(e.contains("嵌套"), "{e}");
+        }
+    }
+
+    #[test]
+    fn auto_groups() {
+        let auto = |kind: &str, extra: &str| {
+            build_groups(
+                &format!(
+                    "[{{ tag: g, type: {kind}, members: [direct]{extra} }}, {{ tag: direct, type: direct }}]"
+                ),
+                &[],
+            )
+        };
+        for kind in ["url-test", "fallback", "load-balance"] {
+            let tunnel = auto(kind, "").unwrap();
+            assert_eq!(tunnel.groups()[0].info().kind, kind);
+            auto(kind, ", url: 'http://[::1]:8080/x', expect: 200, interval: 30s, timeout: 500ms, idle: 1h").unwrap();
+            for (extra, want) in [
+                (", interval: 0s", "interval"),
+                (", timeout: 0ms", "timeout"),
+                (", interval: 1s, timeout: 2s", "timeout 不能超过 interval"),
+                (", idle: 30d", "时长"),
+                (", interval: 200h", "7 天"),
+                (", url: 'https://cp.cloudflare.com/'", "https"),
+                (", expect: 101", "expect"),
+                (", expect: 600", "expect"),
+                (", default: direct", "default"),
+            ] {
+                let e = error(auto(kind, extra));
+                assert!(e.contains(want), "{kind}{extra}: {e}");
+            }
+        }
+        auto("url-test", ", tolerance: 0ms").unwrap();
+        for kind in ["fallback", "load-balance"] {
+            let e = error(auto(kind, ", tolerance: 50ms"));
+            assert!(e.contains("tolerance"), "{e}");
+        }
+
+        // 自动分组不能经过 load-balance（直接或者隔着 selector），selector 可以
+        let lb =
+            "{ tag: lb, type: load-balance, members: [direct] }, { tag: direct, type: direct }";
+        build_groups(
+            &format!("[{{ tag: s, type: selector, members: [lb] }}, {lb}]"),
+            &[],
+        )
+        .unwrap();
+        for outer in ["url-test", "fallback", "load-balance"] {
+            for via in ["lb", "s"] {
+                let text = format!(
+                    "[{{ tag: g, type: {outer}, members: [direct, {via}] }}, {{ tag: s, type: selector, members: [lb] }}, {lb}]"
+                );
+                let e = error(build_groups(&text, &[]));
+                assert!(e.contains("load-balance"), "{outer} → {via}: {e}");
+            }
+        }
+        // 自动分组不能手动切换
+        let tunnel = auto("url-test", "").unwrap();
+        assert!(tunnel.groups()[0].select("direct").is_err());
+    }
+
+    #[test]
+    fn group_references() {
+        let outbounds =
+            "[{ tag: proxy, type: selector, members: [direct] }, { tag: direct, type: direct }]";
+        // 路由可以写分组
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://1.1.1.1' }}], final: d }}
+inbounds: []
+outbounds: {outbounds}
+route: {{ rules: [{{ match: {{ port: 80 }}, outbound: proxy }}], final: proxy }}"
+        );
+        build(&Config::parse(&text).unwrap(), &Dialer::default()).unwrap();
+        // DNS 规则的 outbound 比较的是实际拨号的节点，写分组永远不会命中
+        let text = format!(
+            "dns:
+  servers: [{{ tag: d, address: 'udp://1.1.1.1' }}]
+  rules: [{{ match: {{ outbound: proxy }}, server: d }}]
+  final: d
+inbounds: []
+outbounds: {outbounds}
+route: {{ final: direct }}"
+        );
+        let e = error(build(&Config::parse(&text).unwrap(), &Dialer::default()));
+        assert!(e.contains("实际拨号的节点"), "{e}");
+    }
+
+    #[test]
+    fn restore_selections() {
+        let outbounds = "[{ tag: proxy, type: selector, members: [a, b], default: b },
+                          { tag: a, type: direct }, { tag: b, type: direct }, { tag: direct, type: direct }]";
+        let pick = |selections: &[(&str, &str)]| {
+            selected(&build_groups(outbounds, selections).unwrap())[0]
+                .1
+                .clone()
+        };
+        assert_eq!(pick(&[]), "b", "没保存过时用 default");
+        assert_eq!(pick(&[("proxy", "a")]), "a");
+        assert_eq!(pick(&[("proxy", "gone")]), "b", "成员不在了回到 default");
+        assert_eq!(pick(&[("gone", "a")]), "b", "分组不在了忽略");
+    }
+
     #[test]
     fn limits() {
         let build_limits = |limits: &str| {
@@ -343,7 +816,7 @@ outbounds: [{ tag: direct, type: direct }]
 route: { final: direct }";
         let config = Config::parse(text).unwrap();
         assert!(build(&config, &Dialer::default()).is_err());
-        assert!(super::build_hosted(&config, &Dialer::default()).is_ok());
+        assert!(super::build_hosted(&config, &Dialer::default(), &Selections::new()).is_ok());
     }
 
     /// 桌面模式（内核自己打开网卡）。其他系统上桌面模式的 TUN 都会被拒绝。

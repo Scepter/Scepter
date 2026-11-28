@@ -14,7 +14,7 @@
    │── connect(meta) ──▶│── route(meta) ──────▶│                   │
    │                    │                       │─ 需要 IP 时 ─────▶ Dns::resolve（purpose=route）
    │                    │◀── Action ────────────│                   │
-   │                    │   Forward(出站) ─────────────────────────▶ Outbound::connect ─▶ dial
+   │                    │   Forward(出站) ── 分组先 pick 到节点 ───▶ Node::connect ─▶ dial
    │                    │   HijackDns → 由 DNS 模块回答
    │◀── Peer ───────────│
    │  回复客户端成功       │
@@ -37,7 +37,7 @@ UDP 没有连接，分两层：
    │  校验来源、去掉包头                 │                                        │
    │── submit(来源, 目标, 数据) ───────▶│ 按来源找映射（没有就建一个任务）          │
    │                                    │  映射里按目标找 flow，新 flow 路由一次    │
-   │                                    │   Forward → 这个出站的通道（没有就建）───▶ Outbound::connect_packet
+   │                                    │   Forward → 选到的节点的通道（没有就建）─▶ Node::connect_packet
    │                                    │   HijackDns → 每个包交给 Dns::exchange    │
    │◀── recv() → (客户端, 发送方, 数据) ─│  回包                                    │
    │  加上包头，发回客户端                 │                                        │
@@ -45,7 +45,7 @@ UDP 没有连接，分两层：
 
 | 问题 | 现在的做法 |
 |---|---|
-| 出站接口 | `Outbound::connect_packet` 返回 `Packet`：发送端 `PacketSend::send_to` 和接收端 `PacketRecv::recv_from`，保留报文边界，每个包都带对方地址（`Address`，经过代理时可能是域名）。不装成 `Stream`。两端分别归映射和它的收包任务所有，各自独占（`&mut self`），所以 socks 的控制连接归接收端，不用加锁。`Outbound::packet_targets` 给出 flow 可以发往的地址（direct 在这里解析域名） |
+| 出站接口 | `Node::connect_packet` 返回 `Packet`：发送端 `PacketSend::send_to` 和接收端 `PacketRecv::recv_from`，保留报文边界，每个包都带对方地址（`Address`，经过代理时可能是域名）。不装成 `Stream`。两端分别归映射和它的收包任务所有，各自独占（`&mut self`），所以 socks 的控制连接归接收端，不用加锁。`Node::packet_targets` 给出 flow 可以发往的地址（direct 在这里解析域名） |
 | 通道 | 按（来源, 出站）共用：一个映射里每个出站最多一个通道。通道收到的包不管来自哪里都交回这个来源（不过滤，EIF）。通道坏了只由接收端报告（`recv_from` 返回错误）；`send_to` 返回错误只丢这一个包 |
 | flow 内 | 路由和建通道期间到达的包先攒着（8 个，满了丢） |
 | 不等待 | 映射的任务不等网络、不等回包队列：回包、DNS 应答排不进去就丢；`send_to` 的约定是不等网络（见 `dial::PacketSend`），现在的出站和 socks 入站发包都直接调用非阻塞的 `send` / `sendto`（`dial::udp_send_now`），socket 发送缓冲满了就丢；内核自己的 DNS 查询也把发送算在每次尝试的 2 秒时限里。所以计时器、通道关闭和控制连接总能及时处理 |
@@ -63,13 +63,14 @@ UDP 没有连接，分两层：
 
 ```text
 src/
-├── lib.rs            对外只有 Config 和 Instance；内核边界写在模块注释里
+├── lib.rs            对外只有 Config、Instance 和 Control；内核边界写在模块注释里
+├── control.rs        运行中的控制接口：查看、切换分组
 ├── main.rs           命令行外壳
 ├── instance.rs       生命周期：启动、等待、停止
 ├── config/
 │   ├── mod.rs        YAML → 结构体，不做业务逻辑
 │   └── build.rs      结构体 → 运行时对象：解析引用、交叉检查，得到 Tunnel
-├── session.rs        Address、Metadata（只放数据）
+├── session.rs        Address、Metadata（只放数据）、Dial（出站拨号要的信息）
 ├── domain.rs         域名匹配，路由和 DNS 分流表共用
 ├── rule.rs           路由规则和 DNS 分流表共有的条件（入站、域名）
 ├── route.rs          匹配规则 → Action（只判断，不执行）
@@ -77,16 +78,17 @@ src/
 │   ├── mod.rs        执行 Action：连出站、转发、劫持 DNS；登记内核起的任务，停止时等它们结束
 │   └── udp/
 │       ├── mod.rs    UdpSession：按来源分给映射，收回包；缓冲预算
-│       └── mapping.rs  一个来源的映射：按 flow 路由、按出站共用通道
+│       └── mapping.rs  一个来源的映射：按 flow 路由、按实际节点共用通道
 ├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 Packet（PacketSend / PacketRecv）
 ├── protocol/         协议编解码，入站和出站共用（socks5）
 ├── platform/         跟操作系统打交道：TunDevice（收发 IP 包的网卡）、打开网卡、自动路由和系统 DNS、防回环（Network）
 ├── inbound/          入站：`bind` 按配置监听；握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用；tun 把 IP 包变成连接和包）
-├── outbound/         出站：direct、socks
+├── outbound/         出站：节点（direct、socks）和分组（group.rs）
+├── health/           分组的健康检查：健康表、HTTP 测试（probe.rs）、调度器（scheduler.rs）
 └── dns/              分流表、缓存、报文、上游（udp）
 ```
 
-功能来了再加文件，不提前建空目录。以后大概会有：`outbound/group/`、`dns/` 下的 doh、fakeip、hosts、`provider/`；`platform/` 里还会加 Android 的 protect（见 [platform.md](design/platform.md)）。
+功能来了再加文件，不提前建空目录。以后大概会有：`dns/` 下的 doh、fakeip、hosts、`provider/`；`platform/` 里还会加 Android 的 protect（见 [platform.md](design/platform.md)）。
 
 ---
 
@@ -95,12 +97,12 @@ src/
 | 抽象 | 职责 | 不做什么 |
 |---|---|---|
 | `Instance` | 持有入站任务；启动时一次性检查配置和端口；`stop` 取消入站后等所有登记过的任务（连接、UDP 映射和它的子任务）结束；DNS 查询、连接尝试不另开任务 | 不初始化日志、不读文件、不建运行时 |
-| `config::build` | 把 tag 引用变成对象（路由规则直接拿着 `Arc<Outbound>`），检查引用是否存在 | 运行时不再按字符串查找 |
+| `config::build` | 把 tag 引用变成对象（路由规则直接拿着 `Outbound`），检查引用是否存在；分组按依赖顺序建，检查成环 | 运行时不再按字符串查找 |
 | `Metadata` | 一条连接的数据：入站、来源、目标、路由时的解析结果 | 不调 DNS、不做判断 |
 | `Router` | 按顺序匹配，返回 `Action`（`Forward(出站)` 或 `HijackDns`）；途中执行修改类规则（`override`）；需要 IP 时惰性解析 | 不连接、不转发 |
-| `Tunnel` | 执行 Action；限时；转发；以后的连接统计也放这里 | 不解析协议 |
+| `Tunnel` | 执行 Action：是分组就先选到节点（每条连接、每个 UDP flow 只选一次）；限时；转发；以后的连接统计也放这里 | 不解析协议 |
 | `UdpSession` | 一个入站会话的映射表：每个来源一个映射任务，任务里管 flow、通道、空闲回收，收回包 | 不碰入站协议（socks5 包头由入站处理） |
-| `Outbound` | enum；`connect` 返回通用的 `Stream`，`connect_packet` 返回报文通道 `Packet` | 不自己建 socket，走 `dial` |
+| `Outbound` | `Node`（真正拨号）或 `Group`（从成员里选），`pick` 选到节点。`Node::connect` 返回通用的 `Stream`，`connect_packet` 返回报文通道 `Packet` | 不自己建 socket，走 `dial`；分组不拨号 |
 | `dial` | 建 TCP/UDP socket、Happy Eyeballs、防回环（`Protect`）；以后 detour 也接在这里 | 不决定该连哪个 IP（那是出站的 `resolve` 设置） |
 | `Dns` | 两层：`exchange` 回答客户端（完整报文）；`resolve` / `lookup` 给内核要 IP（带来源服务器）。两层共用分流表，都经过 `Server::exchange` 收发 | 客户端查询暂不走缓存（见第 6 节） |
 
@@ -126,19 +128,22 @@ src/
 
 | 问题 | 设计 |
 |---|---|
-| 分组 | flow 的第一个包选定**实际节点**后固定不变；通道按实际节点找，不按分组的 tag，否则后来选了别的成员的 flow 会用错通道 |
 | detour | `Packet` 不用改；但 socks 出站的控制连接和发往中继的 UDP 都要接到下一跳上，不只是换一个底层 socket。上游把中继地址回复成 `0.0.0.0` 时，现在用控制连接的 `peer_addr` 补全；经过 detour 后那是第一跳的地址，要改用 socks 节点自己的地址（或它的解析结果） |
 | 流上的通道（UDP over TCP 等） | 照 `dial::Packet` 的约定：`send_to` 不等待，在通道内部排队，队列满了返回 `WouldBlock`，排队的包也要算进 UDP 缓冲预算；后台写失败要让接收端返回错误；读了一半的帧存在接收端自己身上，保证 `recv_from` 可以中途取消 |
 
 ### 5.2 分组
 
+selector、url-test、fallback、load-balance 和健康检查（`health/`）已经实现，完整设计见 [design/groups.md](design/groups.md)。要守住的几条：
+
 | 问题 | 设计 |
 |---|---|
-| 是什么 | `Outbound` 的一个分支，对外和普通出站一样 |
-| `members` | 在 `build` 时展开成有序的成员列表（`Arc<Outbound>`），运行时只做"从列表里选一个" |
-| 选中状态 | 按 id（`provider/tag`）记录，不按对象，这样刷新后还能对上 |
-| DNS 的 `outbound` 条件 | 指**真正拨号的那个节点**，不是分组 |
-| 成环 | 分组点名分组可能成环，在 `build` 里检查 |
+| 是什么 | `Outbound` 的一个分支（`Outbound::Group`），路由可以返回它 |
+| 在哪里选 | `Tunnel::route` 里 `pick` 一次，得到节点；之后拨号、UDP 通道、目标解析都只用这个节点，不再问分组 |
+| `members` | 在 `build` 时展开成有序的成员列表，运行时只做"从列表里选一个" |
+| 选中状态 | 运行时按下标，对外（FFI、宿主保存的选择）按 id（`provider/tag`），这样刷新后还能对上 |
+| DNS 的 `outbound` 条件 | 指**真正拨号的那个节点**，写分组在 `build` 里报错 |
+| 成环 | 在 `build` 里检查，包括没选中的分支；嵌套最多 16 层 |
+| 健康检查 | 一个实例一个调度器，`Instance` 启动后才起、停止时第一个取消；`build` 不起任务。`pick` 只读一个原子下标，自动分组的选择由调度器在结果更新后重算 |
 
 ### 5.3 detour
 
@@ -147,7 +152,7 @@ src/
 | 放在哪 | `dial` 多一种"下一跳"：不是自己建 socket，而是让另一个出站去连 |
 | 和路由的关系 | detour **直接调用指定的出站**，不再走一遍路由（mihomo 的 DNS 可以绕回流量路由，不学） |
 | DNS 的 detour | DNS 上游通过注入的拨号能力发查询，DNS 模块本身不依赖出站列表 |
-| 内部拨号 | DNS detour、健康检查这类拨号没有客户端连接，所以出站的参数要从 `&Metadata` 改成"目标地址 + 解析需要的信息"（入站变成可选） |
+| 内部拨号 | 已经做了：出站拿的是 `session::Dial`（目标 + 可选的入站 + 可选的路由解析结果），正常流量从 `Metadata::dial` 来，健康检查的入站为空。DNS detour 照这个用 |
 | 成环 | 节点解析（`server-resolve`）、DNS detour、出站 detour、分组成员合成一张依赖图，在 `build` 里统一检查，代替现在"server-resolve 必须直连"的简化规定（README 4.6） |
 
 DNS 和出站互相依赖（解析节点要 DNS，DNS 走 detour 要出站），排不成严格的上下层；靠这张图保证不成环。
@@ -204,10 +209,9 @@ DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能�
 | 客户端查询（`Dns::exchange`）不走缓存，每次都转发 | 缓存改成存完整报文，`exchange` 和 `resolve` 共用 |
 | 上游 UDP 应答被截断（TC）时原样交给客户端；即使客户端是通过 TCP 问的，它也只拿到截断的结果 | 上游支持 TCP 后，截断时改用 TCP 重查 |
 | 劫持的 TCP DNS 连接上一次只回答一个查询，按顺序来 | 需要时再并发 |
-| `Outbound::connect` 拿的是 `&Metadata` | 做 detour 时改，见 5.3 |
 | UDP 经过上游 socks5 时，每个会话、每个来源、每个出站单独做一次 UDP ASSOCIATE（多一条 TCP 控制连接） | 不打算跨来源共用：普通 socks5 的 UDP 回包不带客户端标识，没联系过的地址发来的包（EIF）分不出该给谁 |
 | UDP 的映射名额、缓冲预算全内核共用，不分客户端：一个客户端用很多源端口就能占满所有映射 | 有了用户/客户端的概念再按它分额度 |
-| `udp-buffer` 只管排队中的包。每个通道、每个 socks5 关联还各有一块 64 KiB 收包缓冲，个数分别受 `udp-mappings`（乘以出站个数）和 `tcp-connections` 限制 | 内存紧时改成共用缓冲 |
+| `udp-buffer` 只管排队中的包。每个通道、每个 socks5 关联还各有一块 64 KiB 收包缓冲，个数分别受 `udp-channels` 和 `tcp-connections` 限制 | 内存紧时改成共用缓冲 |
 | 同一个域名同时被解析很多次时，每次都单独发查询，占 `dns-inflight` 的名额 | 需要时让同一个域名的并发解析合并成一次 |
 | TUN 的 TCP 转换记录在连接结束后还要留 5 分钟（防止旧连接迟到的包被当成新连接的），个数只受端口空间（约 5.5 万）限制，不受 `tcp-connections` 限制 | 内存紧时再加上限 |
 | 上游 socks5 回复的 UDP 中继地址是域名时不支持 | 用 `server-resolve` 解析 |

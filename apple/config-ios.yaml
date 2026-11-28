@@ -1,6 +1,6 @@
 # iOS 验证原型用的配置：在 App 里导入这个文件。
 # 托管模式：网卡由 App（Network Extension）打开，路由、系统 DNS 由内核按这份配置算好、App 装进系统。
-# 第一轮建议全部直连（final: direct），先确认 TCP 能通；再把 final 换成 proxy 试 socks5 节点。
+# 出站走分组 select：在 App 里选 direct（直连）或 proxy（socks5 节点）。
 #
 # 注意：TUN 收到的连接目标都是 IP（还没有 fake-ip / 嗅探），路由规则里的 domain 不会命中 TUN 的流量，
 # 分流要用 ip-cidr、port、inbound。domain 规则只对 DNS 查询（dns.rules）和 socks 入站这种带域名的连接有效。
@@ -31,7 +31,11 @@ outbounds:
     type: direct
   - tag: proxy
     type: socks
-    server: 192.168.1.10:1080   # 换成你手上的 socks5 代理（要是 IP，或者加 server-resolve）
+    server: 192.168.161.10:7891
+  - tag: select
+    type: selector              # 手动选择，切换只影响之后的新连接
+    members: [direct, proxy]
+    default: direct
 
 route:
   rules:
@@ -39,7 +43,7 @@ route:
       action: hijack-dns
     - match: { ip-cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] }
       outbound: direct
-  final: direct                 # 验证 socks5 时改成 proxy
+  final: select
 
 # NE 进程的内存上限大约 50MB，资源上限按移动端调小
 limits:
@@ -49,3 +53,5 @@ limits:
   dns-cache: 512
   dns-inflight: 16
   tcp-connections: 128
+  udp-channels: 768             # 每个通道一块 64 KiB 收包缓冲，满了约 48 MiB。只是起点，要用真机实测峰值再定
+  probes: 2                     # 健康检查同时进行几个；NE 的内存和耗电都紧

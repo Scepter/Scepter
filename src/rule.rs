@@ -22,8 +22,9 @@ impl Common {
     }
 
     /// `domain` 是目标域名（已经 normalize），目标不是域名时为 None：写了域名条件的规则不会命中。
-    pub fn matches(&self, inbound: &str, domain: Option<&str>) -> bool {
-        any_of(&self.inbound, |t| t == inbound)
+    /// `inbound` 同理：内核自己拨号时没有入站，写了入站条件的规则不会命中。
+    pub fn matches(&self, inbound: Option<&str>, domain: Option<&str>) -> bool {
+        any_of(&self.inbound, |t| Some(t.as_str()) == inbound)
             && (self.domain.is_empty()
                 || domain.is_some_and(|d| self.domain.iter().any(|p| p.matches(d))))
     }

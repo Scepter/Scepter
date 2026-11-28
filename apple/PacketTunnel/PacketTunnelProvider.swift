@@ -26,6 +26,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let queue = DispatchQueue(label: "com.zayrick.spectra.tunnel.lifecycle", qos: .userInitiated)
     private let log = TunnelLog.shared
     private var state = State.idle
+    /// 用户切换过的分组选择，启动时从文件读出，切换成功后更新并写回。
+    private var selections: [SavedSelection] = []
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         queue.async { [self] in
@@ -67,9 +69,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let fd = spectra_find_utun(&detail)
             guard fd >= 0 else { throw rustFailure("查找 utun", detail) }
 
+            let saved = SavedSelections.load()
+            if let problem = saved.problem { log.write(SPECTRA_LOG_WARN, problem) }
+            selections = saved.selections
+
             let context = Unmanaged.passRetained(run)
             // NE 持有原 fd。Rust 用 F_DUPFD_CLOEXEC 复制，并在停止时关闭自己的副本。
-            guard let instance = spectra_start(config, fd, rustExit, context.toOpaque(), &detail) else {
+            guard let instance = spectra_start(
+                config, SavedSelections.json(selections), fd, rustExit, context.toOpaque(), &detail
+            ) else {
                 context.release()
                 throw rustFailure("启动内核", detail)
             }
@@ -108,6 +116,56 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.log.flush()
             self.cancelTunnelWithError(spectraError(message))
         }
+    }
+
+    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        // 和启动、停止在同一个串行队列上：spectra_groups / spectra_select 不能和 spectra_stop 同时调用
+        queue.async {
+            let response: TunnelResponse
+            do {
+                let request = try JSONDecoder().decode(TunnelRequest.self, from: messageData)
+                guard case .running(_, let instance) = self.state else { throw spectraError("隧道没有在运行") }
+                response = try self.handle(request, instance: instance)
+            } catch {
+                response = TunnelResponse(error: error.localizedDescription)
+            }
+            completionHandler?(try? JSONEncoder().encode(response))
+        }
+    }
+
+    private func handle(_ request: TunnelRequest, instance: OpaquePointer) throws -> TunnelResponse {
+        var response = TunnelResponse()
+        switch request {
+        case .groups:
+            var detail: UnsafeMutablePointer<CChar>?
+            guard let json = spectra_groups(instance, &detail) else { throw rustFailure("读取分组", detail) }
+            defer { spectra_string_free(json) }
+            let data = Data(bytes: json, count: strlen(json))
+            response.groups = try JSONDecoder().decode([GroupState].self, from: data)
+        case .probe(let group):
+            guard !group.utf8.contains(0) else { throw spectraError("分组的名字里有 NUL") }
+            var detail: UnsafeMutablePointer<CChar>?
+            guard spectra_probe(instance, group, &detail) == 0 else { throw rustFailure("测速", detail) }
+        case .select(let group, let member):
+            // 传给 C 时 NUL 后面的部分会被截掉，可能切到别的成员。内核的 tag 里不会有 NUL
+            guard !group.utf8.contains(0), !member.utf8.contains(0) else {
+                throw spectraError("分组或成员的名字里有 NUL")
+            }
+            var detail: UnsafeMutablePointer<CChar>?
+            guard spectra_select(instance, group, member, &detail) == 0 else {
+                throw rustFailure("切换分组", detail)
+            }
+            response.selected = SavedSelection(group: group, member: member)
+            SavedSelections.set(&selections, group: group, member: member)
+            do {
+                try SavedSelections.save(selections)
+            } catch {
+                let message = "已切换，但没能保存，重启后会恢复成原来的：\(error.localizedDescription)"
+                log.write(SPECTRA_LOG_WARN, message)
+                response.saveError = message
+            }
+        }
+        return response
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {

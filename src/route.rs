@@ -8,7 +8,6 @@
 //! 路由可以修改 Metadata，但不碰网络：执行动作是 Tunnel 的事。
 
 use std::fmt;
-use std::sync::Arc;
 
 use ipnet::IpNet;
 
@@ -20,8 +19,8 @@ use crate::session::{Address, Metadata};
 
 /// 一条规则命中后做什么。
 pub enum Action {
-    /// 交给出站。配置里的 `outbound: x` 就是它。
-    Forward(Arc<Outbound>),
+    /// 交给出站（可能是分组，执行时再选到节点）。配置里的 `outbound: x` 就是它。
+    Forward(Outbound),
     /// 这条连接是 DNS 查询，交给 DNS 模块回答（配置里的 `action: hijack-dns`）。
     HijackDns,
 }
@@ -29,7 +28,7 @@ pub enum Action {
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Action::Forward(outbound) => f.write_str(&outbound.tag),
+            Action::Forward(outbound) => f.write_str(outbound.tag()),
             Action::HijackDns => f.write_str("hijack-dns"),
         }
     }
@@ -52,7 +51,7 @@ pub struct Rule {
 
 impl Router {
     /// 规则里的引用已经由 config::build 解析好，这里不再查 tag。
-    pub fn new(rules: Vec<Rule>, final_outbound: Arc<Outbound>) -> Self {
+    pub fn new(rules: Vec<Rule>, final_outbound: Outbound) -> Self {
         Router {
             rules,
             final_action: Action::Forward(final_outbound),
@@ -109,7 +108,7 @@ impl Context<'_> {
             self.resolve_attempted = true;
             let query = Query {
                 domain,
-                inbound: &self.meta.inbound,
+                inbound: Some(&self.meta.inbound),
                 purpose: Purpose::Route,
             };
             match self.dns.resolve(&query).await {
@@ -143,7 +142,7 @@ impl Rule {
             Address::Domain(domain, _) => Some(domain.as_str()),
             Address::Ip(_) => None,
         };
-        if !self.common.matches(&meta.inbound, domain)
+        if !self.common.matches(Some(&meta.inbound), domain)
             || !any_of(&self.port, |&p| p == meta.dst.port())
         {
             return false;

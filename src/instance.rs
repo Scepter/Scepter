@@ -7,6 +7,7 @@ use tokio::task::JoinSet;
 #[cfg(desktop)]
 use crate::config::InboundConfig;
 use crate::config::{self, Config};
+use crate::control::{Control, Selections};
 use crate::dial::Dialer;
 use crate::inbound::{self, Server};
 #[cfg(desktop)]
@@ -20,6 +21,9 @@ pub struct Instance {
     tunnel: Arc<Tunnel>,
     /// 入站，还有开了自动路由时的网络监控。
     tasks: JoinSet<anyhow::Result<()>>,
+    /// 分组的健康检查调度器（见 health/scheduler.rs）。单独放：它永远不会自己结束，
+    /// 放进 `tasks` 的话入站全都结束时 `wait` 也不会返回；停止时第一个取消它。
+    scheduler: JoinSet<()>,
     /// TUN 入站对系统的修改（路由、DNS、防火墙），drop 时撤销。
     #[cfg(desktop)]
     takeovers: Vec<platform::Takeover>,
@@ -70,6 +74,7 @@ impl Instance {
             }));
         }
         Ok(Instance {
+            scheduler: start_scheduler(&tunnel),
             tunnel,
             tasks,
             takeovers,
@@ -84,24 +89,37 @@ impl Instance {
     /// Network Extension 进程自己建的 socket 本来就不走隧道（没开 `includeAllNetworks` 时）。
     /// 返回时所有入站都已经监听好，入站任务已经开始运行。
     ///
+    /// `selections` 是宿主保存的分组选择（见 [`Selections`]），没有就传空的。
+    ///
     /// 只支持 Apple 系统（iOS、macOS）：tun-rs 对交来的 fd 有要求（Linux 上要是 `IFF_NO_PI` 的 TUN），
     /// Apple 上内核会先确认它是 utun；Android 的 VpnService 以后再加。
     #[cfg(target_vendor = "apple")]
     pub async fn start_hosted(
         config: Config,
         tun_fd: std::os::fd::BorrowedFd<'_>,
+        selections: &Selections,
     ) -> anyhow::Result<Self> {
-        let tunnel = Arc::new(config::build::build_hosted(&config, &Dialer::default())?);
+        let tunnel = Arc::new(config::build::build_hosted(
+            &config,
+            &Dialer::default(),
+            selections,
+        )?);
         let mut servers = Vec::new();
         for inbound in config.inbounds {
             servers.push(inbound::bind_hosted(inbound, tunnel.clone(), tun_fd).await?);
         }
         Ok(Instance {
             tasks: spawn(&tunnel, servers),
+            scheduler: start_scheduler(&tunnel),
             tunnel,
             #[cfg(desktop)]
             takeovers: Vec::new(),
         })
+    }
+
+    /// 控制接口，可以在 `Instance` 移走（比如交给等待它的任务）之前取出来。
+    pub fn control(&self) -> Control {
+        Control::new(self.tunnel.clone())
     }
 
     /// 等待内核出错。入站正常情况下一直运行，所以这个函数只会在某个入站出错时返回。
@@ -122,10 +140,22 @@ impl Instance {
     pub async fn stop(mut self) {
         #[cfg(desktop)]
         self.takeovers.clear();
+        // 调度器先停：它被取消后不会再开始新的测试；进行中的测试跟着它的 JoinSet 一起取消
+        self.scheduler.shutdown().await;
         self.tasks.shutdown().await;
         self.tunnel.shutdown().await;
         tracing::info!("已停止");
     }
+}
+
+/// 入站都监听好之后才开始健康检查：`build` 不起任务（预检也会 build）。
+/// 没有分组时不起（也就没有可测的）。
+fn start_scheduler(tunnel: &Arc<Tunnel>) -> JoinSet<()> {
+    let mut scheduler = JoinSet::new();
+    if !tunnel.groups().is_empty() {
+        scheduler.spawn(tunnel.track(crate::health::run(tunnel.clone())));
+    }
+    scheduler
 }
 
 /// 开始运行已经监听好的入站。

@@ -1,0 +1,326 @@
+//! 调度器：一个实例一个任务，决定什么时候测什么（docs/design/groups.md 6.3）。
+//!
+//! - 定时：活跃的自动分组按自己的 `interval` 到期时测一轮（它每个直接成员现在的叶节点）；空闲的不测。
+//! - 请求：手动测试、空闲后又被用到（[`Requests::groups`]），立即测一轮；
+//!   正常流量拨节点失败（[`Requests::passive`]），测那一个。
+//! - 排队：要测的键（节点 + 条件）进一个先进先出的队列，有空位（`limits.probes`）才起任务。
+//!   同一个键同时只在队列里或正在测一次，所以队列长度不超过节点数 × 条件数，不会有成员永远排不上。
+//! - 发布：一个分组只在自己这一轮测完后才按新结果重新算，别的分组测完、被动测试、用户切换都不会
+//!   让它用上半轮的结果。这样最终的选择不因结果回来的先后而不同。
+//!
+//! 由 `Instance` 启动之后起、停止时第一个取消（`build` 不起任务）。测试在子任务里，
+//! 也登记在 `Tunnel` 上，停止时一起等它们结束。
+
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use super::{Checker, Failure, Key, probe};
+use crate::outbound::{Group, Outbound};
+use crate::tunnel::Tunnel;
+
+/// 调度器的 future 存在期间 `Checker::is_running` 为 true：建 future 时就置上（不等任务第一次运行，
+/// 否则刚启动时的手动测试会被拒绝），future 被 drop（结束、被取消，包括还没运行就被取消）时改回 false。
+struct Running(Arc<Checker>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::Relaxed);
+    }
+}
+
+/// 返回调度器的 future。调用时就算开始运行。
+pub fn run(tunnel: Arc<Tunnel>) -> impl Future<Output = ()> + Send + 'static {
+    let checker = tunnel.checker().clone();
+    checker.running.store(true, Ordering::Relaxed);
+    let running = Running(checker);
+    async move {
+        let _running = running;
+        schedule(tunnel).await
+    }
+}
+
+async fn schedule(tunnel: Arc<Tunnel>) {
+    let checker = tunnel.checker().clone();
+    let groups = tunnel.groups().len();
+    let mut scheduler = Scheduler {
+        limit: tunnel.probe_limit(),
+        tunnel,
+        checker,
+        next_due: vec![None; groups],
+        rounds: vec![HashSet::new(); groups],
+        unpublished: vec![false; groups],
+        deferred: BTreeSet::new(),
+        queue: VecDeque::new(),
+        queued: HashSet::new(),
+        running: HashSet::new(),
+        probes: JoinSet::new(),
+    };
+    scheduler.run().await
+}
+
+struct Scheduler {
+    tunnel: Arc<Tunnel>,
+    checker: Arc<Checker>,
+    /// 同时最多几个测试（`limits.probes`）。
+    limit: usize,
+    /// 每个分组下次定时测试的时间。None = 还没测过（活跃时立即测）。
+    next_due: Vec<Option<Instant>>,
+    /// 每个分组这一轮还在等的测试。不为空 = 这一轮没测完：不开始新的一轮，也不重新计算它。
+    rounds: Vec<HashSet<Key>>,
+    /// 这一轮测完了、但还在等子组测完，没有按新结果算过。只要有一个为 true，所有分组都暂不开始
+    /// 新的一轮（见 [`holding`](Self::holding)）。
+    unpublished: Vec<bool>,
+    /// 因为上面的原因推迟的请求，暂停结束时和到期的分组一起开始，不丢掉。
+    deferred: BTreeSet<usize>,
+    /// 等空位的测试，先进先出；`queued` 是同样的内容，用来去重。
+    queue: VecDeque<Key>,
+    queued: HashSet<Key>,
+    /// 正在测的。
+    running: HashSet<Key>,
+    probes: JoinSet<(Key, Result<Duration, Failure>)>,
+}
+
+impl Scheduler {
+    async fn run(&mut self) {
+        loop {
+            self.dispatch();
+            self.fill();
+            let wake = self.next_wake();
+            let sleep = async {
+                match wake {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    // 没有要定时测的分组：只等请求
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                Some(joined) = self.probes.join_next() => match joined {
+                    Ok((key, result)) => self.finished(key, result),
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => std::panic::resume_unwind(e.into_panic()),
+                },
+                () = self.checker.notify.notified() => {}
+                // 定时到了。顺便按现在的时间重新算，结果过期的成员变成未知
+                () = sleep => self.recompute(),
+            }
+        }
+    }
+
+    /// 处理请求，开始到期的一轮。
+    fn dispatch(&mut self) {
+        let now = Instant::now();
+        let now_ms = self.checker.now_ms();
+        let requests = self.checker.take_requests();
+        // 手动测试、空闲后又被用到：先按现有的结果重新算一次（空闲期间结果可能过期了，
+        // 别的分组可能刚测过同样的节点），再开始测
+        if requests.recompute || !requests.groups.is_empty() {
+            self.recompute();
+        }
+        let groups = self.tunnel.groups().to_vec();
+        let holding = self.holding();
+        let mut requested = std::mem::take(&mut self.deferred);
+        requested.extend(requests.groups);
+        for group in &groups {
+            let id = group.id();
+            if !self.rounds[id].is_empty() {
+                continue;
+            }
+            let wanted = requested.contains(&id);
+            if holding {
+                if wanted {
+                    self.deferred.insert(id);
+                }
+                continue;
+            }
+            let due = group.is_active(now_ms) && self.next_due[id].is_none_or(|t| now >= t);
+            if wanted || due {
+                self.start_round(group, now);
+            }
+        }
+        for key in requests.passive {
+            self.enqueue(key);
+        }
+    }
+
+    /// 测一轮：分组每个直接成员现在的叶节点（同一个节点只测一次）。
+    fn start_round(&mut self, group: &Group, now: Instant) {
+        let id = group.id();
+        if group.is_auto() {
+            // 各分组错开一点，不要同时开始
+            let spread = group.interval() * u32::try_from(id % 8).unwrap_or(0) / 80;
+            self.next_due[id] = Some(now + group.interval() + spread);
+        }
+        for member in group.members() {
+            let key = Key {
+                node: member.peek_node(),
+                condition: group.condition().clone(),
+            };
+            if self.rounds[id].insert(key.clone()) {
+                self.enqueue(key);
+            }
+        }
+        tracing::debug!(
+            "分组 {} 开始测试 {} 个节点",
+            group.tag(),
+            self.rounds[id].len()
+        );
+    }
+
+    /// 放进队列。已经在排队或者正在测就不重复放：结果出来时，等它的每一轮都会收到。
+    fn enqueue(&mut self, key: Key) {
+        if self.running.contains(&key) || !self.queued.insert(key.clone()) {
+            return;
+        }
+        self.queue.push_back(key);
+    }
+
+    /// 有空位就从队列里取出来开始测。
+    fn fill(&mut self) {
+        while self.running.len() < self.limit {
+            let Some(key) = self.queue.pop_front() else {
+                return;
+            };
+            self.queued.remove(&key);
+            self.running.insert(key.clone());
+            let tunnel = self.tunnel.clone();
+            self.probes.spawn(self.tunnel.track(async move {
+                let result = probe(&key.node, &key.condition, tunnel.dns()).await;
+                (key, result)
+            }));
+        }
+    }
+
+    fn finished(&mut self, key: Key, result: Result<Duration, Failure>) {
+        match &result {
+            Ok(delay) => tracing::debug!("{} 测试成功 {delay:?}", key.node.tag),
+            Err(e) => tracing::debug!("{} 测试失败: {e}", key.node.tag),
+        }
+        self.checker
+            .health
+            .record(&key.condition, &key.node.tag, result, Instant::now());
+        self.running.remove(&key);
+        let mut in_round = false;
+        let mut round_done = false;
+        for (id, round) in self.rounds.iter_mut().enumerate() {
+            if round.remove(&key) {
+                in_round = true;
+                if round.is_empty() {
+                    round_done = true;
+                    self.unpublished[id] = true;
+                }
+            }
+        }
+        // 有分组的一轮测完了，或者是被动测试：重新算（还在测的分组不算，见 recompute）
+        if round_done || !in_round {
+            self.recompute();
+        }
+    }
+
+    /// 自动分组按依赖顺序（内层在前）重新算，用同一个时刻。
+    ///
+    /// 分组自己、或者它经过的子分组还有一轮没测完时跳过，等它们都测完再算：否则先回来的结果
+    /// 在容差内会被留下来，最终选择取决于结果回来的先后。父组排在子组后面，子组测完的那一次
+    /// 重新计算里，子组先发布新选择，父组再按它评分。
+    ///
+    /// 子组换了节点后，父组可能还没有这个节点在自己测试条件下的结果（条件不同）：活跃的话补测一轮。
+    fn recompute(&mut self) {
+        let now = Instant::now();
+        let now_ms = self.checker.now_ms();
+        let groups = self.tunnel.groups().to_vec();
+        let busy = self.busy();
+        let mut resample = Vec::new();
+        for group in &groups {
+            if busy[group.id()] {
+                continue;
+            }
+            group.recompute(now);
+            self.unpublished[group.id()] = false;
+            let missing = || {
+                group.members().iter().any(|m| {
+                    let node = m.peek_node();
+                    self.checker
+                        .health
+                        .get(group.condition(), &node.tag)
+                        .is_none()
+                })
+            };
+            if group.is_auto() && group.is_active(now_ms) && missing() {
+                resample.push(group.clone());
+            }
+        }
+        let holding = self.holding();
+        for group in resample {
+            if self.rounds[group.id()].is_empty() && !holding {
+                self.start_round(&group, now);
+            }
+        }
+    }
+
+    /// 每个分组忙不忙：自己、或者它一路往下的子分组正在测一轮。
+    /// 按 `Tunnel::groups` 的顺序（子组在前）一遍算完，共用的子组只算一次。
+    fn busy(&self) -> Vec<bool> {
+        let groups = self.tunnel.groups();
+        let mut busy = vec![false; groups.len()];
+        for group in groups {
+            busy[group.id()] = !self.rounds[group.id()].is_empty()
+                || group
+                    .members()
+                    .iter()
+                    .any(|m| matches!(m, Outbound::Group(g) if busy[g.id()]));
+        }
+        busy
+    }
+
+    /// 有分组测完了一轮、在等子组发布时，所有分组都暂不开始新的一轮。
+    ///
+    /// 只挡住等待者的子组不够：子组一轮接一轮地测（一轮比 interval 还长时），或者两个父组共用一个子组、
+    /// 轮流挡住它，都可能让父组或者被推迟的请求永远轮不到。全局暂停时，正在测的照常测完、
+    /// 测完的就能发布，所以暂停一定会结束；结束时到期的分组和推迟的请求在同一次一起开始，谁都不会一直排不上。
+    /// 只有父组等子组时才会暂停，平时没有影响。
+    fn holding(&self) -> bool {
+        self.unpublished.iter().any(|&u| u)
+    }
+
+    /// 下次要醒来定时测试的时间。正在测的分组不算：它的下一轮要等这一轮测完（测完会叫醒循环），
+    /// 算上的话，一轮比 `interval` 还长时会一直空转。
+    /// 暂停（`holding`）期间不定时醒：暂停在处理测试结果的那次循环里结束，循环本来就醒着。
+    fn next_wake(&self) -> Option<Instant> {
+        let now_ms = self.checker.now_ms();
+        if self.holding() {
+            return None;
+        }
+        self.tunnel
+            .groups()
+            .iter()
+            .filter(|g| g.is_active(now_ms) && self.rounds[g.id()].is_empty())
+            .map(|g| self.next_due[g.id()].unwrap_or_else(Instant::now))
+            .min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::config::{Config, build::build};
+
+    /// future 还没运行就被 drop（比如启动后马上停止）时，也要改回"没在运行"。
+    #[test]
+    fn running_flag() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds: [{ tag: g, type: selector, members: [direct] }, { tag: direct, type: direct }]
+route: { final: g }";
+        let tunnel = Arc::new(build(&Config::parse(text).unwrap(), &Default::default()).unwrap());
+        assert!(!tunnel.checker().is_running(), "build 不起调度器");
+        let future = super::run(tunnel.clone());
+        assert!(tunnel.checker().is_running(), "建好 future 就算在运行");
+        drop(future);
+        assert!(!tunnel.checker().is_running());
+    }
+}
