@@ -85,10 +85,10 @@ src/
 ├── inbound/          入站：`bind` 按配置监听；握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用；tun 把 IP 包变成连接和包）
 ├── outbound/         出站：节点（direct、socks）和分组（group.rs）
 ├── health/           分组的健康检查：健康表、HTTP 测试（probe.rs）、调度器（scheduler.rs）
-└── dns/              分流表、缓存、报文、上游（udp）
+└── dns/              分流表、缓存、报文、上游（udp）、fake-ip 地址池（fakeip）、real-ip 反查表（reverse）
 ```
 
-功能来了再加文件，不提前建空目录。以后大概会有：`dns/` 下的 doh、fakeip、hosts、`provider/`；`platform/` 里还会加 Android 的 protect（见 [platform.md](design/platform.md)）。
+功能来了再加文件，不提前建空目录。以后大概会有：`dns/` 下的 doh、hosts、`provider/`；`platform/` 里还会加 Android 的 protect（见 [platform.md](design/platform.md)）。
 
 ---
 
@@ -98,13 +98,13 @@ src/
 |---|---|---|
 | `Instance` | 持有入站任务；启动时一次性检查配置和端口；`stop` 取消入站后等所有登记过的任务（连接、UDP 映射和它的子任务）结束；DNS 查询、连接尝试不另开任务 | 不初始化日志、不读文件、不建运行时 |
 | `config::build` | 把 tag 引用变成对象（路由规则直接拿着 `Outbound`），检查引用是否存在；分组按依赖顺序建，检查成环 | 运行时不再按字符串查找 |
-| `Metadata` | 一条连接的数据：入站、来源、目标、路由时的解析结果 | 不调 DNS、不做判断 |
+| `Metadata` | 一条连接的数据：入站、来源、目标、路由时的解析结果、real-ip 反查出的域名提示（只给域名规则用） | 不调 DNS、不做判断 |
 | `Router` | 按顺序匹配，返回 `Action`（`Forward(出站)` 或 `HijackDns`）；途中执行修改类规则（`override`）；需要 IP 时惰性解析 | 不连接、不转发 |
 | `Tunnel` | 执行 Action：是分组就先选到节点（每条连接、每个 UDP flow 只选一次）；限时；转发；以后的连接统计也放这里 | 不解析协议 |
 | `UdpSession` | 一个入站会话的映射表：每个来源一个映射任务，任务里管 flow、通道、空闲回收，收回包 | 不碰入站协议（socks5 包头由入站处理） |
 | `Outbound` | `Node`（真正拨号）或 `Group`（从成员里选），`pick` 选到节点。`Node::connect` 返回通用的 `Stream`，`connect_packet` 返回报文通道 `Packet` | 不自己建 socket，走 `dial`；分组不拨号 |
 | `dial` | 建 TCP/UDP socket、Happy Eyeballs、防回环（`Protect`）；以后 detour 也接在这里 | 不决定该连哪个 IP（那是出站的 `resolve` 设置） |
-| `Dns` | 两层：`exchange` 回答客户端（完整报文）；`resolve` / `lookup` 给内核要 IP（带来源服务器）。两层共用分流表，都经过 `Server::exchange` 收发 | 客户端查询暂不走缓存（见第 6 节） |
+| `Dns` | 两层：`exchange` 回答客户端（完整报文，fake-ip 在本地构造）；`resolve` / `lookup` 给内核要 IP（带来源服务器）。两层共用分流表，都经过 `Server::exchange` 收发。`reverse` 给 Tunnel 反查目标 IP：假 IP 换回域名，真实 IP 给出提示 | 客户端查询暂不走缓存（见第 6 节） |
 
 ---
 
@@ -197,7 +197,7 @@ DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能�
 
 | 修改项 | 改什么 | 要注意 |
 |---|---|---|
-| `override` | 目标 | 已实现。UDP 的 flow 仍按客户端原来的目标记（`tunnel/udp/mapping.rs`），独占一个通道，回包换回原来的目标 |
+| `override` | 目标 | 已实现。UDP 的 flow 仍按客户端原来的目标记（`tunnel/udp/mapping.rs`），独占一个通道，回包换回原来的目标。fake-ip 反查（路由之前，不是规则）换回域名的 flow 也这样 |
 | 嗅探（`sniff`） | 从 TLS SNI / HTTP Host 读出域名，补到连接上 | 要读客户端的数据，而 Router 拿不到流。到时要由 Tunnel 在路由前读好交给 Router，或者让 Router 能请求"读一下"；读到的数据还要原样交给出站 |
 | IPv4/IPv6 策略（README 待定第 10 条） | 这条连接解析时用哪种协议 | 改了以后，已有的解析结果是否作废（约定 3） |
 | 预先解析（`resolve`） | 立即解析目标，结果记到连接上 | 和惰性解析的关系：等于提前让 `Context` 解析一次，可以指定服务器 |
@@ -219,4 +219,9 @@ DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能�
 | TUN 写网卡在收包循环里就地等，没有单独的写任务：网卡写满时（Windows 的 tun-rs 会重试最多约 5 秒）两个方向一起停；写失败（包太大等）只记 debug 日志，丢掉这个包 | 真遇到写阻塞拖慢收包时再拆出写任务 |
 | TUN 不处理 ICMP，开了 `auto-route` 后 ping 不通 | 需要时转发 ICMP（比如 direct 出站用系统的 ICMP socket） |
 | 自动路由时默认网卡变了，已有的 TCP 连接和 UDP 映射全部关掉（同 sing-box），客户端重连时走新网卡；正在建立、还没开始转发的连接不关 | 不打算迁移连接 |
+| 内核自己的解析（路由、直连拨号）不过滤落在 fake-ip 地址池里的结果：上游本身是另一个 fake-ip 系统（路由器上的 Clash）时，这类地址经物理网卡出去是能用的。但桌面上不开 `auto-route`、手动把同一网段路由进本机 TUN 时，direct 拨这种地址会绕回本机，被当成映射表里别的域名。客户端查询的应答落在池里时回答 SERVFAIL | 两个 fake-ip 系统叠在一起时，地址池要错开 |
+| fake-ip 映射表不落盘，重启后靠随机起始代数让旧地址多半变成 miss（README 第 7 节第 8 条） | 需要时持久化（发号前先落盘预留一段代数） |
+| fake-ip 的 UDP flow 独占通道（回包要换回假 IP），失去跨目标的 EIM，经过 socks5 时每个 flow 多一次 UDP ASSOCIATE；回包的发送方一律是"假 IP:原端口"，对方换端口回复的协议（TFTP）不通 | 需要时按 flow 记下对方实际端口 |
+| fake-ip 对 HTTPS / SVCB 回答空结果，丢掉了 ECH 和 HTTP/3 提示 | 需要时改成去掉地址提示、保留其余参数 |
+| real-ip 反查同一个 IP 后写覆盖，CDN 共用 IP 时提示可能是别的域名 | 只是提示；需要时再加歧义标记 |
 | TCP 连接没有空闲超时，只开了 keepalive（5 分钟后开始探测，间隔 75 秒，同 sing-box）：对方还在、只是不说话的连接一直占着名额 | 需要时按入站加空闲超时 |

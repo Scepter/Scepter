@@ -25,11 +25,11 @@ use tokio_util::task::task_tracker::TrackedFuture;
 
 use crate::config::LimitsConfig;
 use crate::dial::Stream;
-use crate::dns::Dns;
+use crate::dns::{Dns, Reversed};
 use crate::health::{Checker, Key};
 use crate::outbound::{Group, Picked};
 use crate::route::{Action, Router};
-use crate::session::Metadata;
+use crate::session::{Address, Metadata};
 
 /// 从开始路由到连接建立，最多花多久。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -194,27 +194,73 @@ impl Tunnel {
     /// 路由，是分组的话选到节点，记一条日志。TCP 连接和 UDP flow 共用。
     /// 只在这里选一次：之后拨号、建 UDP 通道、解析目标都用选出来的节点，期间切换选择也不影响它
     /// （docs/design/groups.md 3.1）。
+    ///
+    /// 路由前先反查一次目标 IP（[`Dns::reverse`]）：假 IP 换回域名，之后和客户端直接给出域名一样处理
+    /// （UDP 的 flow 仍按假 IP 记，回包换回假 IP，见 udp/mapping.rs）；查不到映射的假 IP 不能猜，拒绝。
+    /// 真实 IP 的反查结果只记成提示。
     async fn route(&self, meta: &mut Metadata) -> io::Result<Target> {
-        // 规则可能改写目标（override），日志里两个都要
-        let original = meta.dst.clone();
-        let (target, action) = match self.router.route(meta, &self.dns).await {
-            Action::Forward(outbound) => match outbound.pick() {
-                Ok(picked) => {
-                    let action = picked.to_string();
-                    (Ok(Target::Forward(picked)), action)
+        // 日志要的原目标、反查结果只在要记日志时才复制和格式化：每条新连接、每个新的 UDP flow 都走这里
+        let log = tracing::enabled!(tracing::Level::INFO);
+        // 反查、规则（override）都可能改写目标，日志里都要
+        let original = log.then(|| meta.dst.clone());
+        if let Address::Ip(addr) = meta.dst {
+            match self.dns.reverse(addr.ip()) {
+                Reversed::None => {}
+                Reversed::Fake(Some((domain, lease))) => {
+                    meta.dst = Address::Domain(domain.to_string(), addr.port());
+                    meta.fake = Some(lease);
                 }
-                Err(e) => {
-                    let action = format!("{} ({e})", outbound.tag());
-                    (Err(e), action)
+                Reversed::Fake(None) => {
+                    tracing::info!(
+                        "[{}] {} {} => {addr} 是没有映射的假 IP（已经回收，或者内核重启过），拒绝",
+                        meta.inbound,
+                        meta.network,
+                        meta.source
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("假 IP {} 没有对应的域名", addr.ip()),
+                    ));
                 }
-            },
-            Action::HijackDns => (Ok(Target::Dns), "hijack-dns".to_string()),
+                Reversed::Hint(domain) => meta.domain_hint = Some(domain),
+            }
+        }
+        // 规则 override 时提示会清掉，日志要的是路由前的
+        let restored = log.then(|| (meta.dst.clone(), meta.domain_hint.clone()));
+        let action = self.router.route(meta, &self.dns).await;
+        let target = match action {
+            Action::Forward(outbound) => outbound.pick().map(Target::Forward),
+            Action::HijackDns => Ok(Target::Dns),
         };
-        let m = &*meta;
-        let dst = if m.dst == original {
-            original.to_string()
-        } else {
-            format!("{original} (override {})", m.dst)
+        if let (Some(original), Some((restored, hint))) = (original, restored) {
+            self.log_route(meta, &original, &restored, hint, action, &target);
+        }
+        target
+    }
+
+    /// 记一条路由日志：原目标，反查（fake-ip 换回的域名、real-ip 提示）、override 之后的目标，结果。
+    fn log_route(
+        &self,
+        m: &Metadata,
+        original: &Address,
+        restored: &Address,
+        hint: Option<Arc<str>>,
+        action: &Action,
+        target: &io::Result<Target>,
+    ) {
+        let mut dst = original.to_string();
+        if restored != original {
+            dst.push_str(&format!(" (fake-ip {restored})"));
+        } else if let Some(hint) = hint {
+            dst.push_str(&format!(" (hint {hint})"));
+        }
+        if m.dst != *restored {
+            dst.push_str(&format!(" (override {})", m.dst));
+        }
+        let action = match (action, target) {
+            (_, Ok(Target::Forward(picked))) => picked.to_string(),
+            (Action::Forward(outbound), Err(e)) => format!("{} ({e})", outbound.tag()),
+            _ => action.to_string(),
         };
         match &m.resolved {
             Some(r) => tracing::info!(
@@ -232,7 +278,6 @@ impl Tunnel {
                 m.source
             ),
         }
-        target
     }
 
     /// 在客户端和对端之间转发，直到连接结束。
@@ -294,7 +339,7 @@ impl Tunnel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Address, Network};
+    use crate::session::Network;
 
     /// reset 关掉正在转发的连接，之后的连接不受之前的 reset 影响。
     #[tokio::test]

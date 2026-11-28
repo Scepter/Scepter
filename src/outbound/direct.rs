@@ -88,6 +88,7 @@ impl Direct {
             domain,
             inbound: dial.inbound,
             purpose: Purpose::Dial(tag),
+            qtype: None,
         };
         // 先算出"这次该问谁"，再和路由时的 resolved_by 比较
         let server = match &self.server {

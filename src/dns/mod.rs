@@ -4,21 +4,26 @@
 //! - [`Dns::exchange`]：客户端发来的查询（purpose=client），返回完整的应答报文，原样交给客户端
 //! - [`Dns::resolve`] / [`Dns::lookup`]：内核自己要 IP（路由、拨号），返回 IP 和"出自哪个服务器"
 //!
-//! 两层最终都通过 [`Server::exchange`] 收发报文。以后的 DoH、fake-ip、hosts 都是一种 Server，
-//! 只换这一层。
+//! 两层最终都通过 [`Server::exchange`] 收发报文。以后的 DoH、hosts 都是一种 Server，只换这一层。
+//!
+//! fake-ip 也是一种 Server（[`fakeip`]），只回答客户端的查询（加载配置时保证），在本地构造应答。
+//! 连接的目标是 IP 时，[`Dns::reverse`] 按它找回域名：假 IP 查映射表，真实 IP 查 real-ip 反查表（[`reverse`]）。
 //!
 //! 第一版只做设计里的最小子集：
-//! - 服务器只支持 `udp://`，查询都从本机直接发出（还没有 `detour`）
-//! - 分流表的条件：`inbound`、`domain`、`purpose`、`outbound`
+//! - 上游服务器只支持 `udp://`，查询都从本机直接发出（还没有 `detour`）
+//! - 分流表的条件：`inbound`、`domain`、`purpose`、`outbound`、`qtype`
 //! - 只有内核自己的解析走缓存；客户端的查询每次都转发给上游
 //!
-//! 还没有：DNS 入站、fake-ip、DoH、hosts 文件。
+//! 还没有：DNS 入站、DoH、hosts 文件。
 
 mod cache;
+mod fakeip;
 mod message;
+mod reverse;
 mod udp;
 
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -27,13 +32,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use ipnet::IpNet;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use self::cache::Cache;
-use self::message::RecordType;
+use self::fakeip::FakeIp;
+pub use self::fakeip::Lease;
+use self::message::{Question, Rcode, RecordType};
+use self::reverse::Reverse;
 use crate::config::{
-    DnsConfig, DnsRuleConfig, DnsServerConfig, LimitsConfig, POLICY, PurposeConfig,
+    DnsConfig, DnsRuleConfig, DnsServerConfig, DnsServerKind, LimitsConfig, POLICY, PurposeConfig,
+    QtypeConfig,
 };
 use crate::dial::Dialer;
 use crate::rule::{Common, any_of};
@@ -43,6 +53,17 @@ const LATE_FAMILY_WAIT: Duration = Duration::from_millis(50);
 /// 一个查询从排队到收到应答最多多久。名额满了排队的时间也算在里面，
 /// 否则上游一直不回时，排在后面的查询会一直挂着。
 const QUERY_TIMEOUT: Duration = udp::MAX_TIME.saturating_add(Duration::from_secs(1));
+/// fake-ip 应答的 TTL（秒）。映射表保证发出去的地址在这段时间内不被回收。
+/// 短一些，内核重启后应用缓存着的旧假 IP 很快就会过期重查。
+const FAKE_TTL: u32 = 30;
+/// 指向 fake-ip 的规则能写的 qtype。HTTPS、SVCB 由 fake-ip 回答空结果：
+/// 它们的 `ipv4hint` / `ipv6hint` 带着真实 IP，转发给上游的话应用可能直接连真实 IP，绕过假 IP。
+const FAKE_QTYPES: [QtypeConfig; 4] = [
+    QtypeConfig::A,
+    QtypeConfig::Aaaa,
+    QtypeConfig::Https,
+    QtypeConfig::Svcb,
+];
 
 /// 是谁在问。分流表可以按它区分。
 #[derive(Clone, Copy, Debug)]
@@ -72,21 +93,62 @@ pub struct Query<'a> {
     /// 连接或查询从哪个入站进来。内核自己拨号（健康检查）时为 None，写了 `inbound` 条件的规则不命中。
     pub inbound: Option<&'a str>,
     pub purpose: Purpose<'a>,
+    /// 记录类型。只有客户端的查询有（内核自己解析时 A、AAAA 一起查）。
+    pub qtype: Option<u16>,
 }
 
-/// 一台上游 DNS 服务器。
-#[derive(Debug)]
+/// 一台 DNS 服务器：上游，或者 fake-ip。
 pub struct Server {
     pub tag: String,
-    addr: SocketAddr,
-    dialer: Dialer,
+    kind: Kind,
+}
+
+enum Kind {
+    Udp {
+        addr: SocketAddr,
+        dialer: Dialer,
+    },
+    /// 地址池全内核一份，[`Dns`] 上也拿着一份，给反查用。
+    Fake(Arc<FakeIp>),
+}
+
+impl fmt::Debug for Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.tag)
+    }
 }
 
 impl Server {
-    fn new(config: &DnsServerConfig, dialer: &Dialer) -> anyhow::Result<Self> {
+    fn new(
+        config: &DnsServerConfig,
+        limits: &LimitsConfig,
+        dialer: &Dialer,
+    ) -> anyhow::Result<Self> {
         let tag = &config.tag;
-        let host = config
+        if config.kind == Some(DnsServerKind::FakeIp) {
+            if config.address.is_some() {
+                bail!("DNS 服务器 {tag}：fake-ip 不写 address");
+            }
+            let fake = FakeIp::new(
+                config.inet4_range,
+                config.inet6_range,
+                limits.fake_ip,
+                Duration::from_secs(FAKE_TTL.into()),
+            )
+            .with_context(|| format!("DNS 服务器 {tag}"))?;
+            return Ok(Server {
+                tag: tag.clone(),
+                kind: Kind::Fake(Arc::new(fake)),
+            });
+        }
+        if config.inet4_range.is_some() || config.inet6_range.is_some() {
+            bail!("DNS 服务器 {tag}：inet4-range、inet6-range 只有 type: fake-ip 才写");
+        }
+        let address = config
             .address
+            .as_deref()
+            .with_context(|| format!("DNS 服务器 {tag}：缺少 address"))?;
+        let host = address
             .strip_prefix("udp://")
             .with_context(|| format!("DNS 服务器 {tag}：目前只支持 udp://"))?;
         // 支持 1.1.1.1、1.1.1.1:53、[2606:4700::1111]:53、2606:4700::1111
@@ -101,9 +163,18 @@ impl Server {
             })?;
         Ok(Server {
             tag: tag.clone(),
-            addr,
-            dialer: dialer.clone(),
+            kind: Kind::Udp {
+                addr,
+                dialer: dialer.clone(),
+            },
         })
+    }
+
+    fn fake(&self) -> Option<&Arc<FakeIp>> {
+        match &self.kind {
+            Kind::Fake(fake) => Some(fake),
+            Kind::Udp { .. } => None,
+        }
     }
 
     /// 发一个查询报文，用 `parse` 检查并解析应答，规则见 [`udp::exchange`]。
@@ -112,7 +183,14 @@ impl Server {
         request: &[u8],
         parse: impl Fn(&[u8]) -> io::Result<T>,
     ) -> io::Result<T> {
-        udp::exchange(&self.dialer, self.addr, request, parse).await
+        match &self.kind {
+            Kind::Udp { addr, dialer } => udp::exchange(dialer, *addr, request, parse).await,
+            // 加载配置时保证内核自己的解析不会选到 fake-ip
+            Kind::Fake(_) => Err(io::Error::other(format!(
+                "{} 是 fake-ip，不能用来真解析",
+                self.tag
+            ))),
+        }
     }
 }
 
@@ -130,17 +208,33 @@ struct Rule {
     common: Common,
     purpose: Vec<PurposeConfig>,
     outbound: Vec<String>,
+    qtype: Vec<u16>,
     server: Arc<Server>,
 }
 
 impl Rule {
     fn new(config: &DnsRuleConfig, servers: &HashMap<String, Arc<Server>>) -> anyhow::Result<Self> {
         let m = &config.matcher;
+        let server = find(servers, &config.server)?;
+        let client_only = m.purpose == [PurposeConfig::Client];
+        if !m.qtype.is_empty() && !client_only {
+            bail!("写了 qtype 就要写 purpose: client（只有客户端的查询带着记录类型）");
+        }
+        if server.fake().is_some() {
+            // fake 只回答客户端的查询：路由、拨号拿到假 IP 就全乱了（docs/design/README.md 4.1）
+            if !client_only {
+                bail!("指向 fake-ip 的规则要写 purpose: client");
+            }
+            if m.qtype.is_empty() || m.qtype.iter().any(|t| !FAKE_QTYPES.contains(t)) {
+                bail!("指向 fake-ip 的规则要写 qtype，只能是 A、AAAA、HTTPS、SVCB");
+            }
+        }
         Ok(Rule {
             common: Common::new(&m.inbound, &m.domain),
             purpose: m.purpose.clone(),
             outbound: m.outbound.clone(),
-            server: find(servers, &config.server)?,
+            qtype: m.qtype.iter().map(|t| t.code()).collect(),
+            server,
         })
     }
 
@@ -152,6 +246,7 @@ impl Rule {
         };
         self.common.matches(query.inbound, Some(query.domain))
             && any_of(&self.purpose, |&p| p == query.purpose.kind())
+            && any_of(&self.qtype, |&t| Some(t) == query.qtype)
             && (self.outbound.is_empty()
                 || outbound.is_some_and(|o| self.outbound.iter().any(|t| t == o)))
     }
@@ -162,6 +257,21 @@ pub struct Dns {
     rules: Vec<Rule>,
     final_server: Arc<Server>,
     upstream: Arc<Upstream>,
+    /// fake-ip 的地址池（配了 fake-ip 服务器时）。
+    fake: Option<Arc<FakeIp>>,
+    /// real-ip 反查表（开了 `reverse-mapping` 时）。
+    reverse: Option<Reverse>,
+}
+
+/// 连接目标是 IP 时，它对应的域名（[`Dns::reverse`]）。
+pub enum Reversed {
+    /// 不在假 IP 段里，也没有反查记录。
+    None,
+    /// 假 IP：域名可信，连接的目标换成它；还有这时的映射，UDP flow 拿着它检查映射还在不在。
+    /// 没有映射时为 None（已经回收，或者内核重启过），连接要拒绝。
+    Fake(Option<(Arc<str>, Lease)>),
+    /// 真实 IP 的反查记录：只是提示，只用来匹配域名规则。
+    Hint(Arc<str>),
 }
 
 /// 真正发给上游的那部分：缓存和查询名额。拨号时没等到的查询（见 [`Late`]）要带着走，所以单独放在 Arc 里。
@@ -174,36 +284,79 @@ struct Upstream {
 impl Dns {
     pub fn new(config: &DnsConfig, limits: &LimitsConfig, dialer: &Dialer) -> anyhow::Result<Self> {
         let mut servers = HashMap::new();
+        let mut fake = None;
         for c in &config.servers {
             if c.tag == POLICY {
                 bail!("DNS 服务器不能叫 `{POLICY}`，这个名字留给直连出站的 resolve.server");
             }
-            if servers
-                .insert(c.tag.clone(), Arc::new(Server::new(c, dialer)?))
-                .is_some()
-            {
+            let server = Arc::new(Server::new(c, limits, dialer)?);
+            if let Some(pool) = server.fake() {
+                // 映射表全内核一份：两个池的话，连接反查时还得猜是哪个
+                if fake.replace(pool.clone()).is_some() {
+                    bail!("最多一个 fake-ip 服务器");
+                }
+                pool.log_capacity(&c.tag);
+            }
+            if servers.insert(c.tag.clone(), server).is_some() {
                 bail!("DNS 服务器 tag `{}` 重复", c.tag);
             }
         }
-        let rules = config
+        let rules: Vec<Rule> = config
             .rules
             .iter()
-            .map(|r| Rule::new(r, &servers))
+            .enumerate()
+            .map(|(i, r)| {
+                Rule::new(r, &servers).with_context(|| format!("第 {} 条 DNS 规则", i + 1))
+            })
             .collect::<anyhow::Result<_>>()?;
+        let final_server = find(&servers, &config.final_server)?;
+        if final_server.fake().is_some() {
+            bail!("dns.final 不能是 fake-ip：内核自己的解析也会落到它");
+        }
+        if fake.is_some() {
+            warn_hints(&rules);
+        }
         Ok(Dns {
-            final_server: find(&servers, &config.final_server)?,
+            final_server,
             servers,
             rules,
             upstream: Arc::new(Upstream {
                 cache: Cache::new(limits.dns_cache),
                 inflight: Semaphore::new(limits.dns_inflight),
             }),
+            fake,
+            reverse: config
+                .reverse_mapping
+                .then(|| Reverse::new(limits.reverse_mapping)),
         })
     }
 
-    /// 按 tag 找服务器。加载配置时用，找不到就报错。
+    /// 按 tag 找真解析用的服务器（直连的 `resolve.server`、节点的 `server-resolve`）。
+    /// 加载配置时用，找不到或者是 fake-ip 时报错。
     pub fn server(&self, tag: &str) -> anyhow::Result<Arc<Server>> {
-        find(&self.servers, tag)
+        let server = find(&self.servers, tag)?;
+        if server.fake().is_some() {
+            bail!("DNS 服务器 `{tag}` 是 fake-ip，不能用来解析");
+        }
+        Ok(server)
+    }
+
+    /// fake-ip 地址池的网段（没有 fake-ip 服务器时为空）。加载配置时检查和 TUN 的关系。
+    pub fn fake_nets(&self) -> Vec<IpNet> {
+        self.fake.iter().flat_map(|f| f.nets()).collect()
+    }
+
+    /// 连接的目标是 `ip` 时，找回它对应的域名，见 [`Reversed`]。`ip` 已经规范化。
+    pub fn reverse(&self, ip: IpAddr) -> Reversed {
+        if let Some(fake) = &self.fake
+            && fake.contains(ip)
+        {
+            return Reversed::Fake(fake.domain(ip));
+        }
+        match self.reverse.as_ref().and_then(|r| r.get(ip)) {
+            Some(domain) => Reversed::Hint(domain),
+            None => Reversed::None,
+        }
     }
 
     /// 分流表里引用的出站 tag，加载配置时用来检查有没有写错。
@@ -229,7 +382,7 @@ impl Dns {
             .map_or(&self.final_server, |r| &r.server)
     }
 
-    /// 回答客户端发来的查询：按分流表选服务器，把查询转发过去，应答原样返回。
+    /// 回答客户端发来的查询：按分流表选服务器。fake-ip 在本地回答；上游的话把查询转发过去，应答原样返回。
     /// 转发时换成我们自己的随机 ID，返回前再换回客户端的 ID。
     pub async fn exchange(&self, request: &[u8], inbound: &str) -> io::Result<Vec<u8>> {
         let question = message::decode_query(request)?;
@@ -238,9 +391,13 @@ impl Dns {
             domain: &domain,
             inbound: Some(inbound),
             purpose: Purpose::Client,
+            qtype: Some(question.qtype()),
         };
         let server = self.pick(&query);
         tracing::debug!("客户端查询 {domain} 问 {}", server.tag);
+        if let Some(fake) = server.fake() {
+            return answer_fake(fake, request, &question, &domain);
+        }
 
         let mut forwarded = request.to_vec();
         message::set_id(&mut forwarded, random_id());
@@ -255,7 +412,38 @@ impl Dns {
             &mut response,
             message::id(request).expect("decode_query 检查过长度"),
         );
+        if !self.observe(&response, &question, &domain) {
+            return message::local_answer(request, Rcode::ServFail, &[], 0);
+        }
         Ok(response)
+    }
+
+    /// 看一眼上游给客户端的应答里的 IP：开了 real-ip 反查就记下来；有落在假 IP 段里的就返回 false，
+    /// 不能交给客户端，否则它连过来时会被当成映射表里别的域名。没配 fake-ip、也没开反查时不解析应答。
+    fn observe(&self, response: &[u8], question: &Question, domain: &str) -> bool {
+        if self.fake.is_none() && self.reverse.is_none() {
+            return true;
+        }
+        let Some(rtype) = question.record_type() else {
+            return true;
+        };
+        // 错误码、截断的应答不记，原样交给客户端
+        let Ok(answer) = message::decode_response(response, domain, rtype) else {
+            return true;
+        };
+        if let Some(fake) = &self.fake
+            && let Some(ip) = answer
+                .ips
+                .iter()
+                .find(|ip| fake.contains(ip.to_canonical()))
+        {
+            tracing::warn!("上游给 {domain} 的地址 {ip} 落在 fake-ip 地址池里，回答 SERVFAIL");
+            return false;
+        }
+        if let (Some(reverse), Some(ttl)) = (&self.reverse, answer.ttl) {
+            reverse.insert(&answer.ips, domain, ttl);
+        }
+        true
     }
 
     /// 查分流表，然后去问选中的服务器。给路由用：等 A 和 AAAA 都回来，
@@ -444,10 +632,65 @@ fn find(servers: &HashMap<String, Arc<Server>>, tag: &str) -> anyhow::Result<Arc
         .with_context(|| format!("DNS 服务器 `{tag}` 不存在"))
 }
 
+/// 用 fake-ip 回答客户端的查询。规则保证 qtype 是 A、AAAA、HTTPS、SVCB 之一。
+/// 只有没毛病的标准查询、IN 类的 A / AAAA、能当作域名用的名字才发假 IP（这种地址族没配地址池时也不发），
+/// 其余回答空结果，不转发给上游（HTTPS、SVCB 的原因见 [`FAKE_QTYPES`]）。
+/// 映射表满了、还都在 TTL 内时回答 SERVFAIL。
+fn answer_fake(
+    fake: &FakeIp,
+    request: &[u8],
+    question: &Question,
+    domain: &str,
+) -> io::Result<Vec<u8>> {
+    // 带 `\DDD` 转义的名字（见 Question::domain）不能无损交给出站；根名字也不是能连的主机。
+    // 查询本身有毛病（见 Inspected::acceptable）时只回错误码，先检查，不白占一个槽
+    let inspected = message::inspect(request)?;
+    let usable = inspected.acceptable() && !domain.is_empty() && !domain.contains('\\');
+    let (rcode, ip) = match question.record_type() {
+        Some(rtype) if usable => match fake.assign(domain, rtype == RecordType::Aaaa) {
+            Ok(ip) => (Rcode::NoError, ip),
+            Err(fakeip::Full) => {
+                tracing::warn!(
+                    "fake-ip 映射表满了（都在 {FAKE_TTL} 秒内发出），{domain} 回答 SERVFAIL"
+                );
+                (Rcode::ServFail, None)
+            }
+        },
+        _ => (Rcode::NoError, None),
+    };
+    tracing::debug!("{domain} @fake-ip -> {ip:?}");
+    Ok(message::answer(
+        request,
+        &inspected,
+        rcode,
+        ip.as_slice(),
+        FAKE_TTL,
+    ))
+}
+
+/// 有 fake-ip 时，HTTPS 和 SVCB 查询要和 A / AAAA 一起交给它，否则里面的真实 IP 提示会绕过假 IP。
+/// 只看有没有指向 fake-ip 的规则覆盖它们（启发式：不管规则的其他条件）。
+fn warn_hints(rules: &[Rule]) {
+    for (name, code) in [("HTTPS", 65), ("SVCB", 64)] {
+        if !rules
+            .iter()
+            .any(|r| r.server.fake().is_some() && r.qtype.contains(&code))
+        {
+            tracing::warn!(
+                "指向 fake-ip 的规则都没有包含 {name}：这类查询会转发给上游，应答里的真实 IP 提示可能让应用绕过假 IP"
+            );
+        }
+    }
+}
+
 /// 查询 ID 要难猜，否则别人容易伪造应答。
-/// RandomState 每次创建都会换一组种子，够用了，省得为此引入 rand。
 fn random_id() -> u16 {
-    RandomState::new().hash_one(()) as u16
+    random_u64() as u16
+}
+
+/// RandomState 每次创建都会换一组种子，够用了，省得为此引入 rand。
+fn random_u64() -> u64 {
+    RandomState::new().hash_one(())
 }
 
 #[cfg(test)]
@@ -482,6 +725,7 @@ dns:
                 domain,
                 inbound,
                 purpose,
+                qtype: None,
             };
             dns.pick(&q).tag.clone()
         };
@@ -495,6 +739,124 @@ dns:
         assert_eq!(pick("probe.test", Purpose::Dial("proxy")), "local");
         assert_eq!(query("probe.test", None, Purpose::Dial("proxy")), "remote");
         assert_eq!(query("x.com", None, Purpose::Dial("direct")), "local");
+    }
+
+    fn try_dns(yaml: &str) -> anyhow::Result<Dns> {
+        let text = format!("{yaml}\ninbounds: []\noutbounds: []\nroute: {{ final: x }}");
+        let config = Config::parse(&text).unwrap();
+        Dns::new(&config.dns, &config.limits, &Dialer::default())
+    }
+
+    const FAKE: &str = r#"
+dns:
+  servers:
+    - { tag: up, address: "udp://127.0.0.1:9" }
+    - { tag: fake, type: fake-ip, inet4-range: 198.18.0.0/15 }
+  rules:
+    - match: { domain: "+.lan" }
+      server: up
+    - match: { purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
+      server: fake
+  final: up
+"#;
+
+    /// 指向 fake-ip 的规则、final、按 tag 引用都要检查。
+    #[test]
+    fn fake_config() {
+        let base = |rule: &str, final_server: &str| {
+            try_dns(&format!(
+                "dns:\n  servers:\n    - {{ tag: up, address: 'udp://1.1.1.1' }}\n    - {{ tag: fake, type: fake-ip, inet4-range: 198.18.0.0/15 }}\n  rules: [{rule}]\n  final: {final_server}"
+            ))
+        };
+        let err = |r: anyhow::Result<Dns>| format!("{:#}", r.err().expect("应当报错"));
+        assert!(
+            base(
+                "{ match: { purpose: client, qtype: [A, AAAA] }, server: fake }",
+                "up"
+            )
+            .is_ok()
+        );
+        assert!(
+            err(base("{ match: { qtype: A }, server: fake }", "up")).contains("purpose: client")
+        );
+        assert!(
+            err(base(
+                "{ match: { purpose: [client, route], qtype: A }, server: fake }",
+                "up"
+            ))
+            .contains("purpose: client")
+        );
+        assert!(err(base("{ match: { purpose: client }, server: fake }", "up")).contains("qtype"));
+        assert!(
+            err(base(
+                "{ match: { purpose: client, qtype: MX }, server: fake }",
+                "up"
+            ))
+            .contains("qtype")
+        );
+        assert!(
+            err(base("{ match: { qtype: MX }, server: up }", "up")).contains("purpose: client")
+        );
+        assert!(
+            err(base("{ match: { domain: a.com }, server: up }", "fake")).contains("dns.final")
+        );
+        let dns = base("{ match: { domain: a.com }, server: up }", "up").unwrap();
+        assert!(dns.server("fake").is_err());
+        assert!(dns.server("up").is_ok());
+        assert!(try_dns("dns: { servers: [{ tag: f, type: fake-ip }], final: f }").is_err());
+        assert!(try_dns("dns: { servers: [{ tag: f, address: 'udp://1.1.1.1', inet4-range: 10.0.0.0/8 }], final: f }").is_err());
+        assert!(try_dns("dns: { servers: [{ tag: u }], final: u }").is_err());
+        let two = "dns: { servers: [{ tag: u, address: 'udp://1.1.1.1' }, { tag: a, type: fake-ip, inet4-range: 10.0.0.0/8 }, { tag: b, type: fake-ip, inet4-range: 11.0.0.0/8 }], final: u }";
+        assert!(err(try_dns(two)).contains("最多一个"));
+    }
+
+    /// 客户端查询经过 fake-ip：A 拿假 IP，AAAA（没配 IPv6 池）和 HTTPS 拿空结果，连接时能反查回来。
+    #[tokio::test]
+    async fn fake_exchange() {
+        let dns = try_dns(FAKE).unwrap();
+        let ask = |domain: &str, rtype: u16| {
+            let mut q = message::encode_query(0x4242, domain, RecordType::A).unwrap();
+            let n = q.len();
+            q[n - 4..n - 2].copy_from_slice(&rtype.to_be_bytes());
+            q
+        };
+        let a = dns
+            .exchange(&ask("Www.Example.com", 1), "tun-in")
+            .await
+            .unwrap();
+        assert_eq!(message::id(&a), Some(0x4242));
+        let ips = message::decode_response(&a, "www.example.com", RecordType::A)
+            .unwrap()
+            .ips;
+        assert_eq!(ips.len(), 1);
+        assert!(
+            matches!(dns.reverse(ips[0]), Reversed::Fake(Some((d, _))) if &*d == "www.example.com")
+        );
+        // 池里、但没分出去的地址：拒绝
+        assert!(matches!(
+            dns.reverse("198.19.0.9".parse().unwrap()),
+            Reversed::Fake(None)
+        ));
+        assert!(matches!(
+            dns.reverse("1.1.1.1".parse().unwrap()),
+            Reversed::None
+        ));
+
+        let aaaa = dns
+            .exchange(&ask("www.example.com", 28), "tun-in")
+            .await
+            .unwrap();
+        let got = message::decode_response(&aaaa, "www.example.com", RecordType::Aaaa).unwrap();
+        assert!(got.ips.is_empty(), "没有 IPv6 池：空结果，不去问上游");
+        let https = dns
+            .exchange(&ask("www.example.com", 65), "tun-in")
+            .await
+            .unwrap();
+        assert_eq!(
+            (https[3] & 0x0f, https[7]),
+            (0, 0),
+            "HTTPS：NOERROR、没有记录"
+        );
     }
 
     /// 一种先查到 IP 时，另一种最多再等 LATE_FAMILY_WAIT；先回来的是空结果时照常等。

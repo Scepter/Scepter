@@ -12,17 +12,29 @@ dns:
       address: udp://223.5.5.5  # 目前只支持 udp://IP，端口默认 53
     - tag: remote               # 国外 DNS（还没有 detour，目前也是本机直接发出）
       address: udp://1.1.1.1:53
+  # fake-ip：不真解析，从地址池里发假 IP；连接假 IP 时内核换回域名（TUN 的流量也能按域名分流）
+  #   - tag: fake
+  #     type: fake-ip
+  #     inet4-range: 198.18.0.0/15  # 至少写一个；不能和 TUN 网卡的网段重叠
+  #     inet6-range: "fc00::/18"
   # 分流表：从上往下匹配，命中第一条就停止
   # 可以按 inbound（从哪个入站进来）、domain、purpose（谁在问）、outbound（哪个出站在拨号时问）匹配
   #   purpose：client = 客户端发来的 DNS 查询，route = 路由规则需要 IP，dial = 出站准备连接
+  #   qtype：客户端查询的记录类型（A、AAAA、HTTPS、SVCB、MX……），要和 purpose: client 一起写
   rules:
+    # 指向 fake 的规则要写 purpose: client 和 qtype（只能是 A、AAAA、HTTPS、SVCB）；
+    # HTTPS、SVCB 也交给 fake（回答空），否则里面的真实 IP 提示会让应用绕过假 IP
+    # - match: { inbound: tun-in, purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
+    #   server: fake
     - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"] }
       server: local
     - match: { inbound: dns-in, purpose: client }
       server: local             # 从 dns-in 进来的查询都问 local
     - match: { purpose: dial, outbound: direct }
       server: local             # 直连拨号时，其他域名也问 local（写了 outbound 就只匹配 dial）
-  final: remote                 # 都没命中时用这个
+  final: remote                 # 都没命中时用这个（不能是 fake）
+  # reverse-mapping: true       # real-ip 反查：记下客户端查询拿到的真实 IP 是哪个域名的，
+  #                             # 连接这个 IP 时用它匹配路由的域名规则（只是提示，出站还是连这个 IP）
 
 inbounds:
   - tag: socks-in
@@ -126,3 +138,5 @@ route:
 #   tcp-connections: 1024     # 同时处理的 TCP 连接数，满了新连接直接关闭（128）
 #   udp-channels: 2048        # UDP 通道总数（每个映射经过几个节点就几个），满了新 flow 丢包（768）
 #   probes: 4                 # 分组的健康检查同时进行几个（2）
+#   fake-ip: 16384            # fake-ip 映射条数，满了回收最久没用的（4096）
+#   reverse-mapping: 4096     # real-ip 反查记多少个 IP（1024）

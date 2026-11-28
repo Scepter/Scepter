@@ -52,18 +52,24 @@ impl Socks {
             }
             _ => bail!("username 和 password 要一起写"),
         };
+        // server 是 IP 时用不到 server-resolve，但写错了（不存在、是 fake-ip）也要报出来
+        let resolve = config
+            .server_resolve
+            .as_deref()
+            .map(|tag| dns.server(tag).context("server-resolve"))
+            .transpose()?;
         let server = &config.server;
         let server =
             match Address::parse(server).with_context(|| format!("server `{server}` 不合法"))? {
                 Address::Ip(addr) => ServerAddr::Ip(addr),
                 Address::Domain(name, port) => {
-                    let Some(tag) = &config.server_resolve else {
+                    let Some(resolve) = resolve else {
                         bail!("server 是域名，需要写 server-resolve 指定用哪个 DNS 服务器解析它");
                     };
                     ServerAddr::Domain {
                         name,
                         port,
-                        resolve: dns.server(tag)?,
+                        resolve,
                     }
                 }
             };

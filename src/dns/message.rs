@@ -17,6 +17,8 @@ use std::net::IpAddr;
 const FLAG_RESPONSE: u16 = 0x8000;
 /// 标志位：应答被截断了（TC），完整结果要用 TCP 查。
 const FLAG_TRUNCATED: u16 = 0x0200;
+/// 标志位：服务器支持递归查询（RA）。
+const FLAG_RECURSION_AVAILABLE: u16 = 0x0080;
 /// 标志位：请服务器帮我们递归查询（RD）。
 const FLAG_RECURSION_DESIRED: u16 = 0x0100;
 /// 类别：互联网（IN）。
@@ -25,6 +27,16 @@ const CLASS_IN: u16 = 1;
 const TYPE_CNAME: u16 = 5;
 /// 记录类型：SOA。查不到记录时，服务器用它告诉我们这个"查不到"能缓存多久。
 const TYPE_SOA: u16 = 6;
+/// 记录类型：EDNS 的 OPT（RFC 6891）。
+const TYPE_OPT: u16 = 41;
+/// OPT 的 TTL 字段里的 DO 位：客户端要 DNSSEC 记录。
+const EDNS_DO: u32 = 0x8000;
+/// 本地应答的 OPT 里声明的 UDP 报文上限（DNS Flag Day 2020 的建议值）。
+const EDNS_UDP_SIZE: u16 = 1232;
+/// 错误码：报文格式不对。
+const RCODE_FORMERR: u16 = 1;
+/// 扩展错误码：不支持这个 EDNS 版本（高 8 位放在 OPT 里）。
+const RCODE_BADVERS: u16 = 16;
 /// 编码后的域名最长 255 字节（RFC 1035 2.3.4）。
 const MAX_NAME: usize = 255;
 
@@ -35,7 +47,7 @@ pub enum RecordType {
 }
 
 impl RecordType {
-    fn code(self) -> u16 {
+    pub fn code(self) -> u16 {
         match self {
             RecordType::A => 1,
             RecordType::Aaaa => 28,
@@ -121,6 +133,19 @@ pub struct Question {
 }
 
 impl Question {
+    pub fn qtype(&self) -> u16 {
+        self.qtype
+    }
+
+    /// 问的是 IN 类的 A 或 AAAA 时是哪一种，别的为 None。
+    pub fn record_type(&self) -> Option<RecordType> {
+        match (self.qclass, self.qtype) {
+            (CLASS_IN, 1) => Some(RecordType::A),
+            (CLASS_IN, 28) => Some(RecordType::Aaaa),
+            _ => None,
+        }
+    }
+
     /// 问的域名写成文本（已经 normalize），给分流表和日志用。
     /// 可见的 ASCII 字符原样写，别的字节写成 `\DDD`（RFC 1035 5.1），不同的名字不会写成同一个文本。
     pub fn domain(&self) -> String {
@@ -167,6 +192,168 @@ pub fn check_response(buf: &[u8], question: &Question) -> io::Result<()> {
         return Err(invalid(format!("应答对应的问题不是 {}", question.domain())));
     }
     Ok(())
+}
+
+/// 本地构造的应答的错误码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rcode {
+    NoError = 0,
+    ServFail = 2,
+    NotImp = 4,
+}
+
+/// 查询的操作码是不是标准查询（QUERY）。别的操作码（NOTIFY、UPDATE……）不能当查询回答。
+fn is_query(request: &[u8]) -> bool {
+    request.get(2).is_some_and(|b| b & 0x78 == 0)
+}
+
+/// 查询里本地应答要用到的部分，见 [`inspect`]。
+pub struct Inspected {
+    flags: u16,
+    /// 问题部分在报文里的结尾。
+    question_end: usize,
+    /// 查询带着 OPT 时，它的 DO 位。
+    opt: Option<u32>,
+    /// 查询本身的毛病对应的错误码，没有毛病时为 0。
+    rcode: u16,
+}
+
+impl Inspected {
+    /// 查询本身没有毛病（不是标准查询、EDNS 部分不对）。有毛病时本地应答只能回错误码，见 [`local_answer`]。
+    /// fake-ip 先用它检查，再分配地址：坏的查询不该占掉一个槽。
+    pub fn acceptable(&self) -> bool {
+        self.rcode == 0
+    }
+}
+
+/// 读出查询里本地应答要用到的部分，同一个查询只读一次。`request` 要先通过 [`decode_query`]。
+pub fn inspect(request: &[u8]) -> io::Result<Inspected> {
+    let mut r = Reader {
+        buf: request,
+        pos: 0,
+    };
+    let header = r.header()?;
+    r.question(header.questions)?;
+    let question_end = r.pos;
+    let mut rcode = if is_query(request) {
+        0
+    } else {
+        Rcode::NotImp as u16
+    };
+    let mut opt = None;
+    // 找 OPT：查询里回答、授权部分通常是空的，都读过去。读不下去的报文是 FORMERR
+    let records = u32::from(header.answers) + u32::from(header.authorities);
+    for i in 0..records + u32::from(header.additionals) {
+        let Ok((root, rtype, flags, data)) = r.raw_record() else {
+            rcode = RCODE_FORMERR;
+            break;
+        };
+        if i < records || rtype != TYPE_OPT {
+            if data.is_err() {
+                rcode = RCODE_FORMERR;
+                break;
+            }
+            continue;
+        }
+        if opt.is_some() {
+            rcode = RCODE_FORMERR;
+            break;
+        }
+        // TTL 字段：扩展错误码 | 版本 | DO | 保留。数据截断了也先记下，FORMERR 的应答照样带 OPT
+        opt = Some(flags & EDNS_DO);
+        if !root || !data.is_ok_and(options_fit) {
+            rcode = RCODE_FORMERR;
+            break;
+        }
+        if (flags >> 16) as u8 != 0 && rcode == 0 {
+            rcode = RCODE_BADVERS;
+        }
+    }
+    Ok(Inspected {
+        flags: header.flags,
+        question_end,
+        opt,
+        rcode,
+    })
+}
+
+/// OPT 的数据是一串选项：代码（2 字节）| 长度（2 字节）| 内容，要正好用完。内容不看。
+fn options_fit(mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        let Some(len) = data.get(2..4) else {
+            return false;
+        };
+        let end = 4 + usize::from(u16::from_be_bytes([len[0], len[1]]));
+        let Some(rest) = data.get(end..) else {
+            return false;
+        };
+        data = rest;
+    }
+    true
+}
+
+/// 在本地构造应答（fake-ip、拒绝转发时用）：沿用查询的 ID、操作码、RD、CD，问题部分原样复制（保留大小写），
+/// `ips` 每个一条回答记录，名字用压缩指针指向问题里的名字。`ips` 为空时没有回答记录（NOERROR 就是 NODATA）。
+///
+/// EDNS（RFC 6891）：查询带 OPT 时应答也带一个空的 OPT（复制 DO，不带任何选项）。查询本身有毛病时
+/// （见 [`acceptable`]：不是标准查询回 NOTIMP，多个 OPT、OPT 不在根名字上、选项长度不对、
+/// 记录读不下去回 FORMERR，版本不是 0 回 BADVERS）不管 `rcode` 和 `ips`，只回错误码。
+/// `request` 要先通过 [`decode_query`]。
+pub fn local_answer(request: &[u8], rcode: Rcode, ips: &[IpAddr], ttl: u32) -> io::Result<Vec<u8>> {
+    Ok(answer(request, &inspect(request)?, rcode, ips, ttl))
+}
+
+/// 同 [`local_answer`]，`inspected` 是 [`inspect`] 读出的。
+pub fn answer(
+    request: &[u8],
+    inspected: &Inspected,
+    rcode: Rcode,
+    ips: &[IpAddr],
+    ttl: u32,
+) -> Vec<u8> {
+    let &Inspected {
+        flags: query_flags,
+        question_end,
+        opt,
+        rcode: problem,
+    } = inspected;
+    let question = &request[12..question_end];
+    let code = if problem != 0 { problem } else { rcode as u16 };
+    let ips = if code == 0 { ips } else { &[] };
+
+    // 操作码、RD、CD 照抄，置上 QR、RA，其余（AA、TC、AD）都是 0
+    let flags = FLAG_RESPONSE | FLAG_RECURSION_AVAILABLE | (query_flags & 0x7910) | (code & 0x000f);
+    let mut buf = Vec::with_capacity(12 + question.len() + ips.len() * 28 + 11);
+    buf.extend_from_slice(&request[..2]);
+    buf.extend_from_slice(&flags.to_be_bytes());
+    buf.extend_from_slice(&1u16.to_be_bytes());
+    buf.extend_from_slice(&(ips.len() as u16).to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&u16::from(opt.is_some()).to_be_bytes());
+    buf.extend_from_slice(question);
+    for ip in ips {
+        // 0xc00c：指向第 12 字节，即问题里的名字
+        buf.extend_from_slice(&[0xc0, 0x0c]);
+        let (rtype, data) = match ip {
+            IpAddr::V4(ip) => (RecordType::A, &ip.octets()[..]),
+            IpAddr::V6(ip) => (RecordType::Aaaa, &ip.octets()[..]),
+        };
+        buf.extend_from_slice(&rtype.code().to_be_bytes());
+        buf.extend_from_slice(&CLASS_IN.to_be_bytes());
+        buf.extend_from_slice(&ttl.to_be_bytes());
+        buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        buf.extend_from_slice(data);
+    }
+    if let Some(dnssec_ok) = opt {
+        buf.push(0); // 根名字
+        buf.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        buf.extend_from_slice(&EDNS_UDP_SIZE.to_be_bytes());
+        // 扩展错误码是完整错误码的高 8 位
+        let flags = (u32::from(code >> 4) << 24) | dnssec_ok;
+        buf.extend_from_slice(&flags.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+    }
+    buf
 }
 
 /// 改写报文的 ID。转发客户端的查询时换成我们自己的随机 ID，拿到应答后再换回去。
@@ -296,7 +483,7 @@ struct Header {
     questions: u16,
     answers: u16,
     authorities: u16,
-    _additionals: u16,
+    additionals: u16,
 }
 
 struct Reader<'a> {
@@ -330,7 +517,7 @@ impl<'a> Reader<'a> {
             questions: self.u16()?,
             answers: self.u16()?,
             authorities: self.u16()?,
-            _additionals: self.u16()?,
+            additionals: self.u16()?,
         })
     }
 
@@ -363,6 +550,18 @@ impl<'a> Reader<'a> {
             data_pos,
             data,
         })
+    }
+
+    /// 读一条记录，不解释：（名字是不是根，类型，TTL 字段原样，数据）。
+    /// 数据截断时前面几项照样返回（OPT 的 TTL 字段里有 EDNS 版本和 DO）。
+    #[allow(clippy::type_complexity)]
+    fn raw_record(&mut self) -> io::Result<(bool, u16, u32, io::Result<&'a [u8]>)> {
+        let root = self.name()? == Name(vec![0]);
+        let rtype = self.u16()?;
+        let _class = self.u16()?;
+        let flags = self.u32()?;
+        let len = self.u16()?;
+        Ok((root, rtype, flags, self.take(len.into())))
     }
 
     /// 读一个域名。可能有压缩指针：剩下的部分和前面某处的域名相同，指针 2 字节，名字到此结束。
@@ -520,6 +719,109 @@ mod tests {
 
         set_id(&mut resp, 0xabcd);
         assert_eq!(id(&resp), Some(0xabcd));
+    }
+
+    /// 本地构造的应答能按普通应答读回来，问题部分原样（保留大小写）。
+    #[test]
+    fn local() {
+        let mut query = encode_query(0x1234, "a.bc", RecordType::Aaaa).unwrap();
+        // 问题里的名字写成大写，再带上 CD 标志
+        query[13] = b'A';
+        query[3] |= 0x10;
+        let ip: IpAddr = "fc00::5".parse().unwrap();
+        let answer = local_answer(&query, Rcode::NoError, &[ip], 30).unwrap();
+        assert_eq!(id(&answer), Some(0x1234));
+        assert_eq!(&answer[12..query.len()], &query[12..], "问题原样复制");
+        assert_eq!(
+            u16::from_be_bytes([answer[2], answer[3]]),
+            0x8190,
+            "QR RD RA CD"
+        );
+        let got = decode_response(&answer, "a.bc", RecordType::Aaaa).unwrap();
+        assert_eq!((got.ips, got.ttl), (vec![ip], Some(30)));
+
+        let empty = local_answer(&query, Rcode::NoError, &[], 30).unwrap();
+        let got = decode_response(&empty, "a.bc", RecordType::Aaaa).unwrap();
+        assert!(got.ips.is_empty());
+        assert_eq!(got.ttl, None, "没有 SOA，客户端不缓存这个空结果");
+    }
+
+    /// 查询带 OPT 时应答也带；坏的 OPT、别的版本、别的操作码回错误码，不带回答。
+    #[test]
+    fn local_edns() {
+        let ip: IpAddr = "198.18.0.1".parse().unwrap();
+        let with_opt = |version: u8, count: usize| {
+            let mut q = encode_query(7, "a.bc", RecordType::A).unwrap();
+            q[11] = count as u8;
+            for _ in 0..count {
+                q.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, version, 0x80, 0, 0, 0]);
+            }
+            q
+        };
+        let rcode = |a: &[u8]| a[3] & 0x0f;
+        let counts = |a: &[u8]| (a[7], a[11]);
+
+        let a = local_answer(&with_opt(0, 1), Rcode::NoError, &[ip], 30).unwrap();
+        assert_eq!((rcode(&a), counts(&a)), (0, (1, 1)));
+        // OPT 在最后：根名字、类型 41、1232、扩展错误码 0、版本 0、DO
+        assert_eq!(
+            &a[a.len() - 11..],
+            &[0, 0, 41, 0x04, 0xd0, 0, 0, 0x80, 0, 0, 0]
+        );
+        assert_eq!(
+            decode_response(&a, "a.bc", RecordType::A).unwrap().ips,
+            vec![ip]
+        );
+
+        let a = local_answer(&with_opt(1, 1), Rcode::NoError, &[ip], 30).unwrap();
+        assert_eq!(
+            (rcode(&a), counts(&a)),
+            (0, (0, 1)),
+            "BADVERS 的低 4 位是 0"
+        );
+        assert_eq!(a[a.len() - 6], 1, "高 8 位在 OPT 里");
+
+        let a = local_answer(&with_opt(0, 2), Rcode::NoError, &[ip], 30).unwrap();
+        assert_eq!(
+            (rcode(&a), counts(&a)),
+            (1, (0, 1)),
+            "两个 OPT：FORMERR，照样带 OPT"
+        );
+        assert!(!inspect(&with_opt(0, 2)).unwrap().acceptable());
+        assert!(inspect(&with_opt(0, 1)).unwrap().acceptable());
+        // 选项长度不对：FORMERR
+        let mut bad = with_opt(0, 1);
+        let n = bad.len();
+        bad[n - 1] = 4; // 数据长度 4
+        bad.extend_from_slice(&[0, 10, 0, 8]); // 选项说有 8 字节，实际没有
+        assert!(!inspect(&bad).unwrap().acceptable());
+        let a = local_answer(&bad, Rcode::NoError, &[ip], 30).unwrap();
+        assert_eq!((rcode(&a), counts(&a)), (1, (0, 1)));
+        // OPT 截断：也回 FORMERR，不是返回错误（那样 UDP 上客户端什么都收不到）
+        let mut cut = with_opt(0, 1);
+        cut.truncate(cut.len() - 3);
+        let a = local_answer(&cut, Rcode::NoError, &[ip], 30).unwrap();
+        assert_eq!(
+            (rcode(&a), counts(&a)),
+            (1, (0, 0)),
+            "固定部分都没读全，不带 OPT"
+        );
+        // 只有数据截断（说有 4 字节，实际没有）：FORMERR，带 OPT
+        let mut short = with_opt(0, 1);
+        let n = short.len();
+        short[n - 1] = 4;
+        let a = local_answer(&short, Rcode::NoError, &[ip], 30).unwrap();
+        assert_eq!((rcode(&a), counts(&a)), (1, (0, 1)));
+
+        let mut notify = encode_query(7, "a.bc", RecordType::A).unwrap();
+        notify[2] |= 4 << 3;
+        assert!(!is_query(&notify));
+        let a = local_answer(&notify, Rcode::NoError, &[ip], 30).unwrap();
+        assert_eq!((rcode(&a), counts(&a)), (4, (0, 0)));
+
+        let q = encode_query(7, "a.bc", RecordType::A).unwrap();
+        let a = local_answer(&q, Rcode::ServFail, &[], 30).unwrap();
+        assert_eq!((rcode(&a), counts(&a)), (2, (0, 0)));
     }
 
     #[test]

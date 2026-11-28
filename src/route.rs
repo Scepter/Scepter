@@ -89,10 +89,11 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
-    /// 换一个目标。原来的解析结果属于旧目标，作废；后面的 IP 规则对新目标重新解析。
+    /// 换一个目标。原来的解析结果、域名提示属于旧目标，作废；后面的 IP 规则对新目标重新解析。
     fn set_dst(&mut self, dst: Address) {
         self.meta.dst = dst;
         self.meta.resolved = None;
+        self.meta.domain_hint = None;
         self.resolve_attempted = false;
     }
 
@@ -110,6 +111,7 @@ impl Context<'_> {
                 domain,
                 inbound: Some(&self.meta.inbound),
                 purpose: Purpose::Route,
+                qtype: None,
             };
             match self.dns.resolve(&query).await {
                 Ok(resolved) => self.meta.resolved = Some(resolved),
@@ -137,10 +139,11 @@ impl Rule {
 
     async fn matches(&self, ctx: &mut Context<'_>) -> bool {
         let meta = &*ctx.meta;
-        // 先判断不需要解析的条件；任何一个不满足就提前返回，不会触发解析
+        // 先判断不需要解析的条件；任何一个不满足就提前返回，不会触发解析。
+        // 目标是 IP 时，域名规则看 real-ip 反查出的提示
         let domain = match &meta.dst {
             Address::Domain(domain, _) => Some(domain.as_str()),
-            Address::Ip(_) => None,
+            Address::Ip(_) => meta.domain_hint.as_deref(),
         };
         if !self.common.matches(Some(&meta.inbound), domain)
             || !any_of(&self.port, |&p| p == meta.dst.port())

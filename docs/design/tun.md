@@ -23,6 +23,7 @@
 - 网卡由 `platform::TunDevice` 抽象（收发 IP 包），移动端把 App 交来的 fd 包成它。
 - `auto-route`、`system-dns` 对系统的修改见第 4 节，退出时撤销。
 - `mtu` 默认 9000（同 sing-box），最小 1280（IPv6 的最小 MTU）。`address` 不能是链路本地地址（169.254.0.0/16、fe80::/10）。
+- fake-ip（[README](README.md) 4.1）：地址池和网卡网段、`route-exclude` 重叠时报错；托管模式没开 `auto-route` 时，地址池（网卡有的那种 IP）加进网卡的路由，就是"只接管假 IP 段"；桌面上没有 TUN 开 `auto-route` 时警告。地址池有 IPv6、网卡却没有 IPv6 地址时警告。
 - 还没做：ICMP、按规则接管（TUN 规则）。
 
 ---
@@ -228,8 +229,8 @@ macOS 的 `system-dns`。收到 Ctrl+C、SIGTERM（Windows 上是关窗口、注
 
 ### 5.2 只有两个要求
 
-1. **发往假 IP 的流量必须进入 TUN。** 由 TUN 规则保证（全局接管自然覆盖，或者显式接管地址池）。如果配置了 fake server，而 TUN 规则没有覆盖它的地址池，加载配置时给出警告。
-2. **两者不能重叠。** 假 IP 如果恰好是 TUN 网卡的地址（或 `system-dns` 用的地址），系统会把它当成本机地址，流量不会进入 TUN 的处理流程。重叠时加载配置报错。
+1. **发往假 IP 的流量必须进入 TUN。** 现在靠 `auto-route`（全局接管）或者托管模式下自动加的地址池路由；以后由 TUN 规则保证。都没有时加载配置给出警告；`route-exclude` 切掉地址池时报错。
+2. **两者不能重叠。** 假 IP 如果恰好是 TUN 网卡的地址（或 `system-dns` 用的地址），系统会把它当成本机地址，流量不会进入 TUN 的处理流程。重叠时加载配置报错（已实现）。
 
 ### 5.3 与 mihomo 对比
 

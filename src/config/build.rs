@@ -115,6 +115,7 @@ fn build_with(
     if tuns.iter().filter(|t| t.system_dns).count() > 1 {
         bail!("最多一个 TUN 入站开 system-dns");
     }
+    check_fake_ip(&dns.fake_nets(), &tuns, hosted)?;
     for (i, c) in config.route.rules.iter().enumerate() {
         let rule = build_rule(c, &outbound, &check_inbound)
             .with_context(|| format!("第 {} 条路由规则", i + 1))?;
@@ -363,6 +364,8 @@ fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
         ("tcp-connections", limits.tcp_connections),
         ("udp-channels", limits.udp_channels),
         ("probes", limits.probes),
+        ("fake-ip", limits.fake_ip),
+        ("reverse-mapping", limits.reverse_mapping),
     ];
     for (name, n) in counts {
         if n == 0 {
@@ -372,6 +375,10 @@ fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
         if n > Semaphore::MAX_PERMITS {
             bail!("limits.{name} 太大");
         }
+    }
+    // fake-ip 的代数数组一开始就按槽数分配（每个 8 字节），太大的话启动时（包括 App 的预检）就要占很多内存
+    if limits.fake_ip > 1 << 20 {
+        bail!("limits.fake-ip 最多 1048576");
     }
     if limits.udp_timeout < Duration::from_secs(2 * 60) {
         bail!("limits.udp-timeout 不能少于 2m（RFC 4787 REQ-5）");
@@ -432,6 +439,45 @@ fn check_tun(tun: &TunConfig, hosted: bool) -> anyhow::Result<()> {
         if tun.address.iter().any(|a| net.contains(&a.addr())) {
             bail!("route-exclude 的 {net} 包含了网卡自己的地址");
         }
+    }
+    Ok(())
+}
+
+/// fake-ip 地址池和 TUN 的关系（docs/design/tun.md 第 5 节）：发往假 IP 的流量必须进网卡，
+/// 地址池不能和网卡网段重叠（重叠的话系统把假 IP 当成本机地址）。
+fn check_fake_ip(fake: &[IpNet], tuns: &[&TunConfig], hosted: bool) -> anyhow::Result<()> {
+    let overlap = |a: &IpNet, b: &IpNet| a.contains(&b.network()) || b.contains(&a.network());
+    for net in fake {
+        for tun in tuns {
+            if let Some(a) = tun.address.iter().find(|a| overlap(&a.trunc(), net)) {
+                bail!(
+                    "fake-ip 地址池 {net} 和入站 {} 的网卡网段 {a} 重叠",
+                    tun.tag
+                );
+            }
+            if let Some(e) = tun.route_exclude.iter().find(|e| overlap(e, net)) {
+                bail!(
+                    "入站 {} 的 route-exclude {e} 和 fake-ip 地址池 {net} 重叠：发往假 IP 的流量必须进网卡",
+                    tun.tag
+                );
+            }
+        }
+        if net.addr().is_ipv6()
+            && !tuns.is_empty()
+            && !tuns
+                .iter()
+                .any(|t| t.address.iter().any(|a| a.addr().is_ipv6()))
+        {
+            tracing::warn!(
+                "fake-ip 有 IPv6 地址池 {net}，但 TUN 网卡没有 IPv6 地址：拿到假 IPv6 的应用连不上，只能退回 IPv4"
+            );
+        }
+    }
+    // 托管模式下没开 auto-route 时，地址池会加进网卡的路由（Config::hosted_tun）
+    if !fake.is_empty() && !hosted && !tuns.iter().any(|t| t.auto_route) {
+        tracing::warn!(
+            "配了 fake-ip，但没有 TUN 入站开 auto-route：发往假 IP 的流量要自己设置路由，才能进网卡"
+        );
     }
     Ok(())
 }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 
-use crate::dns::Resolved;
+use crate::dns::{Lease, Resolved};
 use crate::domain::normalize;
 
 /// 目标地址：可能是 IP，也可能是还没解析的域名。
@@ -93,6 +93,12 @@ pub struct Metadata {
     /// 路由时为了匹配 IP 规则解析出的结果，带着是哪个服务器解析的。
     /// direct 出站按自己的 `reuse` 设置决定要不要复用它。
     pub resolved: Option<Resolved>,
+    /// 目标是 IP 时，它可能对应的域名（real-ip 反查）。只是提示：只给路由的域名规则用，
+    /// 出站还是连这个 IP（docs/design/tun.md 4.2）。
+    pub domain_hint: Option<Arc<str>>,
+    /// 目标是假 IP、换回了域名时，反查到的映射。UDP flow 按假 IP 记，后面的包不再反查，
+    /// 靠它发现映射被回收了（见 dns/fakeip.rs）。
+    pub fake: Option<Lease>,
 }
 
 /// 出站拨号要的信息。正常流量从 [`Metadata`] 来（[`Metadata::dial`]）；
@@ -122,6 +128,8 @@ impl Metadata {
             source,
             dst,
             resolved: None,
+            domain_hint: None,
+            fake: None,
         }
     }
 }

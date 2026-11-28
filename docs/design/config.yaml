@@ -35,7 +35,7 @@ dns:
   rules:
     - match: { domain-set: [geosite:private, "+.lan", "+.local"] }
       server: local             # 局域网域名要真实 IP（相当于 mihomo 的 fake-ip-filter）
-    - match: { inbound: tun-in, purpose: client, qtype: [A, AAAA] }
+    - match: { inbound: tun-in, purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
       server: fake              # tun-in 进来的查询用假 IP；lan-dns 进来的不命中，拿真实 IP
                                 # fake 只回答 purpose=client：必须显式写出，漏写时加载报错
     - match: { domain-set: geosite:cn }

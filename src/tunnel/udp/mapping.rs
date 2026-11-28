@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 use super::{Held, Reply, deliver};
 use crate::dial::{self, Packet, PacketRecv, PacketSend};
+use crate::dns::Lease;
 use crate::outbound::Node;
 use crate::session::{Address, Metadata, Network};
 use crate::tunnel::{CONNECT_TIMEOUT, Target, Tunnel};
@@ -27,8 +28,10 @@ const MAX_FLOWS: usize = 1024;
 /// 每个映射最多同时路由几个新 flow。路由和 direct 解析目标可能要查 DNS，不限的话
 /// 一个来源连发很多新目标就能同时发起上千个查询。超出的包丢掉，客户端重发时再路由。
 const MAX_ROUTING: usize = 16;
-/// 每个映射最多几个独占的通道（被 override 改写过目标的 flow 各占一个，每个都是一个 socket）。
+/// 每个映射最多几个独占的通道（目标被换过的 flow 各占一个，每个都是一个 socket）。
 const MAX_DEDICATED: usize = 64;
+/// 活跃的 fake-ip flow 隔多久给映射续一次期（要比 fake-ip 的保留期短），不让它被回收。
+const LEASE_KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// 每个映射最多同时回答几个被劫持的 DNS 查询，再多就丢。
 const DNS_CONCURRENCY: usize = 4;
 
@@ -48,15 +51,24 @@ pub(super) struct Mapping {
     dns_queries: usize,
     /// 下一个通道的代号。同一个 key 的通道可能删掉又重建，事件按代号认通道，见 [`Event::Connected`]。
     next_generation: u64,
+    /// 下一个 flow 的编号。
+    next_flow: u64,
     replies: mpsc::Sender<Reply>,
 }
 
 struct Flow {
+    /// 这个 flow 的编号。同一个目标的 flow 可能删掉又重建，路由结果按编号认 flow，见 [`Event::Routed`]。
+    id: u64,
     state: FlowState,
     /// 路由期间、通道建立期间到达的包，先攒着（最多 [`PENDING`] 个）。
     pending: Vec<Held>,
     /// 客户端最后一次发包的时间。
     last_used: Instant,
+    /// 发往假 IP 的 flow 路由时反查到的映射（见 dns/fakeip.rs）。后面的包不再反查，
+    /// 所以每个包检查映射还在不在：地址回收后可能发给了别的域名，这个 flow 要重新路由。
+    lease: Option<Lease>,
+    /// 上次给映射续期的时间，见 [`LEASE_KEEP_ALIVE`]。
+    kept: Instant,
 }
 
 impl Flow {
@@ -83,7 +95,7 @@ enum FlowState {
 /// 按实际拨号的节点分，不按分组：经过不同分组、选到同一个节点的 flow 也共用；
 /// 同一个分组前后选了不同节点的 flow 各用各的（docs/design/groups.md 3.2）。
 ///
-/// 被 override 改写过目标的 flow 例外，单独一个通道（和 sing-box 一样）：它的回包要把发送方换回
+/// 目标被换过的 flow（fake-ip 换回了域名、被 override 改写）例外，单独一个通道（和 sing-box 一样）：它的回包要把发送方换回
 /// 客户端原来的目标，否则客户端认不出（TUN 下系统会直接丢掉）。共用的通道上分不清回包属于哪个 flow：
 /// 别的 flow 可能直接联系同一个实际目标，或者也改写到了这里；目标是域名、经过代理时，
 /// 回包的发送方是 IP，也对不上。独占的通道上，所有回包都属于这个 flow。
@@ -142,8 +154,10 @@ impl Drop for Reader {
 
 /// 子任务做完的事。
 enum Event {
+    /// `id` 是发起路由的 flow 的编号：期间这个目标的 flow 可能删掉又重建了，结果不能给新的。
     Routed {
         dst: Address,
+        id: u64,
         result: io::Result<Route>,
     },
     /// 通道建好了或者建不起来。`generation` 是建它时的代号：同一个 key 的通道可能在这期间删掉又重建
@@ -169,8 +183,10 @@ enum Route {
         /// 路由时选出的节点。建通道也用它，不再问分组：期间可能切换了选择。
         node: Arc<Node>,
         targets: Vec<Address>,
-        /// 规则改写了目标（override）。
+        /// 目标被换过：fake-ip 换回了域名，或者规则改写了目标（override）。
         overridden: bool,
+        /// fake-ip 换回域名时反查到的映射。
+        lease: Option<Lease>,
     },
     Dns,
 }
@@ -191,6 +207,7 @@ impl Mapping {
             tasks: JoinSet::new(),
             routing: 0,
             next_generation: 0,
+            next_flow: 0,
             dns_queries: 0,
             replies,
         }
@@ -248,18 +265,24 @@ impl Mapping {
     fn send(&mut self, dst: Address, data: Held) {
         let now = Instant::now();
         let timeout = self.tunnel.udp_timeout;
-        // 空闲太久的 flow 重新路由：规则、DNS 可能已经变了。正在路由的不会这么久
-        if self
-            .flows
-            .get(&dst)
-            .is_some_and(|flow| now.duration_since(flow.last_used) >= timeout)
-        {
+        // 空闲太久的 flow 重新路由：规则、DNS 可能已经变了。正在路由的不会这么久。
+        // 发往假 IP、映射已经被回收的也重新路由（重新反查）
+        if self.flows.get(&dst).is_some_and(|flow| {
+            now.duration_since(flow.last_used) >= timeout
+                || flow.lease.as_ref().is_some_and(|lease| !lease.valid())
+        }) {
             self.remove(&dst);
         }
         let Some(flow) = self.flows.get_mut(&dst) else {
             return self.new_flow(dst, data);
         };
         flow.last_used = now;
+        if let Some(lease) = &flow.lease
+            && now.duration_since(flow.kept) >= LEASE_KEEP_ALIVE
+        {
+            lease.keep_alive();
+            flow.kept = now;
+        }
         match &mut flow.state {
             FlowState::Routing => flow.hold(data),
             FlowState::Forward { channel, targets } => {
@@ -288,10 +311,16 @@ impl Mapping {
                 return;
             }
         }
+        let id = self.next_flow;
+        self.next_flow += 1;
+        let now = Instant::now();
         let flow = Flow {
+            id,
             state: FlowState::Routing,
             pending: vec![data],
-            last_used: Instant::now(),
+            last_used: now,
+            lease: None,
+            kept: now,
         };
         self.flows.insert(dst.clone(), flow);
         self.routing += 1;
@@ -312,6 +341,7 @@ impl Mapping {
                             node,
                             targets,
                             overridden,
+                            lease: meta.fake.take(),
                         })
                     }
                     Target::Dns => Ok(Route::Dns),
@@ -320,7 +350,11 @@ impl Mapping {
             let result = tokio::time::timeout(CONNECT_TIMEOUT, route)
                 .await
                 .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "路由超时")));
-            Event::Routed { dst: key, result }
+            Event::Routed {
+                dst: key,
+                id,
+                result,
+            }
         });
     }
 
@@ -337,6 +371,19 @@ impl Mapping {
                 .as_ref()
                 .is_none_or(|dst| flows.contains_key(dst))
         });
+    }
+
+    /// 独占的通道是不是满了。满了先清掉空闲的 flow（它们独占的通道跟着删掉）再看：
+    /// fake-ip 的 flow 都独占通道，一个来源访问很多域名时（QUIC）很快就会用到上限。
+    fn dedicated_full(&mut self) -> bool {
+        let count = |channels: &HashMap<ChannelKey, Channel>| {
+            channels.keys().filter(|k| k.dedicated.is_some()).count()
+        };
+        if count(&self.channels) < MAX_DEDICATED {
+            return false;
+        }
+        self.evict();
+        count(&self.channels) >= MAX_DEDICATED
     }
 
     /// 删掉一个 flow，它独占的通道也删掉。
@@ -378,13 +425,13 @@ impl Mapping {
     /// 处理子任务的结果。
     fn handle(&mut self, event: Event) {
         match event {
-            Event::Routed { dst, result } => {
+            Event::Routed { dst, id, result } => {
                 self.routing -= 1;
-                // flow 可能在路由期间被清掉了
+                // flow 可能在路由期间被清掉了（或者清掉后又建了新的）
                 let Some(flow) = self.flows.get_mut(&dst) else {
                     return;
                 };
-                if !matches!(flow.state, FlowState::Routing) {
+                if flow.id != id || !matches!(flow.state, FlowState::Routing) {
                     return;
                 }
                 match result {
@@ -398,19 +445,16 @@ impl Mapping {
                         node,
                         targets,
                         overridden,
+                        lease,
                     }) => {
+                        flow.lease = lease;
                         let channel = ChannelKey {
                             node: node.tag.clone(),
                             dedicated: overridden.then(|| dst.clone()),
                         };
                         if overridden
                             && !self.channels.contains_key(&channel)
-                            && self
-                                .channels
-                                .keys()
-                                .filter(|k| k.dedicated.is_some())
-                                .count()
-                                >= MAX_DEDICATED
+                            && self.dedicated_full()
                         {
                             tracing::debug!(
                                 "{} 改写过目标的 flow 太多，丢掉发往 {dst} 的包",
@@ -419,6 +463,10 @@ impl Mapping {
                             self.flows.remove(&dst);
                             return;
                         }
+                        // 上面可能清掉了空闲的 flow（不会是这个，它刚有包）
+                        let Some(flow) = self.flows.get_mut(&dst) else {
+                            return;
+                        };
                         // 独占的通道只发往这个 flow 的目标，出站可以按它挑网卡
                         let to = match &targets[0] {
                             Address::Ip(addr) if overridden => Some(*addr),
@@ -461,9 +509,16 @@ impl Mapping {
                         }
                         None => return,
                     };
+                    // 独占通道的 flow 是发往假 IP 的话，回包也要检查映射还在不在
+                    let lease = channel
+                        .dedicated
+                        .as_ref()
+                        .and_then(|dst| self.flows.get(dst))
+                        .and_then(|flow| flow.lease.clone());
                     let reader = self.spawn(read(
                         channel.clone(),
                         generation,
+                        lease,
                         receiver,
                         self.source,
                         self.tunnel.udp_buffer.clone(),
@@ -500,9 +555,27 @@ impl Mapping {
     fn connect(&mut self, node: Arc<Node>, channel: ChannelKey, to: Option<SocketAddr>) {
         // 全内核的通道个数有上限：每个通道一个 socket、一块收包缓冲，socks 的还有一条控制连接。
         // 满了就不建，等它的 flow 删掉、下一个包重新路由；已有的通道和映射不受影响
-        let Ok(permit) = self.tunnel.udp_channels.clone().try_acquire_owned() else {
-            let error = io::Error::other("UDP 通道个数到了上限（limits.udp-channels）");
-            return self.close(&channel, error);
+        let permits = self.tunnel.udp_channels.clone();
+        let permit = match permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            // 先清掉自己空闲的 flow（它们独占的通道跟着删掉，名额还回去）再试一次
+            Err(_) => {
+                self.evict();
+                // 等这个通道的 flow 也可能被清掉了（处理事件晚了很久，比如进程被挂起过），就不建了
+                let waiting = self.flows.values().any(
+                    |f| matches!(&f.state, FlowState::Forward { channel: c, .. } if *c == channel),
+                );
+                if !waiting {
+                    return;
+                }
+                match permits.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let error = io::Error::other("UDP 通道个数到了上限（limits.udp-channels）");
+                        return self.close(&channel, error);
+                    }
+                }
+            }
         };
         let generation = self.next_generation;
         self.next_generation += 1;
@@ -593,9 +666,12 @@ fn switch_family(targets: &mut [Address]) {
 /// 一直从通道收包，直接交给会话。通道出错时结束。
 /// 回包的发送方原样交给客户端（direct 是对方的实际地址，代理是上游包头里的地址），
 /// 独占的通道换成客户端原来的目标，见 [`ChannelKey`]。
+/// `lease`：独占这个通道的 flow 发往假 IP 时的映射。映射被回收后，假 IP 可能已经发给了别的域名，
+/// 再把旧域名迟到的回包标成这个假 IP 交给客户端就错了，丢掉（flow 下一个包会重新路由，通道跟着删掉）。
 async fn read(
     channel: ChannelKey,
     generation: u64,
+    lease: Option<Lease>,
     mut conn: Box<dyn PacketRecv>,
     client: SocketAddr,
     budget: Arc<Semaphore>,
@@ -605,6 +681,9 @@ async fn read(
     loop {
         match conn.recv_from(&mut buf).await {
             Ok((n, from)) => {
+                if lease.as_ref().is_some_and(|lease| !lease.valid()) {
+                    continue;
+                }
                 let from = channel.dedicated.clone().unwrap_or(from);
                 deliver(&replies, &budget, client, from, &buf[..n]);
             }

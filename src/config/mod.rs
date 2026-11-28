@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::Context;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 
@@ -38,8 +38,8 @@ pub struct HostedTun {
     pub mtu: u16,
     /// 开了 `system-dns` 时，系统 DNS 要设成这些地址（网卡地址的下一个）；没开时为空。
     pub dns: Vec<IpAddr>,
-    /// 要进网卡的路由。开了 `auto-route` 时是 `address` 里有的那种 IP 的默认路由，没开时为空
-    /// （只有网卡自己的网段进来，和桌面上一样）。
+    /// 要进网卡的路由。开了 `auto-route` 时是 `address` 里有的那种 IP 的默认路由；没开时是 fake-ip 地址池里
+    /// `address` 有的那种 IP 的网段（只接管假 IP），没有 fake-ip 时为空（只有网卡自己的网段进来，和桌面上一样）。
     pub routes: Vec<IpNet>,
     /// 不进网卡的网段：`route-exclude` 里 `address` 有的那种 IP 的部分。没开 `auto-route` 时为空。
     pub route_exclude: Vec<IpNet>,
@@ -91,7 +91,19 @@ impl Config {
                 .collect();
             (routes, exclude)
         } else {
-            (Vec::new(), Vec::new())
+            let fake = self
+                .dns
+                .servers
+                .iter()
+                .filter(|s| s.kind == Some(DnsServerKind::FakeIp))
+                .flat_map(|s| {
+                    let v4 = s.inet4_range.map(|n| IpNet::V4(n.trunc()));
+                    let v6 = s.inet6_range.map(|n| IpNet::V6(n.trunc()));
+                    v4.into_iter().chain(v6)
+                })
+                .filter(has_family)
+                .collect();
+            (fake, Vec::new())
         };
         Ok(HostedTun {
             address: tun.address.clone(),
@@ -342,17 +354,35 @@ pub struct DnsConfig {
     pub servers: Vec<DnsServerConfig>,
     #[serde(default)]
     pub rules: Vec<DnsRuleConfig>,
-    /// 所有规则都没命中时用的服务器。
+    /// 所有规则都没命中时用的服务器。不能是 fake-ip。
     #[serde(rename = "final")]
     pub final_server: String,
+    /// real-ip 反查：记下客户端查询拿到的真实 IP 是哪个域名的，连接目标是这个 IP 时，
+    /// 用这个域名匹配路由的域名规则（只是提示，目标还是这个 IP，见 docs/design/tun.md 4.2）。
+    #[serde(default)]
+    pub reverse_mapping: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct DnsServerConfig {
     pub tag: String,
-    /// 目前只支持 `udp://IP` 或 `udp://IP:端口`（默认 53）。
-    pub address: String,
+    /// 不写是普通的上游服务器，要写 `address`。
+    #[serde(rename = "type")]
+    pub kind: Option<DnsServerKind>,
+    /// 普通上游的地址。目前只支持 `udp://IP` 或 `udp://IP:端口`（默认 53）。
+    pub address: Option<String>,
+    /// fake-ip 的 IPv4 地址池。
+    pub inet4_range: Option<Ipv4Net>,
+    /// fake-ip 的 IPv6 地址池。
+    pub inet6_range: Option<Ipv6Net>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DnsServerKind {
+    /// 不真解析，从地址池里发假 IP，记下"假 IP ↔ 域名"。
+    FakeIp,
 }
 
 #[derive(Debug, Deserialize)]
@@ -377,6 +407,44 @@ pub struct DnsMatchConfig {
     /// 哪个出站在拨号时问。写了它，就只会匹配 purpose=dial 的查询。
     #[serde(default, deserialize_with = "one_or_many")]
     pub outbound: Vec<String>,
+    /// 客户端查询的记录类型。只有客户端的查询带着类型（内核自己解析时 A、AAAA 一起查），
+    /// 所以写了它就要写 `purpose: client`。
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub qtype: Vec<QtypeConfig>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum QtypeConfig {
+    A,
+    Aaaa,
+    Cname,
+    Mx,
+    Ns,
+    Ptr,
+    Soa,
+    Srv,
+    Txt,
+    Svcb,
+    Https,
+}
+
+impl QtypeConfig {
+    pub fn code(self) -> u16 {
+        match self {
+            QtypeConfig::A => 1,
+            QtypeConfig::Ns => 2,
+            QtypeConfig::Cname => 5,
+            QtypeConfig::Soa => 6,
+            QtypeConfig::Ptr => 12,
+            QtypeConfig::Mx => 15,
+            QtypeConfig::Txt => 16,
+            QtypeConfig::Aaaa => 28,
+            QtypeConfig::Srv => 33,
+            QtypeConfig::Svcb => 64,
+            QtypeConfig::Https => 65,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -469,6 +537,11 @@ pub struct LimitsConfig {
     pub udp_channels: usize,
     /// 分组的健康检查最多同时进行几个（每个是一次经过节点的 HTTP 请求）。
     pub probes: usize,
+    /// fake-ip 映射表最多多少条（一个域名一条，A 和 AAAA 共用），满了回收最久没用的。
+    /// 还不超过地址池能发的地址数；比地址池小得多时，回收的旧地址要过很久才会重新发出（见 dns/fakeip.rs）。
+    pub fake_ip: usize,
+    /// real-ip 反查最多记多少个 IP，满了挤掉最早的。
+    pub reverse_mapping: usize,
 }
 
 impl Default for LimitsConfig {
@@ -482,6 +555,8 @@ impl Default for LimitsConfig {
             tcp_connections: 1024,
             udp_channels: 2048,
             probes: 4,
+            fake_ip: 16384,
+            reverse_mapping: 4096,
         }
     }
 }
@@ -677,5 +752,36 @@ route: {{ final: direct }}"
         // 托管模式下 TUN 之外的入站照常可以有
         let mixed = "[{ tag: t, type: tun }, { tag: s, type: socks, listen: '127.0.0.1:1080' }]";
         assert!(config(mixed).hosted_tun().is_ok());
+    }
+
+    /// fake-ip 和 TUN：没开 auto-route 的托管网卡只接管地址池（网卡有的那种 IP）；地址池不能和网卡网段、
+    /// route-exclude 重叠。
+    #[test]
+    fn hosted_fake_ip() {
+        let config = |inbounds: &str| {
+            Config::parse(&format!(
+                "dns:
+  servers:
+    - {{ tag: d, address: 'udp://1.1.1.1' }}
+    - {{ tag: f, type: fake-ip, inet4-range: 198.18.0.0/15, inet6-range: 'fc00::/18' }}
+  final: d
+inbounds: {inbounds}
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ final: direct }}"
+            ))
+            .unwrap()
+        };
+        let tun = config("[{ tag: t, type: tun }]").hosted_tun().unwrap();
+        assert_eq!(tun.routes, vec!["198.18.0.0/15".parse::<IpNet>().unwrap()]);
+        let tun = config("[{ tag: t, type: tun, auto-route: true }]")
+            .hosted_tun()
+            .unwrap();
+        assert_eq!(tun.routes, vec!["0.0.0.0/0".parse::<IpNet>().unwrap()]);
+        for bad in [
+            "[{ tag: t, type: tun, address: 198.19.0.1/30 }]",
+            "[{ tag: t, type: tun, auto-route: true, route-exclude: 198.0.0.0/8 }]",
+        ] {
+            assert!(config(bad).hosted_tun().is_err(), "{bad}");
+        }
     }
 }
