@@ -52,6 +52,15 @@ impl Socks {
         Ok(Socks { server, auth })
     }
 
+    /// 连这个节点要问的 DNS 服务器，见 [`Node::dns_deps`](super::Node::dns_deps)。
+    pub fn dns_deps(&self) -> Vec<(&'static str, String)> {
+        self.server
+            .resolver()
+            .map(|tag| ("server-resolve", tag.to_owned()))
+            .into_iter()
+            .collect()
+    }
+
     pub async fn connect(&self, dst: &Address, dns: &Dns) -> io::Result<TcpStream> {
         let mut stream = self.server.connect(dns).await?;
         handshake(&mut stream, self.auth.as_ref(), socks5::CMD_CONNECT, dst).await?;

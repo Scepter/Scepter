@@ -39,6 +39,8 @@ webpki-root-certs = "1.0.12"
 # 只用它的 ServerName 检查域名写法（和第一版 rustls 时一样）；不是 TLS 库
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
 brotli-decompressor = "6.4.1"
+# DoH 的 HTTP/1.1 应答头（docs/design/dns-transport.md 第 6 节）
+httparse = "1.10.1"
 
 [dev-dependencies]
 # 测试用的 trojan 服务端：现签证书（rcgen），rustls 的 TLS 服务端，独立实现的 ws（tungstenite）

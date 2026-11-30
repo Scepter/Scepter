@@ -655,12 +655,29 @@ pub struct DnsServerConfig {
     /// 不写是普通的上游服务器，要写 `address`。
     #[serde(rename = "type")]
     pub kind: Option<DnsServerKind>,
-    /// 普通上游的地址。目前只支持 `udp://IP` 或 `udp://IP:端口`（默认 53）。
+    /// 普通上游的地址：`udp://`、`tcp://`、`tls://`、`https://` 加 IP（docs/design/dns-transport.md 第 2 节）。
     pub address: Option<String>,
+    /// `tls://`、`https://` 的 TLS 设置。
+    pub tls: Option<DnsTlsConfig>,
+    /// 查询本身从哪个出站（节点或分组）发出，不写时本机直接发。见 docs/design/dns-detour.md。
+    pub detour: Option<String>,
+    /// 发给这台上游的查询带上的客户端子网（ECS，RFC 7871）：网段，或者 IP（IPv4 取 /24、IPv6 取 /56）。
+    /// 客户端查询里原有的 ECS 换成它。见 docs/design/dns-transport.md 第 7 节。
+    pub client_subnet: Option<String>,
     /// fake-ip 的 IPv4 地址池。
     pub inet4_range: Option<Ipv4Net>,
     /// fake-ip 的 IPv6 地址池。
     pub inet6_range: Option<Ipv6Net>,
+}
+
+/// DNS 上游的 TLS 设置，字段含义同节点的 [`TlsConfig`]。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DnsTlsConfig {
+    /// SNI、证书校验名（DoH 还是 HTTP 的 Host）。不写时按地址里的 IP 校验证书、不发 SNI。
+    pub server_name: Option<String>,
+    /// 只信任这些 CA（PEM 文本），代替内置的根证书。
+    pub certificate: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

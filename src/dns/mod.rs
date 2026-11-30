@@ -9,19 +9,27 @@
 //! fake-ip 也是一种 Server（[`fakeip`]），只回答客户端的查询（加载配置时保证），在本地构造应答。
 //! 连接的目标是 IP 时，[`Dns::reverse`] 按它找回域名：假 IP 查映射表，真实 IP 查 real-ip 反查表（[`reverse`]）。
 //!
+//! 上游可以是 `udp://`、`tcp://`、`tls://`（DoT）、`https://`（DoH），见 docs/design/dns-transport.md。
+//!
 //! 第一版只做设计里的最小子集：
-//! - 上游服务器只支持 `udp://`，查询都从本机直接发出（还没有 `detour`）
+//! - 上游地址只能写 IP，查询都从本机直接发出（还没有 `detour`）
 //! - 分流表的条件：`inbound`、`domain`、`purpose`、`outbound`、`qtype`
 //! - 只有内核自己的解析走缓存；客户端的查询每次都转发给上游
 //!
-//! 还没有：DNS 入站、DoH、hosts 文件。
+//! 还没有：hosts 文件、DoQ、DoH3。
 
 mod cache;
 pub mod ech;
+mod endpoint;
 mod fakeip;
 mod flight;
+mod https;
 mod message;
+mod pool;
 mod reverse;
+mod stream;
+#[cfg(test)]
+mod transport_tests;
 mod udp;
 
 use std::collections::HashMap;
@@ -30,7 +38,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -39,24 +47,38 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use self::cache::Cache;
+use self::endpoint::{Endpoint, Scheme};
 use self::fakeip::FakeIp;
 pub use self::fakeip::Lease;
 use self::flight::Flights;
 pub use self::message::RecordType;
-use self::message::{Question, Rcode};
+use self::message::{ClientSubnet, Edns, Question, Rcode};
+use self::pool::Slot;
 use self::reverse::Reverse;
+use self::stream::Route;
 use crate::config::{
-    DnsConfig, DnsRuleConfig, DnsServerConfig, DnsServerKind, LimitsConfig, POLICY, PurposeConfig,
-    QtypeConfig,
+    DnsConfig, DnsRuleConfig, DnsServerConfig, DnsServerKind, DnsTlsConfig, LimitsConfig, POLICY,
+    PurposeConfig, QtypeConfig,
 };
-use crate::dial::Dialer;
+use crate::dial::{Budget, Dialer};
+use crate::outbound::{Outbound, WeakOutbound};
 use crate::rule::{Common, any_of};
+use crate::session::Address;
+use crate::transport::tls;
 
 /// 拨号前解析时，一种记录查到后再等另一种多久。mihomo 等 AAAA 100ms，RFC 8305 的 Resolution Delay 是 50ms。
 pub const LATE_FAMILY_WAIT: Duration = Duration::from_millis(50);
 /// 一个查询从排队到收到应答最多多久。名额满了排队的时间也算在里面，
 /// 否则上游一直不回时，排在后面的查询会一直挂着。
 const QUERY_TIMEOUT: Duration = udp::MAX_TIME.saturating_add(Duration::from_secs(1));
+/// 交给 UDP 客户端的应答最长多少字节：IPv4 的 UDP 最多 65507 字节，SOCKS 的 UDP 头还要占地方
+/// （docs/design/dns-transport.md 3.2）。
+const MAX_UDP_ANSWER: usize = 65000;
+/// 用 UDP 发给上游的查询最长多少字节（IPv4 的 UDP 载荷上限），加 ECS 后超过的不加。
+const MAX_UDP_PAYLOAD: usize = 65507;
+/// 区传送（AXFR、IXFR）：在 TCP 上应答是好几个报文，不转发，本地回 NOTIMP。
+const QTYPE_IXFR: u16 = 251;
+const QTYPE_AXFR: u16 = 252;
 /// fake-ip 应答的 TTL（秒）。映射表保证发出去的地址在这段时间内不被回收。
 /// 短一些，内核重启后应用缓存着的旧假 IP 很快就会过期重查。
 const FAKE_TTL: u32 = 30;
@@ -101,16 +123,37 @@ pub struct Query<'a> {
     pub qtype: Option<u16>,
 }
 
+/// 客户端的查询从哪种连接来（[`Dns::exchange`]）。决定 `udp://` 上游用 UDP 还是 TCP 问、
+/// 应答要不要按 UDP 的大小检查（docs/design/dns-transport.md 3.2）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    Udp,
+    Tcp,
+}
+
 /// 一台 DNS 服务器：上游，或者 fake-ip。
 pub struct Server {
     pub tag: String,
     kind: Kind,
+    /// 查询带上的客户端子网（ECS）。
+    ecs: Option<ClientSubnet>,
+    /// 查询本身从哪个出站发出（docs/design/dns-detour.md）：配置里的 tag，和建好出站以后绑上的弱引用
+    /// （出站强引用着 DNS 服务器，这里强引用回去会成环；实例强持有它，见 [`Dns::bind`]）。
+    detour: Option<(String, OnceLock<WeakOutbound>)>,
 }
 
 enum Kind {
     Udp {
         addr: SocketAddr,
         dialer: Dialer,
+        /// 截断后重查、TCP 来的客户端查询用。
+        tcp: stream::Upstream,
+    },
+    /// `tcp://`、`tls://`、`https://`。
+    Stream {
+        upstream: stream::Upstream,
+        /// 加密的（DoT、DoH）：内核的查询带 OPT 和 padding。
+        encrypted: bool,
     },
     /// 地址池全内核一份，[`Dns`] 上也拿着一份，给反查用。
     Fake(Arc<FakeIp>),
@@ -140,9 +183,14 @@ impl Server {
                 Duration::from_secs(FAKE_TTL.into()),
             )
             .with_context(|| format!("DNS 服务器 {tag}"))?;
+            if config.client_subnet.is_some() || config.tls.is_some() || config.detour.is_some() {
+                bail!("DNS 服务器 {tag}：fake-ip 不写 client-subnet、tls、detour");
+            }
             return Ok(Server {
                 tag: tag.clone(),
                 kind: Kind::Fake(Arc::new(fake)),
+                ecs: None,
+                detour: None,
             });
         }
         if config.inet4_range.is_some() || config.inet6_range.is_some() {
@@ -152,50 +200,105 @@ impl Server {
             .address
             .as_deref()
             .with_context(|| format!("DNS 服务器 {tag}：缺少 address"))?;
-        let host = address
-            .strip_prefix("udp://")
-            .with_context(|| format!("DNS 服务器 {tag}：目前只支持 udp://"))?;
-        // 支持 1.1.1.1、1.1.1.1:53、[2606:4700::1111]:53、2606:4700::1111
-        let addr = host
-            .parse::<SocketAddr>()
-            .or_else(|_| {
-                let ip = host.trim_start_matches('[').trim_end_matches(']');
-                ip.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53))
-            })
-            .with_context(|| {
-                format!("DNS 服务器 {tag}：地址 `{host}` 要写成 IP（暂不支持域名）")
-            })?;
+        let endpoint = Endpoint::parse(address).with_context(|| format!("DNS 服务器 {tag}"))?;
+        let kind = upstream(&endpoint, config.tls.as_ref(), dialer)
+            .with_context(|| format!("DNS 服务器 {tag}"))?;
+        let ecs = config
+            .client_subnet
+            .as_deref()
+            .map(client_subnet)
+            .transpose()
+            .with_context(|| format!("DNS 服务器 {tag}：client-subnet"))?;
         Ok(Server {
             tag: tag.clone(),
-            kind: Kind::Udp {
-                addr,
-                dialer: dialer.clone(),
-            },
+            kind,
+            ecs,
+            detour: config.detour.clone().map(|d| (d, OnceLock::new())),
         })
+    }
+
+    /// 这次交换怎么到上游：没有 detour 是直连；有的话选一次节点（docs/design/dns-detour.md 第 2 节）。
+    /// 健康检查里（[`quietly`]）不算"用到"分组。
+    fn route(&self) -> io::Result<Route> {
+        let Some((tag, bound)) = &self.detour else {
+            return Ok(Route::Direct);
+        };
+        let outbound = bound.get().and_then(WeakOutbound::upgrade).ok_or_else(|| {
+            io::Error::other(format!(
+                "DNS 服务器 {} 的 detour `{tag}` 不能用（实例已经停止）",
+                self.tag
+            ))
+        })?;
+        let picked = if is_quiet() {
+            outbound.peek()
+        } else {
+            outbound.pick()?
+        };
+        Ok(Route::Node(picked))
+    }
+
+    fn reset(&self) {
+        match &self.kind {
+            Kind::Udp { tcp: upstream, .. } | Kind::Stream { upstream, .. } => upstream.reset(),
+            Kind::Fake(_) => {}
+        }
+    }
+
+    fn close(&self) {
+        match &self.kind {
+            Kind::Udp { tcp: upstream, .. } | Kind::Stream { upstream, .. } => upstream.close(),
+            Kind::Fake(_) => {}
+        }
+    }
+
+    /// 内核自己的查询带不带 EDNS：加密的上游都带 OPT 和 padding，别的按 `plain`（3.3）。
+    fn edns(&self, plain: Edns) -> Edns {
+        match self.kind {
+            Kind::Stream {
+                encrypted: true, ..
+            } => Edns::Padded,
+            _ => plain,
+        }
+    }
+
+    /// 用 UDP 发（`udp://` 上游、UDP 来的或者内核自己的查询）：转发的报文不能超过 UDP 的上限。
+    fn over_udp(&self, via: Via) -> bool {
+        matches!(self.kind, Kind::Udp { .. }) && via == Via::Udp
     }
 
     pub fn fake(&self) -> Option<&Arc<FakeIp>> {
         match &self.kind {
             Kind::Fake(fake) => Some(fake),
-            Kind::Udp { .. } => None,
+            Kind::Udp { .. } | Kind::Stream { .. } => None,
         }
     }
+}
 
-    /// 发一个查询报文，用 `parse` 检查并解析应答，规则见 [`udp::exchange`]。
-    async fn exchange<T>(
-        &self,
-        request: &[u8],
-        parse: impl Fn(&[u8]) -> io::Result<T>,
-    ) -> io::Result<T> {
-        match &self.kind {
-            Kind::Udp { addr, dialer } => udp::exchange(dialer, *addr, request, parse).await,
-            // 加载配置时保证内核自己的解析不会选到 fake-ip
-            Kind::Fake(_) => Err(io::Error::other(format!(
-                "{} 是 fake-ip，不能用来真解析",
-                self.tag
-            ))),
-        }
+/// 构造发给上游的报文（拿到全局名额以后才调用），见 [`Upstream::send`]。
+type Request<'a> = Box<dyn FnOnce() -> io::Result<Vec<u8>> + Send + 'a>;
+/// 检查、解析应答，结果由调用方带出来，见 [`Upstream::send`]。
+type Parse<'a> = &'a (dyn Fn(&[u8]) -> io::Result<()> + Sync);
+
+/// 经过节点问上游失败时记一条日志（经过谁、哪台服务器）。
+fn log_failure(server: &Server, route: &Route, result: &io::Result<()>) {
+    if let (Err(e), Route::Node(_)) = (result, route) {
+        tracing::debug!("DNS 服务器 {} 经 {route} 问上游失败: {e}", server.tag);
     }
+}
+
+tokio::task_local! {
+    /// 健康检查的探测里为真：经 DNS detour 选分组时不算"用到"它（[`quietly`]）。
+    static QUIET: bool;
+}
+
+/// 在健康检查的探测里跑 `work`：这期间经 DNS detour 选分组时只读选择，不刷新自动分组的活跃时间、
+/// 不让 load-balance 轮转。不然分组会被自己的探测一直维持在活跃状态（探测要解析测试站，问的 DNS 服务器又经过这个分组）。
+pub async fn quietly<F: Future>(work: F) -> F::Output {
+    QUIET.scope(true, work).await
+}
+
+fn is_quiet() -> bool {
+    QUIET.try_with(|q| *q).unwrap_or(false)
 }
 
 /// 解析结果，记着它是问哪个服务器得到的（设计里的 `resolved_by`）。
@@ -272,6 +375,8 @@ impl Rule {
 
 pub struct Dns {
     servers: HashMap<String, Arc<Server>>,
+    /// 写了 detour 的服务器：（服务器 tag，detour 的 tag），按配置的顺序（检查环时报错的顺序稳定）。
+    detours: Vec<(String, String)>,
     rules: Vec<Rule>,
     final_server: Arc<Server>,
     upstream: Arc<Upstream>,
@@ -302,6 +407,10 @@ struct Upstream {
     inflight_limit: usize,
     /// ECH 配置（HTTPS 记录）的缓存和在途合并，见 [`Dns::lookup_ech`]。
     ech: ech::EchCache,
+    /// DNS 自己（[`Dns::bind`] 时设上）：经过 detour 的节点拨号要 `&Dns`，而发查询的 future 要能放进合并查询（`'static`）。
+    this: OnceLock<Weak<Dns>>,
+    /// 经过 detour 的报文通道发包用的 `limits.udp-buffer` 预算（[`Dns::bind_budget`]）。
+    budget: OnceLock<Budget>,
 }
 
 impl Dns {
@@ -349,7 +458,14 @@ impl Dns {
                 inflight: Semaphore::new(limits.dns_inflight),
                 inflight_limit: limits.dns_inflight,
                 ech: ech::EchCache::default(),
+                this: OnceLock::new(),
+                budget: OnceLock::new(),
             }),
+            detours: config
+                .servers
+                .iter()
+                .filter_map(|c| Some((c.tag.clone(), c.detour.clone()?)))
+                .collect(),
             fake,
             reverse: config
                 .reverse_mapping
@@ -359,9 +475,63 @@ impl Dns {
 
     /// 默认网卡换了（`Tunnel::reset`）：之后的查询不合并进旧网络上还在途的。
     pub fn network_changed(&self) {
+        for server in self.servers.values() {
+            server.reset();
+        }
+        if let Some(reverse) = &self.reverse {
+            reverse.network_changed();
+        }
         self.upstream.cache.network_changed();
         self.upstream.flights.clear();
         self.upstream.ech.network_changed();
+    }
+
+    /// 写了 detour 的服务器的 tag，按配置的顺序。
+    pub fn detour_sources(&self) -> impl Iterator<Item = &str> {
+        self.detours.iter().map(|(server, _)| server.as_str())
+    }
+
+    /// 服务器 `tag` 的 detour（配置里写的出站 tag）。
+    pub fn detour_of(&self, tag: &str) -> Option<&str> {
+        self.detours
+            .iter()
+            .find(|(server, _)| server == tag)
+            .map(|(_, detour)| detour.as_str())
+    }
+
+    /// 出站建好以后绑上 detour（docs/design/dns-detour.md 第 3 节），记下 DNS 自己。要先检查过拨号依赖没有环
+    /// （config::build 的 `check_dns_cycles`）。服务器只弱引用它的 detour，返回这些出站，由实例强持有
+    /// （只被 detour 引用的节点也要活着）。
+    pub fn bind(
+        self: &Arc<Self>,
+        outbounds: &HashMap<String, Outbound>,
+    ) -> anyhow::Result<Vec<Outbound>> {
+        let mut held = Vec::new();
+        for (server, detour) in &self.detours {
+            let outbound = outbounds.get(detour).with_context(|| {
+                format!("DNS 服务器 `{server}` 的 detour 引用了不存在的出站 `{detour}`")
+            })?;
+            let (_, bound) = self.servers[server]
+                .detour
+                .as_ref()
+                .expect("detours 里的服务器都写了 detour");
+            let _ = bound.set(outbound.downgrade());
+            held.push(outbound.clone());
+        }
+        let _ = self.upstream.this.set(Arc::downgrade(self));
+        Ok(held)
+    }
+
+    /// 经过 detour 的报文通道发包用的预算（`Tunnel` 建好 `limits.udp-buffer` 后设上）。
+    pub fn bind_budget(&self, budget: Budget) {
+        let _ = self.upstream.budget.set(budget);
+    }
+
+    /// 实例停止：关掉上游的连接（[`Tunnel`](crate::tunnel::Tunnel) 可能还被 `Control` 拿着，不能等它被 drop）。
+    pub fn close(&self) {
+        for server in self.servers.values() {
+            server.close();
+        }
     }
 
     /// 运行统计，见 [`Stats`](crate::Stats)。
@@ -426,7 +596,9 @@ impl Dns {
 
     /// 回答客户端发来的查询：按分流表选服务器。fake-ip 在本地回答；上游的话把查询转发过去，应答原样返回。
     /// 转发时换成我们自己的随机 ID，返回前再换回客户端的 ID。
-    pub async fn exchange(&self, request: &[u8], inbound: &str) -> io::Result<Vec<u8>> {
+    /// `via`：查询从哪种连接来。TCP 来的问 `udp://` 上游也用 TCP；UDP 来的，应答太大或者被截断时
+    /// 本地回一个只有问题的 TC 应答（docs/design/dns-transport.md 3.2）。
+    pub async fn exchange(&self, request: &[u8], inbound: &str, via: Via) -> io::Result<Vec<u8>> {
         let question = message::decode_query(request)?;
         let domain = question.domain();
         let query = Query {
@@ -441,12 +613,50 @@ impl Dns {
             return answer_fake(fake, request, &question, &domain);
         }
 
-        let mut forwarded = request.to_vec();
-        message::set_id(&mut forwarded, random_id());
+        // 区传送在 TCP 上的应答是好几个报文，读完第一个就还回池的话，后面的会被下一个查询读到
+        if matches!(question.qtype(), QTYPE_AXFR | QTYPE_IXFR) {
+            return message::local_answer(request, Rcode::NotImp, &[], 0);
+        }
+
+        // 加不加 ECS 先定下来（Some：加了，里面是 OPT 是不是也是我们加的），只看不复制；转发的报文拿到名额以后再构造：
+        // 排队的查询不多拿一份报文（docs/design/dns-transport.md 4.3）。UDP 发出去的不能超过 UDP 的上限
+        let limit = if server.over_udp(via) {
+            // 经过代理的 UDP 还要加代理协议的包头（socks5 最多 22 字节）
+            match server.detour {
+                Some(_) => MAX_UDP_PAYLOAD - crate::dial::HEADROOM,
+                None => MAX_UDP_PAYLOAD,
+            }
+        } else {
+            usize::from(u16::MAX)
+        };
+        let ecs = server.ecs.as_ref();
+        let added = ecs.and_then(|ecs| message::plan_client_subnet(request, ecs, limit));
+        let generation = self.reverse.as_ref().map_or(0, Reverse::generation);
+        // 回显要和实际发出去的 ECS 一样：我们加的，或者客户端自己带的
+        let sent = match (ecs, added) {
+            (Some(ecs), Some(_)) => Some(ecs.value()),
+            _ => message::client_subnet_of(request),
+        };
+        // 签过名的（SIG(0) 连头部一起签）不换 ID
+        let signed = message::signed(request);
+        let build = || {
+            let mut forwarded = match (ecs, added) {
+                (Some(ecs), Some(_)) => message::with_client_subnet(request, ecs, limit)
+                    .expect("同一个查询，结果和上面一样"),
+                _ => request.to_vec(),
+            };
+            if !signed {
+                message::set_id(&mut forwarded, random_id());
+            }
+            Ok(forwarded)
+        };
         let mut response = self
             .upstream
-            .send(server, &forwarded, |response| {
+            .send(server, build, via, true, |response| {
                 message::check_response(response, &question)?;
+                if let Some(sent) = sent {
+                    message::check_client_subnet(response, sent)?;
+                }
                 Ok(response.to_vec())
             })
             .await?;
@@ -454,7 +664,35 @@ impl Dns {
             &mut response,
             message::id(request).expect("decode_query 检查过长度"),
         );
-        if !self.observe(&response, &question, &domain) {
+        // 我们加的 ECS（和 OPT）去掉，客户端看到的和它问的一样；去不掉的不能交出去（会把配置的子网告诉客户端）
+        // 加过 ECS 的截断应答：不管客户端从哪来都换成本地重建的（它后面可能是半条记录，去不掉回显的子网；
+        // 截断的应答本来也没有能用的答案）
+        if added.is_some()
+            && message::truncated_flag(&response)
+            && let Ok(inspected) = message::inspect(request)
+        {
+            return Ok(message::truncated(request, &inspected, &response));
+        }
+        if let Some(added_opt) = added {
+            match message::strip_client_subnet(response, added_opt) {
+                Some(stripped) => response = stripped,
+                None => {
+                    tracing::debug!("{domain} 的应答里去不掉加上的 ECS，回答 SERVFAIL");
+                    return message::local_answer(request, Rcode::ServFail, &[], 0);
+                }
+            }
+        }
+        // 交给 UDP 客户端前检查大小。截断的应答后面可能是半条记录，也换成本地的；但签过名的放得下就原样交，
+        // 重建会去掉签名，客户端验证不了
+        if via == Via::Udp
+            && let Ok(inspected) = message::inspect(request)
+            && (response.len() > inspected.udp_limit().min(MAX_UDP_ANSWER)
+                || (message::truncated_flag(&response) && !message::signed(&response)))
+        {
+            return Ok(message::truncated(request, &inspected, &response));
+        }
+        // 换过网的话，这个应答是旧网上的：照样交给客户端，但不记反查（Reverse 按查询开始时的代次核对）
+        if !self.observe(&response, &question, &domain, generation) {
             return message::local_answer(request, Rcode::ServFail, &[], 0);
         }
         Ok(response)
@@ -462,7 +700,7 @@ impl Dns {
 
     /// 看一眼上游给客户端的应答里的 IP：开了 real-ip 反查就记下来；有落在假 IP 段里的就返回 false，
     /// 不能交给客户端，否则它连过来时会被当成映射表里别的域名。没配 fake-ip、也没开反查时不解析应答。
-    fn observe(&self, response: &[u8], question: &Question, domain: &str) -> bool {
+    fn observe(&self, response: &[u8], question: &Question, domain: &str, generation: u64) -> bool {
         if self.fake.is_none() && self.reverse.is_none() {
             return true;
         }
@@ -483,7 +721,7 @@ impl Dns {
             return false;
         }
         if let (Some(reverse), Some(ttl)) = (&self.reverse, answer.ttl) {
-            reverse.insert(&answer.ips, domain, ttl);
+            reverse.insert(&answer.ips, domain, ttl, generation);
         }
         true
     }
@@ -581,13 +819,15 @@ impl Dns {
             return Ok(value);
         }
         let (owner, server, query) = (upstream.clone(), server.clone(), key.clone());
+        let quiet = is_quiet();
         let shared = upstream.ech.flights.join(key, move || {
-            Box::pin(async move {
+            // 合并的查询由哪个等待者轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
+            Box::pin(QUIET.scope(quiet, async move {
                 owner
                     .ask_ech(&server, query)
                     .await
                     .map_err(|e| (e.kind(), e.to_string()))
-            })
+            }))
         });
         shared
             .await
@@ -618,13 +858,15 @@ impl Upstream {
         }
         let key = (server.tag.as_str().into(), domain.clone(), rtype);
         let (upstream, server, name) = (self.clone(), server.clone(), domain.clone());
+        let quiet = is_quiet();
         let shared = self.flights.join(key, move || {
-            Box::pin(async move {
+            // 合并的查询由哪个等待者轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
+            Box::pin(QUIET.scope(quiet, async move {
                 upstream
                     .ask(&server, &name, rtype)
                     .await
                     .map_err(|e| (e.kind(), e.to_string()))
-            })
+            }))
         });
         Box::pin(async move {
             shared
@@ -645,9 +887,21 @@ impl Upstream {
         }
         // 旧网络上的应答最后才回来时，不能盖掉新网络刚查到的（见 Cache::network）
         let network = self.cache.network();
-        let request = message::encode_query(random_id(), domain, rtype)?;
+        let ecs = server.ecs.as_ref();
+        let request = || {
+            message::encode_question(
+                random_id(),
+                domain,
+                rtype.code(),
+                server.edns(Edns::None),
+                ecs,
+            )
+        };
         let mut answer = self
-            .send(server, &request, |response| {
+            .send(server, request, Via::Udp, false, |response| {
+                if let Some(ecs) = ecs {
+                    message::check_client_subnet(response, ecs.value())?;
+                }
                 message::decode_response(response, domain, rtype)
             })
             .await?;
@@ -679,9 +933,14 @@ impl Upstream {
             alpn.push(&tail[..len]);
             rest = &tail[len..];
         }
-        let request = message::encode_https_query(random_id(), name)?;
+        let ecs = server.ecs.as_ref();
+        let request =
+            || message::encode_https_query(random_id(), name, server.edns(Edns::Plain), ecs);
         let answer = self
-            .send(server, &request, |response| {
+            .send(server, request, Via::Udp, false, |response| {
+                if let Some(ecs) = ecs {
+                    message::check_client_subnet(response, ecs.value())?;
+                }
                 message::decode_https(response, name, port, &alpn)
             })
             .await?;
@@ -698,24 +957,211 @@ impl Upstream {
         Ok(value)
     }
 
-    /// 把查询发给上游。名额满了就排队：排队的查询还没分配收包缓冲，个数也有限
-    /// （每条 TCP 连接、每个 UDP 映射同时发起的查询都有上限）。排队也算在 [`QUERY_TIMEOUT`] 里。
-    async fn send<T>(
+    /// 把查询发给上游，`request` 在拿到全局名额以后才构造（排队的查询不多拿一份报文）。整个过程一个总时限
+    /// （[`QUERY_TIMEOUT`]），排队、拨号、截断后的 TCP 重查、旧连接坏了换新连接都在里面。
+    ///
+    /// 顺序（docs/design/dns-detour.md 第 4 节）：先等这台上游的连接名额，再**准备路径**（借空闲连接或者拨号；
+    /// 经代理拨号时节点可能要解析自己的域名、查 ECH，这时不能拿着全局名额，不然 `dns-inflight: 1` 时子查询永远等不到），
+    /// 路径好了才拿全局的 `dns-inflight` 名额收发。旧连接坏了要重拨、截断了要用 TCP 重查时先放掉全局名额。
+    /// 直连 `udp://` 的 UDP 查询拿到全局名额后才开 socket（不用解析，也不用连接名额）。
+    /// `via`、`accept_truncated`：见 [`Via`]、[`udp::exchange`]，内核自己的查询是 UDP、假。
+    ///
+    /// 外面这一层是泛型的，里面（拿名额、拨号、收发）不是：解析的结果放进一个槽里带出来，构造报文的闭包装箱。
+    /// 不然三种调用（A/AAAA、ECH、客户端的查询）各展开一份整串的状态机，NE 的体积多出好几百 KiB。
+    async fn send<T: Send>(
         &self,
         server: &Server,
-        request: &[u8],
-        parse: impl Fn(&[u8]) -> io::Result<T>,
+        request: impl FnOnce() -> io::Result<Vec<u8>> + Send,
+        via: Via,
+        accept_truncated: bool,
+        parse: impl Fn(&[u8]) -> io::Result<T> + Sync,
     ) -> io::Result<T> {
-        let send = async {
-            let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
-            server.exchange(request, parse).await
+        let parsed = std::sync::Mutex::new(None);
+        let keep = |response: &[u8]| {
+            *parsed.lock().unwrap() = Some(parse(response)?);
+            Ok(())
         };
+        let send = self.route_and_send(server, Box::new(request), via, accept_truncated, &keep);
         timeout(QUERY_TIMEOUT, send).await.unwrap_or_else(|_| {
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("DNS 服务器 {} 没有应答", server.tag),
             ))
+        })?;
+        Ok(parsed.into_inner().unwrap().expect("成功时解析过应答"))
+    }
+
+    async fn route_and_send(
+        &self,
+        server: &Server,
+        request: Request<'_>,
+        via: Via,
+        accept_truncated: bool,
+        parse: Parse<'_>,
+    ) -> io::Result<()> {
+        match (&server.kind, via) {
+            (Kind::Udp { addr, dialer, tcp }, Via::Udp) if server.detour.is_none() => {
+                self.send_udp_direct(*addr, dialer, tcp, request, accept_truncated, parse)
+                    .await
+            }
+            // 先拿这台上游的连接名额再选节点：排队期间切换了分组，用新的选择（dns-detour.md 第 4 节）
+            (Kind::Udp { addr, tcp, .. }, Via::Udp) => {
+                let slot = tcp.slot().await;
+                let route = server.route()?;
+                let result = self
+                    .send_udp_node(*addr, tcp, &slot, &route, request, accept_truncated, parse)
+                    .await;
+                log_failure(server, &route, &result);
+                result
+            }
+            (Kind::Udp { tcp: upstream, .. } | Kind::Stream { upstream, .. }, _) => {
+                let slot = upstream.slot().await;
+                let route = server.route()?;
+                let result = self
+                    .send_stream(upstream, &slot, &route, request, parse)
+                    .await;
+                log_failure(server, &route, &result);
+                result
+            }
+            // 加载配置时保证内核自己的解析不会选到 fake-ip
+            (Kind::Fake(_), _) => Err(io::Error::other(format!(
+                "{} 是 fake-ip，不能用来真解析",
+                server.tag
+            ))),
+        }
+    }
+
+    /// 直连 `udp://`：拿到全局名额后开 socket 问；内核的查询收到截断就用一次性的 TCP 连接重查（同一个名额：
+    /// 直连不用解析，不会有子查询）。UDP 的查询换网后照样回答等它的人（不写缓存，见 Cache::network）；
+    /// TCP 重查是在旧网上新建连接，查询开始后换过网就放弃。
+    async fn send_udp_direct(
+        &self,
+        addr: SocketAddr,
+        dialer: &Dialer,
+        tcp: &stream::Upstream,
+        request: Request<'_>,
+        accept_truncated: bool,
+        parse: Parse<'_>,
+    ) -> io::Result<()> {
+        let generation = tcp.generation();
+        let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
+        let request = request()?;
+        match udp::exchange(dialer, addr, &request, accept_truncated, parse).await? {
+            Some(answer) => Ok(answer),
+            None => {
+                tracing::debug!("{addr} 的应答被截断，用 TCP 重查");
+                let once = async {
+                    let stream = tcp.open(&Route::Direct, None).await?;
+                    tcp.once(stream, &request).await
+                };
+                parse(&tcp.unless_reset(generation, once).await?)
+            }
+        }
+    }
+
+    /// 经过节点的 `udp://`：这次交换独占一个报文通道（dns-detour.md 第 5 节）。建通道（可能有子查询）时
+    /// 拿着这台上游的连接名额、不拿全局名额；截断时先放掉全局名额，经过同一个节点建 TCP 重查。换网就放弃。
+    #[allow(clippy::too_many_arguments)]
+    async fn send_udp_node(
+        &self,
+        addr: SocketAddr,
+        tcp: &stream::Upstream,
+        slot: &Slot,
+        route: &Route,
+        request: Request<'_>,
+        accept_truncated: bool,
+        parse: Parse<'_>,
+    ) -> io::Result<()> {
+        let Route::Node(picked) = route else {
+            unreachable!("写了 detour 的服务器总是经过节点")
+        };
+        tracing::debug!("{addr} 经 {route} 问上游");
+        let dns = self.dns()?;
+        let dns = &*dns;
+        let budget = self
+            .budget
+            .get()
+            .ok_or_else(|| io::Error::other("DNS 还没有 udp-buffer 预算（实例没有建好）"))?;
+        tcp.guarded(slot, async {
+            let target = Address::Ip(addr);
+            let packet = stream::connect_node_packet(picked, addr, &target, dns, budget).await?;
+            let request = {
+                let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
+                let request = request()?;
+                let answer =
+                    udp::exchange_packet(packet, addr, &request, accept_truncated, budget, parse)
+                        .await?;
+                if let Some(answer) = answer {
+                    return Ok(answer);
+                }
+                request
+            };
+            tracing::debug!("{addr} 的应答被截断，经 {route} 用 TCP 重查");
+            let stream = tcp.open(route, Some(dns)).await?;
+            let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
+            parse(&tcp.once(stream, &request).await?)
         })
+        .await
+    }
+
+    /// 用连接问（`tcp://`、`tls://`、`https://`，`udp://` 上游的 TCP）。借经过同一个节点的空闲连接，没有就拨号；
+    /// 借来的旧连接还没收到应答就坏了时，标准查询放掉全局名额、经过同一个节点拨一条新的再试一次。换网就放弃。
+    async fn send_stream(
+        &self,
+        upstream: &stream::Upstream,
+        slot: &Slot,
+        route: &Route,
+        request: Request<'_>,
+        parse: Parse<'_>,
+    ) -> io::Result<()> {
+        // 经过节点拨号要把 `&Dns` 交给节点（解析它自己的域名、查 ECH）
+        let dns = match route {
+            Route::Direct => None,
+            Route::Node(_) => {
+                tracing::debug!("{} 经 {route} 问上游", upstream.addr());
+                Some(self.dns()?)
+            }
+        };
+        let dns = dns.as_deref();
+        let mut build = Some(request);
+        let mut request: Option<Vec<u8>> = None;
+        upstream
+            .guarded(slot, async {
+                let mut pooled = upstream.take(slot, route);
+                loop {
+                    let reused = pooled.is_some();
+                    let stream = match pooled.take() {
+                        Some(stream) => stream,
+                        None => upstream.open(route, dns).await?,
+                    };
+                    let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
+                    if request.is_none() {
+                        request = Some(build.take().expect("只构造一次")()?);
+                    }
+                    let wire = request.as_deref().expect("刚构造过");
+                    match upstream.exchange_on(slot, route, stream, wire, parse).await {
+                        Ok(answer) => return Ok(answer),
+                        Err(stream::Failure { stale: true, .. })
+                            if reused && message::is_standard_query(wire) =>
+                        {
+                            tracing::debug!(
+                                "{} 的旧连接已经断了，经 {route} 换一条新的",
+                                upstream.addr()
+                            );
+                        }
+                        Err(stream::Failure { error, .. }) => return Err(error),
+                    }
+                }
+            })
+            .await
+    }
+
+    /// DNS 自己（经过节点拨号时交给节点）。实例停止、DNS 被丢掉以后拿不到。
+    fn dns(&self) -> io::Result<Arc<Dns>> {
+        self.this
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| io::Error::other("DNS 已经停止"))
     }
 }
 
@@ -826,6 +1272,91 @@ where
         },
         _ => (other.await, None),
     }
+}
+
+/// `client-subnet` 的写法：网段，或者 IP（IPv4 取 /24、IPv6 取 /56，和 sing-box 一样）。
+fn client_subnet(text: &str) -> anyhow::Result<ClientSubnet> {
+    let net = match text.parse::<IpNet>() {
+        Ok(net) => net,
+        Err(_) => match text.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => IpNet::new(ip.into(), 24)?,
+            Ok(IpAddr::V6(ip)) => IpNet::new(ip.into(), 56)?,
+            Err(_) => bail!("`{text}` 不是网段或 IP"),
+        },
+    };
+    Ok(ClientSubnet::new(net))
+}
+
+/// 按地址和 `tls` 设置建上游（docs/design/dns-transport.md 第 2、5、6 节）。
+fn upstream(
+    endpoint: &Endpoint,
+    config: Option<&DnsTlsConfig>,
+    dialer: &Dialer,
+) -> anyhow::Result<Kind> {
+    let addr = endpoint.addr;
+    let stream = |protocol| stream::Upstream::new(addr, dialer.clone(), protocol);
+    if config.is_some() && !endpoint.scheme.encrypted() {
+        bail!("只有 tls://、https:// 能写 tls");
+    }
+    let default = DnsTlsConfig::default();
+    let config = config.unwrap_or(&default);
+    // 不写 server-name 时按 IP 校验证书、不发 SNI
+    let name = match &config.server_name {
+        Some(name) => name.clone(),
+        None => addr.ip().to_string(),
+    };
+    let trust = match &config.certificate {
+        Some(pem) => tls::Trust::Pem(pem.clone()),
+        None => tls::Trust::Builtin,
+    };
+    let connector = |alpn: &str, http1_only| {
+        tls::Connector::new(
+            trust,
+            &name,
+            &[alpn.to_owned()],
+            http1_only,
+            tls::Fingerprint::None,
+        )
+        .context("tls")
+    };
+    Ok(match endpoint.scheme {
+        Scheme::Udp => Kind::Udp {
+            addr,
+            dialer: dialer.clone(),
+            tcp: stream(stream::Protocol::Tcp),
+        },
+        Scheme::Tcp => Kind::Stream {
+            upstream: stream(stream::Protocol::Tcp),
+            encrypted: false,
+        },
+        // RFC 7858 3.2 没有规定 ALPN，"dot" 是 IANA 登记的；服务器不选也行
+        Scheme::Tls => Kind::Stream {
+            upstream: stream(stream::Protocol::Tls(connector("dot", false)?)),
+            encrypted: true,
+        },
+        Scheme::Https => {
+            // Host 头：和 SNI 同一个名字（IPv6 加方括号），端口不是 443 时带上
+            let name = name.trim_end_matches('.');
+            let mut host = match name.parse::<IpAddr>() {
+                Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
+                _ => name.to_owned(),
+            };
+            if addr.port() != 443 {
+                host = format!("{host}:{}", addr.port());
+            }
+            let target = https::Target {
+                host,
+                path: endpoint.path.clone(),
+            };
+            Kind::Stream {
+                upstream: stream(stream::Protocol::Https(
+                    connector("http/1.1", true)?,
+                    target,
+                )),
+                encrypted: true,
+            }
+        }
+    })
 }
 
 fn find(servers: &HashMap<String, Arc<Server>>, tag: &str) -> anyhow::Result<Arc<Server>> {
@@ -1024,7 +1555,7 @@ dns:
             q
         };
         let a = dns
-            .exchange(&ask("Www.Example.com", 1), "tun-in")
+            .exchange(&ask("Www.Example.com", 1), "tun-in", Via::Udp)
             .await
             .unwrap();
         assert_eq!(message::id(&a), Some(0x4242));
@@ -1046,13 +1577,13 @@ dns:
         ));
 
         let aaaa = dns
-            .exchange(&ask("www.example.com", 28), "tun-in")
+            .exchange(&ask("www.example.com", 28), "tun-in", Via::Udp)
             .await
             .unwrap();
         let got = message::decode_response(&aaaa, "www.example.com", RecordType::Aaaa).unwrap();
         assert!(got.ips.is_empty(), "没有 IPv6 池：空结果，不去问上游");
         let https = dns
-            .exchange(&ask("www.example.com", 65), "tun-in")
+            .exchange(&ask("www.example.com", 65), "tun-in", Via::Udp)
             .await
             .unwrap();
         assert_eq!(

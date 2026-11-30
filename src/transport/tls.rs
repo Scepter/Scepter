@@ -360,7 +360,7 @@ pub struct Connector {
     fingerprint: Fingerprint,
     /// 用的是内置根证书：chrome 指纹才发 Trust Anchor IDs（见 `chrome::ssl`）。
     builtin: bool,
-    /// 要求对方要么不选 ALPN，要么选 http/1.1（WebSocket 只能跑在 HTTP/1.1 上）。
+    /// 要求对方要么不选 ALPN，要么选 http/1.1（WebSocket、DoH 的 HTTP/1.1 客户端只能跑在 HTTP/1.1 上）。
     http1_only: bool,
 }
 
@@ -514,7 +514,7 @@ impl Connector {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "TLS 协商出的 ALPN 是 {}，WebSocket 要 http/1.1",
+                    "TLS 协商出的 ALPN 是 {}，要的是 http/1.1",
                     String::from_utf8_lossy(proto)
                 ),
             ));

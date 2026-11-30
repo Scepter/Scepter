@@ -1488,6 +1488,7 @@ dependencies = [
  "futures-util",
  "getifaddrs",
  "getrandom 0.4.3",
+ "httparse",
  "ipnet",
  "libc",
  "netlink-packet-core 0.9.0",

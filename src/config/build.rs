@@ -65,11 +65,14 @@ fn build_with(
         Ok(())
     };
 
-    let dns = Dns::new(&config.dns, &config.limits, dialer)?;
+    let dns = Arc::new(Dns::new(&config.dns, &config.limits, dialer)?);
 
     let checker = Arc::new(Checker::default());
     let (outbounds, groups) =
         build_outbounds(&config.outbounds, &dns, dialer, selections, &checker)?;
+    // DNS 服务器的 detour 指向出站：出站建好以后再绑上，并检查 DNS 和出站之间的拨号依赖有没有环
+    check_dns_cycles(&dns, &outbounds)?;
+    let detours = dns.bind(&outbounds)?;
     let outbound = |tag: &str| {
         outbounds
             .get(tag)
@@ -125,7 +128,137 @@ fn build_with(
     let final_outbound = outbound(&config.route.final_outbound).context("route.final")?;
     let router = Router::new(rules, final_outbound);
 
-    Ok(Tunnel::new(router, dns, groups, checker, &config.limits))
+    Ok(Tunnel::new(
+        router,
+        dns,
+        detours,
+        groups,
+        checker,
+        &config.limits,
+    ))
+}
+
+/// DNS 和出站之间的拨号依赖图里的一个顶点（tag 可以同名，所以分两种）。
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Vertex {
+    Dns(String),
+    Outbound(String),
+}
+
+impl std::fmt::Display for Vertex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Vertex::Dns(tag) => write!(f, "DNS `{tag}`"),
+            Vertex::Outbound(tag) => write!(f, "`{tag}`"),
+        }
+    }
+}
+
+/// DNS 拨号依赖最多经过几台 DNS 服务器（DNS → 节点 → DNS → ……）。每一层"经节点拨号、节点解析自己"都在同一个任务里
+/// 一层层轮询下去，太深会撑爆线程的栈（docs/design/dns-detour.md 第 3 节）。
+const MAX_DNS_DIAL_DEPTH: usize = 8;
+
+/// 深度优先时栈里的一项。
+struct Frame {
+    vertex: Vertex,
+    /// 从上一个顶点到它的边的名字。
+    edge: &'static str,
+    /// 它的出边：（边的名字，终点）。
+    out: Vec<(&'static str, Vertex)>,
+    /// 下一个要看的出边。
+    next: usize,
+}
+
+/// 检查 DNS 拨号依赖有没有环（docs/design/dns-detour.md 第 3 节）：DNS 服务器 -detour-> 出站，分组 -成员-> 出站，
+/// 节点 -server-resolve / tls.ech.resolve-> DNS 服务器。有环的话经过 detour 发查询时，节点要解析自己又绕回这台服务器。
+/// 出站之间的引用都检查过存在；detour 的 tag 不存在由 [`Dns::bind`] 报。
+///
+/// 环一定经过某条 detour 边（DNS 服务器只有这一种出边），所以只从写了 detour 的服务器出发。
+fn check_dns_cycles(dns: &Dns, outbounds: &HashMap<String, Outbound>) -> anyhow::Result<()> {
+    let edges = |v: &Vertex| -> Vec<(&'static str, Vertex)> {
+        match v {
+            Vertex::Dns(tag) => dns
+                .detour_of(tag)
+                .map(|d| ("detour", Vertex::Outbound(d.to_owned())))
+                .into_iter()
+                .collect(),
+            Vertex::Outbound(tag) => match outbounds.get(tag) {
+                Some(Outbound::Group(group)) => group
+                    .members()
+                    .iter()
+                    .map(|m| ("成员", Vertex::Outbound(m.tag().to_owned())))
+                    .collect(),
+                Some(Outbound::Node(node)) => node
+                    .dns_deps()
+                    .into_iter()
+                    .map(|(field, tag)| (field, Vertex::Dns(tag)))
+                    .collect(),
+                None => Vec::new(),
+            },
+        }
+    };
+    // 在栈上（正在看）的是 false，看完的是 true
+    let mut seen: HashMap<Vertex, bool> = HashMap::new();
+    // 看完的顶点往下最多还要经过几台 DNS 服务器（含自己）
+    let mut depth: HashMap<Vertex, usize> = HashMap::new();
+    for start in dns.detour_sources() {
+        let start = Vertex::Dns(start.to_owned());
+        if seen.contains_key(&start) {
+            continue;
+        }
+        seen.insert(start.clone(), false);
+        // 用自己的栈，不递归：配置可能很长
+        let mut stack = vec![Frame {
+            out: edges(&start),
+            vertex: start,
+            edge: "",
+            next: 0,
+        }];
+        while let Some(top) = stack.last_mut() {
+            let Some((edge, next)) = top.out.get(top.next).cloned() else {
+                let done = stack.pop().expect("刚看过不为空");
+                // 出边的终点都看完了
+                let below = done.out.iter().map(|(_, v)| depth[v]).max().unwrap_or(0);
+                let d = below + usize::from(matches!(done.vertex, Vertex::Dns(_)));
+                if d > MAX_DNS_DIAL_DEPTH {
+                    bail!(
+                        "DNS 拨号依赖太深：从 {} 开始要经过 {d} 台 DNS 服务器（最多 {MAX_DNS_DIAL_DEPTH}）",
+                        done.vertex
+                    );
+                }
+                depth.insert(done.vertex.clone(), d);
+                seen.insert(done.vertex, true);
+                continue;
+            };
+            top.next += 1;
+            match seen.get(&next) {
+                Some(true) => {}
+                Some(false) => {
+                    // 从环的起点开始打出路径
+                    let at = stack
+                        .iter()
+                        .position(|f| f.vertex == next)
+                        .expect("正在看的顶点在栈上");
+                    let mut path = stack[at].vertex.to_string();
+                    for f in &stack[at + 1..] {
+                        path += &format!(" -{}-> {}", f.edge, f.vertex);
+                    }
+                    path += &format!(" -{edge}-> {next}");
+                    bail!("DNS 拨号依赖成环：{path}");
+                }
+                None => {
+                    seen.insert(next.clone(), false);
+                    stack.push(Frame {
+                        out: edges(&next),
+                        vertex: next,
+                        edge,
+                        next: 0,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 所有出站（按 tag），和其中的分组（依赖顺序）。
@@ -559,6 +692,160 @@ route: { final: nowhere }",
 
     fn error(result: anyhow::Result<Tunnel>) -> String {
         format!("{:#}", result.err().expect("应当报错"))
+    }
+
+    /// `servers`、`outbounds` 是 YAML 列表的内容。
+    fn build_detour(servers: &str, outbounds: &str) -> anyhow::Result<Tunnel> {
+        let text = format!(
+            "dns: {{ servers: [{servers}], final: l }}
+inbounds: []
+outbounds: [{outbounds}]
+route: {{ final: direct }}"
+        );
+        build(&Config::parse(&text)?, &Dialer::default())
+    }
+
+    const LOCAL: &str = "{ tag: l, address: 'udp://1.1.1.1' }";
+
+    /// DNS 拨号依赖成环时报出整条路径（docs/design/dns-detour.md 第 3 节）。
+    #[test]
+    fn detour_cycles() {
+        let direct = "{ tag: direct, type: direct }";
+        // DNS -detour-> 节点 -server-resolve-> 同一台 DNS
+        let e = error(build_detour(
+            &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: a }}"),
+            &format!(
+                "{direct}, {{ tag: a, type: socks, server: 'x.test:1080', server-resolve: r }}"
+            ),
+        ));
+        assert!(
+            e.contains("DNS 拨号依赖成环：DNS `r` -detour-> `a` -server-resolve-> DNS `r`"),
+            "{e}"
+        );
+        // 经过分组里没选中的成员
+        let e = error(build_detour(
+            &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: g }}"),
+            &format!(
+                "{direct}, {{ tag: g, type: selector, members: [direct, a] }}, \
+                 {{ tag: a, type: socks, server: 'x.test:1080', server-resolve: r }}"
+            ),
+        ));
+        assert!(
+            e.contains("DNS `r` -detour-> `g` -成员-> `a` -server-resolve-> DNS `r`"),
+            "{e}"
+        );
+        // 两台 DNS 互相
+        let e = error(build_detour(
+            &format!(
+                "{LOCAL}, {{ tag: r1, address: 'udp://8.8.8.8', detour: a }}, \
+                 {{ tag: r2, address: 'udp://8.8.4.4', detour: b }}"
+            ),
+            &format!(
+                "{direct}, {{ tag: a, type: socks, server: 'x.test:1080', server-resolve: r2 }}, \
+                 {{ tag: b, type: socks, server: 'y.test:1080', server-resolve: r1 }}"
+            ),
+        ));
+        assert!(
+            e.contains("-server-resolve-> DNS `r2` -detour-> `b`"),
+            "{e}"
+        );
+        // 节点地址是 IP，但 ECH 要问这台 DNS（继承 server-resolve）
+        let e = error(build_detour(
+            &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: t }}"),
+            &format!(
+                "{direct}, {{ tag: t, type: trojan, server: '1.2.3.4:443', server-resolve: r, password: p, \
+                 tls: {{ server-name: t.test, ech: {{ enabled: true }} }} }}"
+            ),
+        ));
+        assert!(e.contains("`t` -tls.ech.resolve-> DNS `r`"), "{e}");
+    }
+
+    #[test]
+    fn detour_allowed() {
+        // direct 的 resolve.server 指回这台 DNS：经过 direct 发查询时目标是 IP，不用解析，不算环
+        build_detour(
+            &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: direct }}"),
+            "{ tag: direct, type: direct, resolve: { server: r } }",
+        )
+        .unwrap();
+        // 节点地址是 IP：写了 server-resolve 也用不到
+        build_detour(
+            &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: a }}"),
+            "{ tag: direct, type: direct }, \
+             { tag: a, type: socks, server: '1.2.3.4:1080', server-resolve: r }",
+        )
+        .unwrap();
+        // 两跳：r 经过 a，a 的域名问 l（直连）
+        build_detour(
+            &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: a }}"),
+            "{ tag: direct, type: direct }, \
+             { tag: a, type: socks, server: 'x.test:1080', server-resolve: l }",
+        )
+        .unwrap();
+        // 不存在的出站、fake-ip 写 detour
+        let e = error(build_detour(
+            &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: nope }}"),
+            "{ tag: direct, type: direct }",
+        ));
+        assert!(
+            e.contains("DNS 服务器 `r` 的 detour 引用了不存在的出站 `nope`"),
+            "{e}"
+        );
+        let e = error(build_detour(
+            &format!(
+                "{LOCAL}, {{ tag: f, type: fake-ip, inet4-range: 198.18.0.0/15, detour: direct }}"
+            ),
+            "{ tag: direct, type: direct }",
+        ));
+        assert!(e.contains("detour"), "{e}");
+    }
+
+    /// 依赖链太深：每台 DNS 经过一个节点，节点的域名问下一台 DNS。
+    #[test]
+    fn detour_depth() {
+        let chain = |n: usize| {
+            let mut servers = vec![LOCAL.to_owned()];
+            let mut outbounds = vec!["{ tag: direct, type: direct }".to_owned()];
+            for i in 0..n {
+                let next = if i + 1 == n {
+                    "l".to_owned()
+                } else {
+                    format!("d{}", i + 1)
+                };
+                servers.push(format!(
+                    "{{ tag: d{i}, address: 'udp://8.8.8.8', detour: n{i} }}"
+                ));
+                outbounds.push(format!(
+                    "{{ tag: n{i}, type: socks, server: 'x{i}.test:1080', server-resolve: {next} }}"
+                ));
+            }
+            build_detour(&servers.join(", "), &outbounds.join(", "))
+        };
+        // n 台带 detour 的，再加最后的 l
+        chain(MAX_DNS_DIAL_DEPTH - 1).unwrap();
+        let e = error(chain(MAX_DNS_DIAL_DEPTH));
+        assert!(e.contains("DNS 拨号依赖太深"), "{e}");
+    }
+
+    /// DNS 服务器只弱引用 detour：direct 强引用着 DNS 服务器（resolve.server）时也不成环，停止后都能释放。
+    /// 只被 detour 引用的节点由实例持有，能用。
+    #[test]
+    fn detour_released() {
+        let tunnel = build_detour(
+            &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: only }}"),
+            "{ tag: direct, type: direct, resolve: { server: r } }, \
+             { tag: only, type: direct, resolve: { server: r } }",
+        )
+        .unwrap();
+        let server = Arc::downgrade(&tunnel.dns().server("r").unwrap());
+        let dns = Arc::downgrade(tunnel.dns_arc());
+        assert!(server.upgrade().is_some());
+        drop(tunnel);
+        assert!(dns.upgrade().is_none());
+        assert!(
+            server.upgrade().is_none(),
+            "DNS 服务器和 detour 的节点成环了"
+        );
     }
 
     #[test]

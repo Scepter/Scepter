@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 use self::mapping::Mapping;
 use super::{Reject, Tunnel};
 use crate::dial::{self, Held};
+use crate::dns::Via;
 use crate::session::Address;
 
 /// 每个映射最多排多少个还没处理的包，满了就丢。
@@ -195,7 +196,7 @@ async fn answer_dns(
     query: Held,
     replies: &mpsc::Sender<Reply>,
 ) {
-    match tunnel.dns.exchange(query.data(), inbound).await {
+    match tunnel.dns.exchange(query.data(), inbound, Via::Udp).await {
         Ok(answer) => deliver(replies, tunnel, client, dst, &answer),
         // 一个查询失败不影响其他查询；客户端自己会重试
         Err(e) => tracing::debug!("{client} 的 DNS 查询失败: {e}"),

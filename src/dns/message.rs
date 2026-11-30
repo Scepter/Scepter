@@ -21,6 +21,8 @@ const FLAG_TRUNCATED: u16 = 0x0200;
 const FLAG_RECURSION_AVAILABLE: u16 = 0x0080;
 /// 标志位：请服务器帮我们递归查询（RD）。
 const FLAG_RECURSION_DESIRED: u16 = 0x0100;
+/// 标志位：操作码（4 位）。
+const FLAG_OPCODE: u16 = 0x7800;
 /// 类别：互联网（IN）。
 const CLASS_IN: u16 = 1;
 /// 记录类型：别名。
@@ -106,16 +108,94 @@ impl Name {
     }
 }
 
+#[cfg(test)]
 pub fn encode_query(id: u16, domain: &str, rtype: RecordType) -> io::Result<Vec<u8>> {
+    encode_question(id, domain, rtype.code(), Edns::None, None)
+}
+
+/// EDNS 选项：客户端子网（ECS，RFC 7871）。
+const OPTION_CLIENT_SUBNET: u16 = 8;
+
+/// 查询里带的客户端子网（ECS，RFC 7871 6），编码好的整个选项（代码、长度、内容）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientSubnet(Vec<u8>);
+
+impl ClientSubnet {
+    /// 地址只保留前缀那么多字节，前缀以外的位清零（RFC 7871 6：必须清零）。SCOPE 是 0。
+    pub fn new(net: ipnet::IpNet) -> Self {
+        let net = net.trunc();
+        let (family, octets): (u16, Vec<u8>) = match net.network() {
+            IpAddr::V4(ip) => (1, ip.octets().to_vec()),
+            IpAddr::V6(ip) => (2, ip.octets().to_vec()),
+        };
+        let prefix = net.prefix_len();
+        let bytes = usize::from(prefix).div_ceil(8);
+        let mut option = Vec::with_capacity(8 + bytes);
+        option.extend_from_slice(&OPTION_CLIENT_SUBNET.to_be_bytes());
+        option.extend_from_slice(&(4 + bytes as u16).to_be_bytes());
+        option.extend_from_slice(&family.to_be_bytes());
+        option.extend_from_slice(&[prefix, 0]);
+        option.extend_from_slice(&octets[..bytes]);
+        ClientSubnet(option)
+    }
+}
+
+/// 查询带不带 EDNS（docs/design/dns-transport.md 3.3）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edns {
+    None,
+    /// 带 OPT，声明能收 1232 字节。
+    Plain,
+    /// 带 OPT，再加 padding 补齐到 128 字节的倍数（RFC 7830、RFC 8467 4.1），发给加密的上游。
+    Padded,
+}
+
+/// padding 补齐到多少字节的倍数（RFC 8467 4.1 给查询的建议）。
+const PAD_BLOCK: usize = 128;
+/// EDNS 选项：padding（RFC 7830）。
+const OPTION_PADDING: u16 = 12;
+
+/// 编码一个查询：一个问题，`qtype` 类型，要递归。有 `ecs` 时总是带 OPT。
+pub fn encode_question(
+    id: u16,
+    domain: &str,
+    qtype: u16,
+    edns: Edns,
+    ecs: Option<&ClientSubnet>,
+) -> io::Result<Vec<u8>> {
+    let edns = match (edns, ecs) {
+        (Edns::None, Some(_)) => Edns::Plain,
+        _ => edns,
+    };
     let name = Name::encode(domain)?;
-    let mut buf = Vec::with_capacity(16 + name.0.len());
+    let mut buf = Vec::with_capacity(PAD_BLOCK.max(16 + name.0.len() + 15));
     buf.extend_from_slice(&id.to_be_bytes());
     buf.extend_from_slice(&FLAG_RECURSION_DESIRED.to_be_bytes());
-    // 问题数 1，其余都是 0
-    buf.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+    // 问题数 1，附加数是 OPT 的个数，其余都是 0
+    let additionals = u8::from(edns != Edns::None);
+    buf.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, additionals]);
     buf.extend_from_slice(&name.0);
-    buf.extend_from_slice(&rtype.code().to_be_bytes());
+    buf.extend_from_slice(&qtype.to_be_bytes());
     buf.extend_from_slice(&CLASS_IN.to_be_bytes());
+    if edns == Edns::None {
+        return Ok(buf);
+    }
+    // OPT：根名字、类型 41、class 是 UDP 报文上限、TTL 0（版本 0、不要 DNSSEC），然后是数据长度和选项
+    buf.push(0);
+    buf.extend_from_slice(&TYPE_OPT.to_be_bytes());
+    buf.extend_from_slice(&EDNS_UDP_SIZE.to_be_bytes());
+    buf.extend_from_slice(&[0, 0, 0, 0]);
+    let mut options = ecs.map(|e| e.0.clone()).unwrap_or_default();
+    if edns == Edns::Padded {
+        // 整个报文（加上数据长度 2 字节、别的选项、padding 的选项头 4 字节）补齐到 PAD_BLOCK 的倍数
+        let len = buf.len() + 2 + options.len() + 4;
+        let pad = (PAD_BLOCK - len % PAD_BLOCK) % PAD_BLOCK;
+        options.extend_from_slice(&OPTION_PADDING.to_be_bytes());
+        options.extend_from_slice(&(pad as u16).to_be_bytes());
+        options.resize(options.len() + pad, 0);
+    }
+    buf.extend_from_slice(&(options.len() as u16).to_be_bytes());
+    buf.extend_from_slice(&options);
     Ok(buf)
 }
 
@@ -191,7 +271,277 @@ pub fn check_response(buf: &[u8], question: &Question) -> io::Result<()> {
     if r.question(header.questions)? != *question {
         return Err(invalid(format!("应答对应的问题不是 {}", question.domain())));
     }
+    // 不截断的应答要整个读得下去（每条记录的边界、OPT），不能把半条记录交给客户端。截断的后面可能是半条，交出去前会重建
+    if header.flags & FLAG_TRUNCATED == 0 {
+        additional(buf)?;
+    }
     Ok(())
+}
+
+/// 应答是不是在回答 `request`：长度够、ID 相同、是应答、操作码相同、问题一样（名字不分大小写）。
+/// 对不上时返回 [`io::ErrorKind::InvalidData`]。对上了返回它是不是被截断了（TC）：
+/// 截断的应答到问题为止就够判断，后面的记录可以是半截的（docs/design/dns-transport.md 3.1）。
+pub fn check_header(request: &[u8], response: &[u8]) -> io::Result<bool> {
+    let mut q = Reader {
+        buf: request,
+        pos: 0,
+    };
+    let mut r = Reader {
+        buf: response,
+        pos: 0,
+    };
+    let (ask, header) = (q.header()?, r.header()?);
+    if id(request) != id(response) {
+        return Err(invalid("应答的 ID 不对"));
+    }
+    if header.flags & FLAG_RESPONSE == 0 {
+        return Err(invalid("不是应答报文"));
+    }
+    if (header.flags ^ ask.flags) & FLAG_OPCODE != 0 {
+        return Err(invalid("应答的 opcode 不对"));
+    }
+    if r.question(header.questions)? != q.question(ask.questions)? {
+        return Err(invalid("应答对应的问题不对"));
+    }
+    Ok(header.flags & FLAG_TRUNCATED != 0)
+}
+
+/// 记录类型：TSIG、SIG（SIG(0)）。它们签的是整个报文，带着它们的报文不能改。
+const TYPE_TSIG: u16 = 250;
+const TYPE_SIG: u16 = 24;
+
+/// 报文附加部分里的 OPT，检查过：最多一个、名字是根、选项的边界对（RFC 6891 6.1.1）。
+struct Opt<'a> {
+    /// 这条记录在报文里的位置。
+    start: usize,
+    end: usize,
+    /// UDP 报文上限。
+    class: u16,
+    /// TTL 字段：扩展错误码、版本、DO。
+    flags: u32,
+    data: &'a [u8],
+}
+
+/// 报文的附加部分。
+struct Additional<'a> {
+    opt: Option<Opt<'a>>,
+    /// 有 TSIG 或者 SIG(0)。
+    signed: bool,
+    /// OPT 是最后一条记录（或者没有 OPT），而且报文正好到最后一条记录结束。只有这样才能改 OPT 而不挪动别的记录。
+    editable: bool,
+}
+
+/// 读报文的附加部分。OPT 不对（不是根名字、不止一个、选项边界不对）时返回 [`io::ErrorKind::InvalidData`]。
+fn additional(buf: &[u8]) -> io::Result<Additional<'_>> {
+    let mut r = Reader { buf, pos: 0 };
+    let header = r.header()?;
+    for _ in 0..header.questions {
+        r.name()?;
+        r.take(4)?;
+    }
+    for _ in 0..u32::from(header.answers) + u32::from(header.authorities) {
+        r.raw_record()?.data?;
+    }
+    let mut result = Additional {
+        opt: None,
+        signed: false,
+        editable: true,
+    };
+    for _ in 0..header.additionals {
+        let start = r.pos;
+        let record = r.raw_record()?;
+        let data = record.data?;
+        // OPT 之后还有记录：改 OPT 会挪动它们
+        result.editable &= result.opt.is_none();
+        match record.rtype {
+            TYPE_OPT => {
+                if result.opt.is_some() || !record.root || !options_fit(data) {
+                    return Err(invalid(
+                        "OPT 记录不对（不是根名字、不止一个，或者选项的长度不对）",
+                    ));
+                }
+                result.opt = Some(Opt {
+                    start,
+                    end: r.pos,
+                    class: record.class,
+                    flags: record.flags,
+                    data,
+                });
+            }
+            TYPE_TSIG | TYPE_SIG => result.signed = true,
+            _ => {}
+        }
+    }
+    result.editable &= r.pos == buf.len();
+    Ok(result)
+}
+
+/// OPT 数据里的选项：（代码，内容）。数据要先经过 [`options_fit`]。
+fn options(mut data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let (head, tail) = data.split_first_chunk::<4>()?;
+        let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+        let value = tail.get(..len)?;
+        data = &tail[len..];
+        Some((u16::from_be_bytes([head[0], head[1]]), value))
+    })
+}
+
+/// 重写报文的 OPT：保留 `opt` 以外的部分，OPT 换成 `options`（None 表示去掉 OPT）。`opt` 为 None 时在最后加一个。
+/// 结果超过 65535 字节时返回 None。
+fn rewrite_opt(
+    buf: &[u8],
+    opt: Option<&Opt>,
+    class: u16,
+    flags: u32,
+    options: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    let (start, end) = opt.map_or((buf.len(), buf.len()), |o| (o.start, o.end));
+    let added = options.map_or(0, |o| 11 + o.len());
+    let len = start + added + (buf.len() - end);
+    if len > usize::from(u16::MAX) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(&buf[..start]);
+    if let Some(options) = options {
+        out.push(0);
+        out.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        out.extend_from_slice(&class.to_be_bytes());
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&(options.len() as u16).to_be_bytes());
+        out.extend_from_slice(options);
+    }
+    out.extend_from_slice(&buf[end..]);
+    let additionals = u16::from_be_bytes([out[10], out[11]]);
+    let additionals = match (opt.is_some(), options.is_some()) {
+        (false, true) => additionals + 1,
+        (true, false) => additionals - 1,
+        _ => additionals,
+    };
+    out[10..12].copy_from_slice(&additionals.to_be_bytes());
+    Some(out)
+}
+
+impl ClientSubnet {
+    /// 选项的内容（FAMILY、SOURCE PREFIX-LENGTH、SCOPE、地址），不含代码和长度。
+    pub fn value(&self) -> &[u8] {
+        &self.0[4..]
+    }
+}
+
+/// 给客户端的查询加不加配置的客户端子网（docs/design/dns-transport.md 第 7 节），只看不复制。
+/// 加的话返回 Some（里面是 OPT 是不是也要我们加），不加返回 None：
+/// - 客户端自己带了 ECS（包括表示"别用我的子网"的 `/0`）：换掉的话上游回显的是我们的子网，和客户端问的对不上（RFC 7871 7.3）；
+/// - 改不了：有 TSIG、SIG(0)（签的是整个报文）、OPT 不是最后一条、OPT 不对（让上游去报错）、
+///   加上以后超过 `limit`（传输能发的上限：UDP 65507，连接上 65535）。
+pub fn plan_client_subnet(request: &[u8], ecs: &ClientSubnet, limit: usize) -> Option<bool> {
+    let extra = additional(request).ok()?;
+    if extra.signed || !extra.editable {
+        return None;
+    }
+    let added_opt = extra.opt.is_none();
+    if let Some(opt) = &extra.opt
+        && options(opt.data).any(|(code, _)| code == OPTION_CLIENT_SUBNET)
+    {
+        return None;
+    }
+    let len = request.len() + ecs.0.len() + if added_opt { 11 } else { 0 };
+    (len <= limit.min(usize::from(u16::MAX))).then_some(added_opt)
+}
+
+/// 按 [`plan_client_subnet`] 的结果加上 ECS：已有 OPT 的在后面加一个选项（别的选项、DO、UDP 大小照抄），
+/// 没有 OPT 的加一个（声明 1232 字节）。计划是不加时返回 None。
+pub fn with_client_subnet(request: &[u8], ecs: &ClientSubnet, limit: usize) -> Option<Vec<u8>> {
+    plan_client_subnet(request, ecs, limit)?;
+    let extra = additional(request).ok()?;
+    match &extra.opt {
+        Some(opt) => {
+            let mut data = opt.data.to_vec();
+            data.extend_from_slice(&ecs.0);
+            rewrite_opt(request, Some(opt), opt.class, opt.flags, Some(&data))
+        }
+        None => rewrite_opt(request, None, EDNS_UDP_SIZE, 0, Some(&ecs.0)),
+    }
+}
+
+/// 查询里带的 ECS 选项的内容（[`ClientSubnet::value`] 那部分），没有时为 None。借用原报文，不复制。
+pub fn client_subnet_of(request: &[u8]) -> Option<&[u8]> {
+    let opt = additional(request).ok()?.opt?;
+    options(opt.data)
+        .find(|&(code, _)| code == OPTION_CLIENT_SUBNET)
+        .map(|(_, value)| value)
+}
+
+/// 报文签过名（有 TSIG 或 SIG(0)）。读不下去的算没有。
+pub fn signed(buf: &[u8]) -> bool {
+    additional(buf).is_ok_and(|extra| extra.signed)
+}
+
+/// 上游的应答里有 ECS 时，要和发出去的 `sent`（[`ClientSubnet::value`]）一样（FAMILY、SOURCE PREFIX-LENGTH、地址；SCOPE 不管）。
+/// 不一样的是在回答别的子网的问题（RFC 7871 7.3），返回 [`io::ErrorKind::InvalidData`]：UDP 上当作坏包丢掉继续等。
+/// 没有 ECS 是可以的（上游不支持）。截断的应答不看（后面可能是半条记录，反正不会当答案用）。
+pub fn check_client_subnet(response: &[u8], sent: &[u8]) -> io::Result<()> {
+    if truncated_flag(response) {
+        return Ok(());
+    }
+    let Some(opt) = additional(response)?.opt else {
+        return Ok(());
+    };
+    for (code, value) in options(opt.data) {
+        if code == OPTION_CLIENT_SUBNET
+            && (value.len() != sent.len()
+                || value.len() < 4
+                || value[..3] != sent[..3]
+                || value[4..] != sent[4..])
+        {
+            return Err(invalid("应答里的 ECS 和查询的不一样"));
+        }
+    }
+    Ok(())
+}
+
+/// 把我们加的 ECS 从应答里去掉，客户端看到的和它自己问的一样（第 7 节）。`remove_opt`：OPT 也是我们加的，
+/// 整个去掉（客户端没带 OPT 时应答不该有，RFC 6891 7），但带着扩展错误码时留着（不然错误码就丢了）。
+/// 截断的应答不在这里处理（调用方换成本地重建的）。上游没回显 ECS、也不用去 OPT 时原样返回。
+/// 去不掉（签过名、OPT 不是最后一条）时返回 None：原样交出去会把配置的子网告诉客户端。
+pub fn strip_client_subnet(response: Vec<u8>, remove_opt: bool) -> Option<Vec<u8>> {
+    let extra = additional(&response).ok()?;
+    let Some(opt) = &extra.opt else {
+        return Some(response);
+    };
+    let echoed = options(opt.data).any(|(code, _)| code == OPTION_CLIENT_SUBNET);
+    // 没有要去掉的：上游忽略了 ECS，OPT 也是客户端自己的
+    if !echoed && !remove_opt {
+        return Some(response);
+    }
+    if extra.signed || !extra.editable {
+        return None;
+    }
+    if remove_opt && opt.flags >> 24 == 0 {
+        return rewrite_opt(&response, Some(opt), 0, 0, None);
+    }
+    let mut data = Vec::with_capacity(opt.data.len());
+    for (code, value) in options(opt.data) {
+        if code != OPTION_CLIENT_SUBNET {
+            data.extend_from_slice(&code.to_be_bytes());
+            data.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            data.extend_from_slice(value);
+        }
+    }
+    rewrite_opt(&response, Some(opt), opt.class, opt.flags, Some(&data))
+}
+
+/// 应答有没有置上 TC。报文不到 4 字节时算没有。
+pub fn truncated_flag(response: &[u8]) -> bool {
+    response
+        .get(2)
+        .is_some_and(|b| u16::from(*b) << 8 & FLAG_TRUNCATED != 0)
+}
+
+/// 查询的操作码是不是标准查询（QUERY）。只有标准查询能放心地重发（连接坏了换一条再问）。
+pub fn is_standard_query(request: &[u8]) -> bool {
+    is_query(request)
 }
 
 /// 本地构造的应答的错误码。
@@ -214,6 +564,8 @@ pub struct Inspected {
     question_end: usize,
     /// 查询带着 OPT 时，它的 DO 位。
     opt: Option<u32>,
+    /// OPT 里声明的 UDP 报文上限，没有 OPT 时是 0。
+    udp_size: u16,
     /// 查询本身的毛病对应的错误码，没有毛病时为 0。
     rcode: u16,
 }
@@ -223,6 +575,11 @@ impl Inspected {
     /// fake-ip 先用它检查，再分配地址：坏的查询不该占掉一个槽。
     pub fn acceptable(&self) -> bool {
         self.rcode == 0
+    }
+
+    /// 用 UDP 发来这个查询的客户端能收多大的应答：OPT 声明的大小，没有 OPT 或者小于 512 时按 512（RFC 6891 6.2.5）。
+    pub fn udp_limit(&self) -> usize {
+        usize::from(self.udp_size).max(512)
     }
 }
 
@@ -241,10 +598,18 @@ pub fn inspect(request: &[u8]) -> io::Result<Inspected> {
         Rcode::NotImp as u16
     };
     let mut opt = None;
+    let mut udp_size = 0;
     // 找 OPT：查询里回答、授权部分通常是空的，都读过去。读不下去的报文是 FORMERR
     let records = u32::from(header.answers) + u32::from(header.authorities);
     for i in 0..records + u32::from(header.additionals) {
-        let Ok((root, rtype, flags, data)) = r.raw_record() else {
+        let Ok(RawRecord {
+            root,
+            rtype,
+            class,
+            flags,
+            data,
+        }) = r.raw_record()
+        else {
             rcode = RCODE_FORMERR;
             break;
         };
@@ -261,6 +626,7 @@ pub fn inspect(request: &[u8]) -> io::Result<Inspected> {
         }
         // TTL 字段：扩展错误码 | 版本 | DO | 保留。数据截断了也先记下，FORMERR 的应答照样带 OPT
         opt = Some(flags & EDNS_DO);
+        udp_size = class;
         if !root || !data.is_ok_and(options_fit) {
             rcode = RCODE_FORMERR;
             break;
@@ -273,6 +639,7 @@ pub fn inspect(request: &[u8]) -> io::Result<Inspected> {
         flags: header.flags,
         question_end,
         opt,
+        udp_size,
         rcode,
     })
 }
@@ -303,6 +670,20 @@ pub fn local_answer(request: &[u8], rcode: Rcode, ips: &[IpAddr], ttl: u32) -> i
     Ok(answer(request, &inspect(request)?, rcode, ips, ttl))
 }
 
+/// UDP 客户端收不下上游的应答时本地回的应答：只有头、问题（查询带 OPT 时还有一个空的 OPT），置上 TC，
+/// 客户端会换 TCP 再问（docs/design/dns-transport.md 3.2）。不能按字节截断原来的应答：会留下半条记录、悬空的压缩指针。
+/// 错误码照抄上游应答头里的（`response` 至少有 4 字节时），比如 TC + NXDOMAIN 不能变成 TC + NOERROR。
+pub fn truncated(request: &[u8], inspected: &Inspected, response: &[u8]) -> Vec<u8> {
+    let mut buf = answer(request, inspected, Rcode::NoError, &[], 0);
+    if inspected.acceptable() {
+        buf[2] |= (FLAG_TRUNCATED >> 8) as u8;
+        if let Some(&flags) = response.get(3) {
+            buf[3] = (buf[3] & 0xf0) | (flags & 0x0f);
+        }
+    }
+    buf
+}
+
 /// 同 [`local_answer`]，`inspected` 是 [`inspect`] 读出的。
 pub fn answer(
     request: &[u8],
@@ -316,6 +697,7 @@ pub fn answer(
         question_end,
         opt,
         rcode: problem,
+        ..
     } = inspected;
     let question = &request[12..question_end];
     let code = if problem != 0 { problem } else { rcode as u16 };
@@ -394,13 +776,23 @@ pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Resul
         return Err(invalid(format!("应答对应的问题不是 {domain}")));
     }
     if flags & FLAG_TRUNCATED != 0 {
-        // 完整的结果要用 TCP 重新查。还没做 TCP，先报错，也不缓存
-        return Err(io::Error::other("应答被截断（暂不支持用 TCP 重查）"));
+        // UDP 上游的截断在传输层就换 TCP 重查了，到这里的是 TCP、DoT、DoH 也放不下的，报错，不缓存
+        return Err(io::Error::other("应答被截断"));
     }
     match flags & 0x000f {
         // 3 = NXDOMAIN：域名不存在。不算错误，只是没有记录
         0 | 3 => {}
         code => return Err(io::Error::other(format!("服务器返回错误码 {code}"))),
+    }
+    // 带 OPT 的查询（发给加密上游的）可能收到扩展错误码，不能把 BADVERS 读成空结果
+    if header.additionals > 0 {
+        let extended = extended_rcode(buf)?;
+        if extended != 0 {
+            return Err(io::Error::other(format!(
+                "服务器返回扩展错误码 {}",
+                extended << 4 | (flags & 0x000f)
+            )));
+        }
     }
 
     // 回答部分：先收下 CNAME 和要查的那种记录，再从问的域名出发沿着 CNAME 走到链的末端
@@ -463,6 +855,55 @@ pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Resul
     Ok(Answer { ips, ttl })
 }
 
+/// 应答里 OPT 的扩展错误码（高 8 位），没有 OPT 时是 0。OPT 不对时返回 [`io::ErrorKind::InvalidData`]。
+fn extended_rcode(buf: &[u8]) -> io::Result<u16> {
+    Ok(additional(buf)?
+        .opt
+        .map_or(0, |opt| (opt.flags >> 24) as u16))
+}
+
+/// 应答在 HTTP 缓存里放了 `age` 秒（DoH 应答的 `Age` 头，RFC 8484 5.1）：每条记录的 TTL 原地减去它，不低于 0。
+/// - OPT 不动（它的 TTL 字段是扩展错误码、版本、DO）；最高位为 1 的 TTL 按 0 算（[`sanitize_ttl`]）。
+/// - 授权部分的 SOA 的 TTL 先取它和 MINIMUM 中小的再减（否定应答能缓存多久是两者中小的，RFC 2308 5），MINIMUM 不改。
+/// - 截断的应答（后面可能是半条记录）、签过名（TSIG、SIG(0)）的不改：交给客户端的截断应答反正要重建，
+///   改了签名就不对了。
+pub fn age(buf: &mut [u8], age: u32) -> io::Result<()> {
+    if truncated_flag(buf) || additional(buf)?.signed {
+        return Ok(());
+    }
+    let mut fields = Vec::new();
+    {
+        let mut r = Reader { buf, pos: 0 };
+        let header = r.header()?;
+        for _ in 0..header.questions {
+            r.name()?;
+            r.take(4)?;
+        }
+        let answers = u32::from(header.answers);
+        let authorities = answers + u32::from(header.authorities);
+        for i in 0..authorities + u32::from(header.additionals) {
+            let record = r.record()?;
+            if record.rtype == TYPE_OPT {
+                continue;
+            }
+            let mut ttl = record.ttl;
+            // 授权部分的 SOA 决定否定应答能缓存多久；回答部分的 SOA（直接查 SOA）就是普通记录
+            if (answers..authorities).contains(&i)
+                && record.rtype == TYPE_SOA
+                && record.class == CLASS_IN
+            {
+                ttl = ttl.min(sanitize_ttl(r.soa_minimum(&record)?));
+            }
+            // TTL 字段在数据长度（2 字节）前面
+            fields.push((record.data_pos - 6, ttl.saturating_sub(age)));
+        }
+    }
+    for (pos, ttl) in fields {
+        buf[pos..pos + 4].copy_from_slice(&ttl.to_be_bytes());
+    }
+    Ok(())
+}
+
 struct Record<'a> {
     owner: Name,
     rtype: u16,
@@ -476,6 +917,18 @@ struct Record<'a> {
 /// 最高位为 1 的 TTL 按 0 处理（RFC 2181 §8）。
 fn sanitize_ttl(ttl: u32) -> u32 {
     if ttl > i32::MAX as u32 { 0 } else { ttl }
+}
+
+/// 没有解释的一条记录，见 [`Reader::raw_record`]。
+struct RawRecord<'a> {
+    /// 名字是不是根。
+    root: bool,
+    rtype: u16,
+    /// OPT 里是 UDP 报文上限。
+    class: u16,
+    /// TTL 字段原样（OPT 里是扩展错误码、版本、DO）。
+    flags: u32,
+    data: io::Result<&'a [u8]>,
 }
 
 struct Header {
@@ -552,16 +1005,20 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// 读一条记录，不解释：（名字是不是根，类型，TTL 字段原样，数据）。
-    /// 数据截断时前面几项照样返回（OPT 的 TTL 字段里有 EDNS 版本和 DO）。
-    #[allow(clippy::type_complexity)]
-    fn raw_record(&mut self) -> io::Result<(bool, u16, u32, io::Result<&'a [u8]>)> {
+    /// 读一条记录，不解释。数据截断时前面几项照样返回（OPT 的 TTL 字段里有 EDNS 版本和 DO）。
+    fn raw_record(&mut self) -> io::Result<RawRecord<'a>> {
         let root = self.name()? == Name(vec![0]);
         let rtype = self.u16()?;
-        let _class = self.u16()?;
+        let class = self.u16()?;
         let flags = self.u32()?;
         let len = self.u16()?;
-        Ok((root, rtype, flags, self.take(len.into())))
+        Ok(RawRecord {
+            root,
+            rtype,
+            class,
+            flags,
+            data: self.take(len.into()),
+        })
     }
 
     /// 读一个域名。可能有压缩指针：剩下的部分和前面某处的域名相同，指针 2 字节，名字到此结束。
@@ -658,22 +1115,14 @@ const SVC_ECH: u16 = 5;
 const SVC_KNOWN: u16 = 6;
 
 /// 查 HTTPS 记录的请求：带 EDNS（声明能收 1232 字节，HTTPS 记录带地址提示时可能超过 512）。
-pub fn encode_https_query(id: u16, domain: &str) -> io::Result<Vec<u8>> {
-    let name = Name::encode(domain)?;
-    let mut buf = Vec::with_capacity(16 + name.0.len() + 11);
-    buf.extend_from_slice(&id.to_be_bytes());
-    buf.extend_from_slice(&FLAG_RECURSION_DESIRED.to_be_bytes());
-    // 问题数 1，附加数 1（OPT）
-    buf.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 1]);
-    buf.extend_from_slice(&name.0);
-    buf.extend_from_slice(&TYPE_HTTPS.to_be_bytes());
-    buf.extend_from_slice(&CLASS_IN.to_be_bytes());
-    // OPT：根名字、类型 41、class 是 UDP 报文上限、TTL 0（版本 0、不要 DNSSEC）、没有数据
-    buf.push(0);
-    buf.extend_from_slice(&TYPE_OPT.to_be_bytes());
-    buf.extend_from_slice(&EDNS_UDP_SIZE.to_be_bytes());
-    buf.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-    Ok(buf)
+/// 发给加密的上游时 `edns` 是 [`Edns::Padded`]。
+pub fn encode_https_query(
+    id: u16,
+    domain: &str,
+    edns: Edns,
+    ecs: Option<&ClientSubnet>,
+) -> io::Result<Vec<u8>> {
+    encode_question(id, domain, TYPE_HTTPS, edns, ecs)
 }
 
 /// HTTPS 记录查到的 ECH 配置。
@@ -755,7 +1204,13 @@ pub fn decode_https(buf: &[u8], domain: &str, port: u16, alpn: &[&[u8]]) -> io::
     let mut extended = 0u16;
     let mut opts = 0;
     for _ in 0..header.additionals {
-        let (root, rtype, ttl, data) = r.raw_record()?;
+        let RawRecord {
+            root,
+            rtype,
+            flags: ttl,
+            data,
+            ..
+        } = r.raw_record()?;
         let data = data?;
         if rtype != TYPE_OPT {
             continue;
@@ -1316,7 +1771,7 @@ mod tests {
 
     #[test]
     fn https_ech() {
-        let q = encode_https_query(0x1234, "a.bc").unwrap();
+        let q = encode_https_query(0x1234, "a.bc", Edns::Plain, None).unwrap();
         assert_eq!(&q[q.len() - 11..q.len() - 8], &[0, 0, 41], "带 OPT");
         let ech1: &[u8] = &[0, 5, 0xfe, 0x0d, 0, 1, 0xaa];
         let ech2: &[u8] = &[0, 5, 0xfe, 0x0d, 0, 1, 0xbb];
@@ -1474,5 +1929,340 @@ mod tests {
         assert!(decode_https(&cut, "a.bc", 443, WS).is_err());
         let bad_option = with_opt(base, 0, &[0, 10, 0, 9, 1, 2]);
         assert!(decode_https(&bad_option, "a.bc", 443, WS).is_err());
+    }
+
+    /// 把查询改成应答：置上 QR，后面接 `rest`（回答等），各部分的个数由调用方改。
+    fn reply_to(query: &[u8]) -> Vec<u8> {
+        let mut r = query.to_vec();
+        r[2] |= 0x80;
+        r
+    }
+
+    #[test]
+    fn header_check() {
+        let q = encode_query(0x1234, "a.bc", RecordType::A).unwrap();
+        assert!(!check_header(&q, &reply_to(&q)).unwrap());
+        // 问题不分大小写
+        let upper = encode_query(0x1234, "A.BC", RecordType::A).unwrap();
+        assert!(check_header(&q, &reply_to(&upper)).is_ok());
+        // ID、问题、操作码不对；不是应答
+        let mut wrong = reply_to(&q);
+        wrong[1] = 0;
+        assert_eq!(
+            check_header(&q, &wrong).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let other = reply_to(&encode_query(0x1234, "a.bc", RecordType::Aaaa).unwrap());
+        assert!(check_header(&q, &other).is_err());
+        let mut opcode = reply_to(&q);
+        opcode[2] |= 0x20;
+        opcode[2] |= 0x02;
+        assert!(check_header(&q, &opcode).is_err(), "错操作码的 TC 不算");
+        assert!(check_header(&q, &q).is_err());
+        // 截断的应答：问题对了就算，后面的记录可以是半截的
+        let mut tc = reply_to(&q);
+        tc[2] |= 0x02;
+        tc[7] = 3;
+        tc.extend_from_slice(&[0xc0, 0x0c, 0, 1]);
+        assert!(check_header(&q, &tc).unwrap());
+        assert!(truncated_flag(&tc));
+        assert!(!truncated_flag(&q));
+    }
+
+    #[test]
+    fn padding() {
+        for domain in [
+            "a.bc",
+            "a-much-longer-name.example.com",
+            &"x.".repeat(60)[..119],
+        ] {
+            let q = encode_question(1, domain, 1, Edns::Padded, None).unwrap();
+            assert_eq!(q.len() % PAD_BLOCK, 0, "{domain}");
+            let inspected = inspect(&q).unwrap();
+            assert!(inspected.acceptable());
+            assert_eq!(inspected.udp_limit(), 1232);
+            assert_eq!(decode_query(&q).unwrap().domain(), domain);
+        }
+        let ecs = ClientSubnet::new("1.2.3.4/24".parse().unwrap());
+        let q = encode_question(1, "a.bc", 1, Edns::Padded, Some(&ecs)).unwrap();
+        assert_eq!(q.len() % PAD_BLOCK, 0);
+        assert!(inspect(&q).unwrap().acceptable());
+        // 明文：没有 OPT；有 ECS 时带 OPT，不 padding
+        assert_eq!(
+            encode_question(1, "a.bc", 1, Edns::None, None).unwrap()[11],
+            0
+        );
+        let q = encode_question(1, "a.bc", 1, Edns::None, Some(&ecs)).unwrap();
+        assert_eq!(q[11], 1);
+        assert!(q.ends_with(&[0, 11, 0, 8, 0, 7, 0, 1, 24, 0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn client_subnet_encoding() {
+        let ecs = |net: &str| ClientSubnet::new(net.parse().unwrap()).0;
+        // 前缀以外的位清零，地址只留前缀那么多字节
+        assert_eq!(ecs("1.2.3.4/24"), [0, 8, 0, 7, 0, 1, 24, 0, 1, 2, 3]);
+        assert_eq!(ecs("1.2.255.4/23"), [0, 8, 0, 7, 0, 1, 23, 0, 1, 2, 254]);
+        assert_eq!(ecs("0.0.0.0/0"), [0, 8, 0, 4, 0, 1, 0, 0]);
+        assert_eq!(
+            ecs("2001:db8:aaaa:bbff::/56"),
+            [
+                0, 8, 0, 11, 0, 2, 56, 0, 0x20, 0x01, 0x0d, 0xb8, 0xaa, 0xaa, 0xbb
+            ]
+        );
+    }
+
+    /// 加了 OPT 的查询（ECS 之前的部分是 `q`）：根名字、类型、`class`、TTL、数据。
+    fn with_opt_record(q: &[u8], class: u16, flags: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = q.to_vec();
+        out[11] += 1;
+        out.push(0);
+        out.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        out.extend_from_slice(&class.to_be_bytes());
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    const MAX: usize = 65535;
+
+    #[test]
+    fn add_client_subnet() {
+        let ecs = ClientSubnet::new("1.2.3.0/24".parse().unwrap());
+        let q = encode_query(1, "a.bc", RecordType::A).unwrap();
+        // 没有 OPT：加一个，OPT 也是我们加的
+        assert_eq!(plan_client_subnet(&q, &ecs, MAX), Some(true));
+        let out = with_client_subnet(&q, &ecs, MAX).unwrap();
+        assert_eq!(out, with_opt_record(&q, EDNS_UDP_SIZE, 0, &ecs.0));
+        assert!(inspect(&out).unwrap().acceptable());
+        assert_eq!(client_subnet_of(&out).unwrap(), ecs.value());
+        // 有 OPT、没有 ECS：保留别的选项、DO、UDP 大小，加在后面
+        let cookie = [0, 10, 0, 4, 9, 9, 9, 9];
+        let opt = with_opt_record(&q, 512, 0x8000, &cookie);
+        assert_eq!(plan_client_subnet(&opt, &ecs, MAX), Some(false));
+        assert_eq!(
+            with_client_subnet(&opt, &ecs, MAX).unwrap(),
+            with_opt_record(&q, 512, 0x8000, &[&cookie[..], &ecs.0].concat())
+        );
+        // 客户端自己带了 ECS（包括 /0）：不改
+        let own = with_opt_record(&q, 512, 0, &[0, 8, 0, 4, 0, 1, 0, 0]);
+        assert_eq!(plan_client_subnet(&own, &ecs, MAX), None);
+        assert_eq!(client_subnet_of(&own).unwrap(), [0, 1, 0, 0]);
+        // 签过名的（有没有 OPT 都一样）、OPT 后面还有记录的：不改
+        let mut tsig = q.clone();
+        tsig[11] = 1;
+        tsig.extend_from_slice(&[0, 0, 250, 0, 255, 0, 0, 0, 0, 0, 0]);
+        assert!(signed(&tsig));
+        assert!(!signed(&q));
+        assert_eq!(plan_client_subnet(&tsig, &ecs, MAX), None);
+        let mut after = opt.clone();
+        after[11] = 2;
+        after.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(plan_client_subnet(&after, &ecs, MAX), None);
+        // OPT 不对：不改，让上游报错
+        let bad = with_opt_record(&q, 512, 0, &[0, 10, 0, 9, 1]);
+        assert_eq!(plan_client_subnet(&bad, &ecs, MAX), None);
+        // 加上以后超过上限：不改（UDP 的上限更小）
+        let room = q.len() + 11 + ecs.0.len();
+        assert_eq!(plan_client_subnet(&q, &ecs, room), Some(true));
+        assert_eq!(plan_client_subnet(&q, &ecs, room - 1), None);
+        assert!(with_client_subnet(&q, &ecs, room - 1).is_none());
+    }
+
+    #[test]
+    fn client_subnet_echo() {
+        let ecs = ClientSubnet::new("1.2.3.0/24".parse().unwrap());
+        let sent = ecs.value();
+        let q = encode_query(1, "a.bc", RecordType::A).unwrap();
+        let r = reply_to(&q);
+        // 没有 OPT、OPT 里没有 ECS：可以
+        check_client_subnet(&r, sent).unwrap();
+        check_client_subnet(&with_opt_record(&r, 512, 0, &[]), sent).unwrap();
+        // 回显一样（SCOPE 不管）
+        let same = [0, 8, 0, 7, 0, 1, 24, 16, 1, 2, 3];
+        check_client_subnet(&with_opt_record(&r, 512, 0, &same), sent).unwrap();
+        // 别的子网、别的前缀长度
+        for other in [
+            [0, 8, 0, 7, 0, 1, 24, 0, 1, 2, 4],
+            [0, 8, 0, 7, 0, 1, 23, 0, 1, 2, 2],
+        ] {
+            let e = check_client_subnet(&with_opt_record(&r, 512, 0, &other), sent).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        }
+        // OPT 不对也是坏包
+        let dup = with_opt_record(&with_opt_record(&r, 512, 0, &[]), 512, 0, &[]);
+        assert!(check_client_subnet(&dup, sent).is_err());
+        // 截断的不看（后面是半条记录）
+        let mut tc = reply_to(&q);
+        tc[2] |= 0x02;
+        tc[7] = 1;
+        tc.extend_from_slice(&[0xc0, 0x0c, 0, 1]);
+        check_client_subnet(&tc, sent).unwrap();
+    }
+
+    #[test]
+    fn strip_added_client_subnet() {
+        let q = encode_query(1, "a.bc", RecordType::A).unwrap();
+        let r = reply_to(&q);
+        let cookie = [0, 10, 0, 4, 9, 9, 9, 9];
+        let echo = [0, 8, 0, 7, 0, 1, 24, 0, 1, 2, 3];
+        let echoed = with_opt_record(&r, 1232, 0, &[&cookie[..], &echo].concat());
+        // 客户端有 OPT：只去掉 ECS
+        assert_eq!(
+            strip_client_subnet(echoed.clone(), false).unwrap(),
+            with_opt_record(&r, 1232, 0, &cookie)
+        );
+        // OPT 也是我们加的：整个去掉
+        assert_eq!(strip_client_subnet(echoed.clone(), true).unwrap(), r);
+        // 没有 OPT（上游不支持 EDNS）：不用改
+        assert_eq!(strip_client_subnet(r.clone(), true).unwrap(), r);
+        // 带着扩展错误码时留着 OPT
+        let bad_version = with_opt_record(&r, 1232, 1 << 24, &[0, 8, 0, 4, 0, 1, 0, 0]);
+        assert_eq!(
+            strip_client_subnet(bad_version, true).unwrap(),
+            with_opt_record(&r, 1232, 1 << 24, &[])
+        );
+        // 签过名的、OPT 不是最后一条的：去不掉
+        let mut signed = echoed.clone();
+        signed[11] += 1;
+        signed.extend_from_slice(&[0, 0, 250, 0, 255, 0, 0, 0, 0, 0, 0]);
+        assert!(strip_client_subnet(signed, true).is_none());
+        let mut after = echoed.clone();
+        after[11] += 1;
+        after.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert!(strip_client_subnet(after, true).is_none());
+        // 上游没回显 ECS、OPT 是客户端自己的：OPT 不在最后也照样交出去
+        let mut ignored = with_opt_record(&r, 1232, 0, &cookie);
+        ignored[11] += 1;
+        ignored.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            strip_client_subnet(ignored.clone(), false).unwrap(),
+            ignored
+        );
+    }
+
+    #[test]
+    fn forwarded_response_must_parse() {
+        let q = encode_query(1, "a.bc", RecordType::A).unwrap();
+        let question = decode_query(&q).unwrap();
+        let mut r = reply_to(&q);
+        r[7] = 1;
+        r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        check_response(&r, &question).unwrap();
+        // 最后一条记录的长度超出报文
+        let mut bad = r.clone();
+        let n = bad.len();
+        bad[n - 5] = 9;
+        let e = check_response(&bad, &question).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        // 截断的可以是半条（交出去前会重建）
+        bad[2] |= 0x02;
+        check_response(&bad, &question).unwrap();
+    }
+
+    #[test]
+    fn age_subtracts_ttls() {
+        let q = encode_query(1, "a.bc", RecordType::A).unwrap();
+        let mut r = reply_to(&q);
+        r[7] = 2;
+        r[11] = 1;
+        r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 100, 0, 4, 1, 2, 3, 4]);
+        // 最高位为 1 的 TTL 按 0 算
+        r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0x80, 0, 0, 0, 0, 4, 1, 2, 3, 5]);
+        // OPT 的 TTL 字段是扩展错误码、版本、DO，不动
+        r.extend_from_slice(&[0, 0, 41, 4, 0, 0, 0, 0x80, 0, 0, 0]);
+        let mut aged = r.clone();
+        age(&mut aged, 30).unwrap();
+        let answer = decode_response(&aged, "a.bc", RecordType::A).unwrap();
+        assert_eq!(answer.ttl, Some(0));
+        let end = q.len();
+        assert_eq!(&aged[end + 6..end + 10], &70u32.to_be_bytes());
+        assert_eq!(&aged[end + 22..end + 26], &0u32.to_be_bytes());
+        assert_eq!(&aged[aged.len() - 6..aged.len() - 2], &[0, 0, 0x80, 0]);
+        age(&mut aged, u32::MAX).unwrap();
+        assert_eq!(&aged[end + 6..end + 10], &0u32.to_be_bytes());
+        // 读不下去的报文报错，不改
+        let mut cut = r[..r.len() - 3].to_vec();
+        assert!(age(&mut cut, 1).is_err());
+        // 截断的不改（后面可能是半条记录）
+        let mut tc = cut.clone();
+        tc[2] |= 0x02;
+        let before = tc.clone();
+        age(&mut tc, 1).unwrap();
+        assert_eq!(tc, before);
+
+        // 否定应答：SOA 的 TTL 300、MINIMUM 30，在缓存里放了 40 秒，剩 0
+        let mut neg = reply_to(&q);
+        neg[9] = 1;
+        neg.extend_from_slice(&[0xc0, 0x0e, 0, 6, 0, 1, 0, 0, 1, 44, 0, 22, 0, 0]);
+        neg.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 30]);
+        age(&mut neg, 40).unwrap();
+        assert_eq!(
+            decode_response(&neg, "a.bc", RecordType::A).unwrap().ttl,
+            Some(0)
+        );
+        let mut neg2 = neg.clone();
+        let end = q.len();
+        neg2[end + 6..end + 10].copy_from_slice(&300u32.to_be_bytes());
+        age(&mut neg2, 10).unwrap();
+        assert_eq!(
+            decode_response(&neg2, "a.bc", RecordType::A).unwrap().ttl,
+            Some(20)
+        );
+
+        // 直接查 SOA：回答部分的 SOA 是普通记录，TTL 3600 减 10 是 3590，不取 MINIMUM
+        let soa_q = encode_question(1, "a.bc", TYPE_SOA, Edns::None, None).unwrap();
+        let mut soa = reply_to(&soa_q);
+        soa[7] = 1;
+        soa.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1, 0, 0, 0x0e, 0x10, 0, 22, 0, 0]);
+        soa.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 60]);
+        age(&mut soa, 10).unwrap();
+        let end = soa_q.len();
+        assert_eq!(&soa[end + 6..end + 10], &3590u32.to_be_bytes());
+    }
+
+    #[test]
+    fn extended_rcode_is_error() {
+        let q = encode_question(1, "a.bc", 1, Edns::Plain, None).unwrap();
+        let mut r = reply_to(&q);
+        assert!(
+            decode_response(&r, "a.bc", RecordType::A)
+                .unwrap()
+                .ips
+                .is_empty()
+        );
+        // BADVERS：扩展错误码 1（高 8 位），头里的 0
+        let opt = r.len() - 11;
+        r[opt + 5] = 1;
+        let Err(e) = decode_response(&r, "a.bc", RecordType::A) else {
+            panic!("应该报错")
+        };
+        assert!(e.to_string().contains("16"), "{e}");
+        assert_ne!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn truncated_answer() {
+        let mut q = encode_query(0x0909, "A.bc", RecordType::A).unwrap();
+        let tc = truncated(&q, &inspect(&q).unwrap(), &[]);
+        assert_eq!(&tc[..2], &[9, 9]);
+        assert!(truncated_flag(&tc));
+        assert_eq!(&tc[4..12], &[0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&tc[12..], &q[12..], "问题原样（保留大小写）");
+        // 带 OPT 的查询：TC 应答也带 OPT，UDP 上限按 OPT 声明的
+        q[11] = 1;
+        q.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0]);
+        let inspected = inspect(&q).unwrap();
+        assert_eq!(inspected.udp_limit(), 4096);
+        assert_eq!(truncated(&q, &inspected, &[])[11], 1);
+        // 错误码照抄上游的（NXDOMAIN）
+        let mut upstream = reply_to(&q);
+        upstream[3] |= 3;
+        assert_eq!(truncated(&q, &inspected, &upstream)[3] & 0x0f, 3);
+        // 声明小于 512 的按 512
+        let n = q.len();
+        q[n - 8] = 1;
+        assert_eq!(inspect(&q).unwrap().udp_limit(), 512);
     }
 }

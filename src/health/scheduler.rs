@@ -202,7 +202,9 @@ impl Scheduler {
             self.running.insert(key.clone());
             let tunnel = self.tunnel.clone();
             self.probes.spawn(self.tunnel.track(async move {
-                let result = probe(&key.node, &key.condition, tunnel.dns()).await;
+                // 探测里经 DNS detour 选分组时不算"用到"分组（docs/design/dns-detour.md 第 2 节）
+                let result =
+                    crate::dns::quietly(probe(&key.node, &key.condition, tunnel.dns())).await;
                 (key, result)
             }));
         }

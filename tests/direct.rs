@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-use common::{TIMEOUT, dns_query, fake_dns, free_port, server, start};
+use common::{TIMEOUT, dns_query, dns_server, fake_dns, free_port, server, start};
 
 /// 在同一个端口上起 TCP 和 UDP 的 echo 服务器。
 async fn echo_server() -> SocketAddr {
@@ -44,7 +44,7 @@ fn check_answer(query: &[u8], answer: &[u8]) {
 
 #[tokio::test]
 async fn serve_dns() {
-    let dns = server(fake_dns).await;
+    let dns = dns_server(fake_dns).await;
     let port = free_port().await;
     let text = format!(
         "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}

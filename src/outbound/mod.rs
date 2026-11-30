@@ -17,7 +17,7 @@ mod trojan;
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use anyhow::Context;
 
@@ -77,6 +77,31 @@ impl Outbound {
 }
 
 impl Outbound {
+    /// 弱引用：DNS 服务器指向它的 detour 用（docs/design/dns-detour.md 第 3 节）。出站里有强引用指回 DNS 服务器
+    /// （`server-resolve`、direct 的 `resolve.server`），强引用回去会成环，停止后释放不掉。
+    pub fn downgrade(&self) -> WeakOutbound {
+        match self {
+            Outbound::Node(node) => WeakOutbound::Node(Arc::downgrade(node)),
+            Outbound::Group(group) => WeakOutbound::Group(Arc::downgrade(group)),
+        }
+    }
+
+    /// 同 [`pick`](Self::pick)，但不算"用到"分组：不刷新自动分组的活跃时间、不让 load-balance 轮转。
+    /// 健康检查里经 DNS detour 选节点时用，不然分组会被自己的探测一直维持在活跃状态。
+    pub fn peek(&self) -> Picked {
+        let mut groups = Vec::new();
+        let mut current = self.clone();
+        loop {
+            match current {
+                Outbound::Node(node) => return Picked { node, groups },
+                Outbound::Group(group) => {
+                    current = group.peek();
+                    groups.push(group);
+                }
+            }
+        }
+    }
+
     /// 现在选中的节点。只读：不算"用到"分组，面板、重新计算、健康检查用它。
     pub fn peek_node(&self) -> Arc<Node> {
         let mut current = self.clone();
@@ -85,6 +110,22 @@ impl Outbound {
                 Outbound::Node(node) => return node,
                 Outbound::Group(group) => current = group.peek(),
             }
+        }
+    }
+}
+
+/// [`Outbound`] 的弱引用。
+#[derive(Clone)]
+pub enum WeakOutbound {
+    Node(Weak<Node>),
+    Group(Weak<Group>),
+}
+
+impl WeakOutbound {
+    pub fn upgrade(&self) -> Option<Outbound> {
+        match self {
+            WeakOutbound::Node(node) => node.upgrade().map(Outbound::Node),
+            WeakOutbound::Group(group) => group.upgrade().map(Outbound::Group),
         }
     }
 }
@@ -138,6 +179,16 @@ impl Node {
         }
     }
 
+    /// 拨号时要问的 DNS 服务器：（配置字段，服务器 tag）。检查 DNS 拨号依赖成环用（docs/design/dns-detour.md 第 3 节）。
+    /// direct 没有：经过它发 DNS 查询时目标是上游的 IP，不用解析。
+    pub fn dns_deps(&self) -> Vec<(&'static str, String)> {
+        match &self.kind {
+            Kind::Direct(_) => Vec::new(),
+            Kind::Socks(o) => o.dns_deps(),
+            Kind::Trojan(o) => o.dns_deps(),
+        }
+    }
+
     /// 建一个 UDP 报文通道。同一个来源经过这个出站的所有 flow 共用它（见 tunnel/udp/mapping.rs）。
     /// - `to`：通道只给一个 flow 用时它发往的地址，直连按它挑出站的网卡（见 [`Dialer::udp_unconnected`](crate::dial::Dialer::udp_unconnected)）；
     /// - `first`：建通道的那个 flow 的目标，trojan 写进请求头（有的服务器会看它）；
@@ -152,6 +203,8 @@ impl Node {
         match &self.kind {
             Kind::Direct(o) => o.connect_packet(to).await,
             Kind::Socks(o) => o.connect_packet(dns).await,
+            // 关掉了 UDP 的节点：DNS 的 detour 直接建通道，不经过 packet_targets，这里也要拒绝
+            Kind::Trojan(o) if !o.udp() => Err(udp_disabled(&self.tag)),
             Kind::Trojan(o) => o.connect_packet(dns, first, budget).await,
         }
     }
@@ -163,11 +216,12 @@ impl Node {
             Kind::Direct(o) => o.packet_targets(&self.tag, dial, dns).await,
             Kind::Socks(_) => Ok(vec![dial.dst.clone()]),
             // 关掉了 UDP 的节点在这里就拒绝，不占通道名额、不握手
-            Kind::Trojan(o) if !o.udp() => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("出站 {} 没有开 UDP", self.tag),
-            )),
+            Kind::Trojan(o) if !o.udp() => Err(udp_disabled(&self.tag)),
             Kind::Trojan(_) => Ok(vec![dial.dst.clone()]),
         }
     }
+}
+
+fn udp_disabled(tag: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, format!("出站 {tag} 没有开 UDP"))
 }

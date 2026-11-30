@@ -28,6 +28,44 @@ pub async fn server(respond: fn(&[u8], SocketAddr) -> Vec<u8>) -> SocketAddr {
     server_on(LOCAL, respond).await.unwrap()
 }
 
+/// 起一个 DNS 服务器，同一个端口上 UDP 和 TCP（2 字节长度 + 报文）都用 `respond` 回答。
+/// TCP 来的查询，内核问 `udp://` 上游也用 TCP（docs/design/dns-transport.md 3.2）。
+pub async fn dns_server(respond: fn(&[u8], SocketAddr) -> Vec<u8>) -> SocketAddr {
+    let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let socket = UdpSocket::bind(addr).await.unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+            socket
+                .send_to(&respond(&buf[..n], from), from)
+                .await
+                .unwrap();
+        }
+    });
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, from) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                while let Ok(len) = stream.read_u16().await {
+                    let mut query = vec![0u8; len.into()];
+                    if stream.read_exact(&mut query).await.is_err() {
+                        return;
+                    }
+                    let response = respond(&query, from);
+                    let mut framed = (response.len() as u16).to_be_bytes().to_vec();
+                    framed.extend_from_slice(&response);
+                    if stream.write_all(&framed).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
 /// 在 `ip` 上起一个 [`server`]。这个 IP 不能用时（比如 macOS 默认没有 127.0.0.2）返回 None。
 pub async fn server_on(
     ip: Ipv4Addr,
@@ -54,10 +92,17 @@ pub fn echo(data: &[u8], _: SocketAddr) -> Vec<u8> {
 }
 
 /// 假 DNS：A 记录一律回答 127.0.0.1，其他类型回答"没有记录"。
+/// 只留头和问题（查询带的 OPT 等附加记录去掉），记录类型从问题里读。
 pub fn fake_dns(query: &[u8], _: SocketAddr) -> Vec<u8> {
-    let mut response = query.to_vec();
+    let mut end = 12;
+    while query[end] != 0 {
+        end += 1 + usize::from(query[end]);
+    }
+    end += 5;
+    let mut response = query[..end].to_vec();
     response[2] |= 0x80; // 这是应答
-    let qtype = u16::from_be_bytes([query[query.len() - 4], query[query.len() - 3]]);
+    response[10..12].fill(0);
+    let qtype = u16::from_be_bytes([query[end - 4], query[end - 3]]);
     if qtype == 1 {
         response[7] = 1; // 1 条回答
         // 名字指回问题里的域名，A，IN，TTL 60，4 字节

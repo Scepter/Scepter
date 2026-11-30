@@ -115,8 +115,9 @@ resolved_by = remote      ← 这个 IP 是问 remote 得到的
 ```
 
 - `tag`：服务器的名字，供其他地方引用
-- `address`：服务器地址
-- `detour`：**这条 DNS 查询本身**从哪个出站发出。国外 DoH 一般走 `proxy`，否则可能被干扰
+- `address`：服务器地址。已实现 `udp://`、`tcp://`、`tls://`（DoT）、`https://`（DoH），加密的可以写 `tls.server-name`、`tls.certificate`；
+  `client-subnet` 给查询带上 ECS。见 [dns-transport.md](dns-transport.md)
+- `detour`：**这条 DNS 查询本身**从哪个出站（节点或分组）发出。国外 DoH 一般走 `proxy`，否则可能被干扰。见 [dns-detour.md](dns-detour.md)
 
 这里只是列出可用的服务器，并不决定由谁来用。
 

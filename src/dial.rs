@@ -73,6 +73,15 @@ impl Budget {
         }
     }
 
+    /// 按预算复制一个要发的包（前面留出代理协议包头的空位，[`HEADROOM`]），预算不够时记一次拒绝、返回 None。
+    pub fn hold(&self, data: &[u8]) -> Option<Held> {
+        let held = Held::with_headroom(&self.bytes, data, HEADROOM);
+        if held.is_none() {
+            (self.rejected)();
+        }
+        held
+    }
+
     /// 申请 `len` 字节的额度，不够时记一次拒绝、返回 None。
     pub fn try_acquire(&self, len: usize) -> Option<OwnedSemaphorePermit> {
         let permit = u32::try_from(len)

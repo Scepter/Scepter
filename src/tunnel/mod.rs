@@ -28,10 +28,10 @@ use tokio_util::task::task_tracker::TrackedFuture;
 pub use self::rejects::Reject;
 use self::rejects::Rejects;
 use crate::config::LimitsConfig;
-use crate::dial::Stream;
-use crate::dns::{Dns, Reversed};
+use crate::dial::{Budget, Stream};
+use crate::dns::{Dns, Reversed, Via};
 use crate::health::{Checker, Key};
-use crate::outbound::{Group, Picked};
+use crate::outbound::{Group, Outbound, Picked};
 use crate::route::{Action, Router};
 use crate::session::{Address, Metadata};
 
@@ -43,7 +43,11 @@ const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Tunnel {
     router: Router,
-    dns: Dns,
+    dns: Arc<Dns>,
+    /// DNS 服务器的 detour 指向的出站。DNS 只弱引用它们（出站强引用着 DNS 服务器，反过来会成环），由这里持有：
+    /// 只被 detour 引用的节点也要活着（docs/design/dns-detour.md 第 3 节）。
+    #[allow(dead_code)]
+    detours: Vec<Outbound>,
     /// 所有分组，内层的在前（依赖顺序）。给 [`Control`](crate::Control) 和健康检查的调度器用。
     groups: Vec<Arc<Group>>,
     /// 健康表，和分组交给调度器的请求。
@@ -70,7 +74,7 @@ pub struct Tunnel {
     tcp_connections: Arc<Semaphore>,
     tasks: TaskTracker,
     /// 名额满了被拒绝的次数，限频告警。
-    rejects: Rejects,
+    rejects: Arc<Rejects>,
     /// 各项名额的上限，算统计里的"用了多少"。
     limits: Limits,
     /// [`reset`](Self::reset) 时发一次，正在转发的连接、UDP 映射收到后结束。
@@ -105,27 +109,36 @@ impl Tunnel {
     /// 组装和校验在 config::build 里做。
     pub fn new(
         router: Router,
-        dns: Dns,
+        dns: Arc<Dns>,
+        detours: Vec<Outbound>,
         groups: Vec<Arc<Group>>,
         checker: Arc<Checker>,
         limits: &LimitsConfig,
     ) -> Self {
+        let rejects = Arc::new(Rejects::default());
+        let udp_buffer = Arc::new(Semaphore::new(limits.udp_buffer));
+        // DNS 经 detour 用报文通道问上游时，发的包也用 udp-buffer 的预算（docs/design/dns-detour.md 第 5 节）
+        dns.bind_budget(Budget::new(udp_buffer.clone(), {
+            let rejects = rejects.clone();
+            move || rejects.note(Reject::UdpBuffer)
+        }));
         Tunnel {
             router,
             dns,
+            detours,
             groups,
             checker,
             probe_limit: limits.probes,
             udp_mappings: Arc::new(Semaphore::new(limits.udp_mappings)),
             udp_flows: Arc::new(Semaphore::new(limits.udp_flows)),
             udp_flow_pressure: AtomicU64::new(0),
-            udp_buffer: Arc::new(Semaphore::new(limits.udp_buffer)),
+            udp_buffer,
             udp_channels: Arc::new(Semaphore::new(limits.udp_channels)),
             udp_timeout: limits.udp_timeout,
             system_dns_concurrency: limits.dns_inflight.saturating_mul(2),
             tcp_connections: Arc::new(Semaphore::new(limits.tcp_connections)),
             tasks: TaskTracker::new(),
-            rejects: Rejects::default(),
+            rejects,
             limits: Limits {
                 udp_mappings: limits.udp_mappings,
                 udp_flows: limits.udp_flows,
@@ -165,6 +178,7 @@ impl Tunnel {
     pub async fn shutdown(&self) {
         self.tasks.close();
         self.tasks.wait().await;
+        self.dns.close();
     }
 
     /// 现在各项资源用了多少，见 [`Stats`](crate::Stats)。只读计数，很快。
@@ -199,6 +213,11 @@ impl Tunnel {
     }
 
     pub fn dns(&self) -> &Dns {
+        &self.dns
+    }
+
+    #[cfg(test)]
+    pub fn dns_arc(&self) -> &Arc<Dns> {
         &self.dns
     }
 
@@ -391,7 +410,7 @@ impl Tunnel {
                 Err(_) => return Ok(()),
             };
 
-            let response = self.dns.exchange(&request, &meta.inbound).await?;
+            let response = self.dns.exchange(&request, &meta.inbound, Via::Tcp).await?;
             let len = u16::try_from(response.len())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS 应答太长"))?;
             let mut framed = Vec::with_capacity(2 + response.len());

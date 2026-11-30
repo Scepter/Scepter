@@ -64,6 +64,14 @@ impl Server {
         })
     }
 
+    /// 连这个节点要问的 DNS 服务器（`server` 是域名时的 `server-resolve`），检查 DNS 拨号依赖成环时用。
+    pub fn resolver(&self) -> Option<&str> {
+        match &self.addr {
+            ServerAddr::Ip(_) => None,
+            ServerAddr::Domain { resolve, .. } => Some(&resolve.tag),
+        }
+    }
+
     /// 端口。
     pub fn port(&self) -> u16 {
         match &self.addr {

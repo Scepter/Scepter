@@ -687,6 +687,7 @@ limits: {limits}"
     }
 
     /// IPv6 的 system-dns 地址一样不建映射；超过 MTU 的应答分片写回，源地址是查询的目标。
+    /// 超过客户端能收的大小时换成本地的 TC 应答（docs/design/dns-transport.md 3.2）。
     #[tokio::test]
     async fn system_dns_ipv6_fragmented() {
         // 一个很长的应答：问题后面补 3000 字节（客户端不解析内容，这里只看地址和完整性）
@@ -701,8 +702,22 @@ limits: {limits}"
         let mut host = Host::start(dns, echo).await;
         let client: SocketAddr = "[fdfe::1]:5000".parse().unwrap();
         let system_dns: SocketAddr = "[fdfe::2]:53".parse().unwrap();
-        let mut query = vec![0, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7];
-        query.extend_from_slice(b"example\x03com\x00\x00\x01\x00\x01");
+        // 不带 OPT 的查询只能收 512 字节：拿到本地的 TC 应答（只有头和问题），没有分片
+        let mut plain = vec![0, 8, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7];
+        plain.extend_from_slice(b"example\x03com\x00\x00\x01\x00\x01");
+        host.send(udp(client, system_dns, &plain)).await;
+        let (p, packet) = host.next().await;
+        assert_eq!((p.src, p.dst), (system_dns, client));
+        let answer = p.payload(&packet);
+        assert_eq!(&answer[..2], &[0, 8]);
+        assert_eq!(answer[2] & 0x82, 0x82, "QR、TC");
+        assert_eq!(answer.len(), plain.len());
+
+        // 带 OPT 声明能收 4096 字节：完整的应答分片写回
+        let mut query = plain.clone();
+        query[1] = 9;
+        query[11] = 1;
+        query.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0]);
         host.send(udp(client, system_dns, &query)).await;
 
         let mut r = Reassembler::default();

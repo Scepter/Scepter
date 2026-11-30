@@ -47,6 +47,19 @@ enum EchSource {
 }
 
 impl Trojan {
+    /// 连这个节点要问的 DNS 服务器：`server` 是域名时的 `server-resolve`，要从 DNS 查 ECH 时的
+    /// `tls.ech.resolve`（不写时继承 `server-resolve`，节点地址是 IP 时也算）。见 [`Node::dns_deps`](super::Node::dns_deps)。
+    pub fn dns_deps(&self) -> Vec<(&'static str, String)> {
+        let mut deps = Vec::new();
+        if let Some(tag) = self.server.resolver() {
+            deps.push(("server-resolve", tag.to_owned()));
+        }
+        if let Some(EchSource::Dns { server, .. }) = &self.ech {
+            deps.push(("tls.ech.resolve", server.tag.clone()));
+        }
+        deps
+    }
+
     pub fn new(config: &TrojanOutboundConfig, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
         if config.password.is_empty() {
             bail!("password 不能为空");
