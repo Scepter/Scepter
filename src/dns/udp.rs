@@ -25,24 +25,43 @@ pub async fn exchange<T>(
     // 每次查询用一个新的 socket：本地端口随机，别人更难伪造应答
     let socket = dialer.udp(server).await?;
 
-    // 按 UDP 能装下的最大报文准备：查询带 EDNS 时应答可以超过 512 字节，
-    // 缓冲小了会把应答截坏，而且不会带上 TC 标记
-    let mut buf = vec![0u8; dial::MAX_PACKET];
     for _ in 0..ATTEMPTS {
         // 发送也算在这次尝试的时限里：发送缓冲满了也不会一直等
         let attempt = async {
             socket.send(query).await?;
+            // 连着丢掉了多少个包（ID 对不上、伪造的）：一直有这种包时也要让出，计时器才能及时到期
+            let mut discarded = 0;
             loop {
-                let n = socket.recv(&mut buf).await?;
-                // ID 对不上的是迟到的旧应答或者伪造的包，丢掉继续等
-                if message::id(&buf[..n]) != id {
-                    continue;
-                }
-                match parse(&buf[..n]) {
-                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                        tracing::debug!("丢掉 {server} 发来的错误应答: {e}");
+                socket.readable().await?;
+                // 收包缓冲用线程共用的那块：查询带 EDNS 时应答可以超过 512 字节，缓冲要按 UDP 最大报文准备，
+                // 每个在途查询各分一块的话，并发一高就是好几 MiB
+                let received = dial::with_scratch(|buf| {
+                    let n = match socket.try_recv(buf) {
+                        Ok(n) => n,
+                        // 假就绪，接着等
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    // ID 对不上的是迟到的旧应答或者伪造的包，丢掉继续等
+                    if message::id(&buf[..n]) != id {
+                        return None;
                     }
-                    result => return result,
+                    match parse(&buf[..n]) {
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                            tracing::debug!("丢掉 {server} 发来的错误应答: {e}");
+                            None
+                        }
+                        result => Some(result),
+                    }
+                });
+                match received {
+                    Some(result) => return result,
+                    None => {
+                        discarded += 1;
+                        if discarded % dial::READ_BATCH == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
                 }
             }
         };

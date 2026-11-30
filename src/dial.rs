@@ -5,10 +5,12 @@
 //!
 //! 这里只管"怎么连上"，不管"该连哪个 IP"：解析由调用方决定（见 direct 的 `resolve`）。
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -39,8 +41,8 @@ pub type PacketFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send
 /// 和流不同，要保留报文边界，每个包都带着对方的地址：一个通道可以同时发往很多目标（见 tunnel/udp/mapping.rs 的
 /// NAT 映射）；经过代理时，回包的地址由代理告诉我们，不一定是 IP。
 ///
-/// 通道坏了（比如上游关闭了控制连接、后台写失败）只通过接收端报告：[`PacketRecv::recv_from`]
-/// 返回错误，调用方就关闭整个通道。两端都 drop 时，通道内部的任务也要一起结束。
+/// 通道坏了（比如上游关闭了控制连接、后台写失败）只通过接收端报告：[`PacketRecv::ready`]
+/// 或 [`PacketRecv::try_recv`] 返回错误，调用方就关闭整个通道。两端都 drop 时，通道内部的任务也要一起结束。
 pub type Packet = (Box<dyn PacketSend>, Box<dyn PacketRecv>);
 
 /// 报文通道的发送端。
@@ -52,13 +54,72 @@ pub trait PacketSend: Send {
     fn send_to(&mut self, buf: &[u8], to: &Address) -> io::Result<()>;
 }
 
-/// 报文通道的接收端。
+/// 报文通道的接收端。收包分两步：[`ready`](Self::ready) 等到可能有包，[`try_recv`](Self::try_recv)
+/// 不等待地把包收进调用方给的缓冲。等待期间不占缓冲，所以收包缓冲可以所有通道共用
+/// （[`with_scratch`]），不必每个通道一块 64 KiB（通道多时这是内存的大头）。
 pub trait PacketRecv: Send {
-    /// 收一个包，返回长度和发送方。长度为 0 是合法的空包，不表示结束。返回错误表示通道坏了。
+    /// 等到可能有包可收。可以是假就绪（之后 `try_recv` 返回 `WouldBlock`，调用方再等）。
+    /// 返回错误表示通道坏了（比如上游关闭了控制连接）。可以在等待中途取消，不丢数据。
+    fn ready(&mut self) -> PacketFuture<'_, ()>;
+
+    /// 不等待地收一次，最多消费一个包：
+    /// - `Ok(Some((range, from)))`：收到一个包，载荷是 `buf[range]`（长度为 0 是合法的空包），发送方是 `from`；
+    /// - `Ok(None)`：消费了一个要丢掉的包（坏包、可以忽略的错误），可以接着收；
+    /// - `Err(WouldBlock)`：现在没有包，回去等 `ready`；
+    /// - 其他错误：通道坏了。
     ///
-    /// 可以在等待中途取消，不会丢掉已经收到的数据：在流上收包的通道，读了一半的帧要存在
-    /// 接收端自己身上，不能放在这次调用的 future 里（直接连着几个 `read_exact().await` 做不到这一点）。
-    fn recv_from<'a>(&'a mut self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)>;
+    /// 在流上收包的通道（以后的 UDP over TCP），读了一半的帧存在接收端自己身上，`ready` 等到有完整的帧，
+    /// 这里把它拷进 `buf`。
+    fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(Range<usize>, Address)>>;
+}
+
+/// 一次可读时最多收几次（包括丢掉的坏包），收满就让出，别的任务、同一个循环里别的事也有机会处理。
+pub const READ_BATCH: usize = 32;
+
+/// socket 可读之后调用：不等待地收最多 `batch` 个包，每个交给 `f(数据, 发送方)`，数据在线程共用的缓冲上
+/// （[`with_scratch`]），`f` 返回前要处理完。没有包了就提前返回。返回收了几次（包括被对方拒绝的错误，
+/// 见 [`udp_reset`]），等于 `batch` 说明可能还有，调用方让出一次再收。
+pub fn drain_udp(
+    socket: &UdpSocket,
+    batch: usize,
+    mut f: impl FnMut(&[u8], SocketAddr),
+) -> io::Result<usize> {
+    for i in 0..batch {
+        let received = with_scratch(|buf| match socket.try_recv_from(buf) {
+            Ok((n, from)) => {
+                f(&buf[..n], from);
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) if udp_reset(&e) => Ok(true),
+            Err(e) => Err(e),
+        })?;
+        if !received {
+            return Ok(i);
+        }
+    }
+    Ok(batch)
+}
+
+thread_local! {
+    /// 每个线程一块收包缓冲，见 [`with_scratch`]。第一次用时才分配。
+    static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 借这个线程的收包缓冲（[`MAX_PACKET`] 字节）用一下。只能在同步代码里用，不能把缓冲带过 await：
+/// 收到的包要在 `f` 里处理完（复制进排队的包、解析完）。tokio 的任务会在两次 poll 之间换线程，
+/// 但一次同步调用不会，所以每个线程一块就够了，不用加锁。
+/// `f` 里又借了一次（理论上不会发生，比如日志回调里收包）时，临时分配一块。
+pub fn with_scratch<R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
+    SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
+        Ok(mut buf) => {
+            if buf.is_empty() {
+                buf.resize(MAX_PACKET, 0);
+            }
+            f(&mut buf)
+        }
+        Err(_) => f(&mut vec![0; MAX_PACKET]),
+    })
 }
 
 /// TCP keepalive：空闲多久开始探测、探测间隔（和 sing-box 的默认值一样）。
@@ -311,6 +372,33 @@ fn interleave(ips: &[IpAddr]) -> Vec<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 一次最多收 READ_BATCH 个，剩下的下次收；没有包时马上返回。
+    #[tokio::test]
+    async fn drain_udp_is_bounded() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let extra = 8;
+        for i in 0..READ_BATCH + extra {
+            peer.send_to(&[i as u8], socket.local_addr().unwrap())
+                .unwrap();
+        }
+        let mut got = Vec::new();
+        socket.readable().await.unwrap();
+        let first = drain_udp(&socket, READ_BATCH, |data, _| got.push(data[0])).unwrap();
+        assert_eq!(first, READ_BATCH);
+        let mut rest = 0;
+        while got.len() < READ_BATCH + extra {
+            socket.readable().await.unwrap();
+            rest += drain_udp(&socket, READ_BATCH, |data, _| got.push(data[0])).unwrap();
+        }
+        assert_eq!(rest, extra);
+        assert_eq!(got, (0..(READ_BATCH + extra) as u8).collect::<Vec<_>>());
+        assert_eq!(
+            drain_udp(&socket, READ_BATCH, |_, _| unreachable!()).unwrap(),
+            0
+        );
+    }
 
     #[test]
     fn interleave_families() {

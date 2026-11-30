@@ -201,6 +201,7 @@ providers:
 # 各项含义和参考值见 README 4.7
 limits:
   udp-mappings: 1024
+  # udp-flows: 4096             # 所有映射一共的 flow 数，不写就不限（只有每映射 1024 个）
   udp-timeout: 5m
   udp-buffer: 8MiB
   dns-cache: 4096

@@ -355,9 +355,10 @@ fn auto_condition(c: &AutoGroupConfig) -> anyhow::Result<Condition> {
     })
 }
 
-fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
+pub(super) fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
     let counts = [
         ("udp-mappings", limits.udp_mappings),
+        ("udp-flows", limits.udp_flows),
         ("udp-buffer", limits.udp_buffer),
         ("dns-cache", limits.dns_cache),
         ("dns-inflight", limits.dns_inflight),
@@ -420,7 +421,7 @@ fn check_tun(tun: &TunConfig, hosted: bool) -> anyhow::Result<()> {
         bail!("这个系统上内核不能自己打开 TUN 网卡，要由 App 打开后交给内核");
     }
     // IPv6 要求链路至少 1280；IPv4 也用这个下限，分片重组按它估算分片数
-    if tun.mtu < 1280 {
+    if tun.mtu() < 1280 {
         bail!("mtu 至少要 1280");
     }
     if !tun.auto_route {

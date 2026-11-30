@@ -15,6 +15,43 @@ use crate::tunnel::Tunnel;
 /// 下次启动时交给内核（docs/design/groups.md 第 7 节）。成员已经不在分组里时忽略，回到默认。
 pub type Selections = HashMap<String, String>;
 
+/// 运行中各项资源用了多少（对照 `limits` 里的上限）。
+/// 除了 `*_rejects` 是累计值，都是某一时刻的计数。各项分别读取，不是同一瞬间的快照。
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct Stats {
+    /// 内核登记过、还没结束的任务（连接、UDP 映射和它的子任务、DNS 查询……）。
+    pub tasks: usize,
+    pub tcp_connections: usize,
+    pub udp_mappings: usize,
+    pub udp_flows: usize,
+    pub udp_channels: usize,
+    /// 排队中的 UDP 包占的字节数。
+    pub udp_buffer: usize,
+    /// 发给上游、还在等应答的 DNS 查询。
+    pub dns_inflight: usize,
+    /// DNS 缓存的条数。
+    pub dns_cache: usize,
+    /// fake-ip 用上的槽数。
+    pub fake_ip: usize,
+    /// real-ip 反查记着的 IP 数。
+    pub reverse_mapping: usize,
+    /// 下面是启动以来名额满了被拒绝的累计次数（见 tunnel/rejects.rs）：
+    /// 新来源的 UDP 包（每包一次）。
+    pub udp_mapping_rejects: u64,
+    /// 发往新目标的 UDP 包（每包一次）。
+    pub udp_flow_rejects: u64,
+    /// 建 UDP 通道的请求。
+    pub udp_channel_rejects: u64,
+    /// 新 TCP 连接。
+    pub tcp_connection_rejects: u64,
+    /// 系统 DNS 查询（同时在回答的太多）。
+    pub system_dns_rejects: u64,
+    /// UDP 包（缓冲预算不够，两个方向都算，含 DNS 查询和应答）。
+    pub udp_buffer_rejects: u64,
+    /// 发回客户端的 UDP 包（回包队列满）。
+    pub udp_reply_queue_rejects: u64,
+}
+
 #[derive(Clone)]
 pub struct Control {
     tunnel: Arc<Tunnel>,
@@ -23,6 +60,18 @@ pub struct Control {
 impl Control {
     pub(crate) fn new(tunnel: Arc<Tunnel>) -> Self {
         Control { tunnel }
+    }
+
+    /// 默认网络换了，见 docs/design/platform.md「宿主接口」。托管模式下宿主检测到默认网卡变了时调用
+    /// （第一次读到不算，同一个网卡不重复调用）；桌面上内核自己监控，不用调用。
+    /// 关掉正在转发的连接和 UDP 映射，换网前发出的 DNS 查询回来时不再写缓存（[`Tunnel::reset`]）。
+    pub fn network_changed(&self) {
+        self.tunnel.reset();
+    }
+
+    /// 现在各项资源用了多少。只读计数，很快。
+    pub fn stats(&self) -> Stats {
+        self.tunnel.stats()
     }
 
     /// 所有分组的状态，内层的在前。只读，不改变任何状态。

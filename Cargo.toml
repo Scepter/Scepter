@@ -14,6 +14,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_yaml_ng = "0.10.0"
 socket2 = { version = "0.6.5", features = ["all"] }
 tokio = { version = "1.53.3", features = ["full"] }
+# 合并相同的并发 DNS 查询（Shared）
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 # TaskTracker：停止时等所有任务结束
 tokio-util = { version = "0.7.18", features = ["rt"] }
 tracing = "0.1.44"

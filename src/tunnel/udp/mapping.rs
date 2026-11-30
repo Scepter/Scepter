@@ -3,19 +3,20 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::{fmt, io};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
-use super::{Held, Reply, deliver};
+use super::{Held, Reply, answer_dns, deliver};
 use crate::dial::{self, Packet, PacketRecv, PacketSend};
 use crate::dns::Lease;
 use crate::outbound::Node;
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::{CONNECT_TIMEOUT, Target, Tunnel};
+use crate::tunnel::{CONNECT_TIMEOUT, Reject, Target, Tunnel};
 
 /// 没有通道的映射（通常只有劫持的 DNS）多久没有客户端发出的包就结束。
 /// 它在外面没有占着端口，没有要保持的 NAT 映射，不必等 [`udp_timeout`](Tunnel::udp_timeout)。
@@ -32,6 +33,9 @@ const MAX_ROUTING: usize = 16;
 const MAX_DEDICATED: usize = 64;
 /// 活跃的 fake-ip flow 隔多久给映射续一次期（要比 fake-ip 的保留期短），不让它被回收。
 const LEASE_KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// flow 满了要清掉超时的 flow 时，每个映射最多隔这么久扫一次表。flow 至少空闲 `udp-timeout`（不少于 2 分钟）
+/// 才算超时，几秒内再扫一遍也清不出多少；名额一直满着时不能每个包都扫一遍整张表。
+const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// 每个映射最多同时回答几个被劫持的 DNS 查询，再多就丢。
 const DNS_CONCURRENCY: usize = 4;
 
@@ -53,6 +57,10 @@ pub(super) struct Mapping {
     next_generation: u64,
     /// 下一个 flow 的编号。
     next_flow: u64,
+    /// 上次看到的 [`Tunnel::udp_flow_pressure`]，见 [`send`](Self::send)。
+    flow_pressure: u64,
+    /// 下一次可以为了腾 flow 名额扫表的时间，见 [`evict_if_due`](Self::evict_if_due)。
+    next_sweep: Instant,
     replies: mpsc::Sender<Reply>,
 }
 
@@ -69,6 +77,8 @@ struct Flow {
     lease: Option<Lease>,
     /// 上次给映射续期的时间，见 [`LEASE_KEEP_ALIVE`]。
     kept: Instant,
+    /// `limits.udp-flows` 的名额，删掉 flow 时还回去。
+    _permit: OwnedSemaphorePermit,
 }
 
 impl Flow {
@@ -198,6 +208,7 @@ impl Mapping {
         source: SocketAddr,
         replies: mpsc::Sender<Reply>,
     ) -> Self {
+        let flow_pressure = tunnel.udp_flow_pressure.load(Ordering::Relaxed);
         Mapping {
             tunnel,
             inbound,
@@ -208,6 +219,8 @@ impl Mapping {
             routing: 0,
             next_generation: 0,
             next_flow: 0,
+            flow_pressure,
+            next_sweep: Instant::now(),
             dns_queries: 0,
             replies,
         }
@@ -264,6 +277,12 @@ impl Mapping {
     /// 客户端发来一个包。
     fn send(&mut self, dst: Address, data: Held) {
         let now = Instant::now();
+        // 别的映射因为全局 flow 名额不够被拒绝过：清掉自己超时的 flow，把名额还出来。
+        // 还没到能扫的时候就先记着，下一个包再看
+        let pressure = self.tunnel.udp_flow_pressure.load(Ordering::Relaxed);
+        if pressure != self.flow_pressure && self.evict_if_due(now) {
+            self.flow_pressure = pressure;
+        }
         let timeout = self.tunnel.udp_timeout;
         // 空闲太久的 flow 重新路由：规则、DNS 可能已经变了。正在路由的不会这么久。
         // 发往假 IP、映射已经被回收的也重新路由（重新反查）
@@ -305,12 +324,35 @@ impl Mapping {
             return;
         }
         if self.flows.len() >= MAX_FLOWS {
-            self.evict();
+            self.evict_if_due(Instant::now());
             if self.flows.len() >= MAX_FLOWS {
                 tracing::debug!("{} 联系的目标太多，丢掉发往 {dst} 的包", self.source);
                 return;
             }
         }
+        // 全局名额满了：先清掉自己超时的 flow 再试。不清别人的、也不提前清还在用的：
+        // 那会关掉它独占的通道，正在进行的 QUIC 会话就换了对外端口
+        let permits = self.tunnel.udp_flows.clone();
+        let permit = match permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let swept = self.evict_if_due(Instant::now());
+                match permits.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let pressure = self
+                            .tunnel
+                            .udp_flow_pressure
+                            .fetch_add(1, Ordering::Relaxed);
+                        // 刚清过的话这次通知自己不用再处理；在冷却期没清的，留着下次清
+                        if swept {
+                            self.flow_pressure = pressure + 1;
+                        }
+                        return self.tunnel.reject(Reject::UdpFlow);
+                    }
+                }
+            }
+        };
         let id = self.next_flow;
         self.next_flow += 1;
         let now = Instant::now();
@@ -321,6 +363,7 @@ impl Mapping {
             last_used: now,
             lease: None,
             kept: now,
+            _permit: permit,
         };
         self.flows.insert(dst.clone(), flow);
         self.routing += 1;
@@ -356,6 +399,16 @@ impl Mapping {
                 result,
             }
         });
+    }
+
+    /// 为了腾 flow 名额清一次超时的 flow，距上次不到 [`SWEEP_INTERVAL`] 就不清。返回清了没有。
+    fn evict_if_due(&mut self, now: Instant) -> bool {
+        if now < self.next_sweep {
+            return false;
+        }
+        self.next_sweep = now + SWEEP_INTERVAL;
+        self.evict();
+        true
     }
 
     /// flow 满了：去掉空闲超过 `udp_timeout` 的。
@@ -410,14 +463,7 @@ impl Mapping {
         let client = self.source;
         let replies = self.replies.clone();
         self.spawn(async move {
-            match tunnel.dns.exchange(&query.data, &inbound).await {
-                Ok(answer) => deliver(&replies, &tunnel.udp_buffer, client, dst, &answer),
-                // 一个查询失败不影响其他查询；客户端自己会重试
-                Err(e) => tracing::debug!("{client} 的 DNS 查询失败: {e}"),
-            }
-            // 查询期间一直占着预算。显式 drop：async 块只用到 query.data 时，
-            // 不会捕获整个 query，预算在任务开始前就还回去了
-            drop(query);
+            answer_dns(&tunnel, &inbound, client, dst, query, &replies).await;
             Event::Answered
         });
     }
@@ -521,7 +567,7 @@ impl Mapping {
                         lease,
                         receiver,
                         self.source,
-                        self.tunnel.udp_buffer.clone(),
+                        self.tunnel.clone(),
                         self.replies.clone(),
                     ));
                     for flow in self.flows.values_mut() {
@@ -571,6 +617,7 @@ impl Mapping {
                 match permits.clone().try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
+                        self.tunnel.reject(Reject::UdpChannel);
                         let error = io::Error::other("UDP 通道个数到了上限（limits.udp-channels）");
                         return self.close(&channel, error);
                     }
@@ -668,39 +715,61 @@ fn switch_family(targets: &mut [Address]) {
 /// 独占的通道换成客户端原来的目标，见 [`ChannelKey`]。
 /// `lease`：独占这个通道的 flow 发往假 IP 时的映射。映射被回收后，假 IP 可能已经发给了别的域名，
 /// 再把旧域名迟到的回包标成这个假 IP 交给客户端就错了，丢掉（flow 下一个包会重新路由，通道跟着删掉）。
+///
+/// 收包缓冲用线程共用的那块（[`dial::with_scratch`]）：等待时不占缓冲，收到的包在借用期间就复制进排队的包。
 async fn read(
     channel: ChannelKey,
     generation: u64,
     lease: Option<Lease>,
     mut conn: Box<dyn PacketRecv>,
     client: SocketAddr,
-    budget: Arc<Semaphore>,
+    tunnel: Arc<Tunnel>,
     replies: mpsc::Sender<Reply>,
 ) -> Event {
-    let mut buf = vec![0u8; dial::MAX_PACKET];
+    let closed = |error| Event::Closed {
+        channel: channel.clone(),
+        generation,
+        error,
+    };
     loop {
-        match conn.recv_from(&mut buf).await {
-            Ok((n, from)) => {
-                if lease.as_ref().is_some_and(|lease| !lease.valid()) {
-                    continue;
-                }
-                let from = channel.dedicated.clone().unwrap_or(from);
-                deliver(&replies, &budget, client, from, &buf[..n]);
-            }
-            Err(error) => {
-                return Event::Closed {
-                    channel,
-                    generation,
-                    error,
+        if let Err(error) = conn.ready().await {
+            return closed(error);
+        }
+        let mut drained = false;
+        for _ in 0..dial::READ_BATCH {
+            let received = dial::with_scratch(|buf| -> io::Result<()> {
+                let Some((range, from)) = conn.try_recv(buf)? else {
+                    return Ok(());
                 };
+                if lease.as_ref().is_none_or(|lease| lease.valid()) {
+                    let from = channel.dedicated.clone().unwrap_or(from);
+                    deliver(&replies, &tunnel, client, from, &buf[range]);
+                }
+                Ok(())
+            });
+            match received {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    drained = true;
+                    break;
+                }
+                Err(error) => return closed(error),
             }
+        }
+        // 收满一批还有包：让出一次再接着收；收空了就回去等可读
+        if !drained {
+            tokio::task::yield_now().await;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::Semaphore;
+
     use super::*;
+    use std::ops::Range;
+
     use crate::dial::PacketFuture;
 
     fn addr() -> SocketAddr {
@@ -803,8 +872,12 @@ limits: { udp-timeout: 3m }";
     }
 
     impl PacketRecv for Nop {
-        fn recv_from<'a>(&'a mut self, _: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)> {
+        fn ready(&mut self) -> PacketFuture<'_, ()> {
             Box::pin(std::future::pending())
+        }
+
+        fn try_recv(&mut self, _: &mut [u8]) -> io::Result<Option<(Range<usize>, Address)>> {
+            Err(io::ErrorKind::WouldBlock.into())
         }
     }
 
@@ -854,5 +927,80 @@ route: { final: direct }";
         // 删掉通道时名额还回来
         mapping.channels.clear();
         assert_eq!(permits.available_permits(), 1);
+    }
+
+    /// 全局 flow 名额满了：只清掉自己超时的 flow 腾名额，还在用的不动；删掉 flow 时名额还回去。
+    #[tokio::test(start_paused = true)]
+    async fn global_flow_limit() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }
+limits: { udp-flows: 2 }";
+        let config = crate::config::Config::parse(text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let (replies, _) = mpsc::channel(1);
+        let mut mapping = Mapping::new(tunnel.clone(), "in".into(), addr(), replies);
+        let dst = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
+        let held = || Held::new(&tunnel.udp_buffer, b"x").unwrap();
+
+        mapping.send(dst(1), held());
+        mapping.send(dst(2), held());
+        mapping.send(dst(3), held());
+        assert_eq!(mapping.flows.len(), 2);
+        assert_eq!(tunnel.stats().udp_flow_rejects, 1);
+        assert_eq!(tunnel.stats().udp_flows, 2);
+
+        // flow 1 一直在用，flow 2 超时了：新目标拿走 flow 2 的名额
+        tokio::time::advance(Duration::from_secs(60)).await;
+        mapping.send(dst(1), held());
+        tokio::time::advance(tunnel.udp_timeout - Duration::from_secs(30)).await;
+        mapping.send(dst(3), held());
+        assert!(mapping.flows.contains_key(&dst(1)) && mapping.flows.contains_key(&dst(3)));
+        assert!(!mapping.flows.contains_key(&dst(2)));
+
+        drop(mapping);
+        assert_eq!(tunnel.stats().udp_flows, 0, "名额都还回来了");
+    }
+
+    /// 名额被别的映射的过期 flow 占着：被拒绝一次后，那个映射处理下一个包时清掉过期的，名额就让出来了。
+    #[tokio::test(start_paused = true)]
+    async fn flow_pressure_reclaims_other_mappings() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }
+limits: { udp-flows: 2 }";
+        let config = crate::config::Config::parse(text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let (replies, _) = mpsc::channel(1);
+        let source = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let mut a = Mapping::new(tunnel.clone(), "in".into(), source(1), replies.clone());
+        let mut b = Mapping::new(tunnel.clone(), "in".into(), source(2), replies);
+        let dst = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
+        let held = || Held::new(&tunnel.udp_buffer, b"x").unwrap();
+
+        a.send(dst(1), held());
+        a.send(dst(2), held());
+        // a 一直在用 dst(1)，dst(2) 过期了，但 a 自己不满，不会去清
+        tokio::time::advance(Duration::from_secs(60)).await;
+        a.send(dst(1), held());
+        tokio::time::advance(tunnel.udp_timeout - Duration::from_secs(30)).await;
+        b.send(dst(9), held());
+        assert!(b.flows.is_empty(), "全局名额被 a 的过期 flow 占着");
+
+        a.send(dst(1), held());
+        assert_eq!(a.flows.len(), 1, "a 看到被拒绝过，清掉了过期的 flow");
+        b.send(dst(9), held());
+        assert_eq!(b.flows.len(), 1);
+
+        // 一直有拒绝时不会每个包都扫表：刚扫过，新的拒绝先记着，过了 SWEEP_INTERVAL 才再扫
+        let pressure = || tunnel.udp_flow_pressure.load(Ordering::Relaxed);
+        tunnel.udp_flow_pressure.fetch_add(1, Ordering::Relaxed);
+        a.send(dst(1), held());
+        assert_ne!(a.flow_pressure, pressure(), "还在冷却，没扫");
+        tokio::time::advance(SWEEP_INTERVAL).await;
+        a.send(dst(1), held());
+        assert_eq!(a.flow_pressure, pressure(), "过了冷却期，扫了");
     }
 }

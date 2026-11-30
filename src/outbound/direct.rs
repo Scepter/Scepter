@@ -1,12 +1,13 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::Range;
 use std::sync::Arc;
 
 use tokio::net::{TcpStream, UdpSocket};
 
 use crate::config::{DirectResolveConfig, POLICY, Reuse};
 use crate::dial::{self, Dialer, Packet, PacketFuture, PacketRecv, PacketSend};
-use crate::dns::{Dns, Late, Purpose, Query, Server};
+use crate::dns::{self, Dns, Late, Purpose, Query, Server};
 use crate::session::{Address, Dial};
 
 /// 直连：本机直接连目标。
@@ -65,8 +66,16 @@ impl Direct {
         match dial.dst {
             Address::Ip(_) => Ok(vec![dial.dst.clone()]),
             Address::Domain(domain, port) => {
-                // 没等到的那种不等了：只用第一个，另一种协议的只在发不出去时才换
-                let (ips, _late) = self.resolve(tag, dial, dns, domain).await?;
+                let (mut ips, late) = self.resolve(tag, dial, dns, domain).await?;
+                // 另一种协议的 IP 只在发不出去时才换（见 tunnel/udp/mapping.rs），但要先有它才能换：
+                // 没等到的那种再等一小会儿（和 Dns::lookup 一样），等不到就算了
+                if let Some(late) = late
+                    && let Ok(more) = tokio::time::timeout(dns::LATE_FAMILY_WAIT, late).await
+                {
+                    ips.extend(more);
+                    // 和解析结果一样 IPv4 在前（补查的可能是 A）
+                    ips.sort_by_key(|ip| ip.is_ipv6());
+                }
                 Ok(ips
                     .into_iter()
                     .map(|ip| Address::from_ip(ip, *port))
@@ -76,7 +85,8 @@ impl Direct {
     }
 
     /// 拨号前拿到目标域名的 IP：能复用路由时的解析结果就复用，否则按 `resolve` 设置重新解析。
-    /// 还会返回重新解析时没等到的那种记录，见 [`Dns::lookup`]。
+    /// 还会返回没等到的那种记录：重新解析时没等到的（见 [`Dns::lookup`]），或者复用时路由没查的那种
+    /// （路由只查规则用得到的地址族，见 [`Resolved::missing`](crate::dns::Resolved::missing)）。
     async fn resolve(
         &self,
         tag: &str,
@@ -103,7 +113,21 @@ impl Direct {
             };
             if reuse {
                 tracing::debug!("{domain} 复用路由时 @{} 的解析结果", resolved.server.tag);
-                return Ok((resolved.ips.clone(), None));
+                // 缺的那种问路由时的服务器，不在一份结果里混进两个服务器的回答
+                let late = resolved
+                    .missing
+                    .map(|rtype| dns.late(resolved, domain, rtype));
+                if !resolved.ips.is_empty() {
+                    return Ok((resolved.ips.clone(), late));
+                }
+                // 路由查的那种没有记录：只能等补查的那种
+                if let Some(late) = late {
+                    let ips = late.await;
+                    if !ips.is_empty() {
+                        return Ok((ips, None));
+                    }
+                }
+                // 路由时的服务器什么都没给，照常解析（Always 也一样：总不能拿空结果去连）
             }
         }
         let (resolved, late) = dns.lookup(server, domain).await?;
@@ -150,16 +174,48 @@ struct DirectRecv {
 }
 
 impl PacketRecv for DirectRecv {
-    fn recv_from<'a>(&'a mut self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)> {
-        Box::pin(async move {
-            loop {
-                return match self.socket.recv_from(buf).await {
-                    // from_ip 会把双栈 socket 上的 ::ffff:a.b.c.d 换回 IPv4
-                    Ok((n, from)) => Ok((n, Address::from_ip(from.ip(), from.port()))),
-                    Err(e) if dial::udp_reset(&e) => continue,
-                    Err(e) => Err(e),
-                };
+    fn ready(&mut self) -> PacketFuture<'_, ()> {
+        Box::pin(self.socket.readable())
+    }
+
+    fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(Range<usize>, Address)>> {
+        match self.socket.try_recv_from(buf) {
+            // from_ip 会把双栈 socket 上的 ::ffff:a.b.c.d 换回 IPv4
+            Ok((n, from)) => Ok(Some((0..n, Address::from_ip(from.ip(), from.port())))),
+            // 之前发出的包被对方拒绝（Windows 报在下一次收包上），不是通道坏了
+            Err(e) if dial::udp_reset(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 接收端：没有包时 WouldBlock，空包也是包，发送方的地址原样给出。
+    #[tokio::test]
+    async fn packet_recv() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local = socket.local_addr().unwrap();
+        let mut recv = DirectRecv { socket };
+        let mut buf = vec![0u8; dial::MAX_PACKET];
+        assert_eq!(
+            recv.try_recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let from = Address::Ip(peer.local_addr().unwrap());
+        peer.send_to(b"", local).await.unwrap();
+        peer.send_to(b"ping", local).await.unwrap();
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            recv.ready().await.unwrap();
+            while let Ok(Some((range, from))) = recv.try_recv(&mut buf) {
+                got.push((buf[range].to_vec(), from));
             }
-        })
+        }
+        assert_eq!(got, vec![(vec![], from.clone()), (b"ping".to_vec(), from)]);
     }
 }

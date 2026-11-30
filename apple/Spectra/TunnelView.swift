@@ -4,6 +4,9 @@ import UniformTypeIdentifiers
 struct TunnelView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vpn = TunnelController()
+    #if BENCH
+    @StateObject private var bench = BenchRunner()
+    #endif
     @State private var config: ConfigurationFile?
     @State private var configError: String?
     @State private var importing = false
@@ -75,6 +78,10 @@ struct TunnelView: View {
                     if let error = vpn.groupError { Text(error).foregroundStyle(.red) }
                 }
             }
+
+            #if BENCH
+            BenchSection(runner: bench, vpn: vpn)
+            #endif
         }
         .navigationTitle("Spectra")
         .fileImporter(isPresented: $importing, allowedContentTypes: [.yaml, .plainText]) { result in
@@ -90,6 +97,9 @@ struct TunnelView: View {
         .task {
             loadConfig()
             await vpn.reload()
+            #if BENCH
+            await bench.autorun(vpn: vpn)
+            #endif
         }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }

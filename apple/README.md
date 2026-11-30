@@ -12,7 +12,7 @@ rustup target add aarch64-apple-ios
 (cd apple && xcodegen generate)
 ```
 
-Xcode 的 Debug 和 Release 配置都构建并链接 `target/aarch64-apple-ios/release/libspectra_ffi.a`。修改 `project.yml` 或增删源码后重新运行 XcodeGen。
+Xcode 的 Debug、Release 和 Bench 配置都构建并链接 `target/aarch64-apple-ios/release/libspectra_ffi.a`。Bench 配置（`Spectra-Bench` scheme）多编译性能测试的代码，见 [bench/README.md](bench/README.md)。修改 `project.yml` 或增删源码后重新运行 XcodeGen。
 
 ## 安装到 iPhone 或 iPad
 

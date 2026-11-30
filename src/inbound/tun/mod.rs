@@ -7,7 +7,8 @@
 //!   所以目标连不上时，客户端看到的是"连上后马上断开"。
 //! - UDP 不需要协议栈：直接解析，整个网卡共用一个 UdpSession，同一来源发往不同目标的包进同一个映射（EIM）；
 //!   回包以实际的发送方为源地址构造好写回网卡，没联系过的地址也照样写（EIF）。
-//! - 发往 `system-dns` 地址的查询，由 config::build 加在最前面的隐含规则劫持。
+//! - 发往 `system-dns` 地址的 UDP 查询不建映射、不路由，直接交给 DNS 模块（[`UdpSession::submit_dns`]），
+//!   和 config::build 加在最前面的隐含 hijack-dns 规则效果一样；TCP 的查询照常经过那条规则。
 //! - 收到的分片先重组（[`frag`]），超过 MTU 的 UDP 回包分片写回。ICMP 不处理（ping 不通）。
 //! - 写网卡就在收包的任务里等，不单独开写任务：网卡的写几乎不会等，单独的写任务要多一层队列、
 //!   每个包多复制一次。写网卡真的卡住时，收包也跟着停，系统会在网卡队列满后丢包，和网卡本身的行为一样。
@@ -73,7 +74,7 @@ pub async fn open(
 ) -> anyhow::Result<(Arc<tun_rs::AsyncDevice>, Vec<Iface>, platform::Takeover)> {
     let tag = &config.tag;
     let address = &config.address;
-    let device = platform::open_tun(address, config.mtu).with_context(|| {
+    let device = platform::open_tun(address, config.mtu()).with_context(|| {
         format!("入站 {tag} 打开 TUN 网卡失败（需要管理员权限，Windows 还要 wintun.dll）")
     })?;
     let device = Arc::new(device);
@@ -217,7 +218,7 @@ pub async fn serve<D: TunDevice>(
     let stack = Stack {
         sides,
         system_dns: config.system_dns,
-        mtu: config.mtu.into(),
+        mtu: config.mtu().into(),
     };
     tasks.spawn(tunnel.track(forward(tag, device, stack, tunnel.clone())));
     tasks.join_next().await.expect("有任务")??;
@@ -275,6 +276,12 @@ impl Stack {
         };
         p.rewrite_tcp(buf, SocketAddr::new(side.peer, port), listener);
         true
+    }
+
+    /// `dst` 是不是 `system-dns` 的地址（网卡地址的下一个，53 端口）。发往那里的 UDP 一定是查询，
+    /// 不建映射，直接交给 DNS 模块（[`UdpSession::submit_dns`]）。
+    fn is_system_dns(&self, dst: SocketAddr) -> bool {
+        self.system_dns && dst.port() == 53 && self.sides.iter().any(|s| s.peer == dst.ip())
     }
 
     /// 发往 `dst` 的包能不能转发。
@@ -387,7 +394,12 @@ async fn inbound<D: TunDevice>(
             }
         }
         Proto::Udp => {
-            if stack.allowed(p.dst) {
+            if !stack.allowed(p.dst) {
+                return;
+            }
+            if stack.is_system_dns(p.dst) {
+                session.submit_dns(p.src, p.dst, p.payload(buf));
+            } else {
                 let dst = Address::from_ip(p.dst.ip(), p.dst.port());
                 session.submit(p.src, dst, p.payload(buf));
             }
@@ -468,19 +480,26 @@ mod tests {
         sent: mpsc::UnboundedReceiver<Vec<u8>>,
         /// TCP 监听的端口。测试里监听在 127.0.0.1 上，只用来占一个端口，不会真的收到连接
         port: u16,
+        tunnel: Arc<Tunnel>,
     }
 
     impl Host {
         /// 起一个 TUN 入站（direct 出站、system-dns），`dns` 是上游 DNS 服务器。
         /// 发往 [`REMOTE`] 的连接改成连本机的 `echo`：TUN 不转发发往环回地址的包。
         async fn start(dns: SocketAddr, echo: SocketAddr) -> Self {
+            Self::with_limits(dns, echo, "{}").await
+        }
+
+        /// 同 [`start`](Self::start)，`limits` 是配置里 limits 的值。
+        async fn with_limits(dns: SocketAddr, echo: SocketAddr, limits: &str) -> Self {
             let text = format!(
                 "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
-inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU} }}]
+inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
   rules: [{{ match: {{ ip-cidr: 192.0.2.1/32 }}, override: '{echo}' }}]
-  final: direct"
+  final: direct
+limits: {limits}"
             );
             let mut config = Config::parse(&text).unwrap();
             // 假网卡由测试交给入站，和托管模式一样（桌面模式在 macOS 上不支持 system-dns）
@@ -500,8 +519,16 @@ route:
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let iface = Iface::new("172.19.0.1/30".parse().unwrap(), listener).unwrap();
-            tokio::spawn(async move { serve(&config, device, vec![iface], tunnel).await });
-            Host { inject, sent, port }
+            let listener6 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let iface6 = Iface::new("fdfe::1/126".parse().unwrap(), listener6).unwrap();
+            let serving = tunnel.clone();
+            tokio::spawn(async move { serve(&config, device, vec![iface, iface6], serving).await });
+            Host {
+                inject,
+                sent,
+                port,
+                tunnel,
+            }
         }
 
         async fn send(&self, packet: Vec<u8>) {
@@ -630,6 +657,73 @@ route:
             let (p, packet) = host.next().await;
             assert_eq!((p.src, p.dst, p.payload(&packet)), (remote, client, data));
         }
+    }
+
+    /// 系统 DNS 的查询不占 UDP 映射：映射名额满了也照样回答，每个查询换源端口也不会占满名额。
+    #[tokio::test]
+    async fn system_dns_needs_no_mapping() {
+        let dns = udp_server(fake_dns).await;
+        let echo = udp_server(|data| data.to_vec()).await;
+        let mut host = Host::with_limits(dns, echo, "{ udp-mappings: 1 }").await;
+        let remote = v4(REMOTE, 7);
+
+        // 唯一的映射名额给了普通 UDP，第二个来源的包丢掉
+        host.send(udp(v4(CLIENT, 5000), remote, b"ping")).await;
+        assert_eq!(host.next().await.0.src, remote);
+        host.send(udp(v4(CLIENT, 5001), remote, b"ping")).await;
+
+        let mut query = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7];
+        query.extend_from_slice(b"example\x03com\x00\x00\x01\x00\x01");
+        for port in 6000..6005 {
+            let client = v4(CLIENT, port);
+            host.send(udp(client, v4(PEER, 53), &query)).await;
+            let (p, packet) = host.next().await;
+            assert_eq!((p.src, p.dst), (v4(PEER, 53), client));
+            assert_eq!(&p.payload(&packet)[..2], &[0, 7]);
+        }
+        let stats = host.tunnel.stats();
+        assert_eq!(stats.udp_mappings, 1);
+        assert_eq!(stats.udp_mapping_rejects, 1);
+    }
+
+    /// IPv6 的 system-dns 地址一样不建映射；超过 MTU 的应答分片写回，源地址是查询的目标。
+    #[tokio::test]
+    async fn system_dns_ipv6_fragmented() {
+        // 一个很长的应答：问题后面补 3000 字节（客户端不解析内容，这里只看地址和完整性）
+        let dns = udp_server(|query| {
+            let mut answer = query.to_vec();
+            answer[2] |= 0x80;
+            answer.extend_from_slice(&[0; 3000]);
+            answer
+        })
+        .await;
+        let echo = udp_server(|data| data.to_vec()).await;
+        let mut host = Host::start(dns, echo).await;
+        let client: SocketAddr = "[fdfe::1]:5000".parse().unwrap();
+        let system_dns: SocketAddr = "[fdfe::2]:53".parse().unwrap();
+        let mut query = vec![0, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7];
+        query.extend_from_slice(b"example\x03com\x00\x00\x01\x00\x01");
+        host.send(udp(client, system_dns, &query)).await;
+
+        let mut r = Reassembler::default();
+        let packet = loop {
+            let f = tokio::time::timeout(TIMEOUT, host.sent.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(f.len() <= MTU);
+            if let Push::Done(packet) = r.push(&f, Instant::now()) {
+                break packet;
+            }
+        };
+        let p = packet::parse(&packet).unwrap();
+        assert_eq!((p.src, p.dst), (system_dns, client));
+        let answer = p.payload(&packet);
+        assert_eq!(
+            (&answer[..2], answer.len()),
+            (&[0, 9][..], query.len() + 3000)
+        );
+        assert_eq!(host.tunnel.stats().udp_mappings, 0);
     }
 
     #[tokio::test]

@@ -161,6 +161,25 @@ pub unsafe extern "C" fn spectra_set_logger(
     }));
 }
 
+// ---------- 配置 ----------
+
+/// Apple 的 NE 里的默认值：utun 超过 4064（4096 减 utun 的 32 字节头部空间）会变慢，sing-box 在 NE 里也用它
+/// （iOS 上实测，macOS 上待验证）。`memory_limited` 时用内存受限环境的 limits（iOS 的 NE 约 50 MB）。
+fn ne_defaults(memory_limited: bool) -> spectra::Defaults {
+    let defaults = spectra::Defaults::default().with_tun_mtu(4064);
+    if memory_limited {
+        defaults.with_constrained_limits()
+    } else {
+        defaults
+    }
+}
+
+/// 这个宿主上配置里没写的项用什么值。平台差异只在这里选（docs/design/platform.md「宿主接口」）：
+/// macOS 的 NE 没有 iOS 那样的内存上限，先用普通的 limits。
+fn parse_config(text: &str) -> anyhow::Result<spectra::Config> {
+    spectra::Config::parse_with(text, &ne_defaults(cfg!(target_os = "ios")))
+}
+
 // ---------- 网卡设置 ----------
 
 /// # Safety
@@ -173,7 +192,7 @@ pub unsafe extern "C" fn spectra_tun_settings(
     let result = guard(|| {
         // SAFETY: 调用方保证
         let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
-        let tun = spectra::Config::parse(text)?.hosted_tun()?;
+        let tun = parse_config(text)?.hosted_tun()?;
         let nets = |nets: &[IpNet], v6: bool| -> Vec<serde_json::Value> {
             nets.iter()
                 .filter(|n| n.addr().is_ipv6() == v6)
@@ -291,7 +310,7 @@ mod instance {
         let result = guard(|| {
             // SAFETY: 调用方保证
             let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
-            let config = spectra::Config::parse(text)?;
+            let config = parse_config(text)?;
             // SAFETY: 调用方保证
             let selections = parse_selections(unsafe { opt_str(selections) }?);
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -358,6 +377,39 @@ mod instance {
             // SAFETY: 调用方保证
             let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
             let json = serde_json::to_vec(&instance.control.groups())?;
+            Ok(to_cstring(json).into_raw())
+        });
+        // SAFETY: 调用方保证
+        unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+    }
+
+    /// 默认网络换了，见 include/spectra.h 和 [`spectra::Control::network_changed`]。
+    ///
+    /// # Safety
+    /// 同 [`spectra_groups`]。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn spectra_network_changed(instance: *const Instance) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: 调用方保证
+            if let Some(instance) = unsafe { instance.as_ref() } {
+                instance.control.network_changed();
+            }
+        }));
+    }
+
+    /// 内核各项资源此刻的用量，JSON（[`spectra::Stats`]），见 include/spectra.h。
+    ///
+    /// # Safety
+    /// 同 [`spectra_groups`]。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn spectra_stats(
+        instance: *const Instance,
+        err: *mut *mut c_char,
+    ) -> *mut c_char {
+        let result = guard(|| {
+            // SAFETY: 调用方保证
+            let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
+            let json = serde_json::to_vec(&instance.control.stats())?;
             Ok(to_cstring(json).into_raw())
         });
         // SAFETY: 调用方保证
@@ -518,6 +570,24 @@ mod tests {
 inbounds: [{ tag: t, type: tun, system-dns: true, mtu: 1500, auto-route: true, route-exclude: [192.168.0.0/16, 'fd00::/8'] }]
 outbounds: [{ tag: direct, type: direct }]
 route: { final: direct }";
+
+    /// apple/config-ios.yaml 要能通过托管模式的检查，没写的 mtu、limits 用 iOS 的默认值。
+    #[test]
+    fn ios_sample_config() {
+        let text = include_str!("../../apple/config-ios.yaml");
+        let config = spectra::Config::parse_with(text, &ne_defaults(true)).unwrap();
+        assert_eq!(config.limits.udp_mappings, 512, "iOS 上是受限环境的 limits");
+        let tun = config.hosted_tun().unwrap();
+        assert_eq!(tun.mtu, 4064);
+        assert_eq!(tun.routes, vec!["0.0.0.0/0".parse().unwrap()]);
+        assert_eq!(
+            tun.dns,
+            vec!["172.19.0.2".parse::<std::net::IpAddr>().unwrap()]
+        );
+        // macOS 的 NE：mtu 一样，limits 和桌面一样
+        let config = spectra::Config::parse_with(text, &ne_defaults(false)).unwrap();
+        assert_eq!(config.limits.udp_mappings, 1024);
+    }
 
     fn take(s: *mut c_char) -> String {
         assert!(!s.is_null());

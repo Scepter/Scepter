@@ -73,18 +73,25 @@ async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> a
     let local = socket.local_addr()?;
     let dst = Address::from_ip(local.ip(), local.port());
     let mut session = tunnel.udp_session(tag.clone());
-    let mut buf = vec![0u8; dial::MAX_PACKET];
     loop {
         tokio::select! {
-            received = socket.recv_from(&mut buf) => match received {
-                Ok((n, source)) => session.submit(source, dst.clone(), &buf[..n]),
-                Err(e) if dial::udp_reset(&e) => {}
-                // 和接受 TCP 连接出错一样，不让整个入站退出
-                Err(e) => {
-                    tracing::warn!("入站 {tag} 收 UDP 包失败: {e}");
-                    tokio::time::sleep(ACCEPT_ERROR_DELAY).await;
+            ready = socket.readable() => {
+                let received = ready.and_then(|()| {
+                    dial::drain_udp(&socket, dial::READ_BATCH, |data, source| {
+                        session.submit(source, dst.clone(), data);
+                    })
+                });
+                match received {
+                    // 收满一批可能还有：让出一次，socket 一直可读时也不霸占这个线程
+                    Ok(n) if n == dial::READ_BATCH => tokio::task::yield_now().await,
+                    Ok(_) => {}
+                    // 和接受 TCP 连接出错一样，不让整个入站退出
+                    Err(e) => {
+                        tracing::warn!("入站 {tag} 收 UDP 包失败: {e}");
+                        tokio::time::sleep(ACCEPT_ERROR_DELAY).await;
+                    }
                 }
-            },
+            }
             reply = session.recv() => {
                 // 不等 socket 可写：发送缓冲满了就丢，原因同 socks 入站
                 if let Err(e) = dial::udp_send_now(&socket, reply.data(), Some(reply.client)) {

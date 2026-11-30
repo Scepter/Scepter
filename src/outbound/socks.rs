@@ -1,5 +1,6 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
@@ -165,28 +166,30 @@ struct SocksRecv {
 }
 
 impl PacketRecv for SocksRecv {
-    fn recv_from<'a>(&'a mut self, buf: &'a mut [u8]) -> PacketFuture<'a, (usize, Address)> {
+    /// 每次等都看一眼控制连接：UDP 一直有包可收时，也要及时发现它断开了。
+    fn ready(&mut self) -> PacketFuture<'_, ()> {
         Box::pin(async move {
-            loop {
-                let n = tokio::select! {
-                    received = self.socket.recv(buf) => match received {
-                        Ok(n) => n,
-                        Err(e) if dial::udp_reset(&e) => continue,
-                        Err(e) => return Err(e),
-                    },
-                    e = closed(&mut self.control) => return Err(e),
-                };
-                let (from, start) = match socks5::decode_udp(&buf[..n]) {
-                    Ok(decoded) => decoded,
-                    Err(e) => {
-                        tracing::debug!("丢掉上游 socks5 发来的坏包: {e}");
-                        continue;
-                    }
-                };
-                buf.copy_within(start..n, 0);
-                return Ok((n - start, from));
+            tokio::select! {
+                biased;
+                e = closed(&mut self.control) => Err(e),
+                ready = self.socket.readable() => ready,
             }
         })
+    }
+
+    fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(Range<usize>, Address)>> {
+        let n = match self.socket.try_recv(buf) {
+            Ok(n) => n,
+            Err(e) if dial::udp_reset(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match socks5::decode_udp(&buf[..n]) {
+            Ok((from, start)) => Ok(Some((start..n, from))),
+            Err(e) => {
+                tracing::debug!("丢掉上游 socks5 发来的坏包: {e}");
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -352,5 +355,47 @@ route: { final: x }";
         assert!(new(Some("u"), Some("p")));
         assert!(!new(Some("u"), None));
         assert!(!new(Some(""), Some("p")));
+    }
+
+    /// 接收端：好包给出载荷的范围（不用再挪），坏包消费掉、返回 None，控制连接断开时 ready 报错。
+    #[tokio::test]
+    async fn packet_recv() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay = socket.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_side, _) = listener.accept().await.unwrap();
+        let mut recv = SocksRecv { socket, control };
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut good = Vec::new();
+        let from = Address::Ip("1.2.3.4:53".parse().unwrap());
+        socks5::encode_udp(&mut good, &from, b"hello").unwrap();
+        peer.send_to(&[0, 0, 1], relay).await.unwrap();
+        peer.send_to(&good, relay).await.unwrap();
+
+        let mut buf = vec![0u8; dial::MAX_PACKET];
+        recv.ready().await.unwrap();
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            match recv.try_recv(&mut buf) {
+                Ok(r) => got.push(r.map(|(range, from)| (buf[range].to_vec(), from))),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => recv.ready().await.unwrap(),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(got, vec![None, Some((b"hello".to_vec(), from))]);
+        assert_eq!(
+            recv.try_recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        drop(server_side);
+        tokio::time::timeout(std::time::Duration::from_secs(5), recv.ready())
+            .await
+            .unwrap()
+            .expect_err("控制连接断了，通道坏了");
     }
 }

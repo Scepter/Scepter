@@ -41,6 +41,9 @@ typedef void (*spectra_exit_fn)(void *ctx, const char *msg);
 // 它会等正在进行的回调都结束才返回，返回后旧的 `ctx` 不会再被用到。
 void spectra_set_logger(spectra_log_fn log, void *ctx, const char *filter);
 
+// 配置里没写的项用这个平台的默认值，spectra_tun_settings 和 spectra_start 一样：tun 的 mtu 默认 4064；
+// iOS 上 limits 默认是内存受限环境的取值（docs/design/README.md 第 4.7 节），macOS 上和桌面一样。
+
 // 检查配置，返回 NE 需要的网卡设置（JSON）。失败返回 NULL，错误写进 *err。
 // 配置里必须正好有一个 tun 入站，而且不能开 strict-route（托管模式下还不支持）。
 // {"ipv4":{"address":"172.19.0.1","prefix":30,
@@ -72,7 +75,8 @@ typedef struct spectra_instance spectra_instance;
 spectra_instance *spectra_start(const char *config, const char *selections, int32_t tun_fd,
                                 spectra_exit_fn on_exit, void *exit_ctx, char **err);
 
-// 同一个 instance 上的 spectra_groups、spectra_select、spectra_probe、spectra_stop 必须由调用方串行
+// 同一个 instance 上的 spectra_groups、spectra_select、spectra_probe、spectra_network_changed、spectra_stats、
+// spectra_stop 必须由调用方串行
 // （比如都放在同一个串行队列上），spectra_stop 之后 instance 失效。内核因为出错自己停下后（on_exit 之后），
 // 在 spectra_stop 之前仍然可以调用。它们只读写内存，不等网络（耗时和分组的成员数成正比，还会写日志），
 // 可以在任何线程上调用（内核的回调里除外）。
@@ -96,6 +100,20 @@ int32_t spectra_select(const spectra_instance *instance, const char *group, cons
 // 立即测一个分组：它每个直接成员现在选中的节点，按它的测试条件（selector 用默认的）。
 // 放进队列就返回 0，失败返回 -1，错误写进 *err。这个分组正在测时不重复测。结果之后从 spectra_groups 读。
 int32_t spectra_probe(const spectra_instance *instance, const char *group, char **err);
+
+// 默认网络换了（比如 Wi-Fi 换成蜂窝）：关掉正在转发的连接和 UDP 映射（客户端会重连），换网前发出的 DNS 查询
+// 回来时不再写缓存。只在默认网卡真的变了时调用：第一次读到不算，同一个网卡重复的通知去掉；没网了、又有网了各算一次。
+// iOS 上可以用 NWPathMonitor 判断。`instance` 为 NULL 时什么都不做。
+void spectra_network_changed(const spectra_instance *instance);
+
+// 内核各项资源此刻的用量，JSON（用 spectra_string_free 释放；失败返回 NULL，错误写进 *err）：
+// {"tasks":..,"tcp_connections":..,"udp_mappings":..,"udp_flows":..,"udp_channels":..,"udp_buffer":..,
+//  "dns_inflight":..,"dns_cache":..,"fake_ip":..,"reverse_mapping":..,
+//  "udp_mapping_rejects":..,"udp_flow_rejects":..,"udp_channel_rejects":..,"tcp_connection_rejects":..,
+//  "system_dns_rejects":..,"udp_buffer_rejects":..,"udp_reply_queue_rejects":..}
+// *_rejects 是启动以来名额满了被拒绝的累计次数，其余是计数（udp_buffer 是字节）。各项分别读取，不是同一瞬间的快照。
+// 和 spectra_groups 一样要和同一个 instance 上的其他调用串行。
+char *spectra_stats(const spectra_instance *instance, char **err);
 
 // 停止并等它真正结束，然后释放 `instance`。会阻塞，不要在主线程调用。
 // 内核已经因为出错停下（on_exit 已调用）时也要调用它来释放（在 on_exit 之外的线程上）。每个 instance 只能调用一次。

@@ -104,7 +104,6 @@ async fn associate(
 
     let client_ip = peer.ip().to_canonical();
     let mut session = tunnel.udp_session(tag);
-    let mut buf = vec![0u8; dial::MAX_PACKET];
     let mut packet = Vec::new();
     let mut control_buf = [0u8; 64];
     let timeout = tunnel.udp_timeout();
@@ -119,23 +118,29 @@ async fn associate(
                 Ok(_) => {}
                 Err(e) => return Err(e.into()),
             },
-            received = socket.recv_from(&mut buf) => {
-                let (n, source) = match received {
-                    Ok(received) => received,
-                    Err(e) if dial::udp_reset(&e) => continue,
-                    Err(e) => return Err(e.into()),
-                };
-                // 只收这个客户端的包，否则谁都能借这个端口往外发。端口不校验，原因见 Request
-                if source.ip().to_canonical() != client_ip {
-                    tracing::debug!("丢掉 {source} 发来的包：不是 {peer}");
-                    continue;
-                }
-                match socks5::decode_udp(&buf[..n]) {
-                    Ok((dst, start)) => {
-                        session.submit(source, dst, &buf[start..n]);
-                        idle.as_mut().reset(Instant::now() + timeout);
+            ready = socket.readable() => {
+                ready?;
+                let mut active = false;
+                let received = dial::drain_udp(&socket, dial::READ_BATCH, |data, source| {
+                    // 只收这个客户端的包，否则谁都能借这个端口往外发。端口不校验，原因见 Request
+                    if source.ip().to_canonical() != client_ip {
+                        tracing::debug!("丢掉 {source} 发来的包：不是 {peer}");
+                        return;
                     }
-                    Err(e) => tracing::debug!("丢掉 {source} 发来的坏包: {e}"),
+                    match socks5::decode_udp(data) {
+                        Ok((dst, start)) => {
+                            session.submit(source, dst, &data[start..]);
+                            active = true;
+                        }
+                        Err(e) => tracing::debug!("丢掉 {source} 发来的坏包: {e}"),
+                    }
+                })?;
+                if active {
+                    idle.as_mut().reset(Instant::now() + timeout);
+                }
+                // 收满一批可能还有：让出一次，socket 一直可读时也不霸占这个线程
+                if received == dial::READ_BATCH {
+                    tokio::task::yield_now().await;
                 }
             }
             reply = session.recv() => {

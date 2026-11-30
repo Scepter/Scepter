@@ -2,6 +2,14 @@ name: Spectra
 options:
   deploymentTarget:
     iOS: "17.0"
+  # 不写的话 XcodeGen 按字母选第一个（Bench）
+  defaultConfig: Debug
+
+# Bench：基于 Release，多编译性能测试的代码（BENCH 条件，见 apple/bench/README.md）。Debug、Release 里没有这些代码。
+configs:
+  Debug: debug
+  Release: release
+  Bench: release
 
 settings:
   base:
@@ -16,6 +24,9 @@ settings:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.1"
     CURRENT_PROJECT_VERSION: 1
+  configs:
+    Bench:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: BENCH
 
 targets:
   Spectra:
@@ -65,3 +76,13 @@ schemes:
     build:
       targets:
         Spectra: all
+  Spectra-Bench:
+    build:
+      targets:
+        Spectra: all
+    run:
+      config: Bench
+    profile:
+      config: Bench
+    archive:
+      config: Bench

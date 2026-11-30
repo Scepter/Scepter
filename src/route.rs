@@ -12,7 +12,7 @@ use std::fmt;
 use ipnet::IpNet;
 
 use crate::config::MatchConfig;
-use crate::dns::{Dns, Purpose, Query};
+use crate::dns::{Dns, Purpose, Query, RecordType};
 use crate::outbound::Outbound;
 use crate::rule::{Common, any_of};
 use crate::session::{Address, Metadata};
@@ -63,7 +63,7 @@ impl Router {
         let mut ctx = Context {
             meta,
             dns,
-            resolve_attempted: false,
+            queried: Vec::new(),
         };
         for rule in &self.rules {
             if !rule.matches(&mut ctx).await {
@@ -84,8 +84,8 @@ impl Router {
 struct Context<'a> {
     meta: &'a mut Metadata,
     dns: &'a Dns,
-    /// 是否已经尝试过解析（失败也算），避免每条 IP 规则都重新解析一次。
-    resolve_attempted: bool,
+    /// 已经查过的记录类型（失败也算），每种只查一次，不会每条 IP 规则都重新解析。
+    queried: Vec<RecordType>,
 }
 
 impl Context<'_> {
@@ -94,28 +94,47 @@ impl Context<'_> {
         self.meta.dst = dst;
         self.meta.resolved = None;
         self.meta.domain_hint = None;
-        self.resolve_attempted = false;
+        self.queried.clear();
     }
 
-    /// 目标 IP 有没有落在 `nets` 里：目标本来就是 IP 就直接判断；是域名就解析一次，结果记到 `meta.resolved`。
+    /// 目标 IP 有没有落在 `nets` 里：目标本来就是 IP 就直接判断；是域名就解析，结果记到 `meta.resolved`。
     /// 只有规则真正需要 IP 时才会调用，这就是"惰性解析"。解析失败时不命中。
     /// 解析出多个 IP 时，有一个命中就算命中（和 sing-box 一致）。
+    ///
+    /// 只查 `nets` 里出现过的地址族：只有 IPv4 网段的规则只要 A 记录（见 [`Dns::resolve`]）。
+    /// 后面的规则要另一种时再补查，和先查到的合在一起。
     async fn ip_in(&mut self, nets: &[IpNet]) -> bool {
         let domain = match &self.meta.dst {
             Address::Ip(addr) => return nets.iter().any(|net| net.contains(&addr.ip())),
             Address::Domain(domain, _) => domain,
         };
-        if !self.resolve_attempted {
-            self.resolve_attempted = true;
+        let need: Vec<RecordType> = [(RecordType::A, false), (RecordType::Aaaa, true)]
+            .into_iter()
+            .filter(|&(rtype, v6)| {
+                !self.queried.contains(&rtype) && nets.iter().any(|n| n.addr().is_ipv6() == v6)
+            })
+            .map(|(rtype, _)| rtype)
+            .collect();
+        if !need.is_empty() {
+            self.queried.extend(&need);
             let query = Query {
                 domain,
                 inbound: Some(&self.meta.inbound),
                 purpose: Purpose::Route,
                 qtype: None,
             };
-            match self.dns.resolve(&query).await {
-                Ok(resolved) => self.meta.resolved = Some(resolved),
-                Err(e) => tracing::warn!("路由解析 {domain} 失败: {e}"),
+            let found = self.dns.resolve(&query, &need).await;
+            match &mut self.meta.resolved {
+                // 同一个查询选的是同一个服务器，合在一起；A 记录的还在前面
+                Some(resolved) => resolved.merge(found),
+                None => self.meta.resolved = Some(found),
+            }
+            // 还缺的是一次都没查过的那种。查过、失败了的不算缺：拨号复用时查不到地址就照常重新解析
+            let queried = &self.queried;
+            if let Some(resolved) = &mut self.meta.resolved {
+                resolved.missing = [RecordType::A, RecordType::Aaaa]
+                    .into_iter()
+                    .find(|r| !queried.contains(r));
             }
         }
         self.meta.resolved.as_ref().is_some_and(|r| {

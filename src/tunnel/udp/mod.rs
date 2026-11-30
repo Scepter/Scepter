@@ -25,7 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 use self::mapping::Mapping;
-use super::Tunnel;
+use super::{Reject, Tunnel};
 use crate::session::Address;
 
 /// 每个映射最多排多少个还没处理的包，满了就丢。
@@ -75,6 +75,8 @@ pub struct UdpSession {
     mappings: HashMap<SocketAddr, mpsc::Sender<(Address, Held)>>,
     /// 映射的任务，结束时返回自己的来源。
     tasks: JoinSet<SocketAddr>,
+    /// [`submit_dns`](Self::submit_dns) 交来的查询，一个查询一个任务。
+    dns: JoinSet<()>,
     /// 自己留一个发送端，这样 `reply_rx` 永远不会因为没有发送端而结束。
     reply_tx: mpsc::Sender<Reply>,
     reply_rx: mpsc::Receiver<Reply>,
@@ -89,6 +91,7 @@ impl Tunnel {
             inbound,
             mappings: HashMap::new(),
             tasks: JoinSet::new(),
+            dns: JoinSet::new(),
             reply_tx,
             reply_rx,
         }
@@ -102,7 +105,7 @@ impl UdpSession {
         if let Some(queue) = self.mappings.get(&source) {
             match queue.try_reserve() {
                 Ok(slot) => {
-                    if let Some(payload) = hold(&self.tunnel.udp_buffer, source, payload) {
+                    if let Some(payload) = hold(&self.tunnel, payload) {
                         slot.send((dst, payload));
                     }
                     return;
@@ -117,10 +120,10 @@ impl UdpSession {
         }
 
         let Ok(permit) = self.tunnel.udp_mappings.clone().try_acquire_owned() else {
-            tracing::warn!("UDP 映射太多，丢掉 {source} 的包");
+            self.tunnel.reject(Reject::UdpMapping);
             return;
         };
-        let Some(payload) = hold(&self.tunnel.udp_buffer, source, payload) else {
+        let Some(payload) = hold(&self.tunnel, payload) else {
             return;
         };
         let packet = (dst, payload);
@@ -140,6 +143,38 @@ impl UdpSession {
         }));
     }
 
+    /// 交给 Tunnel 一个确定是 DNS 查询的包：`client` 发往 `dst`，由 DNS 模块回答，应答的发送方是 `dst`。
+    /// 不建 NAT 映射，不经过路由：用在规则里已经确定要劫持的地址上（TUN 的 `system-dns`）。
+    /// 系统每个查询都换一个源端口，走 [`submit`](Self::submit) 的话每个查询都占一个映射名额十秒，
+    /// 查询一密，映射名额就被占满，DNS 和其他 UDP 一起断（真机实测）。
+    /// 不会等待：同时在答的查询太多（`Tunnel::system_dns_concurrency`）、预算不够时丢掉，客户端会重试。
+    pub fn submit_dns(&mut self, client: SocketAddr, dst: SocketAddr, query: &[u8]) {
+        if self.dns.len() >= self.tunnel.system_dns_concurrency {
+            // 答完了、还没被 recv 回收的不算
+            while let Some(done) = self.dns.try_join_next() {
+                done.expect("DNS 查询任务不会 panic");
+            }
+            if self.dns.len() >= self.tunnel.system_dns_concurrency {
+                self.tunnel.reject(Reject::SystemDns);
+                return;
+            }
+        }
+        let Some(query) = hold(&self.tunnel, query) else {
+            return;
+        };
+        let tunnel = self.tunnel.clone();
+        let inbound = self.inbound.clone();
+        let replies = self.reply_tx.clone();
+        // 网络变了（Tunnel::reset）时和映射一样结束：上游查询的 socket 还在旧网卡上
+        let reset = tunnel.reset_signal();
+        self.dns.spawn(self.tunnel.clone().track(async move {
+            tokio::select! {
+                () = answer_dns(&tunnel, &inbound, client, Address::Ip(dst), query, &replies) => {}
+                () = reset => {}
+            }
+        }));
+    }
+
     /// 取一个要发回客户端的包。可以在等待中途取消。
     pub async fn recv(&mut self) -> Reply {
         loop {
@@ -152,40 +187,60 @@ impl UdpSession {
                         self.mappings.remove(&source);
                     }
                 }
+                Some(done) = self.dns.join_next() => done.expect("DNS 查询任务不会 panic"),
             }
         }
     }
 }
 
-fn hold(budget: &Arc<Semaphore>, source: SocketAddr, payload: &[u8]) -> Option<Held> {
-    let held = Held::new(budget, payload);
+/// 客户端发来的包先拿预算再复制，预算不够时丢掉（记一次拒绝）。
+fn hold(tunnel: &Tunnel, payload: &[u8]) -> Option<Held> {
+    let held = Held::new(&tunnel.udp_buffer, payload);
     if held.is_none() {
-        tracing::debug!("UDP 缓冲用完了，丢掉 {source} 的包");
+        tunnel.reject(Reject::UdpBuffer);
     }
     held
+}
+
+/// 回答一个被劫持的 DNS 查询，应答交给会话，发送方是 `dst`（客户端原来的目标）。
+/// 查询期间一直占着它的预算。
+async fn answer_dns(
+    tunnel: &Tunnel,
+    inbound: &str,
+    client: SocketAddr,
+    dst: Address,
+    query: Held,
+    replies: &mpsc::Sender<Reply>,
+) {
+    match tunnel.dns.exchange(&query.data, inbound).await {
+        Ok(answer) => deliver(replies, tunnel, client, dst, &answer),
+        // 一个查询失败不影响其他查询；客户端自己会重试
+        Err(e) => tracing::debug!("{client} 的 DNS 查询失败: {e}"),
+    }
 }
 
 /// 把一个回包交给会话。不等待：队列满了或者预算不够就丢，UDP 本来就可能丢包。
 /// 会话已经关闭时也丢掉，映射马上会被取消。
 fn deliver(
     replies: &mpsc::Sender<Reply>,
-    budget: &Arc<Semaphore>,
+    tunnel: &Tunnel,
     client: SocketAddr,
     from: Address,
     data: &[u8],
 ) {
-    let Some(data) = Held::new(budget, data) else {
-        tracing::debug!("UDP 缓冲用完了，丢掉发给 {client} 的回包");
-        return;
+    let Some(data) = Held::new(&tunnel.udp_buffer, data) else {
+        return tunnel.reject(Reject::UdpBuffer);
     };
     let reply = Reply { client, from, data };
     if let Err(TrySendError::Full(_)) = replies.try_send(reply) {
-        tracing::trace!("发给 {client} 的回包排满了，丢包");
+        tunnel.reject(Reject::UdpReplyQueue);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn addr() -> SocketAddr {
@@ -203,16 +258,70 @@ mod tests {
         assert_eq!(budget.available_permits(), 10);
     }
 
-    /// 回包队列满了就丢，不等待，丢掉的包不占预算。
+    fn tunnel(extra: &str) -> Arc<Tunnel> {
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ final: direct }}
+{extra}"
+        );
+        let config = crate::config::Config::parse(&text).unwrap();
+        Arc::new(crate::config::build::build(&config, &Default::default()).unwrap())
+    }
+
+    /// 回包队列满了、预算不够都丢，不等待，丢掉的包不占预算，各记一次拒绝。
     #[test]
     fn deliver_never_waits() {
-        let budget = Arc::new(Semaphore::new(1024));
+        let tunnel = tunnel("limits: { udp-buffer: 64KiB }");
         let (tx, mut rx) = mpsc::channel(1);
         let from = Address::Ip(addr());
-        deliver(&tx, &budget, addr(), from.clone(), &[1; 100]);
-        deliver(&tx, &budget, addr(), from, &[2; 100]);
-        assert_eq!(budget.available_permits(), 1024 - 100);
+        deliver(&tx, &tunnel, addr(), from.clone(), &[1; 100]);
+        deliver(&tx, &tunnel, addr(), from.clone(), &[2; 100]);
+        assert_eq!(tunnel.stats().udp_buffer, 100);
+        assert_eq!(tunnel.stats().udp_reply_queue_rejects, 1);
         assert_eq!(rx.try_recv().unwrap().data(), [1; 100]);
         assert!(rx.try_recv().is_err());
+
+        let (tx, _rx) = mpsc::channel(8);
+        deliver(&tx, &tunnel, addr(), from, &[0; 65 * 1024]);
+        assert_eq!(tunnel.stats().udp_buffer_rejects, 1);
+    }
+
+    /// 网络变了（reset）时，等着上游回答的 system-dns 查询结束，占着的预算还回来。
+    #[tokio::test]
+    async fn reset_ends_pending_system_dns() {
+        // 上游收了查询从不回答
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://{}' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ final: direct }}",
+            silent.local_addr().unwrap()
+        );
+        let config = crate::config::Config::parse(&text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let mut session = tunnel.udp_session("in".into());
+        let mut query = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7];
+        query.extend_from_slice(b"example\x03com\x00\x00\x01\x00\x01");
+        session.submit_dns(addr(), "172.19.0.2:53".parse().unwrap(), &query);
+        assert_eq!(tunnel.stats().udp_buffer, query.len());
+
+        // 等查询真的发到上游，再换网
+        let mut buf = [0u8; 512];
+        tokio::time::timeout(Duration::from_secs(5), silent.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        tunnel.reset();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while tunnel.stats().udp_buffer != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reset 后查询应该结束、还回预算");
+        assert!(session.dns.try_join_next().is_some(), "任务已经结束");
     }
 }

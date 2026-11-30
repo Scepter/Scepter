@@ -114,8 +114,8 @@ where
                         continue;
                     }
                 };
+                // 满了的时候 tcp_permit 记一次拒绝（限频告警），这里不再逐条记日志
                 let Some(permit) = tunnel.tcp_permit() else {
-                    tracing::warn!("TCP 连接太多，入站 {tag} 关闭 {peer} 的连接");
                     continue;
                 };
                 dial::configure_tcp(&stream);

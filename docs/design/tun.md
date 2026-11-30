@@ -15,6 +15,8 @@
 ### 现状（第一版）
 
 - 已实现：打开网卡（`tun-rs`，Windows 要 wintun.dll）→ TCP/UDP 交给 Tunnel；`system-dns` 是在所有路由规则前面隐含一条 `match: { inbound: 本入站, ip-cidr: 下一个地址, port: 53 }, action: hijack-dns`。
+  发往这个地址的 UDP 查询不再建 UDP 映射、不路由，直接交给 DNS 模块（`UdpSession::submit_dns`，结果和那条隐含规则一样）：系统每个查询换一个源端口，
+  按普通 UDP 走的话每个查询占一个映射十秒（改成这样之前的实测：每秒四十几个查询就把映射名额占满），之后 DNS 和其他 UDP 一起断。TCP 的查询照常经过隐含规则。
 - TCP 用系统协议栈（同 sing-box 的 system 栈）：网卡地址上开一个 TCP 监听，客户端的包改写成"下一个地址:转换端口 → 监听"写回网卡，系统回的包再改回去。只有 SYN 建转换，重传的 SYN 复用同一个端口。用户态协议栈以后可能自己写。
 - UDP 直接解析，回包自己构造。收到的分片先重组，超过 `mtu` 的回包分片写回；IPv6 扩展头跳过。ICMP 不处理：开了 `auto-route` 后 ping 不通。sing-box 会替目标回 ping，这里不做，免得把不通的地址显示成通的。
 - 写网卡在收包循环里就地等，网卡写满时收发一起停（Windows 的 tun-rs 最多重试约 5 秒）；写失败只记 debug 日志、丢掉这个包。
@@ -22,7 +24,10 @@
 - Windows：加地址时要跳过重复地址检测（DAD），否则地址要等一两秒才能用，监听会失败（10049）。tun-rs 还没做，暂时用 fork（见 Cargo.toml 的 `[patch.crates-io]`）。TCP 监听要防火墙放行入站，否则系统直接丢掉改写后的 SYN：内核用 WFP 加一条放行本程序在 TUN 上接受连接的规则（同 sing-box），程序退出（包括崩溃）时系统自动删掉。
 - 网卡由 `platform::TunDevice` 抽象（收发 IP 包），移动端把 App 交来的 fd 包成它。
 - `auto-route`、`system-dns` 对系统的修改见第 4 节，退出时撤销。
-- `mtu` 默认 9000（同 sing-box），最小 1280（IPv6 的最小 MTU）。`address` 不能是链路本地地址（169.254.0.0/16、fe80::/10）。
+- `mtu` 最小 1280（IPv6 的最小 MTU）。没写时按宿主的默认值（`Defaults::tun_mtu`，见 [platform.md](platform.md)「宿主接口」）：
+  桌面上 9000；Apple 的 Network Extension 里 4064（`ffi/src/lib.rs` 的 `ne_defaults`）：
+  超过 4064（4096 减 utun 的 32 字节头部空间）性能会下降，sing-box 在 NE 里默认也是 4064（protocol/tun/inbound.go）。
+  iOS 上实测 4064 比 1500、9000 都省 CPU（macOS 上待验证），9000 时多流 UDP 丢包也明显变多（数字见 apple/bench/README.md）。`address` 不能是链路本地地址（169.254.0.0/16、fe80::/10）。
 - fake-ip（[README](README.md) 4.1）：地址池和网卡网段、`route-exclude` 重叠时报错；托管模式没开 `auto-route` 时，地址池（网卡有的那种 IP）加进网卡的路由，就是"只接管假 IP 段"；桌面上没有 TUN 开 `auto-route` 时警告。地址池有 IPv6、网卡却没有 IPv6 地址时警告。
 - 还没做：ICMP、按规则接管（TUN 规则）。
 

@@ -35,7 +35,7 @@ struct Inner {
     /// 还没用过的端口从这里往后分，分完了是 None。
     fresh: Option<u16>,
     last: u16,
-    /// 开始空闲的端口和时间，按时间先后排队，端口用完后从队头回收。
+    /// 开始空闲的端口和时间，按时间先后排队，分配端口时先从队头回收空闲够久的。
     /// 一个端口每开始空闲一次排一次。和表里对不上的是过时的（连接又被接受了、又开始空闲了、
     /// 端口已经换了人），取到时跳过。
     idle: VecDeque<(u16, Instant)>,
@@ -120,29 +120,29 @@ impl Nat {
 }
 
 impl Inner {
-    /// 找一个空闲的端口：先用没用过的，用完了从 `idle` 队头回收空闲够久的。
-    /// 旧的转换在这时才删掉，所以表最多有端口数那么大。
+    /// 找一个空闲的端口：先回收 `idle` 队头空闲够久的，没有才用没用过的。
+    /// 旧的转换在这时才删掉。先回收再用新端口：平稳使用时表的大小接近"最近 [`IDLE`] 内的连接数 + 开着的连接数"，
+    /// 不会因为新端口还没用完就一路攒到几万条早就结束的转换。一阵突发之后表不会缩回去
+    /// （每次回收是一删一增），只是不再继续涨。
     ///
     /// 只看队头：队是按开始空闲的时间排的，队头不够久，后面的也不够久。
     fn allocate(&mut self, now: Instant) -> Option<u16> {
-        if let Some(port) = self.fresh {
-            self.fresh = (port < self.last).then(|| port + 1);
-            return Some(port);
-        }
         while let Some(&(port, since)) = self.idle.front() {
             if !self.current(port, since) {
                 self.idle.pop_front();
                 continue;
             }
             if now - since <= IDLE {
-                return None;
+                break;
             }
             self.idle.pop_front();
             let entry = self.entries.remove(&port).expect("刚检查过");
             self.ports.remove(&entry.flow);
             return Some(port);
         }
-        None
+        let port = self.fresh?;
+        self.fresh = (port < self.last).then(|| port + 1);
+        Some(port)
     }
 
     /// 端口从 `since` 开始空闲，排进队尾。过时的排队记录多过端口数时清掉一遍，队不会无限变长。
@@ -248,6 +248,19 @@ mod tests {
         tokio::time::advance(IDLE + Duration::from_secs(1)).await;
         assert_eq!(nat.forward(flow(4), true), Some(1));
         assert_eq!(nat.forward(flow(5), true), Some(2));
+    }
+
+    /// 有空闲够久的旧端口时先回收它，不用新端口：表不会一直变大。
+    #[tokio::test(start_paused = true)]
+    async fn reclaims_before_fresh() {
+        let nat = Arc::new(Nat::with_ports(1..=3));
+        assert_eq!(nat.forward(flow(1), true), Some(1));
+        tokio::time::advance(IDLE + Duration::from_secs(1)).await;
+        assert_eq!(nat.forward(flow(2), true), Some(1));
+        assert_eq!(nat.forward(flow(1), false), None, "旧的转换删掉了");
+        // 队头不够久时才用新端口
+        assert_eq!(nat.forward(flow(3), true), Some(2));
+        assert_eq!(nat.inner.lock().unwrap().entries.len(), 2);
     }
 
     /// 空着的旧转换上来了新的 SYN：重新算空闲，不会在被接受之前换给别人。

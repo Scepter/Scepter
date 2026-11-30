@@ -31,7 +31,6 @@ inbounds:
     address: 172.19.0.1/30      # 先只用 IPv4；只给配置了的那种 IP 装路由
     auto-route: true            # 默认路由进隧道；不开时只有网卡自己的网段进来（和桌面上一样）
     system-dns: true            # App 把系统 DNS 设成 172.19.0.2，查询由 DNS 模块回答
-    mtu: 1500
 
 outbounds:
   - tag: direct
@@ -54,14 +53,5 @@ route:
       outbound: direct
   final: select
 
-# NE 进程的内存上限大约 50MB，资源上限按移动端调小
-limits:
-  udp-mappings: 512             # 每个 UDP 来源（DNS 查询的源端口各不相同）占一个；真机上 128 在刚启动时就满了
-  udp-timeout: 2m
-  udp-buffer: 1MiB
-  dns-cache: 512
-  dns-inflight: 16
-  tcp-connections: 128
-  udp-channels: 768             # 每个通道一块 64 KiB 收包缓冲，满了约 48 MiB。只是起点，要用真机实测峰值再定
-  probes: 2                     # 健康检查同时进行几个；NE 的内存和耗电都紧
-  fake-ip: 4096                 # 假 IP 映射条数，约 110 字节一条；198.18.0.0/15 能放 31 轮，回收的旧地址很久后才会重发
+# limits 和 tun 的 mtu 不用写：iOS 上没写的项用内存受限环境的默认值（NE 进程约 50 MB 内存上限），
+# mtu 默认 4064。取值见 docs/design/README.md 第 4.7 节，依据见 apple/bench/README.md。要改时照常写，写了的优先。

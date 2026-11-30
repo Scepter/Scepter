@@ -12,11 +12,11 @@ enum LogFile {
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
-    static func append(_ line: String, to url: URL) throws {
+    /// 追加若干行（`data` 以换行结尾）。扩展把攒下的行一次写进来，见 TunnelLog。
+    static func append(_ data: Data, to url: URL) throws {
         let file = try handle(at: url, flags: O_CREAT | O_RDWR | O_EXLOCK)
         defer { try? file.close() }
         let end = try file.seekToEnd()
-        let data = Data((line + "\n").utf8)
         try file.write(contentsOf: data)
 
         let size = end + UInt64(data.count)

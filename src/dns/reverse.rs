@@ -44,6 +44,11 @@ impl Reverse {
         }
     }
 
+    /// 现在记着多少个 IP（过期了还没被挤掉的也算）。
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().entries.len()
+    }
+
     /// 记下应答里的 IP 是 `domain` 的。TTL 为 0 的不记（不该被缓存）。
     pub fn insert(&self, ips: &[IpAddr], domain: &str, ttl: u32) {
         if ips.is_empty() || ttl == 0 {

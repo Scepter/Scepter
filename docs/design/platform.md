@@ -52,3 +52,37 @@ App 只负责装（iOS 上是 `includedRoutes`、`excludedRoutes`）；`strict-r
 - C 接口在 `ffi/`（头文件 `ffi/include/spectra.h`），iOS App 在 `apple/`。
 - 已知缺陷：网卡只配了 IPv4 时，IPv6 流量不进隧道，直接从物理网卡出去（相当于没有 `strict-route`）。
   托管模式下 IPv6 也还没在真机上验证过（没有测试环境）。见 `apple/README.md` 的"已知缺陷"和"待真机验证"。
+
+### 宿主接口：哪些事交给 App，哪些由宿主层按平台定
+
+托管模式下内核不知道自己跑在哪种宿主里（iOS 的 NE、macOS 的 NE，以后 Android 的 VpnService）。
+和平台有关的东西分成两类，都做成通用接口，不在内核里按 `target_os` 分支：
+
+1. **平台事件由宿主通知内核。** 现在只有一件：**默认网络换了**。
+   - 桌面上 `Network::watch` 自己监控，换了时调用 `Tunnel::reset`（关掉已有的连接、UDP 映射；换网前发出的 DNS 查询不再写缓存）。
+     托管模式没有 `Network`，由宿主通知；不通知的话换网后旧连接要等超时，换网前的 DNS 应答还会写进缓存。
+   - 接口：`Control::network_changed()`（就是 `Tunnel::reset`），C 接口 `spectra_network_changed(instance)`，
+     和 `spectra_groups` 等一样要和同一个 instance 上的其他调用串行。效果：通知正在转发的连接和 UDP 映射结束，
+     换网前发出的 DNS 查询回来时不再写缓存；已有的缓存照旧按 TTL 用，正在建立的连接有自己的时限。
+   - 语义和桌面一致：只在**默认网卡变了**时调用，宿主负责去重。第一次读到只当基线；没网了、又有网了各算一次。
+     iOS 上是 `apple/PacketTunnel/DefaultNetworkMonitor.swift`（`NWPathMonitor`，同 sing-box 的
+     `startDefaultInterfaceMonitor`）：`availableInterfaces` 按系统偏好排序，取第一个 Wi-Fi、蜂窝或有线网卡，按 index 比较。
+     同一个网卡上换了 Wi-Fi 而中间没断网时认不出来。回调在 provider 的串行队列上，核对是不是这一轮的内核，
+     上一轮迟到的回调不会重置新的内核。Android 以后用 `ConnectivityManager.NetworkCallback`。
+2. **平台决定的默认值由宿主层按平台选一份 `Defaults`，用户配置里写了的照旧优先。**
+   - `spectra::Defaults { limits, tun_mtu }`：`Defaults::default()` 是现在的桌面默认值；
+     `with_constrained_limits()` 换成内存受限环境的 `limits`（iOS NE 约 50 MB，取值见 README 第 4.7 节"受限环境"一列）；
+     `with_tun_mtu(n)` 换 TUN 的默认 MTU。
+   - `Config::parse_with(text, &defaults)`，`Config::parse(text)` 等于用桌面默认值。用户写了的字段用用户的
+     （哪怕写成和桌面默认值一样），没写的用 `defaults`：`limits` 按项补，每个 tun 入站没写 `mtu` 时补 `tun_mtu`。
+     实现上一次按类型解析：`limits` 先读成每项是 `Option` 的输入（写成 `null` 照样报错，不当成没写），
+     tun 的 `mtu` 同样；解析完再补齐。补齐的函数逐项列出，以后加了一项而忘了接上时编译不过。
+   - 选哪一份是平台事实，放在平台胶水层（`ffi/src/lib.rs` 的 `parse_config`）一处，`spectra_tun_settings` 和
+     `spectra_start` 共用，所以装到网卡上的 MTU 和内核用的一致：Apple 的 NE 里 `tun_mtu = 4064`（utun 超过它会变慢，
+     iOS 上实测，macOS 上待验证）；只有 iOS 用受限的 `limits`，macOS 的 NE 没有 iOS 那样的内存上限，先和桌面一样。
+     以后 Android 的胶水层同样在一处选。
+   - `apple/config-ios.yaml` 不再抄一份 `limits` 和 `mtu`。
+
+不做的：日志批量交付。内核的日志回调本来就要求"回调里不要做慢的事"，宿主把行放进内存队列再批量落盘
+（iOS 的 `TunnelLog`）已经足够，每个宿主写盘方式不同，放进 ffi 并不能省掉宿主那一层；日志风暴的根因
+（名额满了逐包告警）已经在内核里限频（`tunnel/rejects.rs`），对所有宿主都有效。

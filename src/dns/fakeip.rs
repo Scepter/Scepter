@@ -235,6 +235,11 @@ impl FakeIp {
         }
     }
 
+    /// 已经用上的槽数（只增不减，满了以后一直是槽数）。
+    pub fn len(&self) -> usize {
+        self.used.load(Ordering::Relaxed) as usize
+    }
+
     /// `ip` 在不在地址池的网段里（不管有没有分出去）。不加锁。`ip` 要先规范化（IPv4 映射的 IPv6 还原成 IPv4）。
     pub fn contains(&self, ip: IpAddr) -> bool {
         self.range(ip.is_ipv6())

@@ -28,6 +28,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var state = State.idle
     /// 用户切换过的分组选择，启动时从文件读出，切换成功后更新并写回。
     private var selections: [SavedSelection] = []
+    /// 内核运行期间监控默认网络，换了时通知内核。
+    private var network: DefaultNetworkMonitor?
+    #if BENCH
+    /// 性能测试的采样（见 Bench/StatsSampler.swift），只在有 perf.json 时有。
+    private var sampler: StatsSampler?
+    #endif
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         queue.async { [self] in
@@ -42,7 +48,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             do {
                 let url = try AppGroup.file(AppGroup.configFile)
                 let config = try AppGroup.configText(Data(contentsOf: url))
+                #if BENCH
+                self.log.install(filter: PerfSettings.load()?.log)
+                #else
                 self.log.install()
+                #endif
                 let settings = try TunnelSettings.parse(config).networkSettings()
                 self.setTunnelNetworkSettings(settings) { [weak self, weak run] error in
                     guard let self, let run else { return }
@@ -83,6 +93,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             state = .running(context, instance)
             log.write(SPECTRA_LOG_INFO, "隧道已启动")
+            network = DefaultNetworkMonitor(queue: queue) { [weak self, weak run] in
+                // 上一轮的监控迟到的回调不能重置这一轮的内核
+                guard let self, let run, case .running(let current, let instance) = self.state,
+                      current.takeUnretainedValue() === run else { return }
+                self.log.write(SPECTRA_LOG_INFO, "默认网络换了，关掉已有的连接")
+                spectra_network_changed(instance)
+            }
+            #if BENCH
+            if let perf = PerfSettings.load() {
+                sampler = StatsSampler(settings: perf, queue: queue) { [weak self] in
+                    guard let self, case .running(_, let instance) = self.state else { return nil }
+                    var detail: UnsafeMutablePointer<CChar>?
+                    guard let json = spectra_stats(instance, &detail) else {
+                        spectra_string_free(detail)
+                        return nil
+                    }
+                    defer { spectra_string_free(json) }
+                    return String(cString: json)
+                } failed: { [weak self] reason in
+                    self?.log.write(SPECTRA_LOG_WARN, reason)
+                }
+                if sampler != nil {
+                    log.write(SPECTRA_LOG_INFO, "性能采样已开启，每 \(perf.interval) 秒写一次 \(PerfSettings.output)")
+                } else {
+                    log.write(SPECTRA_LOG_WARN, "性能采样没开起来：打不开 \(PerfSettings.output)")
+                }
+            }
+            #endif
             completion(nil)
         } catch {
             failStart(run, error: error)
@@ -101,6 +139,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func stopKernel() {
         guard case .running(let context, let instance) = state else { return }
         state = .idle
+        network?.cancel()
+        network = nil
+        #if BENCH
+        sampler?.stop()
+        sampler = nil
+        #endif
         spectra_stop(instance)
         // spectra_stop 会等待 on_exit 返回，之后才能释放传给 Rust 的上下文。
         context.release()

@@ -196,3 +196,39 @@ route:
         .await
         .expect("端口应该已经释放");
 }
+
+/// 劫持的 DNS 查询还在等一个不回答的上游时停止：stop 不会等到查询超时，端口也释放了。
+#[tokio::test]
+async fn stop_with_pending_dns() {
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = free_port().await;
+    let text = format!(
+        "dns: {{ servers: [{{ tag: d, address: 'udp://{}' }}], final: d }}
+inbounds: [{{ tag: dns-in, type: direct, listen: '127.0.0.1:{port}' }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route:
+  rules: [{{ match: {{ inbound: dns-in }}, action: hijack-dns }}]
+  final: direct",
+        silent.local_addr().unwrap()
+    );
+    let instance = start(&text).await;
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client
+        .send_to(&dns_query(), ("127.0.0.1", port))
+        .await
+        .unwrap();
+    // 查询已经转发到上游，上游不回答
+    let mut buf = [0u8; 512];
+    tokio::time::timeout(TIMEOUT, silent.recv_from(&mut buf))
+        .await
+        .expect("查询没有转发到上游")
+        .unwrap();
+
+    // 上游查询的时限是 5 秒，stop 要比它快得多
+    tokio::time::timeout(std::time::Duration::from_secs(1), instance.stop())
+        .await
+        .expect("stop 在等挂着的 DNS 查询");
+    UdpSocket::bind(("127.0.0.1", port))
+        .await
+        .expect("端口应该已经释放");
+}

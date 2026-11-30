@@ -12,21 +12,95 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 
+/// 解析好的配置，没写的项已经按 [`Defaults`] 补齐。直接反序列化（不经过 [`Config::parse_with`]）时按桌面默认值补。
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(from = "ConfigInput")]
 pub struct Config {
     pub dns: DnsConfig,
     pub inbounds: Vec<InboundConfig>,
     pub outbounds: Vec<OutboundConfig>,
     pub route: RouteConfig,
-    #[serde(default)]
     pub limits: LimitsConfig,
 }
 
+/// 配置文件里写的样子：没写的 `limits` 项、tun 的 `mtu` 还是 `None`，[`resolve`](Self::resolve) 时补齐。
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct ConfigInput {
+    dns: DnsConfig,
+    inbounds: Vec<InboundConfig>,
+    outbounds: Vec<OutboundConfig>,
+    route: RouteConfig,
+    #[serde(default)]
+    limits: LimitsInput,
+}
+
+impl ConfigInput {
+    fn resolve(mut self, defaults: &Defaults) -> Config {
+        for inbound in &mut self.inbounds {
+            if let InboundConfig::Tun(tun) = inbound {
+                tun.mtu.get_or_insert(defaults.tun_mtu);
+            }
+        }
+        Config {
+            dns: self.dns,
+            inbounds: self.inbounds,
+            outbounds: self.outbounds,
+            route: self.route,
+            limits: self.limits.resolve(&defaults.limits),
+        }
+    }
+}
+
+impl From<ConfigInput> for Config {
+    fn from(input: ConfigInput) -> Self {
+        input.resolve(&Defaults::default())
+    }
+}
+
 impl Config {
-    /// 从文本解析。只收文本、不读文件：配置从哪来（文件、App 传入、远程下载）是外壳的事。
+    /// 从文本解析，没写的项用桌面的默认值。只收文本、不读文件：配置从哪来（文件、App 传入、远程下载）是外壳的事。
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        serde_yaml_ng::from_str(text).context("配置格式错误")
+        Self::parse_with(text, &Defaults::default())
+    }
+
+    /// 从文本解析，没写的项用 `defaults`：`limits` 按项补，每个 tun 入站没写 `mtu` 时用 `defaults.tun_mtu`。
+    /// 写了的照旧按写的（包括写成和桌面默认值一样的）。
+    pub fn parse_with(text: &str, defaults: &Defaults) -> anyhow::Result<Self> {
+        let input: ConfigInput = serde_yaml_ng::from_str(text).context("配置格式错误")?;
+        Ok(input.resolve(defaults))
+    }
+}
+
+/// 配置里没写的项用什么值。和平台有关的默认值由宿主层按平台选一份（托管模式下是 `ffi/` 里的一个函数），
+/// 内核里不按 `target_os` 分支，见 docs/design/platform.md「宿主接口」。
+#[derive(Debug, Clone)]
+pub struct Defaults {
+    pub limits: LimitsConfig,
+    /// tun 入站没写 `mtu` 时用它。
+    pub tun_mtu: u16,
+}
+
+impl Default for Defaults {
+    /// 桌面上的默认值。
+    fn default() -> Self {
+        Defaults {
+            limits: LimitsConfig::default(),
+            tun_mtu: DESKTOP_TUN_MTU,
+        }
+    }
+}
+
+impl Defaults {
+    /// 换成内存受限环境的 `limits`（[`LimitsConfig::constrained`]）。
+    pub fn with_constrained_limits(mut self) -> Self {
+        self.limits = LimitsConfig::constrained();
+        self
+    }
+
+    pub fn with_tun_mtu(mut self, mtu: u16) -> Self {
+        self.tun_mtu = mtu;
+        self
     }
 }
 
@@ -107,7 +181,7 @@ impl Config {
         };
         Ok(HostedTun {
             address: tun.address.clone(),
-            mtu: tun.mtu,
+            mtu: tun.mtu(),
             dns,
             routes,
             route_exclude,
@@ -161,13 +235,20 @@ pub struct TunConfig {
     #[serde(default)]
     pub strict_route: bool,
     /// 网卡的 MTU，1280 到 65535。大的 MTU 让系统少切分 TCP 段、少分片 UDP 包，
-    /// 系统发出去时还会按真实网络重新切分，所以默认用 9000（和 sing-box 一样）。
-    #[serde(default = "default_tun_mtu")]
-    pub mtu: u16,
+    /// 系统发出去时还会按真实网络重新切分，所以桌面上默认用 9000（和 sing-box 一样）。
+    /// `None` 是没写：经过 [`Config`] 解析时已经按 [`Defaults::tun_mtu`] 补上，用的时候读 [`mtu()`](Self::mtu)。
+    #[serde(default, deserialize_with = "present")]
+    pub mtu: Option<u16>,
 }
 
-fn default_tun_mtu() -> u16 {
-    9000
+/// 桌面上 tun 的默认 MTU，见 [`TunConfig::mtu`]。
+const DESKTOP_TUN_MTU: u16 = 9000;
+
+impl TunConfig {
+    /// 网卡的 MTU。没写又没经过 [`Config`] 补齐时（直接反序列化 `TunConfig`）按桌面默认值。
+    pub fn mtu(&self) -> u16 {
+        self.mtu.unwrap_or(DESKTOP_TUN_MTU)
+    }
 }
 
 fn default_tun_address() -> Vec<IpNet> {
@@ -505,34 +586,38 @@ pub struct MatchConfig {
     pub ip_cidr: Vec<IpNet>,
 }
 
-/// 资源上限，整个内核共用（不分入站）。都可以不写，默认值按桌面准备；
-/// 内存紧的环境（比如 iOS 的 Network Extension）把它们调小，不用改代码。
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
+/// 资源上限，整个内核共用（不分入站）。都可以不写：桌面上的默认值是 [`Default`]，
+/// 内存受限的环境（iOS 的 Network Extension）是 [`constrained`](Self::constrained)，由宿主层选（[`Defaults`]）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "LimitsInput")]
 pub struct LimitsConfig {
     /// 最多同时有多少个 UDP NAT 映射（每个来源一个），满了丢掉新来源的包。
-    /// 映射每经过一个出站就有一个通道：一个 socket 和一块 64 KiB 的收包缓冲。
+    /// 映射每经过一个出站就有一个通道（一个 socket，见 `udp_channels`）。
     pub udp_mappings: usize,
+    /// 所有映射一共最多记多少个 UDP flow（一个来源发往一个目标是一个）。满了先清掉超时的 flow，
+    /// 还是满就丢掉发往新目标的包，已有的 flow 不受影响。每个映射另有 1024 个的上限。
+    /// 桌面上默认不限，只有每个映射的上限；内存受限的环境默认 2048（[`constrained`](Self::constrained)），
+    /// 否则 flow 表可以长到映射数 × 1024。
+    pub udp_flows: usize,
     /// UDP 映射多久没有客户端发出的包就结束，空闲这么久的 flow 也要重新路由；socks5 的 UDP 关联同样。
     /// 只有发出的包算：full-cone 下谁都能往映射的端口发包，回包也续命的话，
     /// 外面一直发包就能让映射一直占着名额。只收不发的应用因此会在超时后断开。
     /// RFC 4787 要求不少于 2 分钟（REQ-5），只要求发出的包续命（REQ-6），建议 5 分钟（REQ-5c）。
-    #[serde(deserialize_with = "duration")]
     pub udp_timeout: Duration,
     /// 排队中的 UDP 包（还没发出去的、还没交给入站的）最多占多少字节，超出就丢包。
     /// 各处的队列只限包数，包最大 64 KiB，靠这个保证最坏情况的内存。
-    #[serde(deserialize_with = "size")]
     pub udp_buffer: usize,
     /// DNS 缓存最多多少条。一条是（服务器, 域名, 记录类型）。
     pub dns_cache: usize,
     /// 最多同时有多少个发给上游、还在等应答的 DNS 查询（A、AAAA 各算一个），满了排队等。
-    /// 每个查询占一块 64 KiB 的收包缓冲。
+    /// 每个查询一个 UDP socket（收包缓冲是线程共用的，不随查询数涨）。
     pub dns_inflight: usize,
     /// 所有入站最多同时处理多少条 TCP 连接（包括 socks5 UDP 关联的控制连接、TUN 接管的连接），
     /// 满了直接关闭新连接。
     pub tcp_connections: usize,
     /// 最多同时有多少个 UDP 通道（所有映射一起）。一个映射经过几个节点就有几个通道，
-    /// 每个是一个 socket 和一块 64 KiB 的收包缓冲（socks 节点还有一条控制连接）。
+    /// 每个是一个 socket（socks 节点还有一条控制连接和一个发送缓冲）；收包缓冲是线程共用的。
+    /// 一个映射加一个 direct 通道实测约 8 KB 堆。
     /// 满了新 flow 建不了通道，丢掉它的包，已有的不受影响。切换分组、load-balance 都会让一个映射用到更多节点。
     pub udp_channels: usize,
     /// 分组的健康检查最多同时进行几个（每个是一次经过节点的 HTTP 请求）。
@@ -548,6 +633,7 @@ impl Default for LimitsConfig {
     fn default() -> Self {
         LimitsConfig {
             udp_mappings: 1024,
+            udp_flows: tokio::sync::Semaphore::MAX_PERMITS,
             udp_timeout: Duration::from_secs(5 * 60),
             udp_buffer: 8 << 20,
             dns_cache: 4096,
@@ -559,6 +645,105 @@ impl Default for LimitsConfig {
             reverse_mapping: 4096,
         }
     }
+}
+
+impl LimitsConfig {
+    /// 内存受限环境的默认值：iOS 的 Network Extension 进程约 50 MB 内存上限，闲置时整个扩展约 3 MiB。
+    /// 单位成本和实测见 apple/bench/README.md。名额是上限，不用不占内存。
+    pub fn constrained() -> Self {
+        LimitsConfig {
+            // 每个 UDP 来源一个，约 6 KiB。TUN 的 system-dns 查询不占映射
+            udp_mappings: 512,
+            // 不限的话 flow 表能长到映射数 × 1024
+            udp_flows: 2048,
+            udp_timeout: Duration::from_secs(2 * 60),
+            udp_buffer: 1 << 20,
+            dns_cache: 512,
+            // 太小时一批新域名的连接要排队；在途查询不占收包缓冲，再大主要是上游的压力
+            dns_inflight: 32,
+            // 每条约 20 KiB（两个方向各 8 KiB 转发缓冲）
+            tcp_connections: 192,
+            // 一个映射加一个 direct 通道约 8 KiB；socks 节点的通道还多一条控制连接
+            udp_channels: 768,
+            // 健康检查同时进行几个；内存和耗电都紧
+            probes: 2,
+            // 一条两三百字节；198.18.0.0/15 能放 31 轮，回收的旧地址很久后才会重发
+            fake_ip: 4096,
+            reverse_mapping: 1024,
+        }
+    }
+}
+
+/// 配置里写的 `limits`，没写的项是 `None`，由 [`resolve`](Self::resolve) 用默认值补齐。
+/// 各项的含义见 [`LimitsConfig`]。写成 `null` 和写错类型一样报错，不当成没写。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct LimitsInput {
+    #[serde(default, deserialize_with = "present")]
+    udp_mappings: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    udp_flows: Option<usize>,
+    #[serde(default, deserialize_with = "present_duration")]
+    udp_timeout: Option<Duration>,
+    #[serde(default, deserialize_with = "present_size")]
+    udp_buffer: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    dns_cache: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    dns_inflight: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    tcp_connections: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    udp_channels: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    probes: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    fake_ip: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    reverse_mapping: Option<usize>,
+}
+
+impl From<LimitsInput> for LimitsConfig {
+    /// 直接反序列化 `LimitsConfig` 时没写的项按桌面默认值。
+    fn from(input: LimitsInput) -> Self {
+        input.resolve(&LimitsConfig::default())
+    }
+}
+
+impl LimitsInput {
+    /// 没写的项用 `defaults` 的。这里逐项列出（不用 `..`），以后加了一项而忘了接上时编译不过。
+    fn resolve(self, defaults: &LimitsConfig) -> LimitsConfig {
+        LimitsConfig {
+            udp_mappings: self.udp_mappings.unwrap_or(defaults.udp_mappings),
+            udp_flows: self.udp_flows.unwrap_or(defaults.udp_flows),
+            udp_timeout: self.udp_timeout.unwrap_or(defaults.udp_timeout),
+            udp_buffer: self.udp_buffer.unwrap_or(defaults.udp_buffer),
+            dns_cache: self.dns_cache.unwrap_or(defaults.dns_cache),
+            dns_inflight: self.dns_inflight.unwrap_or(defaults.dns_inflight),
+            tcp_connections: self.tcp_connections.unwrap_or(defaults.tcp_connections),
+            udp_channels: self.udp_channels.unwrap_or(defaults.udp_channels),
+            probes: self.probes.unwrap_or(defaults.probes),
+            fake_ip: self.fake_ip.unwrap_or(defaults.fake_ip),
+            reverse_mapping: self.reverse_mapping.unwrap_or(defaults.reverse_mapping),
+        }
+    }
+}
+
+/// 写了的字段：按 `T` 解析，`null` 也按 `T` 解析（多半是报错），不当成没写。没写时由 `#[serde(default)]` 给 `None`。
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+fn present_duration<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    duration(deserializer).map(Some)
+}
+
+fn present_size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<usize>, D::Error> {
+    size(deserializer).map(Some)
 }
 
 /// 时长写成 `30s`、`5m`、`1h`。
@@ -663,6 +848,8 @@ route: {{ final: x }}
         assert_eq!(l.udp_buffer, 1 << 20);
         assert_eq!(l.dns_cache, 4096, "没写的用默认值");
         for bad in [
+            "udp-mappings: null",
+            "udp-timeout: null",
             "udp-timeout: 300",
             "udp-timeout: 5ms",
             "udp-buffer: 8MB",
@@ -672,6 +859,76 @@ route: {{ final: x }}
         ] {
             assert!(limits(bad).is_err(), "{bad}");
         }
+    }
+
+    /// 宿主给的默认值只补没写的项：limits 按项补，tun 没写 mtu 时补，写了的（哪怕等于桌面默认值）照旧。
+    #[test]
+    fn parse_with_defaults() {
+        let defaults = Defaults::default()
+            .with_constrained_limits()
+            .with_tun_mtu(4064);
+        let text = "dns: { servers: [], final: x }
+route: { final: x }
+inbounds:
+  - { tag: a, type: tun }
+  - { tag: b, type: tun, mtu: 9000 }
+outbounds: []
+limits: { udp-mappings: 1024, udp-timeout: 3m }";
+        let config = Config::parse_with(text, &defaults).unwrap();
+        let mtus: Vec<u16> = config
+            .inbounds
+            .iter()
+            .map(|i| match i {
+                InboundConfig::Tun(tun) => tun.mtu(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(mtus, vec![4064, 9000]);
+        let l = &config.limits;
+        assert_eq!(l.udp_mappings, 1024, "写了的照旧");
+        assert_eq!(l.udp_timeout, Duration::from_secs(180));
+        assert_eq!(l.tcp_connections, 192, "没写的用受限环境的");
+        assert_eq!(l.udp_flows, 2048);
+
+        // 没写 limits 时整份都是默认的；parse 等于桌面默认值
+        let base = "dns: { servers: [], final: x }\nroute: { final: x }\noutbounds: []\n";
+        let config = Config::parse_with(&format!("{base}inbounds: []"), &defaults).unwrap();
+        assert_eq!(config.limits.dns_inflight, 32);
+        let config = Config::parse(&format!("{base}inbounds: [{{ tag: a, type: tun }}]")).unwrap();
+        assert_eq!(config.limits.dns_inflight, 128);
+        assert!(matches!(&config.inbounds[0], InboundConfig::Tun(t) if t.mtu() == 9000));
+    }
+
+    /// 不经过 parse_with、直接反序列化公开的类型时，写了的值照旧，没写的按桌面默认值。
+    #[test]
+    fn direct_deserialize_keeps_written_values() {
+        let text = "dns: { servers: [], final: x }
+route: { final: x }
+inbounds: [{ tag: a, type: tun, mtu: 1500 }, { tag: b, type: tun }]
+outbounds: []
+limits: { tcp-connections: 2 }";
+        let config: Config = serde_yaml_ng::from_str(text).unwrap();
+        assert_eq!(config.limits.tcp_connections, 2);
+        assert_eq!(config.limits.udp_mappings, 1024);
+        let mtus: Vec<u16> = config
+            .inbounds
+            .iter()
+            .map(|i| match i {
+                InboundConfig::Tun(tun) => tun.mtu(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(mtus, vec![1500, 9000]);
+        let limits: LimitsConfig = serde_yaml_ng::from_str("udp-buffer: 1MiB").unwrap();
+        assert_eq!((limits.udp_buffer, limits.dns_cache), (1 << 20, 4096));
+        let tun: TunConfig = serde_yaml_ng::from_str("tag: t").unwrap();
+        assert_eq!(tun.mtu(), 9000);
+    }
+
+    /// 受限环境的默认值本身要能通过加载检查。
+    #[test]
+    fn constrained_limits_are_valid() {
+        build::check_limits(&LimitsConfig::constrained()).unwrap();
     }
 
     #[test]

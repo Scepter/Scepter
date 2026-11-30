@@ -10,12 +10,14 @@
 //!
 //! 内核起的任务都经过 [`Tunnel::track`] 登记，[`Instance::stop`](crate::Instance::stop) 靠它等所有任务真正结束。
 
+mod rejects;
 mod udp;
 
 pub use self::udp::UdpSession;
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -23,6 +25,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TrackedFuture;
 
+pub use self::rejects::Reject;
+use self::rejects::Rejects;
 use crate::config::LimitsConfig;
 use crate::dial::Stream;
 use crate::dns::{Dns, Reversed};
@@ -48,16 +52,37 @@ pub struct Tunnel {
     probe_limit: usize,
     /// UDP NAT 映射的名额，每个映射拿一个，结束时还回来。
     udp_mappings: Arc<Semaphore>,
+    /// UDP flow 的名额（所有映射一起），每个 flow 拿一个，删掉时还回来。
+    udp_flows: Arc<Semaphore>,
+    /// flow 名额不够、拒绝过新 flow 的次数。映射看到它变了，就在处理下一个包时清掉自己超时的 flow，
+    /// 把名额还出来：每个映射平时只在自己满了时才清，别的映射的过期 flow 会一直占着全局名额。
+    udp_flow_pressure: AtomicU64,
     /// UDP 排队缓冲的预算，一个字节一个名额。
     udp_buffer: Arc<Semaphore>,
     /// UDP 通道的名额（所有映射一起），每个通道拿一个，删掉时还回来。
     udp_channels: Arc<Semaphore>,
     udp_timeout: Duration,
+    /// 每个 UDP 会话最多同时回答多少个 system-dns 查询（见 `UdpSession::submit_dns`）：`dns-inflight` 的两倍。
+    /// 等上游的查询最多 `dns-inflight` 个在问，比它多一些，排队的不至于马上被丢；fake-ip 和缓存命中马上答完，
+    /// 不怎么占这些位置（但没有为它们单独留位置）。
+    system_dns_concurrency: usize,
     /// TCP 连接的名额，每条连接拿一个，结束时还回来。
     tcp_connections: Arc<Semaphore>,
     tasks: TaskTracker,
+    /// 名额满了被拒绝的次数，限频告警。
+    rejects: Rejects,
+    /// 各项名额的上限，算统计里的"用了多少"。
+    limits: Limits,
     /// [`reset`](Self::reset) 时发一次，正在转发的连接、UDP 映射收到后结束。
     resets: watch::Sender<()>,
+}
+
+struct Limits {
+    udp_mappings: usize,
+    udp_flows: usize,
+    udp_buffer: usize,
+    udp_channels: usize,
+    tcp_connections: usize,
 }
 
 /// 路由并选到节点的结果。
@@ -92,20 +117,32 @@ impl Tunnel {
             checker,
             probe_limit: limits.probes,
             udp_mappings: Arc::new(Semaphore::new(limits.udp_mappings)),
+            udp_flows: Arc::new(Semaphore::new(limits.udp_flows)),
+            udp_flow_pressure: AtomicU64::new(0),
             udp_buffer: Arc::new(Semaphore::new(limits.udp_buffer)),
             udp_channels: Arc::new(Semaphore::new(limits.udp_channels)),
             udp_timeout: limits.udp_timeout,
+            system_dns_concurrency: limits.dns_inflight.saturating_mul(2),
             tcp_connections: Arc::new(Semaphore::new(limits.tcp_connections)),
             tasks: TaskTracker::new(),
+            rejects: Rejects::default(),
+            limits: Limits {
+                udp_mappings: limits.udp_mappings,
+                udp_flows: limits.udp_flows,
+                udp_buffer: limits.udp_buffer,
+                udp_channels: limits.udp_channels,
+                tcp_connections: limits.tcp_connections,
+            },
             resets: watch::Sender::new(()),
         }
     }
 
-    /// 关闭所有正在转发的连接和 UDP 映射。默认网卡换了时调用（和 sing-box 一样）：
-    /// 它们的 socket 绑的还是旧网卡、用的还是旧地址，留着只会一直卡到超时。
-    /// 客户端会重连，UDP 的下一个包重新建映射；还在建立中的连接不管，它们有自己的时限。
-    #[cfg_attr(not(desktop), allow(dead_code))]
+    /// 默认网卡换了（和 sing-box 一样）：通知所有正在转发的连接和 UDP 映射结束，换网前发出、之后才回来的
+    /// DNS 应答不再写进缓存（已有的缓存照旧按 TTL 用）。它们的 socket 绑的还是旧网卡、用的还是旧地址，
+    /// 留着只会一直卡到超时。客户端会重连，UDP 的下一个包重新建映射；还在建立中的连接不管，它们有自己的时限。
+    /// 桌面上由 `Network::watch` 调用，托管模式下由宿主通过 [`Control::network_changed`](crate::Control::network_changed) 调用。
     pub fn reset(&self) {
+        self.dns.network_changed();
         self.resets.send_replace(());
     }
 
@@ -130,6 +167,29 @@ impl Tunnel {
         self.tasks.wait().await;
     }
 
+    /// 现在各项资源用了多少，见 [`Stats`](crate::Stats)。只读计数，很快。
+    pub fn stats(&self) -> crate::Stats {
+        let used = |limit: usize, s: &Semaphore| limit - s.available_permits();
+        let mut stats = crate::Stats {
+            tasks: self.tasks.len(),
+            tcp_connections: used(self.limits.tcp_connections, &self.tcp_connections),
+            udp_mappings: used(self.limits.udp_mappings, &self.udp_mappings),
+            udp_flows: used(self.limits.udp_flows, &self.udp_flows),
+            udp_channels: used(self.limits.udp_channels, &self.udp_channels),
+            udp_buffer: used(self.limits.udp_buffer, &self.udp_buffer),
+            udp_mapping_rejects: self.rejects.count(Reject::UdpMapping),
+            udp_flow_rejects: self.rejects.count(Reject::UdpFlow),
+            udp_channel_rejects: self.rejects.count(Reject::UdpChannel),
+            tcp_connection_rejects: self.rejects.count(Reject::TcpConnection),
+            system_dns_rejects: self.rejects.count(Reject::SystemDns),
+            udp_buffer_rejects: self.rejects.count(Reject::UdpBuffer),
+            udp_reply_queue_rejects: self.rejects.count(Reject::UdpReplyQueue),
+            ..Default::default()
+        };
+        self.dns.fill_stats(&mut stats);
+        stats
+    }
+
     pub fn groups(&self) -> &[Arc<Group>] {
         &self.groups
     }
@@ -151,9 +211,18 @@ impl Tunnel {
         self.udp_timeout
     }
 
-    /// 给一条新的 TCP 连接拿名额，连接结束时 drop。名额用完时返回 None，入站应当关闭这条连接。
+    /// 给一条新的 TCP 连接拿名额，连接结束时 drop。名额用完时记一次拒绝、返回 None，入站应当关闭这条连接。
     pub fn tcp_permit(&self) -> Option<OwnedSemaphorePermit> {
-        self.tcp_connections.clone().try_acquire_owned().ok()
+        let permit = self.tcp_connections.clone().try_acquire_owned().ok();
+        if permit.is_none() {
+            self.reject(Reject::TcpConnection);
+        }
+        permit
+    }
+
+    /// 名额满了，拒绝了一次（计数，限频告警）。
+    pub fn reject(&self, kind: Reject) {
+        self.rejects.note(kind);
     }
 
     /// 整个过程（路由时的解析、出站的解析、TCP 连接、代理握手）共用一个时限。
@@ -373,5 +442,269 @@ route: { final: direct }";
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!second.is_finished(), "之前的 reset 不算");
         second.abort();
+    }
+
+    /// 假上游：A 回答 `v4`，AAAA 回答 `v6`（None 是没有记录），记下问过的记录类型。
+    async fn recording_dns(
+        v4: Option<[u8; 4]>,
+        v6: Option<std::net::Ipv6Addr>,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<u16>>>) {
+        recording_dns_with(v4, v6, Duration::ZERO, false).await
+    }
+
+    /// 同 [`recording_dns`]，A 的应答晚 `a_delay` 才发；`aaaa_fails` 时 AAAA 回答 SERVFAIL。
+    async fn recording_dns_with(
+        v4: Option<[u8; 4]>,
+        v6: Option<std::net::Ipv6Addr>,
+        a_delay: Duration,
+        aaaa_fails: bool,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<u16>>>) {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = asked.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+                let query = buf[..n].to_vec();
+                let query = &query[..];
+                let qtype = u16::from_be_bytes([query[n - 4], query[n - 3]]);
+                record.lock().unwrap().push(qtype);
+                let mut answer = query.to_vec();
+                answer[2] |= 0x80;
+                if qtype == 28 && aaaa_fails {
+                    answer[3] = (answer[3] & 0xf0) | 2;
+                }
+                let rdata: Option<Vec<u8>> = match qtype {
+                    1 => v4.map(|ip| ip.to_vec()),
+                    28 => v6.map(|ip| ip.octets().to_vec()),
+                    _ => None,
+                };
+                if let Some(rdata) = rdata {
+                    answer[7] = 1;
+                    answer.extend_from_slice(&[0xc0, 0x0c]);
+                    answer.extend_from_slice(&qtype.to_be_bytes());
+                    answer.extend_from_slice(&[0, 1, 0, 0, 0, 60, 0, rdata.len() as u8]);
+                    answer.extend_from_slice(&rdata);
+                }
+                let (socket, delay) = (
+                    socket.clone(),
+                    if qtype == 1 { a_delay } else { Duration::ZERO },
+                );
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    socket.send_to(&answer, from).await.unwrap();
+                });
+            }
+        });
+        (addr, asked)
+    }
+
+    fn tunnel_with(dns: std::net::SocketAddr, rules: &str) -> Arc<Tunnel> {
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: a, type: direct }}, {{ tag: b, type: direct }}, {{ tag: c, type: direct }}]
+route:
+  rules: {rules}
+  final: c"
+        );
+        let config = crate::config::Config::parse(&text).unwrap();
+        Arc::new(crate::config::build::build(&config, &Default::default()).unwrap())
+    }
+
+    async fn route_to(tunnel: &Tunnel, domain: &str) -> (String, Metadata) {
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new(
+            "in".into(),
+            Network::Tcp,
+            addr,
+            Address::Domain(domain.into(), 443),
+        );
+        let Ok(Target::Forward(picked)) = tunnel.route(&mut meta).await else {
+            panic!("应该转发")
+        };
+        (picked.node.tag.to_string(), meta)
+    }
+
+    /// 规则里只有 IPv4 网段：路由只查 A，AAAA 留给拨号补查（Resolved::missing）。
+    #[tokio::test]
+    async fn route_queries_only_needed_family() {
+        let (dns, asked) =
+            recording_dns(Some([10, 1, 2, 3]), Some("fd00::1".parse().unwrap())).await;
+        let tunnel = tunnel_with(dns, "[{ match: { ip-cidr: 10.0.0.0/8 }, outbound: a }]");
+        let (outbound, meta) = route_to(&tunnel, "x.test").await;
+        assert_eq!(outbound, "a");
+        assert_eq!(*asked.lock().unwrap(), vec![1], "只问了 A");
+        let resolved = meta.resolved.unwrap();
+        assert_eq!(resolved.missing, Some(crate::dns::RecordType::Aaaa));
+    }
+
+    /// 一条规则里两种网段都有：A、AAAA 同时查，两个都等。
+    #[tokio::test]
+    async fn route_queries_both_families_in_one_rule() {
+        let (dns, asked) =
+            recording_dns(Some([1, 1, 1, 1]), Some("fd00::1".parse().unwrap())).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { ip-cidr: [10.0.0.0/8, 'fd00::/8'] }, outbound: a }]",
+        );
+        let (outbound, meta) = route_to(&tunnel, "y.test").await;
+        assert_eq!(outbound, "a", "AAAA 的地址命中");
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(asked, vec![1, 28]);
+        let resolved = meta.resolved.unwrap();
+        assert_eq!(resolved.missing, None);
+        assert_eq!(
+            resolved.ips[0],
+            "1.1.1.1".parse::<std::net::IpAddr>().unwrap(),
+            "A 的在前"
+        );
+    }
+
+    /// 前面的规则只有 IPv6 网段、没命中，后面的规则要 IPv4：这时才补查 A，和先查到的合在一起。
+    #[tokio::test]
+    async fn route_adds_family_for_later_rule() {
+        let (dns, asked) =
+            recording_dns(Some([10, 1, 2, 3]), Some("2001:db8::1".parse().unwrap())).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { ip-cidr: 'fd00::/8' }, outbound: a }, { match: { ip-cidr: 10.0.0.0/8 }, outbound: b }]",
+        );
+        let (outbound, meta) = route_to(&tunnel, "w.test").await;
+        assert_eq!(outbound, "b");
+        assert_eq!(*asked.lock().unwrap(), vec![28, 1], "先 AAAA，再补 A");
+        let resolved = meta.resolved.unwrap();
+        assert_eq!(resolved.missing, None);
+        let ips: Vec<std::net::IpAddr> =
+            vec!["10.1.2.3".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+        assert_eq!(resolved.ips, ips, "合在一起，A 的在前");
+    }
+
+    /// AAAA 里的 IPv4 映射地址不算：不能拿它命中 IPv4 网段（也不会拿它去连）。
+    #[tokio::test]
+    async fn mapped_aaaa_is_ignored() {
+        let (dns, _) = recording_dns(None, Some("::ffff:10.1.2.3".parse().unwrap())).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { ip-cidr: ['::ffff:0:0/96', 10.0.0.0/8] }, outbound: a }]",
+        );
+        let (outbound, meta) = route_to(&tunnel, "z.test").await;
+        assert_eq!(outbound, "c");
+        let resolved = meta.resolved.expect("上游回答了，记着是谁回答的");
+        assert!(resolved.ips.is_empty(), "两种都没有可用的地址");
+        assert_eq!(resolved.missing, None);
+    }
+
+    /// 直连复用路由的结果时，补查路由没查的 AAAA（问同一个服务器）：IPv4 连不上时靠它连上。
+    /// IPv4 先连上时用不着它（可能根本不发 AAAA），所以这里让 IPv4 连不上。
+    #[tokio::test]
+    async fn dial_adds_missing_family() {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return; // 没有 IPv6 环回的机器上跳过
+        };
+        let port = listener.local_addr().unwrap().port();
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return; // 碰巧 IPv4 的同一个端口上有服务
+        }
+        let (dns, asked) = recording_dns(Some([127, 0, 0, 1]), Some("::1".parse().unwrap())).await;
+        let tunnel = tunnel_with(dns, "[{ match: { ip-cidr: 127.0.0.0/8 }, outbound: a }]");
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new(
+            "in".into(),
+            Network::Tcp,
+            addr,
+            Address::Domain("v.test".into(), port),
+        );
+        let peer = tunnel.connect(&mut meta).await.expect("靠补查的 AAAA 连上");
+        assert!(matches!(peer, Peer::Remote(_)));
+        listener.accept().await.unwrap();
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![1, 28],
+            "路由只问 A，拨号补问 AAAA"
+        );
+    }
+
+    /// 很多连接同时访问同一个新域名：上游只收到一个查询（合并），大家拿到同一个结果。
+    #[tokio::test]
+    async fn concurrent_routes_share_query() {
+        let (dns, asked) = recording_dns(Some([10, 1, 2, 3]), None).await;
+        let tunnel = tunnel_with(dns, "[{ match: { ip-cidr: 10.0.0.0/8 }, outbound: a }]");
+        let routes = (0..10).map(|_| route_to(&tunnel, "same.test"));
+        for (outbound, _) in futures_util::future::join_all(routes).await {
+            assert_eq!(outbound, "a");
+        }
+        assert_eq!(*asked.lock().unwrap(), vec![1]);
+    }
+
+    /// 拨号时 AAAA 先回来、里面只有 IPv4 映射地址，有效的 A 晚到：照样连上（不能把"有映射地址"当成已经有地址）。
+    #[tokio::test]
+    async fn mapped_aaaa_first_does_not_drop_slow_a() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (dns, _) = recording_dns_with(
+            Some([127, 0, 0, 1]),
+            Some("::ffff:127.0.0.1".parse().unwrap()),
+            Duration::from_millis(200),
+            false,
+        )
+        .await;
+        let tunnel = tunnel_with(dns, "[]");
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new(
+            "in".into(),
+            Network::Tcp,
+            addr,
+            Address::Domain("m.test".into(), port),
+        );
+        tunnel.connect(&mut meta).await.expect("等到 A 连上");
+        listener.accept().await.unwrap();
+    }
+
+    /// 路由时的服务器对 AAAA 回答"没有"或者 SERVFAIL：结果空着也记着是它，Always 复用时向它补查 A，
+    /// 不去问拨号的服务器。
+    #[tokio::test]
+    async fn reuse_always_asks_route_server() {
+        for aaaa_fails in [false, true] {
+            reuse_always_case(aaaa_fails).await;
+        }
+    }
+
+    async fn reuse_always_case(aaaa_fails: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (route_dns, route_asked) =
+            recording_dns_with(Some([127, 0, 0, 1]), None, Duration::ZERO, aaaa_fails).await;
+        let (dial_dns, dial_asked) = recording_dns(None, None).await;
+        let text = format!(
+            "dns:
+  servers: [{{ tag: r, address: 'udp://{route_dns}' }}, {{ tag: d, address: 'udp://{dial_dns}' }}]
+  rules: [{{ match: {{ purpose: dial }}, server: d }}]
+  final: r
+inbounds: []
+outbounds: [{{ tag: a, type: direct, resolve: {{ reuse: always }} }}, {{ tag: b, type: direct }}]
+route:
+  rules: [{{ match: {{ ip-cidr: 'fd00::/8' }}, outbound: b }}]
+  final: a"
+        );
+        let config = crate::config::Config::parse(&text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new(
+            "in".into(),
+            Network::Tcp,
+            addr,
+            Address::Domain("r.test".into(), port),
+        );
+        tunnel
+            .connect(&mut meta)
+            .await
+            .expect("向路由时的服务器补查 A 连上");
+        listener.accept().await.unwrap();
+        assert_eq!(*route_asked.lock().unwrap(), vec![28, 1]);
+        assert!(dial_asked.lock().unwrap().is_empty(), "不问拨号的服务器");
     }
 }

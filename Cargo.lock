@@ -770,6 +770,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "etherparse",
+ "futures-util",
  "getifaddrs",
  "ipnet",
  "libc",

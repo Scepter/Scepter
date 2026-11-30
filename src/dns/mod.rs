@@ -18,6 +18,7 @@
 
 mod cache;
 mod fakeip;
+mod flight;
 mod message;
 mod reverse;
 mod udp;
@@ -39,7 +40,9 @@ use tokio::time::timeout;
 use self::cache::Cache;
 use self::fakeip::FakeIp;
 pub use self::fakeip::Lease;
-use self::message::{Question, Rcode, RecordType};
+use self::flight::Flights;
+pub use self::message::RecordType;
+use self::message::{Question, Rcode};
 use self::reverse::Reverse;
 use crate::config::{
     DnsConfig, DnsRuleConfig, DnsServerConfig, DnsServerKind, LimitsConfig, POLICY, PurposeConfig,
@@ -49,7 +52,7 @@ use crate::dial::Dialer;
 use crate::rule::{Common, any_of};
 
 /// 拨号前解析时，一种记录查到后再等另一种多久。mihomo 等 AAAA 100ms，RFC 8305 的 Resolution Delay 是 50ms。
-const LATE_FAMILY_WAIT: Duration = Duration::from_millis(50);
+pub const LATE_FAMILY_WAIT: Duration = Duration::from_millis(50);
 /// 一个查询从排队到收到应答最多多久。名额满了排队的时间也算在里面，
 /// 否则上游一直不回时，排在后面的查询会一直挂着。
 const QUERY_TIMEOUT: Duration = udp::MAX_TIME.saturating_add(Duration::from_secs(1));
@@ -197,10 +200,24 @@ impl Server {
 /// 解析结果，记着它是问哪个服务器得到的（设计里的 `resolved_by`）。
 #[derive(Debug)]
 pub struct Resolved {
-    /// 至少有一个，不重复，IPv4 映射的 IPv6 已经还原成 IPv4。A 记录的在前。
-    /// 路由规则有一个命中就算命中。
+    /// 不重复，A 记录的在前。AAAA 里的 IPv4 映射地址（`::ffff:a.b.c.d`）不要，见 [`is_mapped`]。
+    /// 路由规则有一个命中就算命中。[`Dns::lookup`] 的结果至少有一个；路由的（[`Dns::resolve`]）可能是空的：
+    /// 查过的那几种上游都明确回答了没有，这时还记着是哪个服务器回答的，拨号复用时补查别的那种还问它。
     pub ips: Vec<IpAddr>,
     pub server: Arc<Server>,
+    /// 还没查过的那种记录（路由只查规则用得到的地址族，见 [`Dns::resolve`]）。拨号复用这个结果时补查它。
+    pub missing: Option<RecordType>,
+}
+
+impl Resolved {
+    /// 合上补查到的另一种记录（同一个服务器）。还缺哪种由调用方按自己查过的算，见 route.rs。
+    pub fn merge(&mut self, other: Resolved) {
+        for ip in other.ips {
+            add(&mut self.ips, &[], ip);
+        }
+        // A 记录的在前
+        self.ips.sort_by_key(|ip| ip.is_ipv6());
+    }
 }
 
 /// 分流表里的一条规则。
@@ -277,8 +294,11 @@ pub enum Reversed {
 /// 真正发给上游的那部分：缓存和查询名额。拨号时没等到的查询（见 [`Late`]）要带着走，所以单独放在 Arc 里。
 struct Upstream {
     cache: Cache,
+    /// 在途的查询，相同的（服务器, 域名, 类型）合并成一个，见 [`flight`]。
+    flights: Arc<Flights<FlightKey, FlightResult>>,
     /// 发给上游、还在等应答的查询的名额，见 [`LimitsConfig::dns_inflight`]。
     inflight: Semaphore,
+    inflight_limit: usize,
 }
 
 impl Dns {
@@ -322,13 +342,30 @@ impl Dns {
             rules,
             upstream: Arc::new(Upstream {
                 cache: Cache::new(limits.dns_cache),
+                flights: Arc::default(),
                 inflight: Semaphore::new(limits.dns_inflight),
+                inflight_limit: limits.dns_inflight,
             }),
             fake,
             reverse: config
                 .reverse_mapping
                 .then(|| Reverse::new(limits.reverse_mapping)),
         })
+    }
+
+    /// 默认网卡换了（`Tunnel::reset`）：之后的查询不合并进旧网络上还在途的。
+    pub fn network_changed(&self) {
+        self.upstream.cache.network_changed();
+        self.upstream.flights.clear();
+    }
+
+    /// 运行统计，见 [`Stats`](crate::Stats)。
+    pub fn fill_stats(&self, stats: &mut crate::Stats) {
+        let up = &self.upstream;
+        stats.dns_inflight = up.inflight_limit - up.inflight.available_permits();
+        stats.dns_cache = up.cache.len();
+        stats.fake_ip = self.fake.as_ref().map_or(0, |f| f.len());
+        stats.reverse_mapping = self.reverse.as_ref().map_or(0, |r| r.len());
     }
 
     /// 按 tag 找真解析用的服务器（直连的 `resolve.server`、节点的 `server-resolve`）。
@@ -446,17 +483,56 @@ impl Dns {
         true
     }
 
-    /// 查分流表，然后去问选中的服务器。给路由用：等 A 和 AAAA 都回来，
-    /// 因为 IP 规则"有一个命中就算命中"，少一种可能选错出站。
-    pub async fn resolve(&self, query: &Query<'_>) -> io::Result<Resolved> {
+    /// 查分流表，然后去问选中的服务器。给路由用：只查 `rtypes` 里的记录（规则的网段里出现过的地址族），
+    /// 两种都要时同时查、都等回来，因为 IP 规则"有一个命中就算命中"，少一种可能选错出站。
+    /// 只要一种时另一种不查：IPv4 网段只可能被 A 记录的地址命中（AAAA 里的 IPv4 映射地址不要，见 [`is_mapped`]），
+    /// 规则里只有 IPv4 网段时（常见的私网分流）新域名的连接只等 A，不必等 A、AAAA 里慢的那个。
+    ///
+    /// 总是返回结果，记着问的是哪个服务器：查到的地址可能是空的（没有记录，或者查询失败了，失败记一条日志），
+    /// 拨号复用时还要向这个服务器补查没查过的那种（[`Resolved::missing`]）。
+    pub async fn resolve(&self, query: &Query<'_>, rtypes: &[RecordType]) -> Resolved {
         let server = self.pick(query).clone();
-        tracing::debug!(purpose = ?query.purpose, "{} 问 {}", query.domain, server.tag);
+        tracing::debug!(purpose = ?query.purpose, "{} 问 {} {rtypes:?}", query.domain, server.tag);
         let name: Arc<str> = query.domain.into();
-        let (v4, v6) = tokio::join!(
-            self.query(&server, &name, RecordType::A),
-            self.query(&server, &name, RecordType::Aaaa)
-        );
-        resolved(&server, query.domain, v4, v6)
+        let want = |rtype| rtypes.contains(&rtype);
+        // 不查的那种是 None，和"查了、没有记录"（空的 Ok）分开
+        let ask = |rtype| {
+            let pending = want(rtype).then(|| self.query(&server, &name, rtype));
+            async move {
+                match pending {
+                    Some(pending) => Some(pending.await),
+                    None => None,
+                }
+            }
+        };
+        let (v4, v6) = tokio::join!(ask(RecordType::A), ask(RecordType::Aaaa));
+        let mut ips = Vec::new();
+        for result in [v4, v6].into_iter().flatten() {
+            match result {
+                Ok(found) => {
+                    for ip in found {
+                        add(&mut ips, &[], ip);
+                    }
+                }
+                Err(e) => tracing::warn!("路由解析 {} 失败: {e}", query.domain),
+            }
+        }
+        tracing::debug!("{} @{} -> {ips:?}", query.domain, server.tag);
+        Resolved {
+            ips,
+            server,
+            missing: [RecordType::A, RecordType::Aaaa]
+                .into_iter()
+                .find(|&r| !want(r)),
+        }
+    }
+
+    /// 拨号复用路由的结果时，补查路由没查的那种记录（[`Resolved::missing`]），问的还是路由时的服务器。
+    /// 和 [`lookup`](Self::lookup) 没等到的那种一样交给拨号去等（[`Late`]）。
+    pub fn late(&self, resolved: &Resolved, domain: &str, rtype: RecordType) -> Late {
+        let name: Arc<str> = domain.into();
+        let pending = self.query(&resolved.server, &name, rtype);
+        late_ips(pending, resolved.ips.clone(), name)
     }
 
     /// 直接问指定的服务器，不查分流表。给拨号用：A 和 AAAA 同时查，
@@ -473,50 +549,71 @@ impl Dns {
         let v6 = self.query(server, &name, RecordType::Aaaa);
         let (v4, v6, pending) = both(v4, v6, LATE_FAMILY_WAIT).await;
         let resolved = resolved(server, domain, v4, v6)?;
-        let late = pending.map(|pending| {
-            let (known, domain) = (resolved.ips.clone(), name);
-            Box::pin(async move {
-                match pending.await {
-                    Ok(found) => {
-                        let mut ips = Vec::new();
-                        for ip in found {
-                            add(&mut ips, &known, ip);
-                        }
-                        tracing::debug!("{domain} 晚到的结果 {ips:?}");
-                        ips
-                    }
-                    Err(e) => {
-                        tracing::debug!("{domain} 晚到的查询失败: {e}");
-                        Vec::new()
-                    }
-                }
-            }) as Late
-        });
+        let late = pending.map(|pending| late_ips(pending, resolved.ips.clone(), name));
         Ok((resolved, late))
     }
 
     /// 查一种记录。不借用 self：没等到的要交给调用方带走。
     fn query(&self, server: &Arc<Server>, domain: &Arc<str>, rtype: RecordType) -> Pending {
-        let (upstream, server, domain) = (self.upstream.clone(), server.clone(), domain.clone());
-        Box::pin(async move { upstream.query(&server, &domain, rtype).await })
+        Upstream::query(&self.upstream, server, domain, rtype)
     }
 }
 
+/// 合并查询的 key：服务器、域名（已经 normalize）、记录类型。
+type FlightKey = (Arc<str>, Arc<str>, RecordType);
+/// 合并的查询给每个等待者一份结果。`io::Error` 不能复制，只带着种类和消息。
+type FlightResult = Result<Vec<IpAddr>, (io::ErrorKind, String)>;
+
 impl Upstream {
-    /// 查一种记录，先看缓存。
-    async fn query(&self, server: &Server, domain: &str, rtype: RecordType) -> IpResult {
+    /// 查一种记录：先看缓存，没有的话和同时在查同一个的合并（[`flight`]），只发一个查询。
+    fn query(
+        self: &Arc<Self>,
+        server: &Arc<Server>,
+        domain: &Arc<str>,
+        rtype: RecordType,
+    ) -> Pending {
+        if let Some(ips) = self.cache.get(&server.tag, domain, rtype) {
+            return Box::pin(std::future::ready(Ok(ips)));
+        }
+        let key = (server.tag.as_str().into(), domain.clone(), rtype);
+        let (upstream, server, name) = (self.clone(), server.clone(), domain.clone());
+        let shared = self.flights.join(key, move || {
+            Box::pin(async move {
+                upstream
+                    .ask(&server, &name, rtype)
+                    .await
+                    .map_err(|e| (e.kind(), e.to_string()))
+            })
+        });
+        Box::pin(async move {
+            shared
+                .await
+                .map_err(|(kind, msg)| io::Error::new(kind, msg))
+        })
+    }
+
+    /// 真的问上游，查到了写进缓存。
+    ///
+    /// AAAA 里的 IPv4 映射地址（`::ffff:a.b.c.d`）在这里就去掉，缓存、合并的查询、"先查到的那种"的判断
+    /// （[`both`]）看到的都是去掉以后的：否则只有映射地址的 AAAA 先回来时会被当成"已经有地址"，
+    /// 有效的 A 反而不等了。只影响内核自己的解析（路由、拨号），转发给客户端的应答原样不动。
+    async fn ask(&self, server: &Server, domain: &str, rtype: RecordType) -> IpResult {
+        // 合并前看过缓存，这期间别的查询可能刚写进去
         if let Some(ips) = self.cache.get(&server.tag, domain, rtype) {
             return Ok(ips);
         }
+        // 旧网络上的应答最后才回来时，不能盖掉新网络刚查到的（见 Cache::network）
+        let network = self.cache.network();
         let request = message::encode_query(random_id(), domain, rtype)?;
-        let answer = self
+        let mut answer = self
             .send(server, &request, |response| {
                 message::decode_response(response, domain, rtype)
             })
             .await?;
+        answer.ips.retain(|ip| !is_mapped(ip));
         if let Some(ttl) = answer.ttl {
             self.cache
-                .insert(&server.tag, domain, rtype, answer.ips.clone(), ttl);
+                .insert(&server.tag, domain, rtype, answer.ips.clone(), ttl, network);
         }
         Ok(answer.ips)
     }
@@ -579,13 +676,39 @@ fn resolved(
     Ok(Resolved {
         ips,
         server: server.clone(),
+        missing: None,
     })
 }
 
+/// 晚到的那种记录查到的 IP，去掉 `known` 里已经有的。查询失败时是空的。
+fn late_ips(pending: Pending, known: Vec<IpAddr>, domain: Arc<str>) -> Late {
+    Box::pin(async move {
+        match pending.await {
+            Ok(found) => {
+                let mut ips = Vec::new();
+                for ip in found {
+                    add(&mut ips, &known, ip);
+                }
+                tracing::debug!("{domain} 晚到的结果 {ips:?}");
+                ips
+            }
+            Err(e) => {
+                tracing::debug!("{domain} 晚到的查询失败: {e}");
+                Vec::new()
+            }
+        }
+    })
+}
+
+/// 是不是 IPv4 映射的 IPv6 地址（`::ffff:a.b.c.d`）。内核自己的解析不要它（见 [`Upstream::ask`]）：
+/// 正常的 AAAA 不会有它（RFC 4291 2.5.5.2，只在主机内部用），它能让一条 IPv6 记录把连接引到任意 IPv4 地址
+/// （比如内网，DNS 重绑定常用的写法）。IPv4 地址只认 A 记录，路由时只有 IPv4 网段的规则才能只等 A（见 [`Dns::resolve`]）。
+fn is_mapped(ip: &IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+}
+
 /// 把 IP 加进 `ips`，`ips` 和 `known` 里已经有的不加。
-/// AAAA 里可能有 IPv4 映射的地址，还原以后可能和 A 的重复。
 fn add(ips: &mut Vec<IpAddr>, known: &[IpAddr], ip: IpAddr) {
-    let ip = ip.to_canonical();
     if !ips.contains(&ip) && !known.contains(&ip) {
         ips.push(ip);
     }
@@ -896,5 +1019,59 @@ dns:
         // A 是空结果：照常等 AAAA
         let got = both(after(10, &[]), after(4000, &["::1"]), LATE_FAMILY_WAIT).await;
         assert_eq!(ips(got), (0, 1, false));
+    }
+
+    /// 换网之前发出的查询最后才回来：它的结果照样交给等它的人，但不写进缓存，盖不掉换网后查到的。
+    #[tokio::test]
+    async fn stale_answer_does_not_overwrite_cache() {
+        // 第一个查询晚 300ms 回答 1.1.1.1，之后的马上回答 2.2.2.2
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let upstream = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let mut first = true;
+            loop {
+                let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+                let mut answer = buf[..n].to_vec();
+                answer[2] |= 0x80;
+                answer[7] = 1;
+                let ip = if first { [1, 1, 1, 1] } else { [2, 2, 2, 2] };
+                answer.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                answer.extend_from_slice(&ip);
+                let (socket, delay) = (socket.clone(), if first { 300 } else { 0 });
+                first = false;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    socket.send_to(&answer, from).await.unwrap();
+                });
+            }
+        });
+        let dns = Arc::new(dns(&format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://{upstream}' }}], final: d }}"
+        )));
+        let resolve = |dns: Arc<Dns>| async move {
+            let query = Query {
+                domain: "c.test",
+                inbound: None,
+                purpose: Purpose::Route,
+                qtype: None,
+            };
+            dns.resolve(&query, &[RecordType::A]).await.ips
+        };
+        let old = tokio::spawn(resolve(dns.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        dns.network_changed();
+        let ip = |s: &str| vec![s.parse::<IpAddr>().unwrap()];
+        assert_eq!(
+            resolve(dns.clone()).await,
+            ip("2.2.2.2"),
+            "换网后不合并进旧的查询"
+        );
+        assert_eq!(old.await.unwrap(), ip("1.1.1.1"), "旧的照样回答等它的人");
+        assert_eq!(
+            resolve(dns.clone()).await,
+            ip("2.2.2.2"),
+            "缓存里还是换网后的"
+        );
     }
 }
