@@ -16,6 +16,23 @@ private let rustExit: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CC
     run.provider?.kernelExited(run, message: reason)
 }
 
+/// 等测速测完再回复 App 的 `.probe`（docs/design/policy-ui.md 2.4）。
+private final class ProbeReply {
+    let reply: (TunnelResponse) -> Void
+
+    init(_ reply: @escaping (TunnelResponse) -> Void) {
+        self.reply = reply
+    }
+}
+
+/// 内核测完一轮（ok 为 1）或者中断时调，正好一次。在内核的线程上：只把回复投递出去。
+private let rustProbeDone: @convention(c) (UnsafeMutableRawPointer?, Int32) -> Void = { context, ok in
+    guard let context else { return }
+    let probe = Unmanaged<ProbeReply>.fromOpaque(context).takeRetainedValue()
+    let response = ok == 1 ? TunnelResponse() : TunnelResponse(error: "测速中断")
+    DispatchQueue.global().async { probe.reply(response) }
+}
+
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private enum State {
         case idle
@@ -163,19 +180,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         // 和启动、停止在同一个串行队列上：spectra_groups / spectra_select 不能和 spectra_stop 同时调用
         queue.async {
-            let response: TunnelResponse
+            let reply = { (response: TunnelResponse) -> Void in
+                completionHandler?(try? JSONEncoder().encode(response))
+            }
             do {
                 let request = try JSONDecoder().decode(TunnelRequest.self, from: messageData)
                 guard case .running(_, let instance) = self.state else { throw spectraError("隧道没有在运行") }
-                response = try self.handle(request, instance: instance)
+                try self.handle(request, instance: instance, reply: reply)
             } catch {
-                response = TunnelResponse(error: error.localizedDescription)
+                reply(TunnelResponse(error: error.localizedDescription))
             }
-            completionHandler?(try? JSONEncoder().encode(response))
         }
     }
 
-    private func handle(_ request: TunnelRequest, instance: OpaquePointer) throws -> TunnelResponse {
+    /// 处理一个请求，用 `reply` 回复（测速测完才回复）。出错时抛出，由调用方回复错误。
+    private func handle(
+        _ request: TunnelRequest, instance: OpaquePointer, reply: @escaping (TunnelResponse) -> Void
+    ) throws {
         var response = TunnelResponse()
         switch request {
         case .groups:
@@ -186,8 +207,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             response.groups = try JSONDecoder().decode([GroupState].self, from: data)
         case .probe(let group):
             guard !group.utf8.contains(0) else { throw spectraError("分组的名字里有 NUL") }
+            let context = Unmanaged.passRetained(ProbeReply(reply))
             var detail: UnsafeMutablePointer<CChar>?
-            guard spectra_probe(instance, group, &detail) == 0 else { throw rustFailure("测速", detail) }
+            guard spectra_probe(instance, group, rustProbeDone, context.toOpaque(), &detail) == 0 else {
+                // 没受理：回调不会被调用，自己释放
+                context.release()
+                throw rustFailure("测速", detail)
+            }
+            // 受理了：测完或者中断时由 rustProbeDone 回复
+            return
         case .select(let group, let member):
             // 传给 C 时 NUL 后面的部分会被截掉，可能切到别的成员。内核的 tag 里不会有 NUL
             guard !group.utf8.contains(0), !member.utf8.contains(0) else {
@@ -207,7 +235,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 response.saveError = message
             }
         }
-        return response
+        reply(response)
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {

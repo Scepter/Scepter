@@ -276,19 +276,37 @@ pub struct GroupPreview {
     #[serde(rename = "type")]
     pub kind: &'static str,
     /// 直接成员，去重后按书写顺序。
-    pub members: Vec<String>,
-    /// 启动时选中的直接成员：selector 按保存的 → `default` → 第一个；url-test、fallback 是第一个
-    /// （还没有测试结果）；load-balance 是轮询的第一个候选。
-    pub selected: String,
+    pub members: Vec<MemberPreview>,
+    /// 启动时选中的直接成员，只有 selector 有：按保存的 → `default` → 第一个。自动分组是 `None`：
+    /// 还没有测试结果，启动时暂用的第一个成员不算选择（选择不持久化，见 docs/design/groups.md 7.1）。
+    pub selected: Option<String>,
 }
 
-impl From<&PlannedGroup<'_>> for GroupPreview {
-    fn from(g: &PlannedGroup<'_>) -> Self {
+/// 预览里的一个直接成员。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct MemberPreview {
+    pub tag: String,
+    /// 配置里的 `type`：节点是协议（`direct`、`socks`、`trojan`），分组是分组的种类。
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+}
+
+impl GroupPreview {
+    /// `kinds`：所有出站的 tag 到 `type`。
+    pub(super) fn new(g: &PlannedGroup<'_>, kinds: &HashMap<&str, &'static str>) -> Self {
         GroupPreview {
             tag: g.tag.to_string(),
             kind: g.kind.name(),
-            members: g.members.iter().map(|m| m.to_string()).collect(),
-            selected: g.members[g.selected].to_string(),
+            members: g
+                .members
+                .iter()
+                .map(|&m| MemberPreview {
+                    tag: m.to_string(),
+                    kind: kinds[m],
+                })
+                .collect(),
+            selected: matches!(g.kind, GroupKind::Selector)
+                .then(|| g.members[g.selected].to_string()),
         }
     }
 }

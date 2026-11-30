@@ -46,6 +46,18 @@ impl Outbound {
         }
     }
 
+    /// 配置里的 `type`。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Outbound::Node(node) => match node.kind {
+                Kind::Direct(_) => "direct",
+                Kind::Socks(_) => "socks",
+                Kind::Trojan(_) => "trojan",
+            },
+            Outbound::Group(group) => group.kind(),
+        }
+    }
+
     /// 选到实际拨号的节点。一条 TCP 连接、一个 UDP flow 只调用一次，之后只用选出来的节点，
     /// 期间切换选择也不影响它。只读内存里的状态，不等网络。
     pub fn pick(&self) -> io::Result<Picked> {

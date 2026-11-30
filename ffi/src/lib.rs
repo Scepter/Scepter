@@ -289,6 +289,7 @@ mod instance {
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
     pub type ExitFn = extern "C" fn(ctx: *mut c_void, msg: *const c_char);
+    pub type ProbeFn = extern "C" fn(ctx: *mut c_void, ok: i32);
 
     /// App 拿到的句柄。
     pub struct Instance {
@@ -468,15 +469,17 @@ mod instance {
         unsafe { finish(result, err) }.unwrap_or(-1)
     }
 
-    /// 立即测一个分组（按它的测试条件，selector 用默认的）。放进队列就返回 0，失败返回 -1。
-    /// 结果之后从 [`spectra_groups`] 读。
+    /// 立即测一个分组（按它的测试条件，selector 用默认的）。放进队列就返回 0，之后 `done` 正好调一次；
+    /// 失败返回 -1，`done` 不调。见头文件。
     ///
     /// # Safety
-    /// 同 [`spectra_groups`]；`group` 指向 NUL 结尾的字符串。
+    /// 同 [`spectra_groups`]；`group` 指向 NUL 结尾的字符串；`ctx` 由调用方保证在 `done` 调用之前可用。
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn spectra_probe(
         instance: *const Instance,
         group: *const c_char,
+        done: Option<ProbeFn>,
+        ctx: *mut c_void,
         err: *mut *mut c_char,
     ) -> i32 {
         let result = guard(|| {
@@ -484,7 +487,11 @@ mod instance {
             let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
             // SAFETY: 调用方保证
             let group = unsafe { opt_str(group) }?.context("group 是 NULL")?;
-            instance.control.probe(group)?;
+            let done = done.context("done 是 NULL")?;
+            let ctx = ctx as usize;
+            instance
+                .control
+                .probe(group, move |ok| done(ctx as *mut c_void, i32::from(ok)))?;
             Ok(0)
         });
         // SAFETY: 调用方保证
@@ -671,10 +678,15 @@ route: { final: proxy }";
             assert!(err.is_null(), "成功时清空 err");
             serde_json::from_str::<serde_json::Value>(&take(json)).unwrap()
         };
-        let auto = serde_json::json!({ "tag": "auto", "type": "url-test", "members": ["direct"], "selected": "direct" });
+        let direct = serde_json::json!({ "tag": "direct", "type": "direct" });
+        let auto = serde_json::json!({ "tag": "auto", "type": "url-test", "members": [direct], "selected": null });
         assert_eq!(
             preview(Some(r#"{"proxy": "direct"}"#)),
-            serde_json::json!([auto, { "tag": "proxy", "type": "selector", "members": ["auto", "direct"], "selected": "direct" }])
+            serde_json::json!([auto, {
+                "tag": "proxy", "type": "selector",
+                "members": [{ "tag": "auto", "type": "url-test" }, direct],
+                "selected": "direct",
+            }])
         );
         for selections in [
             None,

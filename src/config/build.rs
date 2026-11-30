@@ -470,15 +470,22 @@ route: {{ final: direct }}"
                 crate::config::GroupPreview {
                     tag: info.tag,
                     kind: info.kind,
-                    members: info.members.into_iter().map(|m| m.tag).collect(),
-                    selected: info.selected,
+                    members: info
+                        .members
+                        .into_iter()
+                        .map(|m| crate::config::MemberPreview {
+                            tag: m.tag,
+                            kind: m.kind,
+                        })
+                        .collect(),
+                    selected: (info.kind == "selector").then_some(info.selected),
                 }
             })
             .collect()
     }
 
-    /// 预览：四种分组启动时的选择；嵌套时 selected 是直接成员；读两次不推进 load-balance；
-    /// 规范等价、字节不同的两个 tag 是两个分组。和启动的一致由 `build_groups` 检查。
+    /// 预览：selector 启动时的选择，嵌套时 selected 是直接成员；自动分组没有选择（启动时暂用第一个成员）；
+    /// 读两次不推进 load-balance；规范等价、字节不同的两个 tag 是两个分组。和启动的一致由 `build_groups` 检查。
     #[test]
     fn preview_groups() {
         let outbounds = "[{ tag: proxy, type: selector, members: [auto, lb, a], default: a },
@@ -493,19 +500,22 @@ route: {{ final: direct }}"
         let preview = snapshot(&tunnel);
         let selected: Vec<_> = preview
             .iter()
-            .map(|g| (g.tag.as_str(), g.kind, g.selected.as_str()))
+            .map(|g| (g.tag.as_str(), g.kind, g.selected.as_deref()))
             .collect();
         assert_eq!(
             selected,
             [
-                ("auto", "url-test", "b"),
-                ("lb", "load-balance", "b"),
-                ("proxy", "selector", "auto"),
-                ("fb", "fallback", "b"),
-                ("\u{e9}", "selector", "b"),
-                ("e\u{301}", "selector", "a"),
+                ("auto", "url-test", None),
+                ("lb", "load-balance", None),
+                ("proxy", "selector", Some("auto")),
+                ("fb", "fallback", None),
+                ("\u{e9}", "selector", Some("b")),
+                ("e\u{301}", "selector", Some("a")),
             ]
         );
+        // 启动时自动分组暂用第一个成员
+        let first: Vec<_> = tunnel.groups().iter().map(|g| g.info().selected).collect();
+        assert_eq!(first, ["b", "b", "auto", "b", "b", "a"]);
         let config = Config::parse(&format!(
             "dns: {{ servers: [{{ tag: d, address: 'udp://1.1.1.1' }}], final: d }}
 inbounds: []
@@ -519,6 +529,10 @@ route: {{ final: direct }}"
             .collect();
         let first = config.preview_groups(&saved).unwrap();
         assert_eq!(first, config.preview_groups(&saved).unwrap());
+        // 成员带着配置里的 type：分组是种类，节点是协议
+        let proxy = first.iter().find(|g| g.tag == "proxy").unwrap();
+        let kinds: Vec<_> = proxy.members.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds, ["url-test", "load-balance", "direct"]);
         assert_eq!(first, preview);
         // 只检查分组：路由引用不存在的出站时预览照样成功，启动才报错
         let config = Config::parse(

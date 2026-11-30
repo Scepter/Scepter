@@ -13,30 +13,30 @@
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use super::{Checker, Failure, Key, probe};
+use super::{Checker, Done, Failure, Key, probe};
 use crate::outbound::{Group, Outbound};
 use crate::tunnel::Tunnel;
 
 /// 调度器的 future 存在期间 `Checker::is_running` 为 true：建 future 时就置上（不等任务第一次运行，
-/// 否则刚启动时的手动测试会被拒绝），future 被 drop（结束、被取消，包括还没运行就被取消）时改回 false。
+/// 否则刚启动时的手动测试会被拒绝），future 被 drop（结束、被取消，包括还没运行就被取消）时改回 false，
+/// 还没取走的手动测试通知中断。
 struct Running(Arc<Checker>);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.running.store(false, Ordering::Relaxed);
+        self.0.stop();
     }
 }
 
 /// 返回调度器的 future。调用时就算开始运行。
 pub fn run(tunnel: Arc<Tunnel>) -> impl Future<Output = ()> + Send + 'static {
     let checker = tunnel.checker().clone();
-    checker.running.store(true, Ordering::Relaxed);
+    checker.start();
     let running = Running(checker);
     async move {
         let _running = running;
@@ -55,6 +55,8 @@ async fn schedule(tunnel: Arc<Tunnel>) {
         rounds: vec![HashSet::new(); groups],
         unpublished: vec![false; groups],
         deferred: BTreeSet::new(),
+        waiting: (0..groups).map(|_| Vec::new()).collect(),
+        armed: (0..groups).map(|_| Vec::new()).collect(),
         queue: VecDeque::new(),
         queued: HashSet::new(),
         running: HashSet::new(),
@@ -77,6 +79,11 @@ struct Scheduler {
     unpublished: Vec<bool>,
     /// 因为上面的原因推迟的请求，暂停结束时和到期的分组一起开始，不丢掉。
     deferred: BTreeSet<usize>,
+    /// 每个分组还没开始的手动测试的通知（被暂停推迟的），等它这一轮开始。
+    waiting: Vec<Vec<Done>>,
+    /// 每个分组正在测的这一轮的通知：这一轮测完、按新结果算过（[`recompute`](Self::recompute)）时完成。
+    /// 调度器停止时随它丢掉，通知中断。
+    armed: Vec<Vec<Done>>,
     /// 等空位的测试，先进先出；`queued` 是同样的内容，用来去重。
     queue: VecDeque<Key>,
     queued: HashSet<Key>,
@@ -125,9 +132,14 @@ impl Scheduler {
         let holding = self.holding();
         let mut requested = std::mem::take(&mut self.deferred);
         requested.extend(requests.groups);
+        for (id, done) in requests.waiters {
+            self.waiting[id].push(done);
+        }
         for group in &groups {
             let id = group.id();
+            // 正在测：手动测试合并进这一轮
             if !self.rounds[id].is_empty() {
+                self.armed[id].append(&mut self.waiting[id]);
                 continue;
             }
             let wanted = requested.contains(&id);
@@ -140,6 +152,7 @@ impl Scheduler {
             let due = group.is_active(now_ms) && self.next_due[id].is_none_or(|t| now >= t);
             if wanted || due {
                 self.start_round(group, now);
+                self.armed[id].append(&mut self.waiting[id]);
             }
         }
         for key in requests.passive {
@@ -234,12 +247,15 @@ impl Scheduler {
         let groups = self.tunnel.groups().to_vec();
         let busy = self.busy();
         let mut resample = Vec::new();
+        let mut done = Vec::new();
         for group in &groups {
             if busy[group.id()] {
                 continue;
             }
             group.recompute(now);
             self.unpublished[group.id()] = false;
+            // 不忙就是这一轮测完了：手动测试按新结果算过了
+            done.append(&mut self.armed[group.id()]);
             let missing = || {
                 group.members().iter().any(|m| {
                     let node = m.peek_node();
@@ -258,6 +274,9 @@ impl Scheduler {
             if self.rounds[group.id()].is_empty() && !holding {
                 self.start_round(&group, now);
             }
+        }
+        for d in done {
+            d.finish(true);
         }
     }
 
@@ -320,7 +339,20 @@ route: { final: g }";
         assert!(!tunnel.checker().is_running(), "build 不起调度器");
         let future = super::run(tunnel.clone());
         assert!(tunnel.checker().is_running(), "建好 future 就算在运行");
+        // 受理了、调度器一次都没运行就停了：也要通知中断，正好一次
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(
+            tunnel
+                .checker()
+                .probe(0, Box::new(move |ok| tx.send(ok).unwrap()))
+        );
         drop(future);
         assert!(!tunnel.checker().is_running());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [false]);
+        assert!(
+            !tunnel
+                .checker()
+                .probe(0, Box::new(|_| panic!("没受理不通知")))
+        );
     }
 }

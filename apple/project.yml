@@ -1,7 +1,7 @@
 name: Spectra
 options:
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "26.0"
   # 不写的话 XcodeGen 按字母选第一个（Bench）
   defaultConfig: Debug
 
@@ -32,11 +32,17 @@ targets:
   Spectra:
     type: application
     platform: iOS
-    sources: [Spectra, Shared]
+    sources:
+      - path: Spectra
+        excludes: [Info.plist]
+      - Shared
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zayrick.spectra
         GENERATE_INFOPLIST_FILE: YES
+        # 和生成的合并。只放生成不了的键：CADisableMinimumFrameDurationOnPhone 让 iPhone 的 ProMotion 屏上
+        # Core Animation 也能跑到 120 Hz（策略页的面板动画，docs/design/policy-ui.md）
+        INFOPLIST_FILE: Spectra/Info.plist
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"

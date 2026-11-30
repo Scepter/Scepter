@@ -18,8 +18,13 @@ enum GroupPreview {
     private struct Item: Decodable {
         let tag: String
         let type: String
-        let members: [String]
-        let selected: String
+        let members: [Member]
+        let selected: String?
+    }
+
+    private struct Member: Decodable {
+        let tag: String
+        let type: String
     }
 
     /// 预选时配置已经换了：要重新预览、重新选。其他错误（读写文件失败）保留现在的预览。
@@ -50,7 +55,7 @@ enum GroupPreview {
         let groups = items.map { item in
             GroupState(
                 tag: item.tag, type: item.type,
-                members: item.members.map { MemberState(tag: $0, state: "unknown", delayMs: nil, error: nil) },
+                members: item.members.map { MemberState(tag: $0.tag, type: $0.type, state: "unknown", delayMs: nil, error: nil) },
                 selected: item.selected
             )
         }

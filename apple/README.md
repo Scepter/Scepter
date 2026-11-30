@@ -16,7 +16,7 @@ Xcode 的 Debug、Release 和 Bench 配置都构建并链接 `target/aarch64-app
 
 ## 安装到 iPhone 或 iPad
 
-连接 iOS 17 或更新版本的真机，在设备上信任 Mac 并启用开发者模式。在 Xcode 登录团队 `92DWFLY372` 的开发者账号，确认 App 和扩展都启用自动签名、App Group `group.com.zayrick.spectra` 和 Packet Tunnel 能力。
+连接 iOS 26 或更新版本的真机，在设备上信任 Mac 并启用开发者模式。在 Xcode 登录团队 `92DWFLY372` 的开发者账号，确认 App 和扩展都启用自动签名、App Group `group.com.zayrick.spectra` 和 Packet Tunnel 能力。
 
 用 Xcode 打开 `apple/Spectra.xcodeproj`，选中 `Spectra` scheme 和这台真机，按 ⌘R 安装并启动。也可以用命令行签名构建并安装。
 
@@ -87,11 +87,11 @@ App 查 AAAA 拿到真实的 IPv6 地址，系统发现 IPv6 不走 VPN，直接
 
 隧道没运行时的分组（[groups.md](../docs/design/groups.md) 7.1）也还没在真机上验证过：
 
-- 首次安装、还没有 VPN 配置时，导入 `config-ios.yaml` 后「分组（启动时）」显示 `select`，选中 `direct`，可以切换。
+- 首次安装、还没有 VPN 配置时，导入 `config-ios.yaml` 后「策略」页显示 `select`，选中 `direct`，可以切换。
 - 断开状态下把 `select` 切到 `proxy`，立即点「启动」：连上后扩展读到的第一份分组就是 `proxy`，日志里第一条经过 `select` 的连接走 `proxy`。
 - 连着时在线切回 `direct`，断开：预览显示 `direct`（选择文件已被扩展更新）。
-- 连着时导入新配置：分组仍是扩展在用的，下面提示「新配置下次启动时使用」；断开后显示新配置的分组。
-- 用 `devicectl` 推送一份分组写错的配置，回到 App：分组区显示错误，不能切换，「启动」后扩展报同样的错。
+- 连着时导入新配置：分组仍是扩展在用的，副标题提示「新配置下次启动时使用」；断开后显示新配置的分组。
+- 用 `devicectl` 推送一份分组写错的配置，回到 App：策略页显示错误，不能切换，「启动」后扩展报同样的错。
 - NE 先取快照、App 后提交：断开时从系统设置里打开 VPN，App 收到状态通知前在 Spectra 里切换（窗口很短，可在 `StartInputs.read` 后加断点卡住扩展）。本轮运行值是旧的，磁盘上是新的；连上后 App 显示运行值，下次启动用新的。
 - 两个写入者改不同分组：配置里放两个 selector A、B。断开时把 A 切到非默认项，启动，在线把 B 切到非默认项，断开：预览里 A、B 都是切过的（扩展写文件时重读了它，没有用启动时的旧内容盖掉 A）。
 - 点击之后、写入之前换了配置：断开时切换分组，同时在另一个窗口（iPad）导入另一份配置：切换被放弃，提示「配置已经换了，请重新选择」，文件里没有这次的选择。

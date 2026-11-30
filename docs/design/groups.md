@@ -213,7 +213,7 @@ DNS 规则里写分组的 tag 时报错，而不是：
 | 去重 | 同一个测试条件（节点，`url`，`expect`，`timeout`）同时只测一次，几个分组一起要也只测一次 |
 | 排队 | 要测的键（节点 + 条件）进一个先进先出的队列，有空位（`limits.probes`，默认 4，iOS 建议 2）才起任务。同一个键同时只排一次或测一次，所以队列长度不超过节点数 × 条件数，不需要另设上限，也不会有成员永远排不上。请求入口（要测的分组、被动测试）也是去重的集合 |
 | 结果 | 写进健康表。一个分组的一轮测完（它等的键都有了结果）、或者是被动测试的结果时，按第 4 节"重新计算" |
-| 手动 | FFI / API 可以要求立即测一个分组，测的范围同"定时"。selector 没有测试条件，用默认值（第 2 节）。返回"已受理"（这个分组正在测时合并进这一轮）或者"已停止 / 分组不存在"；排队没有上限，所以没有"队列满了"。结果之后从 `groups` 读 |
+| 手动 | FFI / API 可以要求立即测一个分组，测的范围同"定时"。selector 没有测试条件，用默认值（第 2 节）。返回"已受理"（这个分组正在测时合并进这一轮）或者"已停止 / 分组不存在"；排队没有上限，所以没有"队列满了"。受理时带一个完成通知：这一轮测完、**并且按新结果重新算过**（自己和子组都不忙，见"结果"）时通知"完成"，之后从 `groups` 读到的就是新结果；调度器停止（实例停止、内核退出）时通知"中断"。每个请求正好通知一次。被推迟（暂停中）的请求等它那一轮开始、测完再通知 |
 | 被动 | 正常流量拨叶节点（TCP）失败或超时时，按这条连接经过的每个自动分组的测试条件测它一次。请求直接带着选出来的节点（不在调度器里再按名字找，期间可能切换了）；同一个（节点，条件）30 秒内只受理一次，在请求入口就限频。路由和拨号共用一个截止时间，拨号超时也算失败。测试自己失败不触发。**不直接标记不通**：一个目标连不上不代表节点坏了 |
 | 停止 | `Instance` 自己持有调度器的取消信号和任务，调度器持有正在进行的测试。停止时先取消调度器、等它结束，再等其他任务（`Tunnel::shutdown`）。调度器不放进入站的 `JoinSet`：入站全结束时 `Instance::wait` 要能返回 |
 
@@ -250,15 +250,16 @@ DNS 规则里写分组的 tag 时报错，而不是：
 
 ### 7.1 隧道没运行时的显示和预选
 
-App 在隧道没运行时也显示分组，并且可以预先切换 selector，下次启动生效。**不测速、不显示健康状态**（App 不链接拨号、TLS 这些代码，见第 8 节）。
+App 在隧道没运行时也显示分组，并且可以预先切换 selector，下次启动生效。**不测速、不显示健康状态、没有测速入口**（App 不链接拨号、TLS 这些代码，见第 8 节）。
 
-**显示的是"启动时"的状态**，由内核从配置和保存的选择算出来（`Config::preview_groups`），规则和启动时 `build` 完全相同（同一份代码，见第 8 节）：
+**显示的是启动时的状态**，由内核从配置和保存的选择算出来（`Config::preview_groups`），规则和启动时 `build` 完全相同（同一份代码，见第 8 节）：
 
 | 种类 | `selected` |
 |---|---|
 | `selector` | 保存的 → `default` → 第一个成员；保存的成员已经不在时回到 `default` |
-| `url-test`、`fallback` | 第一个成员（冷启动时还没有测试结果，见第 4 节） |
-| `load-balance` | 轮询的第一个候选 |
+| `url-test`、`fallback`、`load-balance` | 没有（`null`），显示成没有选中。启动时内核暂用第一个成员（见第 4 节），但没有测试结果，不算选择 |
+
+自动分组的选择不持久化：健康表只在内存里（6.2），保存的选择只记用户显式切换过的 selector（第 7 节）。参考实现也一样：sing-box、clash-rs 只保存 selector；mihomo 只保存用户在 url-test、fallback 上手动固定的节点（测速时清掉），不保存自动选出的。
 
 `selected` 一律是直接成员（`proxy → auto → hk` 时 `proxy` 显示 `auto`）。预览会把整份 YAML 反序列化（格式错误，比如 TUN 地址写错，预览时就报），但只检查分组；其余跨项的检查（路由、DNS 引用不存在的出站，TUN 的组合规则等）照旧在 NE 启动时报。
 
@@ -284,11 +285,11 @@ Rust：`Instance::control()` 返回一个可以 clone 的 `Control`，在 `Insta
 
 | Rust | C | 说明 |
 |---|---|---|
-| `Control::groups()` | `spectra_groups(instance, err) -> char*` | JSON 快照：每个分组的类型、成员（按顺序）、当前选中、每个成员的健康状态和延迟（还没测过是 `null`）。只读内存，不发包、不推进 load-balance、不算"用到"分组 |
+| `Control::groups()` | `spectra_groups(instance, err) -> char*` | JSON 快照：每个分组的类型、成员（按顺序，带配置里的 `type`）、当前选中、每个成员的健康状态和延迟（还没测过是 `null`）。只读内存，不发包、不推进 load-balance、不算"用到"分组 |
 | `Control::select(group, member)` | `spectra_select(instance, group, member, err) -> int32_t` | 只对 selector；只能选直接成员。返回后新连接就用新选择 |
-| `Control::probe(group)` | `spectra_probe(instance, group, err) -> int32_t` | 立即测一个分组，见 6.3 的"手动"。放进队列就返回，结果之后从 `groups` 读。单独测一个节点没有测试条件可用，不提供 |
+| `Control::probe(group, done)` | `spectra_probe(instance, group, done, ctx, err) -> int32_t` | 立即测一个分组，见 6.3 的"手动"。放进队列就返回 0；之后 `done(ctx, ok)` 正好调一次：`ok` 为 1 是这一轮测完、选择已经按新结果算过，为 0 是中断。在内核的线程上调，最晚在 `spectra_stop` 返回前；回调里只能投递，不能调本实例的其他函数。返回 -1（分组不存在、已停止）时不调 `done`。`done` 不能为 NULL。单独测一个节点没有测试条件可用，不提供 |
 | `Instance::start_hosted(…, selections)` | `spectra_start(config, selections, …)` | 启动时恢复选中项，`selections` 是 JSON 对象，可以是 NULL。直接改 `spectra_start` 的签名，不留旧的：静态库和 App 在同一个仓库里一起编译，没有别的调用方 |
-| `Config::preview_groups(selections)` | `spectra_config_groups(config, selections, err) -> char*` | 不需要实例：只从配置和保存的选择算出各分组启动时的状态（7.1）。JSON 数组，内层在前：`[{"tag":"proxy","type":"selector","members":["auto","direct"],"selected":"auto"}]`，没有健康字段，成员只是 tag。没有分组时是 `[]`。配置反序列化失败或分组检查失败返回 NULL，错误写进 `err`。配置按和 `spectra_start` 一样的平台默认值解析；`selections` 是 JSON 对象（不是文件里的数组，见第 7 节），NULL、格式不对和 `spectra_start` 一样处理（共用同一个函数）。返回值和错误串都用 `spectra_string_free` 释放。不起任务、不需要 tokio 运行时 |
+| `Config::preview_groups(selections)` | `spectra_config_groups(config, selections, err) -> char*` | 不需要实例：只从配置和保存的选择算出各分组启动时的状态（7.1）。JSON 数组，内层在前：`[{"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],"selected":"auto"}]`，没有健康字段，成员只有 tag 和配置里的 `type`，自动分组的 `selected` 是 `null`。没有分组时是 `[]`。配置反序列化失败或分组检查失败返回 NULL，错误写进 `err`。配置按和 `spectra_start` 一样的平台默认值解析；`selections` 是 JSON 对象（不是文件里的数组，见第 7 节），NULL、格式不对和 `spectra_start` 一样处理（共用同一个函数）。返回值和错误串都用 `spectra_string_free` 释放。不起任务、不需要 tokio 运行时 |
 
 **预览和启动共用一份分组规则。** 从 `build_outbounds` / `GroupBuilder` 里抽出不依赖 `Node`、`Dns` 的前半段，叫 `GroupPlan`：所有出站 tag 的唯一性、`/` 和 NUL 检查、点名展开（前向引用、按第一次出现去重、不能为空、引用不存在）、全图判环、最多 16 层、自动分组不能经过 load-balance、各策略参数的检查、selector 的初始选择（`initial_selection` 改成接收有序的成员 tag：先检查 `default`，写错了就报配置错，保存的选择有效也一样；再按保存的 → `default` → 第一个）。结果按依赖顺序（内层在前）列出每个分组的 tag、种类、直接成员 tag、初始选中下标和检查过的参数。
 

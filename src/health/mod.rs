@@ -21,6 +21,26 @@ use tokio::time::Instant;
 pub use probe::probe;
 pub use scheduler::run;
 
+/// 手动测试的完成通知：正好调一次。`true` = 这一轮测完、按新结果重新算过；没调就被丢掉（调度器停了）
+/// 时调 `false`（中断）。见 docs/design/groups.md 6.3「手动」。
+pub(crate) struct Done(Option<Box<dyn FnOnce(bool) + Send>>);
+
+impl Done {
+    pub(crate) fn finish(mut self, ok: bool) {
+        if let Some(f) = self.0.take() {
+            f(ok);
+        }
+    }
+}
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f(false);
+        }
+    }
+}
+
 use crate::outbound::Node;
 
 /// 结果超过分组 `interval` 的这么多倍没更新，就当作没测过。
@@ -317,10 +337,12 @@ pub struct Checker {
     /// 被动测试每个（节点，条件）上次被受理的时间。
     passive_at: Mutex<HashMap<Key, Instant>>,
     /// 调度器在运行（`Instance` 启动之后、停止之前）。`build` 不起任务，预检时它不在运行。
+    /// 只在持 `requests` 锁时改：受理手动测试和调度器停止互斥（见 [`probe`](Self::probe)）。
     running: AtomicBool,
 }
 
-/// 等调度器处理的请求。都是去重的集合，大小不超过配置里的分组数、节点数 × 条件数。
+/// 等调度器处理的请求。分组、测试是去重的集合，大小不超过配置里的分组数、节点数 × 条件数；
+/// `waiters` 按受理的手动测试次数增长，调度器每次醒来都取走。
 #[derive(Default)]
 pub(crate) struct Requests {
     /// 要立即测一轮的分组（在 `Tunnel::groups` 里的下标）：手动测试，或者空闲后又被用到。
@@ -329,6 +351,8 @@ pub(crate) struct Requests {
     pub passive: HashSet<Key>,
     /// 选择变了（用户切换了 selector），自动分组要重新算。
     pub recompute: bool,
+    /// 手动测试的完成通知，和 `groups` 里的分组对应。
+    pub waiters: Vec<(usize, Done)>,
 }
 
 impl Default for Checker {
@@ -358,7 +382,7 @@ impl Checker {
     }
 
     pub(crate) fn request(&self, f: impl FnOnce(&mut Requests)) {
-        f(&mut self.requests.lock().unwrap_or_else(|e| e.into_inner()));
+        f(&mut self.lock_requests());
         self.notify.notify_one();
     }
 
@@ -382,8 +406,43 @@ impl Checker {
         });
     }
 
+    /// 手动测一轮分组 `id`，测完调 `done`。调度器不在运行时不受理，返回 false，`done` 一次也不调。
+    /// 检查和登记在同一把锁里：调度器停止时也持这把锁关掉入口、取走剩下的通知（[`stop`](Self::stop)），
+    /// 受理了的就一定有人通知。
+    pub(crate) fn probe(&self, id: usize, done: Box<dyn FnOnce(bool) + Send>) -> bool {
+        let mut requests = self.lock_requests();
+        if !self.is_running() {
+            return false;
+        }
+        requests.groups.insert(id);
+        requests.waiters.push((id, Done(Some(done))));
+        drop(requests);
+        self.notify.notify_one();
+        true
+    }
+
+    /// 调度器开始运行。
+    fn start(&self) {
+        let _requests = self.lock_requests();
+        self.running.store(true, Ordering::Relaxed);
+    }
+
+    /// 调度器停了：不再受理手动测试，还没取走的通知中断（解锁后才调）。
+    fn stop(&self) {
+        let waiters = {
+            let mut requests = self.lock_requests();
+            self.running.store(false, Ordering::Relaxed);
+            std::mem::take(&mut requests.waiters)
+        };
+        drop(waiters);
+    }
+
     fn take_requests(&self) -> Requests {
-        std::mem::take(&mut self.requests.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(&mut self.lock_requests())
+    }
+
+    fn lock_requests(&self) -> std::sync::MutexGuard<'_, Requests> {
+        self.requests.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 

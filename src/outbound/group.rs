@@ -303,14 +303,18 @@ impl Group {
         true
     }
 
-    /// 给面板、FFI 看的快照。只读，不改变任何状态，不算"用到"。
-    pub fn info(&self) -> GroupInfo {
-        let kind = match &self.policy {
+    /// 配置里的 `type`，比如 `selector`。
+    pub fn kind(&self) -> &'static str {
+        match &self.policy {
             Policy::Selector => "selector",
             Policy::UrlTest { .. } => "url-test",
             Policy::Fallback { .. } => "fallback",
             Policy::LoadBalance { .. } => "load-balance",
-        };
+        }
+    }
+
+    /// 给面板、FFI 看的快照。只读，不改变任何状态，不算"用到"。
+    pub fn info(&self) -> GroupInfo {
         let now = Instant::now();
         let members = self
             .members
@@ -323,6 +327,7 @@ impl Group {
                     .map_or(State::Unknown, |r| r.state(self.interval, now));
                 MemberInfo {
                     tag: m.tag().to_string(),
+                    kind: m.kind(),
                     state: match state {
                         State::Up(_) => "up",
                         State::Down => "down",
@@ -341,7 +346,7 @@ impl Group {
             .collect();
         GroupInfo {
             tag: self.tag.clone(),
-            kind,
+            kind: self.kind(),
             members,
             selected: self.peek().tag().to_string(),
         }
@@ -414,6 +419,9 @@ pub struct GroupInfo {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct MemberInfo {
     pub tag: String,
+    /// 配置里的 `type`：节点是协议（`direct`、`socks`、`trojan`），分组是分组的种类。
+    #[serde(rename = "type")]
+    pub kind: &'static str,
     /// `up`、`down` 或 `unknown`（没测过、结果过期了）。
     pub state: &'static str,
     /// `up` 时的延迟（毫秒）。

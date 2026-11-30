@@ -63,10 +63,11 @@ char *spectra_tun_settings(const char *config, char **err);
 // 路由、DNS、TUN 的错误要到 spectra_start 才报。不起线程、不碰网络，可以在任何线程上调用（内核的回调里除外）。
 // `selections` 和 spectra_start 的一样：JSON 对象 {"分组 tag": "成员 tag"}，可以是 NULL，格式不对时整个忽略。
 // 成功返回 JSON 数组（内层的分组在前，没有分组时是 []），配置或分组有错返回 NULL，错误写进 *err：
-// [{"tag":"auto","type":"url-test","members":["hk","jp"],"selected":"hk"},
-//  {"tag":"proxy","type":"selector","members":["auto","direct"],"selected":"auto"}]
-// members 是直接成员的 tag，按配置顺序（去掉重复）；selected 是启动时选中的直接成员：selector 按保存的 → default →
-// 第一个；url-test、fallback 是第一个（还没有测试结果）；load-balance 是轮询的第一个候选。
+// [{"tag":"auto","type":"url-test","members":[{"tag":"hk","type":"trojan"}],"selected":null},
+//  {"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],
+//   "selected":"auto"}]
+// members 是直接成员，按配置顺序（去掉重复），type 是成员在配置里的 type；selected 是启动时选中的直接成员，只有 selector 有：
+// 按保存的 → default → 第一个。url-test、fallback、load-balance 是 null：还没有测试结果，不算选择。
 char *spectra_config_groups(const char *config, const char *selections, char **err);
 
 // 找出 NE 打开的 utun 控制 socket，返回它的 fd（仍归 NE，不要关）。在 setTunnelNetworkSettings 完成后调用。
@@ -94,9 +95,10 @@ spectra_instance *spectra_start(const char *config, const char *selections, int3
 
 // 所有分组的状态，JSON 数组，内层的分组在前。失败返回 NULL，错误写进 *err。
 // [{"tag":"auto","type":"url-test","selected":"hk",
-//   "members":[{"tag":"hk","state":"up","delay_ms":120,"error":null},
-//              {"tag":"jp","state":"down","delay_ms":null,"error":"超时"}]}]
-// type 是 selector、url-test、fallback 或 load-balance。members 是直接成员，按配置顺序；selected 是现在用的
+//   "members":[{"tag":"hk","type":"trojan","state":"up","delay_ms":120,"error":null},
+//              {"tag":"jp","type":"socks","state":"down","delay_ms":null,"error":"超时"}]}]
+// 分组的 type 是 selector、url-test、fallback 或 load-balance。members 是直接成员，按配置顺序，
+// type 是成员在配置里的 type（节点是协议，分组是分组的种类）；selected 是现在用的
 // 直接成员（load-balance 每条新连接换一个，是读取时下一条连接会用的那个）。只有 selector 能用 spectra_select 切换。
 // state 按这个分组的测试条件（selector 用默认的）：up（delay_ms 是延迟）、down（error 是原因）、
 // unknown（没测过，或者结果过期了）。成员是分组时，看它现在选中的节点。
@@ -108,9 +110,15 @@ char *spectra_groups(const spectra_instance *instance, char **err);
 int32_t spectra_select(const spectra_instance *instance, const char *group, const char *member,
                        char **err);
 
-// 立即测一个分组：它每个直接成员现在选中的节点，按它的测试条件（selector 用默认的）。
-// 放进队列就返回 0，失败返回 -1，错误写进 *err。这个分组正在测时不重复测。结果之后从 spectra_groups 读。
-int32_t spectra_probe(const spectra_instance *instance, const char *group, char **err);
+// 测速完成的通知。`ok` 为 1：这一轮测完、选择已经按新结果算过，之后用 spectra_groups 读结果；为 0：中断（内核停了）。
+// 在内核的线程上调用，可能早于 spectra_probe 返回。回调里只能把消息投递出去然后马上返回，不能调用本实例的函数。
+typedef void (*spectra_probe_fn)(void *ctx, int32_t ok);
+
+// 立即测一个分组：它每个直接成员现在选中的节点，按它的测试条件（selector 用默认的）。这个分组正在测时合并进这一轮。
+// 受理返回 0，之后 `done` 正好调一次，最晚在 spectra_stop 返回之前；失败返回 -1，错误写进 *err，`done` 不调。
+// `done` 不能为 NULL；`ctx` 要一直有效，直到 `done` 被调用。
+int32_t spectra_probe(const spectra_instance *instance, const char *group, spectra_probe_fn done, void *ctx,
+                      char **err);
 
 // 默认网络换了（比如 Wi-Fi 换成蜂窝）：关掉正在转发的连接和 UDP 映射（客户端会重连），换网前发出的 DNS 查询
 // 回来时不再写缓存。只在默认网卡真的变了时调用：第一次读到不算，同一个网卡重复的通知去掉；没网了、又有网了各算一次。

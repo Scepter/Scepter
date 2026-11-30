@@ -15,19 +15,22 @@ struct GroupState: Codable, Equatable {
     /// selector、url-test、fallback 或 load-balance。只有 selector 能手动切换。
     let type: String
     let members: [MemberState]
-    var selected: String
+    /// 选中的直接成员。离线预览里自动分组没有（没有测试结果，不算选择）。
+    var selected: String?
 }
 
 /// 分组的一个直接成员，健康状态按这个分组的测试条件。
 struct MemberState: Codable, Equatable {
     let tag: String
+    /// 配置里的 type：节点是协议（direct、socks、trojan），分组是分组的种类。
+    let type: String
     /// up、down 或 unknown（没测过、结果过期了）。
     let state: String
     let delayMs: Int?
     let error: String?
 
     enum CodingKeys: String, CodingKey {
-        case tag, state, error
+        case tag, type, state, error
         case delayMs = "delay_ms"
     }
 }
@@ -36,7 +39,7 @@ struct MemberState: Codable, Equatable {
 enum TunnelRequest: Codable {
     case groups
     case select(group: String, member: String)
-    /// 立即测一个分组，结果之后用 .groups 读。
+    /// 测一轮分组，测完（或者中断）才回复；结果之后用 .groups 读。
     case probe(group: String)
 }
 

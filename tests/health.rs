@@ -213,7 +213,7 @@ async fn fallback_switches_back_after_two_successes() {
     .await;
     setup.a.behavior.status.store(200, Ordering::Relaxed);
     let control = setup.c.control();
-    control.probe("backup").unwrap();
+    control.probe("backup", |_| {}).unwrap();
     wait_for(&control, "backup", "离开不通的 a", |g| {
         g.selected == "b"
     })
@@ -229,7 +229,7 @@ async fn fallback_switches_back_after_two_successes() {
     setup.a.behavior.status.store(204, Ordering::Relaxed);
     setup.a.behavior.delay_ms.store(100, Ordering::Relaxed);
     let requests = setup.a.behavior.requests.load(Ordering::Relaxed);
-    control.probe("backup").unwrap();
+    control.probe("backup", |_| {}).unwrap();
     wait_for(&control, "backup", "a 测通一次", |g| {
         g.members[0].state == "up"
     })
@@ -238,7 +238,7 @@ async fn fallback_switches_back_after_two_successes() {
     assert_eq!(group(&control, "backup").selected, "b", "只成功了一次");
 
     // 第二次成功后切回
-    control.probe("backup").unwrap();
+    control.probe("backup", |_| {}).unwrap();
     wait_for(&control, "backup", "切回 a", |g| g.selected == "a").await;
     let (_, name) = connect_named(setup.port).await;
     assert_eq!(name, b'A');
@@ -258,7 +258,7 @@ async fn timeout_and_selector_probe() {
     .await;
     setup.a.behavior.hang.store(true, Ordering::Relaxed);
     let control = setup.c.control();
-    control.probe("auto").unwrap();
+    control.probe("auto", |_| {}).unwrap();
     wait_for(&control, "auto", "a 超时", |g| {
         g.members[0].state == "down"
     })
@@ -270,8 +270,8 @@ async fn timeout_and_selector_probe() {
     // selector 的成员 auto 看它现在选中的节点（b）。手动测试用默认的地址，不可达也只是不通
     let info = group(&control, "pick");
     assert_eq!(info.kind, "selector");
-    control.probe("pick").unwrap();
-    assert!(control.probe("nope").is_err());
+    control.probe("pick", |_| {}).unwrap();
+    assert!(control.probe("nope", |_| {}).is_err());
 }
 
 /// 两个分组共享一个节点 b，b 先测完：先测完的分组不能让另一个分组用上半轮的结果。
@@ -289,14 +289,56 @@ async fn round_published_as_a_whole() {
     .await;
     setup.a.behavior.delay_ms.store(300, Ordering::Relaxed);
     let control = setup.c.control();
-    control.probe("long").unwrap();
-    control.probe("short").unwrap();
+    control.probe("long", |_| {}).unwrap();
+    control.probe("short", |_| {}).unwrap();
     wait_for(&control, "long", "a、b 都测完", |g| {
         g.members.iter().all(|m| m.state == "up")
     })
     .await;
     assert_eq!(group(&control, "long").selected, "a");
     // 共享的 b 只测了一次
+    assert_eq!(setup.b.behavior.requests.load(Ordering::Relaxed), 1);
+}
+
+/// 手动测试测完才通知：分组正在测时再要一次，合并进这一轮，两个都通知完成；通知时选择已经按新结果算过；
+/// 成员测不通也算测完。
+#[tokio::test]
+async fn probe_done() {
+    let setup = setup(
+        &format!("  - {{ tag: auto, type: url-test, members: [a, b], {PROBE_URL}, timeout: 300ms, interval: 1m }}"),
+        "auto",
+        "",
+    )
+    .await;
+    setup.a.behavior.hang.store(true, Ordering::Relaxed);
+    let control = setup.c.control();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let first = tx.clone();
+    control
+        .probe("auto", move |ok| first.send(ok).unwrap())
+        .unwrap();
+    // 这一轮已经开始（a 收到了请求，挂着）再要一次
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while setup.a.behavior.requests.load(Ordering::Relaxed) == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "测试没有发出去");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    control
+        .probe("auto", move |ok| tx.send(ok).unwrap())
+        .unwrap();
+    for _ in 0..2 {
+        let ok = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(ok, Some(true));
+        let info = group(&control, "auto");
+        assert_eq!(
+            (info.members[0].state, info.members[1].state),
+            ("down", "up")
+        );
+        assert_eq!(info.selected, "b");
+    }
+    // 合并成了一轮
     assert_eq!(setup.b.behavior.requests.load(Ordering::Relaxed), 1);
 }
 
@@ -313,7 +355,10 @@ async fn stop_cancels_probes() {
         upstream.behavior.hang.store(true, Ordering::Relaxed);
     }
     let control = setup.c.control();
-    control.probe("auto").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    control
+        .probe("auto", move |ok| tx.send(ok).unwrap())
+        .unwrap();
     // 两边都收到 HEAD，测试确实挂在那里
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while [&setup.a, &setup.b]
@@ -329,7 +374,12 @@ async fn stop_cancels_probes() {
         .await
         .expect("stop 被测试拖住了");
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(control.probe("auto").is_err(), "停止后不能再测");
+    // 停止返回前已经通知了中断，正好一次
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [false]);
+    assert!(
+        control.probe("auto", |_| panic!("没受理不通知")).is_err(),
+        "停止后不能再测"
+    );
     // 测试的连接被关掉了（经过上游转发，关闭要传过去一点时间）
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while [&setup.a, &setup.b]
@@ -426,7 +476,7 @@ async fn load_balance() {
 
     // a 不通：之后只用 b
     setup.a.behavior.status.store(200, Ordering::Relaxed);
-    control.probe("lb").unwrap();
+    control.probe("lb", |_| {}).unwrap();
     wait_for(&control, "lb", "a 不通", |g| g.members[0].state == "down").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     for _ in 0..3 {
@@ -456,14 +506,34 @@ async fn parent_waits_for_child() {
     setup.a.behavior.status.store(200, Ordering::Relaxed);
     setup.b.behavior.delay_ms.store(300, Ordering::Relaxed);
     let control = setup.c.control();
-    control.probe("c").unwrap();
-    control.probe("p").unwrap();
-    wait_for(&control, "c", "c 换到 b", |g| g.selected == "b").await;
-    wait_for(&control, "p", "p 的成员都测完", |g| {
-        g.members.iter().all(|m| m.state == "up")
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    control.probe("c", |_| {}).unwrap();
+    let first = tx.clone();
+    control
+        .probe("p", move |ok| first.send(("first", ok)).unwrap())
+        .unwrap();
+    // p 自己的一轮测完了（a 不通、z 通），c 还在测 b：p 等 c 发布。这时再要一次 p，要等下一轮
+    wait_for(&control, "p", "p 自己的一轮测完", |g| {
+        g.members[0].state == "down" && g.members[1].state == "up"
     })
     .await;
+    control
+        .probe("p", move |ok| tx.send(("second", ok)).unwrap())
+        .unwrap();
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(next().await, ("first", true));
+    // 第一次通知时 c 已经换到 b，p 按它算过，留在 c
+    assert_eq!(group(&control, "c").selected, "b");
     assert_eq!(group(&control, "p").selected, "c");
+    assert_eq!(next().await, ("second", true));
+    let info = group(&control, "p");
+    assert!(info.members.iter().all(|m| m.state == "up"));
+    assert_eq!(info.selected, "c");
 }
 
 /// 子组一轮接一轮地测时，父组也要能发布：父子都活跃、测试条件不同、并发只有 1，

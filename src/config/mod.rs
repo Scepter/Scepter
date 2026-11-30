@@ -5,7 +5,7 @@
 pub(crate) mod build;
 mod plan;
 
-pub use plan::GroupPreview;
+pub use plan::{GroupPreview, MemberPreview};
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -132,7 +132,11 @@ impl Config {
         selections: &crate::Selections,
     ) -> anyhow::Result<Vec<GroupPreview>> {
         let planned = plan::plan(&self.outbounds, selections)?;
-        Ok(planned.iter().map(GroupPreview::from).collect())
+        let kinds = self.outbounds.iter().map(|c| (c.tag(), c.kind())).collect();
+        Ok(planned
+            .iter()
+            .map(|g| GroupPreview::new(g, &kinds))
+            .collect())
     }
 
     /// 按托管模式检查整份配置（和 `Instance::start_hosted` 启动时的检查一样），
@@ -323,6 +327,19 @@ impl OutboundConfig {
             OutboundConfig::UrlTest(c)
             | OutboundConfig::Fallback(c)
             | OutboundConfig::LoadBalance(c) => &c.tag,
+        }
+    }
+
+    /// 配置里的 `type`。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            OutboundConfig::Direct { .. } => "direct",
+            OutboundConfig::Socks(_) => "socks",
+            OutboundConfig::Trojan(_) => "trojan",
+            OutboundConfig::Selector(_) => "selector",
+            OutboundConfig::UrlTest(_) => "url-test",
+            OutboundConfig::Fallback(_) => "fallback",
+            OutboundConfig::LoadBalance(_) => "load-balance",
         }
     }
 

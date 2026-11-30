@@ -31,6 +31,10 @@ final class TunnelController: ObservableObject {
     /// 不能被当成新列表上的操作。
     @Published private(set) var groupsVersion = 0
     @Published private(set) var groupError: String?
+    /// 手动测速的分组（tag 的 UTF-8 字节，见 PolicyGroup）的显示状态，没有的正常显示（docs/design/policy-ui.md 2.4）。
+    @Published private(set) var probes: [Data: ProbePhase] = [:]
+    /// 每次测速的编号：迟到的回复只认自己那一次。
+    private var probeToken = 0
     /// 读到过 VPN 配置（或者确认没有）。之前状态未知：显示预览，但不能预选。
     @Published private(set) var loaded = false
     /// 这一轮 connected 已经从扩展读到过分组。之前显示的是旧的，不能切换。
@@ -82,6 +86,9 @@ final class TunnelController: ObservableObject {
         case .live: return status == .connected && liveLoaded
         }
     }
+
+    /// 现在能不能测速：只在运行时有，App 自己不拨号（docs/design/groups.md 7.1）。
+    var canProbe: Bool { groupSource == .live && status == .connected && liveLoaded }
 
     private func savedManager() async throws -> NETunnelProviderManager? {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
@@ -221,7 +228,12 @@ final class TunnelController: ObservableObject {
         switch groupSource {
         case .live:
             let round = generation
-            Task { await send(.select(group: group.tag, member: member), round: round) }
+            // 回复只带这个分组的选择；再读一次，父分组的延迟、自动选择跟上
+            Task {
+                if await send(.select(group: group.tag, member: member), round: round) {
+                    await send(.groups, round: round)
+                }
+            }
         case .preview:
             guard let digest = previewDigest else { return }
             let epoch = offlineEpoch
@@ -260,16 +272,39 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    /// 测速放进队列就返回，结果要过一会儿才有（默认 timeout 5 秒，还可能排队）：受理后隔一会儿读一次，
-    /// 读十几秒。连接换了一轮就不读了。只在运行时有。
-    func probe(group: String) async {
+    /// 测一轮分组（docs/design/policy-ui.md 2.4）。`version` 是渲染这个按钮时的 `groupsVersion`。
+    /// 测速请求排在之前点的切换后面发出（否则可能测到切换前的节点），发出去就放行后面的请求：
+    /// 扩展等内核测完才回复，一轮要几秒到几十秒，不能挡住切换。
+    /// 测着时成员都转圈；中断、出错时这个分组显示为空，直到它下次测完。只在运行时有。
+    func probe(group: String, version: Int) {
+        let id = Data(group.utf8)
+        guard canProbe, version == groupsVersion else { return }
+        if case .loading = probes[id] { return }
+        probeToken += 1
+        let token = probeToken
         let round = generation
-        // 这一轮还没读到扩展的分组时，显示的是上一轮的，名字不一定对
-        guard liveLoaded, await send(.probe(group: group), round: round) else { return }
-        for _ in 0..<8 {
-            try? await Task.sleep(for: .milliseconds(1500))
-            guard round == generation else { return }
-            await refreshGroups()
+        probes[id] = .loading(token)
+        // 换了一轮（已经改成 .cleared）、或者已经是别的一次测速了：不再动它
+        let current = { [weak self] in self?.generation == round && self?.probes[id] == .loading(token) }
+        let finish = { [weak self] (ok: Bool) in
+            if current() { self?.probes[id] = ok ? nil : .cleared }
+        }
+        let previous = requests
+        requests = Task { [weak self] in
+            await previous?.value
+            guard current() else { return }
+            do {
+                try self?.post(.probe(group: group)) { result in
+                    Task { @MainActor [weak self] in
+                        guard let self, current() else { return }
+                        // 测完：经请求队列读一次分组，不用测速时的快照，免得盖掉期间的切换
+                        guard case .success(let response) = result, response.error == nil else { return finish(false) }
+                        finish(await self.send(.groups, round: round))
+                    }
+                }
+            } catch {
+                finish(false)
+            }
         }
     }
 
@@ -286,9 +321,32 @@ final class TunnelController: ObservableObject {
         return await task.value
     }
 
+    /// 发一个请求给扩展，等它回复。扩展没回复（比如退出了）时抛错。
+    private func message(_ request: TunnelRequest) async throws -> TunnelResponse {
+        try await withCheckedThrowingContinuation { continuation in
+            do {
+                try post(request) { continuation.resume(with: $0) }
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    /// 把请求发给扩展，回复到了调 `reply`（不在主线程）。发不出去时抛错，`reply` 不调。
+    private func post(_ request: TunnelRequest, reply: @escaping (Result<TunnelResponse, Error>) -> Void) throws {
+        guard status == .connected, let session = manager?.connection as? NETunnelProviderSession else {
+            throw spectraError("隧道没有在运行")
+        }
+        try session.sendProviderMessage(try JSONEncoder().encode(request)) { data in
+            reply(Result {
+                guard let data else { throw spectraError("扩展没有回复") }
+                return try JSONDecoder().decode(TunnelResponse.self, from: data)
+            })
+        }
+    }
+
     private func perform(_ request: TunnelRequest, round: Int) async -> Bool {
-        guard round == generation, status == .connected,
-              let session = manager?.connection as? NETunnelProviderSession else { return false }
+        guard round == generation else { return false }
         // 等回复期间连接可能已经换了一轮（同一次连接重新读了 VPN 配置不算，见 observe）
         let current = { [weak self] in
             guard let self else { return false }
@@ -296,18 +354,14 @@ final class TunnelController: ObservableObject {
                 && self.manager?.connection.connectedDate == self.sessionDate
         }
         do {
-            let message = try JSONEncoder().encode(request)
-            let reply: Data? = try await withCheckedThrowingContinuation { continuation in
-                do {
-                    try session.sendProviderMessage(message) { continuation.resume(returning: $0) }
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
+            let response = try await message(request)
             guard current() else { return false }
-            guard let reply else { throw spectraError("扩展没有回复") }
-            let response = try JSONDecoder().decode(TunnelResponse.self, from: reply)
+            if case .groups = request, response.error == nil, response.groups == nil {
+                throw spectraError("扩展的回复里没有分组")
+            }
             if let groups = response.groups {
+                // 这一轮第一次读到：上一轮留下的测速遮罩（见 newRound）不用了
+                if !liveLoaded { probes = [:] }
                 self.groups = groups
                 groupSource = .live
                 liveLoaded = true
@@ -345,6 +399,7 @@ final class TunnelController: ObservableObject {
         // 期间状态变了、或者又有更新的预览请求，这份就过时了
         guard request == previewRequest, round == generation, offline else { return }
         groupSource = .preview
+        probes = [:]
         switch result {
         case .success(let snapshot):
             groups = snapshot.groups
@@ -362,6 +417,8 @@ final class TunnelController: ObservableObject {
     private func newRound() {
         generation += 1
         liveLoaded = false
+        // 上一轮的测速不再转圈，显示为空，直到新一轮的分组（或者预览）换掉旧的
+        probes = probes.mapValues { _ in .cleared }
         // 上一轮还没发出的请求不再排在新一轮前面（它们会因为 generation 变了而放弃）
         requests = nil
     }
@@ -445,12 +502,20 @@ final class TunnelController: ObservableObject {
     }
 }
 
-/// 两份分组列表的结构（分组、种类、成员，tag 按字节比较）是否相同，不看选中项和健康状态。
+/// 两份分组列表的结构（分组、种类、成员和成员的种类，tag 按字节比较）是否相同，不看选中项和健康状态。
 private func sameStructure(_ a: [GroupState], _ b: [GroupState]) -> Bool {
     a.count == b.count && zip(a, b).allSatisfy { x, y in
         sameTag(x.tag, y.tag) && x.type == y.type && x.members.count == y.members.count
-            && zip(x.members, y.members).allSatisfy { sameTag($0.tag, $1.tag) }
+            && zip(x.members, y.members).allSatisfy { sameTag($0.tag, $1.tag) && $0.type == $1.type }
     }
+}
+
+/// 手动测速时一个分组怎么显示。
+enum ProbePhase: Equatable {
+    /// 正在测（编号是哪一次）：成员都转圈，不显示旧结果。
+    case loading(Int)
+    /// 测速中断或者出错：成员和分组都不显示结果。
+    case cleared
 }
 
 extension NEVPNStatus {
