@@ -48,9 +48,11 @@ impl Condition {
     }
 }
 
-/// `http://host[:port][/path]`。现在只支持 http：内核还没有 TLS。
+/// `http(s)://host[:port][/path]`。https 时在节点给的流上再做一次 TLS（内置根证书）。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TestUrl {
+    /// 是 https。和主机、端口一起决定是不是同一个测试：同一个端口上的 http 和 https 结果不同。
+    pub https: bool,
     pub host: String,
     pub port: u16,
     /// 以 `/` 开头，含查询串。
@@ -59,11 +61,12 @@ pub struct TestUrl {
 
 impl TestUrl {
     pub fn parse(url: &str) -> anyhow::Result<Self> {
-        let Some(rest) = url.strip_prefix("http://") else {
-            if url.starts_with("https://") {
-                bail!("测试地址暂不支持 https（内核还没有 TLS），请用 http://");
-            }
-            bail!("测试地址要以 http:// 开头");
+        let (https, rest) = if let Some(rest) = url.strip_prefix("http://") {
+            (false, rest)
+        } else if let Some(rest) = url.strip_prefix("https://") {
+            (true, rest)
+        } else {
+            bail!("测试地址要以 http:// 或 https:// 开头");
         };
         let (authority, path) = match rest.find(['/', '?']) {
             Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], rest[i..].to_string()),
@@ -91,6 +94,7 @@ impl TestUrl {
             }
         };
         let port = match port {
+            None if https => 443,
             None => 80,
             Some(p) => p.parse().ok().filter(|&p| p != 0).context("端口不合法")?,
         };
@@ -108,6 +112,7 @@ impl TestUrl {
             bail!("主机名 `{host}` 里有不允许的字符（IPv6 地址要加方括号）");
         }
         Ok(TestUrl {
+            https,
             host: host.to_string(),
             port,
             path,
@@ -115,12 +120,20 @@ impl TestUrl {
     }
 }
 
+impl TestUrl {
+    /// 这个 scheme 的默认端口。
+    pub fn default_port(&self) -> u16 {
+        if self.https { 443 } else { 80 }
+    }
+}
+
 impl fmt::Display for TestUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = if self.https { "https" } else { "http" };
         if self.host.contains(':') {
-            write!(f, "http://[{}]:{}{}", self.host, self.port, self.path)
+            write!(f, "{scheme}://[{}]:{}{}", self.host, self.port, self.path)
         } else {
-            write!(f, "http://{}:{}{}", self.host, self.port, self.path)
+            write!(f, "{scheme}://{}:{}{}", self.host, self.port, self.path)
         }
     }
 }
@@ -382,6 +395,17 @@ mod tests {
     fn test_url() {
         let url = |s: &str| TestUrl::parse(s).map(|u| (u.host, u.port, u.path));
         assert_eq!(
+            url("https://www.gstatic.com/generate_204").unwrap(),
+            ("www.gstatic.com".into(), 443, "/generate_204".into())
+        );
+        assert!(TestUrl::parse("https://a/").unwrap().https);
+        assert!(!TestUrl::parse("http://a/").unwrap().https);
+        // 同一主机端口的 http 和 https 是两个测试
+        assert_ne!(
+            TestUrl::parse("http://a:443/").unwrap(),
+            TestUrl::parse("https://a/").unwrap()
+        );
+        assert_eq!(
             url("http://www.gstatic.com/generate_204").unwrap(),
             ("www.gstatic.com".into(), 80, "/generate_204".into())
         );
@@ -398,7 +422,6 @@ mod tests {
             ("example.com".into(), 80, "/?x".into())
         );
         for bad in [
-            "https://example.com/",
             "ftp://x",
             "http://",
             "http://:80/",
@@ -417,8 +440,6 @@ mod tests {
         ] {
             assert!(TestUrl::parse(bad).is_err(), "{bad}");
         }
-        let https = TestUrl::parse("https://x").unwrap_err().to_string();
-        assert!(https.contains("https"), "{https}");
     }
 
     #[test]

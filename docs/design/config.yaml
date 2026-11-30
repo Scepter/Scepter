@@ -155,6 +155,13 @@ outbounds:
     username: user              # 用户名密码认证（RFC 1929），两个要么都写，要么都不写
     password: pass
 
+  - tag: proxy-c               # trojan + WebSocket + TLS，字段见 trojan.md 第 1 节
+    type: trojan
+    server: 104.16.0.1:443      # CDN 的 IP
+    password: secret
+    tls: { server-name: a.example.com }   # SNI；ws 的 Host 默认也用它
+    transport: { type: ws, path: /ws }
+
   # ---------- 分组：本身也是出站，只是“从几条路线里挑一条” ----------
   # 种类和参数见 groups.md 第 2 节；这里主要演示 members（详见 providers.md 第 6 节）
   # members 的每一项：

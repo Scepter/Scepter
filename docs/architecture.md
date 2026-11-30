@@ -45,10 +45,10 @@ UDP 没有连接，分两层：
 
 | 问题 | 现在的做法 |
 |---|---|
-| 出站接口 | `Node::connect_packet` 返回 `Packet`：发送端 `PacketSend::send_to` 和接收端 `PacketRecv::recv_from`，保留报文边界，每个包都带对方地址（`Address`，经过代理时可能是域名）。不装成 `Stream`。两端分别归映射和它的收包任务所有，各自独占（`&mut self`），所以 socks 的控制连接归接收端，不用加锁。`Node::packet_targets` 给出 flow 可以发往的地址（direct 在这里解析域名） |
-| 通道 | 按（来源, 出站）共用：一个映射里每个出站最多一个通道。通道收到的包不管来自哪里都交回这个来源（不过滤，EIF）。通道坏了只由接收端报告（`recv_from` 返回错误）；`send_to` 返回错误只丢这一个包 |
+| 出站接口 | `Node::connect_packet` 返回 `Packet`：发送端 `PacketSend::send_to` 和接收端 `PacketRecv`（`ready` 等到可能有包，`try_recv` 不等待地收一个），包连同它占着的缓冲预算（`dial::Held`）按值交给 `send_to`，排队的通道（trojan）带着它排队、写完才还；保留报文边界，每个包都带对方地址（`Address`，经过代理时可能是域名）。不装成 `Stream`。两端分别归映射和它的收包任务所有，各自独占（`&mut self`），所以 socks 的控制连接归接收端，不用加锁。`Node::packet_targets` 给出 flow 可以发往的地址（direct 在这里解析域名） |
+| 通道 | 按（来源, 出站）共用：一个映射里每个出站最多一个通道。通道收到的包不管来自哪里都交回这个来源（不过滤，EIF）。通道坏了只由接收端报告（`ready` / `try_recv` 返回错误）；`send_to` 返回错误只丢这一个包 |
 | flow 内 | 路由和建通道期间到达的包先攒着（8 个，满了丢） |
-| 不等待 | 映射的任务不等网络、不等回包队列：回包、DNS 应答排不进去就丢；`send_to` 的约定是不等网络（见 `dial::PacketSend`），现在的出站和 socks 入站发包都直接调用非阻塞的 `send` / `sendto`（`dial::udp_send_now`），socket 发送缓冲满了就丢；内核自己的 DNS 查询也把发送算在每次尝试的 2 秒时限里。所以计时器、通道关闭和控制连接总能及时处理 |
+| 不等待 | 映射的任务不等网络、不等回包队列：回包、DNS 应答排不进去就丢；`send_to` 的约定是不等网络（见 `dial::PacketSend`），direct、socks 出站和 socks 入站发包都直接调用非阻塞的 `send` / `sendto`（`dial::udp_send_now`），socket 发送缓冲满了就丢；trojan 放进通道自己的队列（满了丢），由收包任务写进流；内核自己的 DNS 查询也把发送算在每次尝试的 2 秒时限里。所以计时器、通道关闭和控制连接总能及时处理 |
 | 一个 socks5 关联 | 一个来源可以有很多目标，每个目标单独路由（比如同一个 socket 发普通数据和发往 53 端口的 DNS 查询，可以分别转发和劫持）。和 sing-box（整个关联按第一个包路由一次）、mihomo（按来源，第一个包决定）都不同；mihomo 也是 full-cone，但同一来源的所有包都跟着第一个包走 |
 | 生命周期 | 映射 `limits.udp-timeout`（默认 5 分钟，不能少于 RFC 4787 要求的 2 分钟）没有客户端发出的包就结束（回包不续命：full-cone 下谁都能往映射的端口发包，否则外面一直发包就能让映射一直占着名额。RFC 4787 只要求发出的包续命；mihomo 是两个方向都续命、60 秒，sing-box 的 socks 入站两个方向都续命、5 分钟）。只收不发的应用会因此断开。没有通道的映射（通常只有劫持的 DNS，正在路由、建通道、回答查询的除外）在外面不占端口，10 秒就结束：比如 socks5、direct 入站上每个查询换一个源端口的客户端，等 5 分钟名额很快就满了（sing-box 按协议把 DNS 映射缩到 10 秒，这里按"有没有通道"判断，不用认协议）。TUN 的 `system-dns` 查询根本不建映射，见下面"上限"一格。flow 空闲 `udp-timeout` 后，下一个包重新路由；flow 满了时先清掉空闲的。通道出错时删掉它和用它的 flow，下一个包重建。socks5 关联在 TCP 控制连接断开，或者客户端 `udp-timeout` 没发 UDP 包（包括一直不发第一个包）时结束。等第一个包的期限和 sing-box 一样；之后 sing-box 两个方向的包都续命，spectra 只算客户端发的 |
 | 时限 | 一个 flow 的路由（含 direct 解析目标）10 秒；建通道另算 10 秒：通道属于整个映射、被很多 flow 共用，不算在某个 flow 头上。所以第一个包最多可能等 20 秒 |
@@ -79,11 +79,12 @@ src/
 │   └── udp/
 │       ├── mod.rs    UdpSession：按来源分给映射，收回包；缓冲预算
 │       └── mapping.rs  一个来源的映射：按 flow 路由、按实际节点共用通道
-├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 Packet（PacketSend / PacketRecv）
-├── protocol/         协议编解码，入站和出站共用（socks5）
+├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 Packet（PacketSend / PacketRecv）、排队的包 Held
+├── protocol/         协议编解码，入站和出站共用（socks5、trojan）
+├── transport/        叠在任意流上的传输层：TLS（BoringSSL）、WebSocket 客户端，和代理协议无关
 ├── platform/         跟操作系统打交道：TunDevice（收发 IP 包的网卡）、打开网卡、自动路由和系统 DNS、防回环（Network）
 ├── inbound/          入站：`bind` 按配置监听；握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用；tun 把 IP 包变成连接和包）
-├── outbound/         出站：节点（direct、socks）和分组（group.rs）
+├── outbound/         出站：节点（direct、socks、trojan）、连到代理节点（server.rs）和分组（group.rs）
 ├── health/           分组的健康检查：健康表、HTTP 测试（probe.rs）、调度器（scheduler.rs）
 └── dns/              分流表、缓存、报文、上游（udp）、fake-ip 地址池（fakeip）、real-ip 反查表（reverse）
 ```
@@ -129,7 +130,7 @@ src/
 | 问题 | 设计 |
 |---|---|
 | detour | `Packet` 不用改；但 socks 出站的控制连接和发往中继的 UDP 都要接到下一跳上，不只是换一个底层 socket。上游把中继地址回复成 `0.0.0.0` 时，现在用控制连接的 `peer_addr` 补全；经过 detour 后那是第一跳的地址，要改用 socks 节点自己的地址（或它的解析结果） |
-| 流上的通道（UDP over TCP 等） | 照 `dial::Packet` 的约定：`send_to` 不等待，在通道内部排队，队列满了返回 `WouldBlock`，排队的包也要算进 UDP 缓冲预算；后台写失败要让接收端返回错误；读了一半的帧存在接收端自己身上，保证 `recv_from` 可以中途取消 |
+| 流上的通道（UDP over TCP 等） | trojan 已经实现，做法见 [design/trojan.md](design/trojan.md) 3.3：接收端拥有整条流，`ready()` 同时推进写队列和读帧，不另起写任务；排队的包带着自己的预算（`Held`）；读了一半的帧存在接收端上。以后的 vless、UDP over TCP 照这个做 |
 
 ### 5.2 分组
 
@@ -211,7 +212,11 @@ DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能�
 | 劫持的 TCP DNS 连接上一次只回答一个查询，按顺序来 | 需要时再并发 |
 | UDP 经过上游 socks5 时，每个会话、每个来源、每个出站单独做一次 UDP ASSOCIATE（多一条 TCP 控制连接） | 不打算跨来源共用：普通 socks5 的 UDP 回包不带客户端标识，没联系过的地址发来的包（EIF）分不出该给谁 |
 | UDP 的映射名额、缓冲预算全内核共用，不分客户端：一个客户端用很多源端口就能占满所有映射 | 有了用户/客户端的概念再按它分额度 |
-| `udp-buffer` 只管排队中的包。收包缓冲每个线程一块（`dial::with_scratch`）：报文通道先 `PacketRecv::ready` 等到可读，再 `try_recv` 收进这块缓冲、马上复制进排队的包，等待时不占缓冲。所以通道、socks5 关联、在途的 DNS 查询都不再各带一块 64 KiB（一个映射加一个 direct 独占通道约 8 KB；socks 通道还多一条控制连接和发送缓冲） | 以后在流上收包的通道（UDP over TCP）读了一半的帧存在接收端自己身上，要另外算 |
+| ws 不传半关闭：本地关了写方向后，远端看不到 EOF。ws 自己给这之后的下行加了 120 秒空闲期限（[design/trojan.md](design/trojan.md) 3.1），要静默算两分钟以上才回复的服务会被断开 | 需要时做成可配置 |
+| 远端已经关了（direct 的 FIN、ws 的 close），本地客户端却一直不关也不写时，`copy_bidirectional` 的上行一直等在客户端的读上，连接占着名额。所有出站都一样 | 和上面的 TCP 空闲超时一起做 |
+| trojan 的请求头在连接时就单独发出（不等第一段数据合成一个 TLS 记录），多一个小记录 | 需要时像 sing-box 那样等第一次写、再用计时器兜底 |
+| TLS 只信任内置的 Mozilla 根证书（或者节点配置的 `certificate`），不跟随系统的信任设置（企业 CA） | 需要时接各平台的系统验证（Apple 的 SecTrust、Android 要宿主配合），见 [design/tls.md](design/tls.md) 1.1 |
+| `udp-buffer` 只管排队中的包。收包缓冲每个线程一块（`dial::with_scratch`）：报文通道先 `PacketRecv::ready` 等到可读，再 `try_recv` 收进这块缓冲、马上复制进排队的包，等待时不占缓冲。所以通道、socks5 关联、在途的 DNS 查询都不再各带一块 64 KiB（一个映射加一个 direct 独占通道约 8 KB；socks 通道还多一条控制连接）。trojan 通道读了一半的大帧（超过 2 KiB）先申请 `udp-buffer` 额度；TLS（rustls 的收发缓冲）、ws 的写缓冲（最多约 16 KiB，发完缩回 4 KiB）算连接本身的成本，不进预算：排队的包写进 TLS 层就还了额度，底层发不出去时积压在 TLS 库里 | trojan 通道的实际内存要在真机上测，必要时调小 `udp-channels` |
 | 内核自己的解析（路由、拨号）里相同的并发查询已经合并（`dns/flight.rs`），要上游回答的客户端查询（`Dns::exchange`）还是每个都原样转发，各占一个 `dns-inflight` 名额（fake-ip 在本地回答，不占） | 需要时按问题合并客户端查询（应答的 ID 要换回各自的） |
 | TUN 的 TCP 转换记录在连接结束后还要留 5 分钟（防止旧连接迟到的包被当成新连接的），个数只受端口空间（约 5.5 万）限制，不受 `tcp-connections` 限制 | 内存紧时再加上限 |
 | 上游 socks5 回复的 UDP 中继地址是域名时不支持 | 用 `server-resolve` 解析 |

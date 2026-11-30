@@ -104,6 +104,10 @@ pub fn write_addr(buf: &mut Vec<u8>, addr: &Address) -> io::Result<()> {
             buf.extend_from_slice(&a.ip().octets());
         }
         Address::Domain(domain, _) => {
+            // 解码时空域名是错误，编码时也不写出去（`Address::from_host(".")` 规范化后就是空的）
+            if domain.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "域名为空"));
+            }
             let len = u8::try_from(domain.len())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "域名超过 255 字节"))?;
             buf.push(ATYP_DOMAIN);

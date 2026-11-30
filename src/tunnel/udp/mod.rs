@@ -21,11 +21,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::sync::mpsc::{self, error::TrySendError};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 use self::mapping::Mapping;
 use super::{Reject, Tunnel};
+use crate::dial::{self, Held};
 use crate::session::Address;
 
 /// 每个映射最多排多少个还没处理的包，满了就丢。
@@ -44,25 +44,7 @@ pub struct Reply {
 
 impl Reply {
     pub fn data(&self) -> &[u8] {
-        &self.data.data
-    }
-}
-
-/// 排队中的一个包，带着它占着的缓冲预算，丢掉时还回去。
-struct Held {
-    data: Vec<u8>,
-    _budget: OwnedSemaphorePermit,
-}
-
-impl Held {
-    /// 先拿预算再复制，预算不够时不复制、返回 None，这个包就丢了。
-    fn new(budget: &Arc<Semaphore>, data: &[u8]) -> Option<Self> {
-        let len = u32::try_from(data.len()).ok()?;
-        let _budget = budget.clone().try_acquire_many_owned(len).ok()?;
-        Some(Held {
-            data: data.to_vec(),
-            _budget,
-        })
+        self.data.data()
     }
 }
 
@@ -194,8 +176,9 @@ impl UdpSession {
 }
 
 /// 客户端发来的包先拿预算再复制，预算不够时丢掉（记一次拒绝）。
+/// 发往出站的包前面留出包头的位置（[`dial::HEADROOM`]），代理协议加包头时不用再挪数据。
 fn hold(tunnel: &Tunnel, payload: &[u8]) -> Option<Held> {
-    let held = Held::new(&tunnel.udp_buffer, payload);
+    let held = Held::with_headroom(&tunnel.udp_buffer, payload, dial::HEADROOM);
     if held.is_none() {
         tunnel.reject(Reject::UdpBuffer);
     }
@@ -212,7 +195,7 @@ async fn answer_dns(
     query: Held,
     replies: &mpsc::Sender<Reply>,
 ) {
-    match tunnel.dns.exchange(&query.data, inbound).await {
+    match tunnel.dns.exchange(query.data(), inbound).await {
         Ok(answer) => deliver(replies, tunnel, client, dst, &answer),
         // 一个查询失败不影响其他查询；客户端自己会重试
         Err(e) => tracing::debug!("{client} 的 DNS 查询失败: {e}"),
@@ -250,7 +233,7 @@ mod tests {
     /// 预算按字节算，包丢掉时还回去。
     #[test]
     fn budget_is_returned() {
-        let budget = Arc::new(Semaphore::new(10));
+        let budget = Arc::new(tokio::sync::Semaphore::new(10));
         let held = Held::new(&budget, &[0; 8]).unwrap();
         assert!(Held::new(&budget, &[0; 3]).is_none(), "超出预算");
         assert!(Held::new(&budget, &[0; 2]).is_some());

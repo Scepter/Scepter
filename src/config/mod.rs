@@ -4,6 +4,7 @@
 
 pub(crate) mod build;
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -286,6 +287,8 @@ pub enum OutboundConfig {
         resolve: DirectResolveConfig,
     },
     Socks(SocksOutboundConfig),
+    /// trojan，可以叠 WebSocket，见 docs/design/trojan.md。
+    Trojan(Box<TrojanOutboundConfig>),
     /// 手动选择的分组，见 docs/design/groups.md。
     Selector(SelectorConfig),
     /// 选延迟最低的成员。
@@ -301,6 +304,7 @@ impl OutboundConfig {
         match self {
             OutboundConfig::Direct { tag, .. } => tag,
             OutboundConfig::Socks(c) => &c.tag,
+            OutboundConfig::Trojan(c) => &c.tag,
             OutboundConfig::Selector(c) => &c.tag,
             OutboundConfig::UrlTest(c)
             | OutboundConfig::Fallback(c)
@@ -315,7 +319,9 @@ impl OutboundConfig {
             OutboundConfig::UrlTest(c)
             | OutboundConfig::Fallback(c)
             | OutboundConfig::LoadBalance(c) => Some(&c.members),
-            OutboundConfig::Direct { .. } | OutboundConfig::Socks(_) => None,
+            OutboundConfig::Direct { .. }
+            | OutboundConfig::Socks(_)
+            | OutboundConfig::Trojan(_) => None,
         }
     }
 }
@@ -337,7 +343,7 @@ pub struct SelectorConfig {
 pub struct AutoGroupConfig {
     pub tag: String,
     pub members: Vec<String>,
-    /// 测试地址，现在只支持 `http://`。
+    /// 测试地址，`http://` 或 `https://`。
     #[serde(default = "default_test_url")]
     pub url: String,
     /// 测试地址正常返回的状态码。
@@ -387,6 +393,173 @@ pub struct SocksOutboundConfig {
     /// 用户名密码认证（RFC 1929），两个要么都写，要么都不写。
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+/// trojan 出站，见 docs/design/trojan.md 第 1 节。
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TrojanOutboundConfig {
+    pub tag: String,
+    pub server: String,
+    pub server_resolve: Option<String>,
+    #[serde(deserialize_with = "secret")]
+    pub password: String,
+    /// 是否经过它转发 UDP。
+    #[serde(default = "yes")]
+    pub udp: bool,
+    #[serde(default)]
+    pub tls: TlsConfig,
+    /// 不写就是 trojan 直接跑在 TLS 上。
+    pub transport: Option<TransportConfig>,
+}
+
+/// 不打印密码。
+impl fmt::Debug for TrojanOutboundConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrojanOutboundConfig")
+            .field("tag", &self.tag)
+            .field("server", &self.server)
+            .field("server_resolve", &self.server_resolve)
+            .field("udp", &self.udp)
+            .field("tls", &self.tls)
+            .field("transport", &self.transport)
+            .finish_non_exhaustive()
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// 读密码这类机密：只接受字符串。写成了别的类型（不加引号的数字）时，错误里不带原值：
+/// serde 默认的类型错误会把值写进去，加载失败的错误会进日志。
+fn secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    struct Visitor;
+    impl serde::de::Visitor<'_> for Visitor {
+        type Value = String;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("字符串（数字等要加引号）")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
+            Ok(v)
+        }
+    }
+    // 其余类型走 Visitor 默认的 invalid_type，会带上值；换成固定的错误
+    d.deserialize_str(Visitor)
+        .map_err(|_| serde::de::Error::custom("要写成字符串（数字等要加引号），这里不显示它的值"))
+}
+
+/// 代理节点外层的 TLS。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TlsConfig {
+    /// SNI 和证书校验用的名字，不写用 server 的主机名。
+    pub server_name: Option<String>,
+    /// 不写时：有 WebSocket 就是 `[http/1.1]`，没有就不发。
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    /// 不校验证书。
+    #[serde(default)]
+    pub insecure: bool,
+    /// 只信任这些 CA（PEM 文本），代替内置的根证书。
+    pub certificate: Option<String>,
+    /// ClientHello 照着谁的样子发：`none`（默认，BoringSSL 自己的）或 `chrome`。见 docs/design/tls.md 第 2 节。
+    pub client_fingerprint: Option<String>,
+    /// Encrypted Client Hello，见 docs/design/tls.md 第 3 节。
+    pub ech: Option<EchConfig>,
+}
+
+/// ECH 的设置。`enabled` 就是"必须用上真正的 ECH"，用不上连接就失败。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct EchConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 写死的 ECHConfigList（标准 base64，含 2 字节总长度）。不写就查 DNS 的 HTTPS 记录。
+    pub config: Option<String>,
+    /// 查谁的 HTTPS 记录，默认 `tls.server-name`。
+    pub query_server_name: Option<String>,
+    /// 用哪个 DNS 服务器查，默认节点的 `server-resolve`。
+    pub resolve: Option<String>,
+}
+
+/// 代理协议下面、TLS 上面的传输层。
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum TransportConfig {
+    Ws(WsConfig),
+}
+
+/// Debug 不打印头的值和查询串（可能有令牌）。
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WsConfig {
+    /// 请求路径，可以带查询串。
+    #[serde(default = "root_path")]
+    pub path: String,
+    /// `Host` 头，不写用 TLS 的名字。
+    pub host: Option<String>,
+    /// 其他请求头，按书写顺序发出。
+    #[serde(default, deserialize_with = "ordered_map")]
+    pub headers: Vec<(String, String)>,
+    /// early data 最多放多少字节，0 是不用（docs/design/tls.md 第 4 节）。
+    #[serde(default)]
+    pub max_early_data: usize,
+    /// early data 放在哪个请求头里（Xray 是 `Sec-WebSocket-Protocol`）。不写就接在路径后面。
+    pub early_data_header_name: Option<String>,
+}
+
+/// 把 YAML 的映射按书写顺序读成列表。
+fn ordered_map<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(String, String)>, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Vec<(String, String)>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("名字到值的映射")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            // 值可能是令牌（Authorization、Cookie）：类型不对时错误里不带值，同 `secret`
+            struct Value(String);
+            impl<'de> Deserialize<'de> for Value {
+                fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                    secret(d).map(Value)
+                }
+            }
+            let mut out = Vec::new();
+            while let Some((name, Value(value))) = map.next_entry::<String, Value>()? {
+                out.push((name, value));
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Visitor)
+}
+
+impl fmt::Debug for WsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(n, _)| n.as_str()).collect();
+        let path = match self.path.split_once('?') {
+            Some((path, _)) => format!("{path}?…"),
+            None => self.path.clone(),
+        };
+        f.debug_struct("WsConfig")
+            .field("path", &path)
+            .field("host", &self.host)
+            .field("headers", &names)
+            .field("max_early_data", &self.max_early_data)
+            .field("early_data_header_name", &self.early_data_header_name)
+            .finish()
+    }
+}
+
+fn root_path() -> String {
+    "/".into()
 }
 
 /// 直连出站拨号时怎么拿到 IP。
@@ -817,6 +990,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 密码写成了不加引号的数字：加载失败，但错误里没有密码（错误会进日志）。
+    #[test]
+    fn secret_not_in_error() {
+        let text = "dns: { servers: [], final: x }
+inbounds: []
+outbounds: [{ tag: t, type: trojan, server: '1.2.3.4:443', password: 98765432 }]
+route: { final: t }";
+        let e = format!("{:#}", Config::parse(text).expect_err("数字密码要报错"));
+        assert!(!e.contains("98765432"), "{e}");
+        assert!(e.contains("引号"), "{e}");
+        // ws 请求头的值也一样
+        let text = "dns: { servers: [], final: x }
+inbounds: []
+outbounds: [{ tag: t, type: trojan, server: '1.2.3.4:443', password: p,
+  transport: { type: ws, headers: { X-Key: 55667788 } } }]
+route: { final: t }";
+        let e = format!("{:#}", Config::parse(text).expect_err("数字值要报错"));
+        assert!(!e.contains("55667788"), "{e}");
+    }
 
     fn parse(extra: &str) -> anyhow::Result<Config> {
         Config::parse(&format!(

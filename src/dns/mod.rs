@@ -17,6 +17,7 @@
 //! 还没有：DNS 入站、DoH、hosts 文件。
 
 mod cache;
+pub mod ech;
 mod fakeip;
 mod flight;
 mod message;
@@ -173,7 +174,7 @@ impl Server {
         })
     }
 
-    fn fake(&self) -> Option<&Arc<FakeIp>> {
+    pub fn fake(&self) -> Option<&Arc<FakeIp>> {
         match &self.kind {
             Kind::Fake(fake) => Some(fake),
             Kind::Udp { .. } => None,
@@ -299,6 +300,8 @@ struct Upstream {
     /// 发给上游、还在等应答的查询的名额，见 [`LimitsConfig::dns_inflight`]。
     inflight: Semaphore,
     inflight_limit: usize,
+    /// ECH 配置（HTTPS 记录）的缓存和在途合并，见 [`Dns::lookup_ech`]。
+    ech: ech::EchCache,
 }
 
 impl Dns {
@@ -345,6 +348,7 @@ impl Dns {
                 flights: Arc::default(),
                 inflight: Semaphore::new(limits.dns_inflight),
                 inflight_limit: limits.dns_inflight,
+                ech: ech::EchCache::default(),
             }),
             fake,
             reverse: config
@@ -357,6 +361,7 @@ impl Dns {
     pub fn network_changed(&self) {
         self.upstream.cache.network_changed();
         self.upstream.flights.clear();
+        self.upstream.ech.network_changed();
     }
 
     /// 运行统计，见 [`Stats`](crate::Stats)。
@@ -553,6 +558,42 @@ impl Dns {
         Ok((resolved, late))
     }
 
+    /// 查 `name` 的 HTTPS 记录里的 ECH 配置（ECHConfigList），给要连 `port` 的节点用（docs/design/tls.md 3.1）。
+    /// `alpn`：节点 TLS 发的 ALPN（空 = 不发）。返回能用的配置，按优先级排好，已经过 TLS 库解析，空的就是没有。
+    /// 先看缓存，同时在查同一个的合并成一个查询。
+    pub async fn lookup_ech(
+        &self,
+        server: &Arc<Server>,
+        name: &str,
+        port: u16,
+        alpn: &[String],
+    ) -> io::Result<ech::Candidates> {
+        let upstream = &self.upstream;
+        // ALPN 按 TLS 的线上格式（每个 1 字节长度 + 内容）放进键：用分隔符连起来的话，
+        // 含分隔符的协议名（`foo,bar`）和两个协议会撞在一起
+        let mut wire = Vec::new();
+        for proto in alpn {
+            wire.push(proto.len().min(255) as u8);
+            wire.extend(proto.as_bytes().iter().take(255));
+        }
+        let key: ech::Key = (server.tag.as_str().into(), name.into(), port, wire.into());
+        if let Some(value) = upstream.ech.get(&key) {
+            return Ok(value);
+        }
+        let (owner, server, query) = (upstream.clone(), server.clone(), key.clone());
+        let shared = upstream.ech.flights.join(key, move || {
+            Box::pin(async move {
+                owner
+                    .ask_ech(&server, query)
+                    .await
+                    .map_err(|e| (e.kind(), e.to_string()))
+            })
+        });
+        shared
+            .await
+            .map_err(|(kind, msg)| io::Error::new(kind, msg))
+    }
+
     /// 查一种记录。不借用 self：没等到的要交给调用方带走。
     fn query(&self, server: &Arc<Server>, domain: &Arc<str>, rtype: RecordType) -> Pending {
         Upstream::query(&self.upstream, server, domain, rtype)
@@ -616,6 +657,45 @@ impl Upstream {
                 .insert(&server.tag, domain, rtype, answer.ips.clone(), ttl, network);
         }
         Ok(answer.ips)
+    }
+
+    /// 真的问上游要 HTTPS 记录，查到了（或者确定没有）写进缓存。
+    async fn ask_ech(&self, server: &Server, key: ech::Key) -> io::Result<ech::Candidates> {
+        if let Some(value) = self.ech.get(&key) {
+            return Ok(value);
+        }
+        if server.fake().is_some() {
+            return Err(io::Error::other(format!(
+                "DNS 服务器 {} 是 fake-ip，查不了 ECH 配置",
+                server.tag
+            )));
+        }
+        let network = self.ech.network();
+        let (name, port) = (&key.1, key.2);
+        let mut alpn: Vec<&[u8]> = Vec::new();
+        let mut rest = &key.3[..];
+        while let Some((&len, tail)) = rest.split_first() {
+            let len = usize::from(len).min(tail.len());
+            alpn.push(&tail[..len]);
+            rest = &tail[len..];
+        }
+        let request = message::encode_https_query(random_id(), name)?;
+        let answer = self
+            .send(server, &request, |response| {
+                message::decode_https(response, name, port, &alpn)
+            })
+            .await?;
+        // 先让 TLS 库解析一遍，坏的去掉再缓存：全坏的按"没有"缓存（最长 60 秒），不按正结果存一天
+        let value: ech::Candidates = answer
+            .candidates
+            .into_iter()
+            .filter(|list| crate::transport::tls::ech_config_parses(list))
+            .collect::<Vec<_>>()
+            .into();
+        if let Some(ttl) = answer.ttl {
+            self.ech.insert(key, value.clone(), ttl, network);
+        }
+        Ok(value)
     }
 
     /// 把查询发给上游。名额满了就排队：排队的查询还没分配收包缓冲，个数也有限

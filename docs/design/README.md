@@ -303,6 +303,8 @@ server-resolve: local     # 节点自己的域名用哪个 DNS 解析
 target: remote            # 目标域名交给远端解析
 ```
 
+trojan（可以叠 WebSocket）的 TLS、传输层设置见 [trojan.md](trojan.md)。
+
 `server-resolve` 对应时刻 ④：代理节点经常写成域名，连接它之前得先查出它的 IP。
 
 这一步最容易出的问题是**成环**。假如用 `remote`（`detour: proxy`）去查 `a.example.com`：

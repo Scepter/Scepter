@@ -19,6 +19,7 @@ use std::time::Duration;
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::dns::Late;
 use crate::session::Address;
@@ -48,10 +49,90 @@ pub type Packet = (Box<dyn PacketSend>, Box<dyn PacketRecv>);
 /// 报文通道的发送端。
 pub trait PacketSend: Send {
     /// 不等待：调用方是整个映射的任务，等在一个包上就处理不了别的包。
-    /// 成功表示整个包被通道接受了：可能已经发出，也可能进了通道自己的队列（比如以后的 UDP over TCP）。
+    /// 成功表示整个包被通道接受了：可能已经发出，也可能进了通道自己的队列（流上的通道，比如 trojan）。
+    /// 包连同它占着的缓冲预算一起交过来：直接发出的通道发完就丢掉（还回预算），排队的通道带着它排队，
+    /// 写完才还，不用再申请一次（预算紧时第二次申请可能一直失败）。
     /// 一时发不出去（socket 发送缓冲满、队列满）就丢掉这个包，返回 `WouldBlock`，和 UDP 一样。
     /// 返回错误只表示这个包丢了，通道还能继续用。
-    fn send_to(&mut self, buf: &[u8], to: &Address) -> io::Result<()>;
+    fn send_to(&mut self, packet: Held, to: &Address) -> io::Result<()>;
+}
+
+/// `limits.udp-buffer` 的预算，交给流上的通道（读到大的帧时先申请额度再收）。
+/// 申请不到时调用 `rejected`，记进统计里的 `udp_buffer_rejects`（和别处预算不够丢包一样）。
+#[derive(Clone)]
+pub struct Budget {
+    bytes: Arc<Semaphore>,
+    rejected: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Budget {
+    pub fn new(bytes: Arc<Semaphore>, rejected: impl Fn() + Send + Sync + 'static) -> Self {
+        Budget {
+            bytes,
+            rejected: Arc::new(rejected),
+        }
+    }
+
+    /// 申请 `len` 字节的额度，不够时记一次拒绝、返回 None。
+    pub fn try_acquire(&self, len: usize) -> Option<OwnedSemaphorePermit> {
+        let permit = u32::try_from(len)
+            .ok()
+            .and_then(|len| self.bytes.clone().try_acquire_many_owned(len).ok());
+        if permit.is_none() {
+            (self.rejected)();
+        }
+        permit
+    }
+}
+
+/// 发往出站的包前面预留多少字节给代理协议的包头。够放 IP 目标和 56 字节以内的域名目标
+/// （trojan 的帧头是 地址 + 4 字节，socks5 是 3 字节 + 地址）；更长的域名加包头时挪一次数据。
+/// 不预留到最长（263 字节）：空位不算预算，每个排队的包都带着它，队列满的时候加起来不少。
+pub const HEADROOM: usize = 64;
+
+/// 排队中的一个 UDP 包，带着它占着的 `limits.udp-buffer` 预算（只按数据算），丢掉时还回去。
+/// 数据前面可以留出空位（[`HEADROOM`]），代理协议原地加上包头，不用再复制一遍数据。
+pub struct Held {
+    buf: Vec<u8>,
+    /// 数据（含加上的包头）从这里开始，之前是空位。
+    start: usize,
+    _budget: OwnedSemaphorePermit,
+}
+
+impl Held {
+    /// 先拿预算再复制，预算不够时不复制、返回 None，这个包就丢了。
+    pub fn new(budget: &Arc<Semaphore>, data: &[u8]) -> Option<Self> {
+        Self::with_headroom(budget, data, 0)
+    }
+
+    /// 同 [`new`](Self::new)，数据前面留出 `headroom` 字节的空位。
+    pub fn with_headroom(budget: &Arc<Semaphore>, data: &[u8], headroom: usize) -> Option<Self> {
+        let len = u32::try_from(data.len()).ok()?;
+        let _budget = budget.clone().try_acquire_many_owned(len).ok()?;
+        let mut buf = Vec::with_capacity(headroom + data.len());
+        buf.resize(headroom, 0);
+        buf.extend_from_slice(data);
+        Some(Held {
+            buf,
+            start: headroom,
+            _budget,
+        })
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.buf[self.start..]
+    }
+
+    /// 在数据前面加上 `head`。空位不够时挪一次数据。
+    pub fn prepend(&mut self, head: &[u8]) {
+        if head.len() <= self.start {
+            self.start -= head.len();
+            self.buf[self.start..self.start + head.len()].copy_from_slice(head);
+        } else {
+            self.buf.splice(..self.start, head.iter().copied());
+            self.start = 0;
+        }
+    }
 }
 
 /// 报文通道的接收端。收包分两步：[`ready`](Self::ready) 等到可能有包，[`try_recv`](Self::try_recv)
@@ -398,6 +479,21 @@ mod tests {
             drain_udp(&socket, READ_BATCH, |_, _| unreachable!()).unwrap(),
             0
         );
+    }
+
+    /// 预算只按数据算；加包头不挪数据，空位不够时也对。
+    #[test]
+    fn held_prepend() {
+        let budget = Arc::new(Semaphore::new(10));
+        let mut held = Held::with_headroom(&budget, b"data", 4).unwrap();
+        assert_eq!(budget.available_permits(), 6);
+        held.prepend(b"hd");
+        assert_eq!(held.data(), b"hddata");
+        held.prepend(b"xyz");
+        assert_eq!(held.data(), b"xyzhddata");
+        assert!(Held::new(&budget, &[0; 7]).is_none(), "超出预算");
+        drop(held);
+        assert_eq!(budget.available_permits(), 10);
     }
 
     #[test]

@@ -28,6 +28,7 @@ mod protocol;
 mod route;
 mod rule;
 mod session;
+mod transport;
 mod tunnel;
 
 pub use crate::config::{Config, Defaults};

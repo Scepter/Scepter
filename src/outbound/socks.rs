@@ -3,37 +3,27 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::Range;
 use std::sync::Arc;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
+use super::server::Server;
 use crate::config::SocksOutboundConfig;
-use crate::dial::{self, Dialer, Packet, PacketFuture, PacketRecv, PacketSend};
-use crate::dns::{Dns, Server};
+use crate::dial::{self, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend};
+use crate::dns::Dns;
 use crate::protocol::socks5;
 use crate::session::Address;
 
 /// 上游 socks5 代理（无认证或用户名密码认证；CONNECT 和 UDP ASSOCIATE）。
 pub struct Socks {
-    server: ServerAddr,
+    server: Server,
     auth: Option<Auth>,
-    dialer: Dialer,
 }
 
 /// 用户名密码认证（RFC 1929）。两个都是 1 到 255 字节。
 struct Auth {
     username: String,
     password: String,
-}
-
-/// 代理服务器的地址。是域名时，必须指定用哪个 DNS 服务器解析它（`server-resolve`）。
-enum ServerAddr {
-    Ip(SocketAddr),
-    Domain {
-        name: String,
-        port: u16,
-        resolve: Arc<Server>,
-    },
 }
 
 impl Socks {
@@ -53,36 +43,17 @@ impl Socks {
             }
             _ => bail!("username 和 password 要一起写"),
         };
-        // server 是 IP 时用不到 server-resolve，但写错了（不存在、是 fake-ip）也要报出来
-        let resolve = config
-            .server_resolve
-            .as_deref()
-            .map(|tag| dns.server(tag).context("server-resolve"))
-            .transpose()?;
-        let server = &config.server;
-        let server =
-            match Address::parse(server).with_context(|| format!("server `{server}` 不合法"))? {
-                Address::Ip(addr) => ServerAddr::Ip(addr),
-                Address::Domain(name, port) => {
-                    let Some(resolve) = resolve else {
-                        bail!("server 是域名，需要写 server-resolve 指定用哪个 DNS 服务器解析它");
-                    };
-                    ServerAddr::Domain {
-                        name,
-                        port,
-                        resolve,
-                    }
-                }
-            };
-        Ok(Socks {
-            server,
-            auth,
-            dialer: dialer.clone(),
-        })
+        let server = Server::new(
+            &config.server,
+            config.server_resolve.as_deref(),
+            dns,
+            dialer,
+        )?;
+        Ok(Socks { server, auth })
     }
 
     pub async fn connect(&self, dst: &Address, dns: &Dns) -> io::Result<TcpStream> {
-        let mut stream = self.connect_server(dns).await?;
+        let mut stream = self.server.connect(dns).await?;
         handshake(&mut stream, self.auth.as_ref(), socks5::CMD_CONNECT, dst).await?;
         Ok(stream)
     }
@@ -90,7 +61,7 @@ impl Socks {
     /// UDP ASSOCIATE：在 TCP 控制连接上申请一个 UDP 中继，之后的包都发给中继。
     /// 目标是域名时原样写进 UDP 包头，由上游解析，和 TCP 一样。
     pub async fn connect_packet(&self, dns: &Dns) -> io::Result<Packet> {
-        let mut control = self.connect_server(dns).await?;
+        let mut control = self.server.connect(dns).await?;
         // 我们还不知道自己会从哪个地址发 UDP 包，按 RFC 1928 第 6 节填 0.0.0.0:0
         let unknown = Address::Ip((Ipv4Addr::UNSPECIFIED, 0).into());
         let relay = match handshake(
@@ -117,27 +88,12 @@ impl Socks {
                 return Err(io::Error::other("上游 socks5 的中继地址是域名，暂不支持"));
             }
         };
-        let socket = Arc::new(self.dialer.udp(relay).await?);
+        let socket = Arc::new(self.server.udp(relay).await?);
         let send = SocksSend {
             socket: socket.clone(),
-            packet: Vec::new(),
+            head: Vec::new(),
         };
         Ok((Box::new(send), Box::new(SocksRecv { socket, control })))
-    }
-
-    /// 连到代理服务器本身是一次直连。
-    async fn connect_server(&self, dns: &Dns) -> io::Result<TcpStream> {
-        match &self.server {
-            ServerAddr::Ip(addr) => self.dialer.tcp(*addr).await,
-            ServerAddr::Domain {
-                name,
-                port,
-                resolve,
-            } => {
-                let (resolved, late) = dns.lookup(resolve, name).await?;
-                self.dialer.tcp_any(&resolved.ips, late, *port).await
-            }
-        }
     }
 }
 
@@ -145,16 +101,17 @@ impl Socks {
 struct SocksSend {
     /// 已经 connect 到中继，只收中继发来的包。两端共用。
     socket: Arc<UdpSocket>,
-    /// 拼包用的缓冲，每个包都重用。
-    packet: Vec<u8>,
+    /// 拼包头用的小缓冲，每个包都重用。包头原地加在数据前面（[`Held::prepend`]），数据不复制。
+    head: Vec<u8>,
 }
 
 impl PacketSend for SocksSend {
-    fn send_to(&mut self, buf: &[u8], to: &Address) -> io::Result<()> {
-        socks5::encode_udp(&mut self.packet, to, buf)?;
+    fn send_to(&mut self, mut packet: Held, to: &Address) -> io::Result<()> {
+        socks5::encode_udp(&mut self.head, to, &[])?;
+        packet.prepend(&self.head);
         // 加上包头后超过 UDP 的上限时这里会报错，这个包就丢了：UDP 包不能拆开发
         // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketSend 的约定
-        dial::udp_send_now(&self.socket, &self.packet, None)
+        dial::udp_send_now(&self.socket, packet.data(), None)
     }
 }
 

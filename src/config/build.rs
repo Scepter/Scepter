@@ -311,7 +311,9 @@ impl<'a> GroupBuilder<'a> {
                 let kind = GroupKind::LoadBalance { idle: c.idle };
                 (0, kind, Arc::new(auto_condition(c)?), c.interval)
             }
-            OutboundConfig::Direct { .. } | OutboundConfig::Socks(_) => unreachable!("不是分组"),
+            OutboundConfig::Direct { .. }
+            | OutboundConfig::Socks(_)
+            | OutboundConfig::Trojan(_) => unreachable!("不是分组"),
         };
         Ok(Group::new(GroupSpec {
             tag: tag.to_string(),
@@ -754,13 +756,14 @@ route: {{ final: direct }}"
             let tunnel = auto(kind, "").unwrap();
             assert_eq!(tunnel.groups()[0].info().kind, kind);
             auto(kind, ", url: 'http://[::1]:8080/x', expect: 200, interval: 30s, timeout: 500ms, idle: 1h").unwrap();
+            auto(kind, ", url: 'https://cp.cloudflare.com/'").unwrap();
             for (extra, want) in [
                 (", interval: 0s", "interval"),
                 (", timeout: 0ms", "timeout"),
                 (", interval: 1s, timeout: 2s", "timeout 不能超过 interval"),
                 (", idle: 30d", "时长"),
                 (", interval: 200h", "7 天"),
-                (", url: 'https://cp.cloudflare.com/'", "https"),
+                (", url: 'ftp://cp.cloudflare.com/'", "https://"),
                 (", expect: 101", "expect"),
                 (", expect: 600", "expect"),
                 (", default: direct", "default"),

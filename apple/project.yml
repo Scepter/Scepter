@@ -61,7 +61,8 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: PacketTunnel/PacketTunnel-Bridging-Header.h
         HEADER_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../ffi/include']
         LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../target/aarch64-apple-ios/release']
-        OTHER_LDFLAGS: ['$(inherited)', '-lspectra_ffi']
+        # BoringSSL 是 C++ 写的，要链 libc++
+        OTHER_LDFLAGS: ['$(inherited)', '-lspectra_ffi', '-lc++']
         ENABLE_USER_SCRIPT_SANDBOXING: NO
     dependencies:
       - sdk: NetworkExtension.framework

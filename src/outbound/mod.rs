@@ -11,7 +11,9 @@
 
 mod direct;
 mod group;
+mod server;
 mod socks;
+mod trojan;
 
 use std::io;
 use std::net::SocketAddr;
@@ -20,7 +22,7 @@ use std::sync::Arc;
 use anyhow::Context;
 
 use crate::config::OutboundConfig;
-use crate::dial::{Dialer, Packet, Stream};
+use crate::dial::{Budget, Dialer, Packet, Stream};
 use crate::dns::Dns;
 use crate::session::{Address, Dial};
 
@@ -29,6 +31,7 @@ pub use group::{
     Group, GroupInfo, GroupSpec, Kind as GroupKind, MemberInfo, Picked, initial_selection,
 };
 pub use socks::Socks;
+pub use trojan::Trojan;
 
 /// 路由的结果、分组的成员都是它。clone 只是复制一个 `Arc`。
 #[derive(Clone)]
@@ -85,6 +88,7 @@ pub struct Node {
 enum Kind {
     Direct(Direct),
     Socks(Socks),
+    Trojan(Trojan),
 }
 
 impl Node {
@@ -98,6 +102,10 @@ impl Node {
             OutboundConfig::Socks(config) => (
                 &config.tag,
                 Socks::new(config, dns, dialer).map(Kind::Socks),
+            ),
+            OutboundConfig::Trojan(config) => (
+                &config.tag,
+                Trojan::new(config, dns, dialer).map(Kind::Trojan),
             ),
             OutboundConfig::Selector(_)
             | OutboundConfig::UrlTest(_)
@@ -116,15 +124,25 @@ impl Node {
         match &self.kind {
             Kind::Direct(o) => Ok(Box::new(o.connect(&self.tag, dial, dns).await?)),
             Kind::Socks(o) => Ok(Box::new(o.connect(dial.dst, dns).await?)),
+            Kind::Trojan(o) => o.connect(dial.dst, dns).await,
         }
     }
 
     /// 建一个 UDP 报文通道。同一个来源经过这个出站的所有 flow 共用它（见 tunnel/udp/mapping.rs）。
-    /// 通道只给一个 flow 用时，`to` 是它发往的地址，直连按它挑出站的网卡（见 [`Dialer::udp_unconnected`](crate::dial::Dialer::udp_unconnected)）。
-    pub async fn connect_packet(&self, dns: &Dns, to: Option<SocketAddr>) -> io::Result<Packet> {
+    /// - `to`：通道只给一个 flow 用时它发往的地址，直连按它挑出站的网卡（见 [`Dialer::udp_unconnected`](crate::dial::Dialer::udp_unconnected)）；
+    /// - `first`：建通道的那个 flow 的目标，trojan 写进请求头（有的服务器会看它）；
+    /// - `budget`：`limits.udp-buffer`。流上的通道读到大的帧时，先按它申请额度再收。
+    pub async fn connect_packet(
+        &self,
+        dns: &Dns,
+        to: Option<SocketAddr>,
+        first: &Address,
+        budget: &Budget,
+    ) -> io::Result<Packet> {
         match &self.kind {
             Kind::Direct(o) => o.connect_packet(to).await,
             Kind::Socks(o) => o.connect_packet(dns).await,
+            Kind::Trojan(o) => o.connect_packet(dns, first, budget).await,
         }
     }
 
@@ -134,6 +152,12 @@ impl Node {
         match &self.kind {
             Kind::Direct(o) => o.packet_targets(&self.tag, dial, dns).await,
             Kind::Socks(_) => Ok(vec![dial.dst.clone()]),
+            // 关掉了 UDP 的节点在这里就拒绝，不占通道名额、不握手
+            Kind::Trojan(o) if !o.udp() => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("出站 {} 没有开 UDP", self.tag),
+            )),
+            Kind::Trojan(_) => Ok(vec![dial.dst.clone()]),
         }
     }
 }

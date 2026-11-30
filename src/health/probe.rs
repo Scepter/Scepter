@@ -1,4 +1,4 @@
-//! 一次 HTTP 测试：经过节点拨到测试地址，发 `HEAD`，读到状态行为止。
+//! 一次 HTTP(S) 测试：经过节点拨到测试地址（https 再握一次 TLS），发 `HEAD`，读到状态行为止。
 //!
 //! 只连到代理服务器的端口不够：会漏掉认证、代理握手、远端解析和到测试站这一段。
 //! 延迟从开始拨号算到收到状态行；`timeout` 覆盖整个过程（解析、拨号、握手、写请求、读状态行）。
@@ -9,9 +9,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use super::{Condition, Failure};
+use crate::dial::Stream;
 use crate::dns::Dns;
 use crate::outbound::Node;
 use crate::session::{Address, Dial};
+use crate::transport::tls;
 
 /// 状态行（和跳过的 1xx 响应里每一行）最长多少字节，含行尾的 `\r`。
 const MAX_LINE: usize = 1024;
@@ -39,17 +41,26 @@ async fn attempt(node: &Node, condition: &Condition, dns: &Dns) -> Result<(), Fa
         inbound: None,
         resolved: None,
     };
-    let mut stream = node
+    let stream = node
         .connect(dial, dns)
         .await
         .map_err(|e| Failure::Dial(e.to_string()))?;
+    // https：在节点给的流上再握一次 TLS，外层（如果有）验证的是节点，这一层验证测试站
+    let mut stream: Stream = if url.https {
+        let tls = tls::connect_https(stream, &url.host)
+            .await
+            .map_err(|e| Failure::Dial(format!("TLS: {e}")))?;
+        Box::new(tls)
+    } else {
+        stream
+    };
     // Host 头：IPv6 要加方括号，非默认端口要带上
     let host = if url.host.contains(':') {
         format!("[{}]", url.host)
     } else {
         url.host.clone()
     };
-    let host = if url.port == 80 {
+    let host = if url.port == url.default_port() {
         host
     } else {
         format!("{host}:{}", url.port)
@@ -58,8 +69,13 @@ async fn attempt(node: &Node, condition: &Condition, dns: &Dns) -> Result<(), Fa
         "HEAD {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: spectra\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         url.path
     );
+    // flush：TLS、ws 这类带缓冲的流不 flush 可能一直不发，两边都在等
     stream
         .write_all(request.as_bytes())
+        .await
+        .map_err(|e| Failure::Dial(e.to_string()))?;
+    stream
+        .flush()
         .await
         .map_err(|e| Failure::Dial(e.to_string()))?;
     let status = read_status(&mut stream).await?;

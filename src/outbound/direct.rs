@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::net::{TcpStream, UdpSocket};
 
 use crate::config::{DirectResolveConfig, POLICY, Reuse};
-use crate::dial::{self, Dialer, Packet, PacketFuture, PacketRecv, PacketSend};
+use crate::dial::{self, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend};
 use crate::dns::{self, Dns, Late, Purpose, Query, Server};
 use crate::session::{Address, Dial};
 
@@ -144,7 +144,7 @@ struct DirectSend {
 }
 
 impl PacketSend for DirectSend {
-    fn send_to(&mut self, buf: &[u8], to: &Address) -> io::Result<()> {
+    fn send_to(&mut self, packet: Held, to: &Address) -> io::Result<()> {
         // 域名在 packet_targets 里已经换成了 IP
         let Address::Ip(addr) = to else {
             return Err(io::Error::new(
@@ -165,7 +165,7 @@ impl PacketSend for DirectSend {
             _ => *addr,
         };
         // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketSend 的约定
-        dial::udp_send_now(&self.socket, buf, Some(addr))
+        dial::udp_send_now(&self.socket, packet.data(), Some(addr))
     }
 }
 

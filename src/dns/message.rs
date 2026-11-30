@@ -648,6 +648,359 @@ fn incomplete() -> io::Error {
     invalid("报文不完整")
 }
 
+/// 记录类型：HTTPS（RFC 9460），ECH 的配置在它的 SvcParam 里。
+pub const TYPE_HTTPS: u16 = 65;
+/// SvcParam 的 key：mandatory、alpn、no-default-alpn、port、ipv4hint、ech、ipv6hint（RFC 9460 14.3.2）。
+const SVC_MANDATORY: u16 = 0;
+const SVC_PORT: u16 = 3;
+const SVC_ECH: u16 = 5;
+/// 我们认识的 key（mandatory 里出现别的就不能用这条记录）。
+const SVC_KNOWN: u16 = 6;
+
+/// 查 HTTPS 记录的请求：带 EDNS（声明能收 1232 字节，HTTPS 记录带地址提示时可能超过 512）。
+pub fn encode_https_query(id: u16, domain: &str) -> io::Result<Vec<u8>> {
+    let name = Name::encode(domain)?;
+    let mut buf = Vec::with_capacity(16 + name.0.len() + 11);
+    buf.extend_from_slice(&id.to_be_bytes());
+    buf.extend_from_slice(&FLAG_RECURSION_DESIRED.to_be_bytes());
+    // 问题数 1，附加数 1（OPT）
+    buf.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 1]);
+    buf.extend_from_slice(&name.0);
+    buf.extend_from_slice(&TYPE_HTTPS.to_be_bytes());
+    buf.extend_from_slice(&CLASS_IN.to_be_bytes());
+    // OPT：根名字、类型 41、class 是 UDP 报文上限、TTL 0（版本 0、不要 DNSSEC）、没有数据
+    buf.push(0);
+    buf.extend_from_slice(&TYPE_OPT.to_be_bytes());
+    buf.extend_from_slice(&EDNS_UDP_SIZE.to_be_bytes());
+    buf.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    Ok(buf)
+}
+
+/// HTTPS 记录查到的 ECH 配置。
+#[derive(Debug, PartialEq, Eq)]
+pub struct EchAnswer {
+    /// 能用的 ECHConfigList（原样，含 2 字节总长度），按优先级排好，外形检查过。
+    /// 空：没有能用的带 ech 的记录。
+    pub candidates: Vec<Vec<u8>>,
+    /// 能缓存多久（秒）。None = 不该缓存。
+    pub ttl: Option<u32>,
+}
+
+/// 一个 ECHConfigList 最长多少字节（多几个配置也就几百字节）。
+const MAX_ECH_LIST: usize = 4096;
+/// HTTPS 记录的应答最长多少字节。查询里声明的是 1232，收包缓冲却能收 64 KiB；
+/// 超过的直接报错，不让一个超大的应答在缓存里留下一堆候选。
+const MAX_HTTPS_RESPONSE: usize = 4096;
+/// CNAME 链最多几跳。
+const MAX_CNAME_HOPS: usize = 8;
+/// SvcParam：alpn、no-default-alpn、ipv4hint、ipv6hint。
+const SVC_ALPN: u16 = 1;
+const SVC_NO_DEFAULT_ALPN: u16 = 2;
+const SVC_IPV4HINT: u16 = 4;
+const SVC_IPV6HINT: u16 = 6;
+
+/// 从 HTTPS 记录的应答里取 ECH 配置（docs/design/tls.md 3.1）。`domain` 是查的名字，`port` 是要连的端口，
+/// `alpn`：节点 TLS 里发的 ALPN（空 = 不发），记录要能在 TCP 上和它对上。
+///
+/// - 校验同 [`decode_response`]：问题、opcode 对上；截断、错误码（含 EDNS 扩展错误码）报错；
+///   沿 CNAME 链走到末端（最多 8 跳），只看末端名字的记录；应答最长 4 KiB；
+/// - 有 AliasMode（优先级 0）的记录就整组不用（报错，第一版不跟别名）；
+/// - ServiceMode 的记录要和我们要连的端点相容：目标名是 `.` 或者就是这个名字、port 对得上、
+///   mandatory 里的 key 都认识且都在、TCP 上支持的 ALPN 和节点的对得上；ech 的外形对、不超过 4 KiB；
+/// - 能用的按优先级（数值小的在前）返回全部，不把几条拼起来。由调用方挑第一个 TLS 库认的。
+pub fn decode_https(buf: &[u8], domain: &str, port: u16, alpn: &[&[u8]]) -> io::Result<EchAnswer> {
+    let mut r = Reader { buf, pos: 0 };
+    let header = r.header()?;
+    if header.flags & FLAG_RESPONSE == 0 {
+        return Err(invalid("不是应答报文"));
+    }
+    // opcode 要是标准查询（0）
+    if (header.flags >> 11) & 0xf != 0 {
+        return Err(invalid("应答的 opcode 不对"));
+    }
+    let expected = Question {
+        name: Name::encode(domain)?,
+        qtype: TYPE_HTTPS,
+        qclass: CLASS_IN,
+    };
+    if r.question(header.questions)? != expected {
+        return Err(invalid(format!("应答对应的问题不是 {domain}")));
+    }
+    if header.flags & FLAG_TRUNCATED != 0 {
+        // 不是 InvalidData：服务器明确回答了，只是放不下。要马上报出来，不能当成坏包接着等到超时
+        return Err(io::Error::other(
+            "HTTPS 记录的应答被截断（暂不支持用 TCP 重查）",
+        ));
+    }
+    if buf.len() > MAX_HTTPS_RESPONSE {
+        return Err(io::Error::other(format!(
+            "HTTPS 记录的应答太大（{} 字节）",
+            buf.len()
+        )));
+    }
+    // 先把三个部分都读完：EDNS 的扩展错误码在附加部分的 OPT 里
+    let mut answers = Vec::new();
+    for _ in 0..header.answers {
+        answers.push(r.record()?);
+    }
+    let mut soas = Vec::new();
+    for _ in 0..header.authorities {
+        let record = r.record()?;
+        if record.class == CLASS_IN && record.rtype == TYPE_SOA {
+            let minimum = r.soa_minimum(&record)?;
+            soas.push((record.owner.clone(), record.ttl, minimum));
+        }
+    }
+    // OPT：最多一个，名字是根，数据要完整、选项的边界要对（RFC 6891 6.1.1）
+    let mut extended = 0u16;
+    let mut opts = 0;
+    for _ in 0..header.additionals {
+        let (root, rtype, ttl, data) = r.raw_record()?;
+        let data = data?;
+        if rtype != TYPE_OPT {
+            continue;
+        }
+        opts += 1;
+        if !root || opts > 1 {
+            return Err(invalid("OPT 记录不对（不是根名字，或者不止一个）"));
+        }
+        let mut rest = data;
+        while !rest.is_empty() {
+            let (head, tail) = rest.split_first_chunk::<4>().ok_or_else(incomplete)?;
+            let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+            rest = tail.get(len..).ok_or_else(incomplete)?;
+        }
+        extended = (ttl >> 24) as u16;
+    }
+    let rcode = (extended << 4) | (header.flags & 0x000f);
+    let nxdomain = match rcode {
+        0 => false,
+        3 => true,
+        RCODE_BADVERS => return Err(io::Error::other("服务器不支持这个 EDNS 版本")),
+        code => return Err(io::Error::other(format!("服务器返回错误码 {code}"))),
+    };
+
+    let mut cnames: Vec<(Name, &Record)> = Vec::new();
+    let mut records = Vec::new();
+    for record in &answers {
+        if record.class != CLASS_IN {
+            continue;
+        }
+        if record.rtype == TYPE_CNAME {
+            let target = r.cname(record)?;
+            // 一个名字只能有一个 CNAME
+            if cnames.iter().any(|(_, c)| c.owner == record.owner) {
+                return Err(invalid("同一个名字有多个 CNAME"));
+            }
+            cnames.push((target, record));
+        } else if record.rtype == TYPE_HTTPS {
+            records.push(record);
+        }
+    }
+    let mut name = expected.name;
+    let mut min_ttl = u32::MAX;
+    let mut hops = 0;
+    while let Some((target, record)) = cnames.iter().find(|(_, c)| c.owner == name) {
+        hops += 1;
+        if hops > MAX_CNAME_HOPS {
+            return Err(invalid("CNAME 链太长或者绕成了环"));
+        }
+        min_ttl = min_ttl.min(record.ttl);
+        name = target.clone();
+    }
+    let rrset: Vec<_> = if nxdomain {
+        Vec::new()
+    } else {
+        records.into_iter().filter(|r| r.owner == name).collect()
+    };
+    if !rrset.is_empty() {
+        let mut candidates = Vec::new();
+        for record in &rrset {
+            match service_ech(record.data, &name, port, alpn)? {
+                Service::Alias => {
+                    return Err(io::Error::other(
+                        "HTTPS 记录是 AliasMode（指向别的名字），暂不支持",
+                    ));
+                }
+                Service::Unusable => {}
+                Service::Ech(priority, ech) => candidates.push((priority, ech.to_vec())),
+            }
+        }
+        candidates.sort_by_key(|(priority, _)| *priority);
+        let ttl = rrset.iter().map(|r| r.ttl).min().unwrap_or(0);
+        return Ok(EchAnswer {
+            candidates: candidates.into_iter().map(|(_, ech)| ech).collect(),
+            ttl: Some(min_ttl.min(ttl)),
+        });
+    }
+    // 没有记录（NXDOMAIN 或者 NODATA）：按链末端所在区的 SOA 缓存，也不能超过别名的 TTL；没有 SOA 不缓存
+    let ttl = soas
+        .iter()
+        .find(|(owner, _, _)| name.is_under(owner))
+        .map(|(_, ttl, minimum)| (*ttl).min(sanitize_ttl(*minimum)).min(min_ttl));
+    Ok(EchAnswer {
+        candidates: Vec::new(),
+        ttl,
+    })
+}
+
+enum Service<'a> {
+    /// AliasMode。
+    Alias,
+    /// 和要连的端点不相容，或者没有 ech。
+    Unusable,
+    /// （优先级，ech 的值）。
+    Ech(u16, &'a [u8]),
+}
+
+/// 解析一条 HTTPS 记录的数据（RFC 9460 2.2）。格式不对是 InvalidData。
+fn service_ech<'a>(
+    data: &'a [u8],
+    owner: &Name,
+    port: u16,
+    node_alpn: &[&[u8]],
+) -> io::Result<Service<'a>> {
+    let bad = || invalid("HTTPS 记录的格式不对");
+    let (priority, mut rest) = data.split_first_chunk::<2>().ok_or_else(bad)?;
+    let priority = u16::from_be_bytes(*priority);
+    // 目标名：不压缩（RFC 9460 2.2），连最后的 0 一起不超过 255 字节
+    let mut target = Vec::new();
+    loop {
+        let (&len, tail) = rest.split_first().ok_or_else(bad)?;
+        target.push(len);
+        if target.len() > MAX_NAME {
+            return Err(bad());
+        }
+        if len == 0 {
+            rest = tail;
+            break;
+        }
+        if len & 0xc0 != 0 || tail.len() < usize::from(len) {
+            return Err(bad());
+        }
+        target.extend(
+            tail[..usize::from(len)]
+                .iter()
+                .map(|b| b.to_ascii_lowercase()),
+        );
+        rest = &tail[usize::from(len)..];
+    }
+    if priority == 0 {
+        return Ok(Service::Alias);
+    }
+    // "." 就是记录自己的名字；写成自己的完整名字也是同一个端点；别的端点我们连不了
+    let same_endpoint = target == [0] || target == owner.0;
+    let mut params: Vec<(u16, &[u8])> = Vec::new();
+    while !rest.is_empty() {
+        let (head, tail) = rest.split_first_chunk::<4>().ok_or_else(bad)?;
+        let key = u16::from_be_bytes([head[0], head[1]]);
+        let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+        let value = tail.get(..len).ok_or_else(bad)?;
+        rest = &tail[len..];
+        // key 必须严格升序（也就不会重复）
+        if params.last().is_some_and(|(last, _)| key <= *last) {
+            return Err(bad());
+        }
+        params.push((key, value));
+    }
+    let get = |key: u16| params.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    // mandatory：严格升序、不含 0 自己、每个都在这条记录里、都是我们认识的（RFC 9460 8）
+    if let Some(list) = get(SVC_MANDATORY) {
+        if list.is_empty() || list.len() % 2 != 0 {
+            return Err(bad());
+        }
+        let keys: Vec<u16> = list
+            .chunks(2)
+            .map(|k| u16::from_be_bytes([k[0], k[1]]))
+            .collect();
+        if keys.windows(2).any(|w| w[0] >= w[1]) || keys.contains(&SVC_MANDATORY) {
+            return Err(bad());
+        }
+        if keys.iter().any(|k| *k > SVC_KNOWN || get(*k).is_none()) {
+            return Ok(Service::Unusable);
+        }
+    }
+    // ALPN：记录支持 alpn 里的这些，加上默认的 http/1.1（除非 no-default-alpn，它必须为空且有 alpn）
+    let mut alpns = Vec::new();
+    if let Some(list) = get(SVC_ALPN) {
+        let mut rest = list;
+        while let Some((&len, tail)) = rest.split_first() {
+            let len = usize::from(len);
+            if len == 0 || tail.len() < len {
+                return Err(bad());
+            }
+            alpns.push(&tail[..len]);
+            rest = &tail[len..];
+        }
+        if alpns.is_empty() {
+            return Err(bad());
+        }
+    }
+    let no_default = match get(SVC_NO_DEFAULT_ALPN) {
+        Some([]) if !alpns.is_empty() => true,
+        Some(_) => return Err(bad()),
+        None => false,
+    };
+    // 我们走 TCP：h3（QUIC）的不算。记录在 TCP 上支持的 ALPN 要和节点发的对上；节点不发 ALPN 时有就行
+    let mut tcp_alpns: Vec<&[u8]> = alpns
+        .iter()
+        .copied()
+        .filter(|a| *a != b"h3" && !a.starts_with(b"h3-"))
+        .collect();
+    if !no_default {
+        tcp_alpns.push(b"http/1.1");
+    }
+    let alpn_ok = if node_alpn.is_empty() {
+        !tcp_alpns.is_empty()
+    } else {
+        node_alpn.iter().any(|a| tcp_alpns.contains(a))
+    };
+    // ipv4hint / ipv6hint：不用它们（照样连配置的地址），但格式要对
+    for (key, unit) in [(SVC_IPV4HINT, 4usize), (SVC_IPV6HINT, 16)] {
+        if let Some(v) = get(key)
+            && (v.is_empty() || v.len() % unit != 0)
+        {
+            return Err(bad());
+        }
+    }
+    let port_ok = match get(SVC_PORT) {
+        Some(p) => <[u8; 2]>::try_from(p).map_err(|_| bad())? == port.to_be_bytes(),
+        None => true,
+    };
+    let Some(ech) = get(SVC_ECH) else {
+        return Ok(Service::Unusable);
+    };
+    if !same_endpoint || !port_ok || !alpn_ok {
+        return Ok(Service::Unusable);
+    }
+    // ech 的外形：2 字节总长度 + 若干个（版本 2 字节，长度 2 字节，内容）；太长、不对的这条不用
+    if ech.len() > MAX_ECH_LIST || !ech_list_shape(ech) {
+        return Ok(Service::Unusable);
+    }
+    Ok(Service::Ech(priority, ech))
+}
+
+/// ECHConfigList 的外形对不对。
+fn ech_list_shape(list: &[u8]) -> bool {
+    let Some((len, mut rest)) = list.split_first_chunk::<2>() else {
+        return false;
+    };
+    if usize::from(u16::from_be_bytes(*len)) != rest.len() || rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let Some((head, body)) = rest.split_first_chunk::<4>() else {
+            return false;
+        };
+        let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+        if body.len() < len {
+            return false;
+        }
+        rest = &body[len..];
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,5 +1279,200 @@ mod tests {
         resp.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 60]);
         let answer = decode_response(&resp, "a.bc", RecordType::A).unwrap();
         assert_eq!(answer.ttl, Some(60));
+    }
+
+    /// HTTPS 记录的应答：头部 + 问题（a.bc，类型 65）+ 回答。
+    fn https_response(answers: &[Vec<u8>], flags: u16) -> Vec<u8> {
+        let mut out = vec![0x12, 0x34];
+        out.extend_from_slice(&(0x8180 | flags).to_be_bytes());
+        out.extend_from_slice(&[0, 1]);
+        out.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&[1, b'a', 2, b'b', b'c', 0, 0, 65, 0, 1]);
+        for a in answers {
+            out.extend_from_slice(a);
+        }
+        out
+    }
+
+    /// 一条 a.bc 的 HTTPS 记录（名字指回问题，偏移 12）。`params` 是（key，值）。
+    fn https_record(priority: u16, target: &[u8], params: &[(u16, &[u8])], ttl: u32) -> Vec<u8> {
+        let mut data = priority.to_be_bytes().to_vec();
+        data.extend_from_slice(target);
+        for (k, v) in params {
+            data.extend_from_slice(&k.to_be_bytes());
+            data.extend_from_slice(&(v.len() as u16).to_be_bytes());
+            data.extend_from_slice(v);
+        }
+        let mut out = vec![0xc0, 12, 0, 65, 0, 1];
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend(data);
+        out
+    }
+
+    /// ws 节点发的 ALPN。
+    const WS: &[&[u8]] = &[b"http/1.1"];
+
+    #[test]
+    fn https_ech() {
+        let q = encode_https_query(0x1234, "a.bc").unwrap();
+        assert_eq!(&q[q.len() - 11..q.len() - 8], &[0, 0, 41], "带 OPT");
+        let ech1: &[u8] = &[0, 5, 0xfe, 0x0d, 0, 1, 0xaa];
+        let ech2: &[u8] = &[0, 5, 0xfe, 0x0d, 0, 1, 0xbb];
+        // 两条：优先级 2 的和 1 的，按优先级排
+        let resp = https_response(
+            &[
+                https_record(2, &[0], &[(1, b"\x02h2"), (5, ech2)], 300),
+                https_record(1, &[0], &[(1, b"\x08http/1.1"), (5, ech1)], 60),
+            ],
+            0,
+        );
+        let a = decode_https(&resp, "a.bc", 443, WS).unwrap();
+        assert_eq!(a.candidates, vec![ech1.to_vec(), ech2.to_vec()]);
+        assert_eq!(a.ttl, Some(60));
+
+        let one = |params: &[(u16, &[u8])], target: &[u8], alpn: &[&[u8]]| {
+            let resp = https_response(&[https_record(1, target, params, 30)], 0);
+            decode_https(&resp, "a.bc", 443, alpn)
+        };
+        let usable = |params: &[(u16, &[u8])], target: &[u8]| {
+            !one(params, target, WS).unwrap().candidates.is_empty()
+        };
+        assert!(usable(&[(5, ech1)], &[0]));
+        // 目标名写成自己的完整名字也是同一个端点；别的端点不用
+        assert!(usable(&[(5, ech1)], &[1, b'a', 2, b'b', b'c', 0]));
+        assert!(!usable(&[(5, ech1)], &[1, b'x', 0]));
+        // port
+        assert!(usable(&[(3, &[1, 0xbb]), (5, ech1)], &[0]));
+        assert!(!usable(&[(3, &[0x20, 0xfb]), (5, ech1)], &[0]));
+        // mandatory：认识且在的可以；不认识的、不在的不行；格式不对是错误
+        assert!(usable(&[(0, &[0, 5]), (5, ech1)], &[0]));
+        assert!(!usable(&[(0, &[0, 9]), (5, ech1), (9, b"")], &[0]));
+        assert!(
+            !usable(&[(0, &[0, 3]), (5, ech1)], &[0]),
+            "mandatory 的 port 不在"
+        );
+        assert!(
+            one(&[(0, &[0, 0]), (5, ech1)], &[0], WS).is_err(),
+            "mandatory 含自己"
+        );
+        assert!(
+            one(&[(0, &[0, 5, 0, 3]), (3, &[1, 0xbb]), (5, ech1)], &[0], WS).is_err(),
+            "mandatory 不升序"
+        );
+        // ALPN：只有 h2、没有 no-default-alpn 时默认还有 http/1.1
+        assert!(usable(&[(1, b"\x02h2"), (5, ech1)], &[0]));
+        // 只有 h3（QUIC）：TCP 上用不了，不管节点发不发 ALPN
+        let h3_only: &[(u16, &[u8])] = &[(1, b"\x02h3"), (2, b""), (5, ech1)];
+        assert!(!usable(h3_only, &[0]));
+        assert!(one(h3_only, &[0], &[]).unwrap().candidates.is_empty());
+        // 纯 TLS 节点发 h2：记录要在 TCP 上支持 h2
+        let h2_node: &[&[u8]] = &[b"h2"];
+        assert!(
+            one(&[(1, b"\x02h2"), (5, ech1)], &[0], h2_node)
+                .unwrap()
+                .candidates
+                .len()
+                == 1
+        );
+        assert!(
+            one(&[(5, ech1)], &[0], h2_node)
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
+        assert!(
+            one(&[(2, b""), (5, ech1)], &[0], WS).is_err(),
+            "no-default-alpn 没有 alpn"
+        );
+        // hint 的长度不对是错误
+        assert!(one(&[(4, &[1, 2, 3]), (5, ech1)], &[0], WS).is_err());
+        assert!(one(&[(5, ech1), (6, &[0; 15])], &[0], WS).is_err());
+        assert!(usable(&[(4, &[1, 2, 3, 4]), (5, ech1)], &[0]));
+        // ech 的外形不对：这条不用
+        assert!(!usable(&[(5, &[0, 9, 1])], &[0]));
+        // 没有 ech：没有候选，按记录的 TTL 缓存
+        assert_eq!(
+            one(&[(1, b"\x02h2")], &[0], WS).unwrap(),
+            EchAnswer {
+                candidates: vec![],
+                ttl: Some(30)
+            }
+        );
+        // AliasMode：整组都不用，报错
+        let alias = https_response(
+            &[
+                https_record(0, &[1, b'x', 0], &[], 30),
+                https_record(1, &[0], &[(5, ech1)], 30),
+            ],
+            0,
+        );
+        let e = decode_https(&alias, "a.bc", 443, WS).unwrap_err();
+        assert_ne!(e.kind(), io::ErrorKind::InvalidData);
+        // 格式不对：key 不升序、重复、长度不对
+        assert!(one(&[(5, ech1), (1, b"\x02h2")], &[0], WS).is_err());
+        assert!(one(&[(5, ech1), (5, ech1)], &[0], WS).is_err());
+        let mut broken = https_record(1, &[0], &[(5, ech1)], 30);
+        broken.pop();
+        assert!(decode_https(&https_response(&[broken], 0), "a.bc", 443, WS).is_err());
+        // 截断：不是 InvalidData（马上报错，不当成坏包等到超时）
+        let e = decode_https(&https_response(&[], 0x0200), "a.bc", 443, WS).unwrap_err();
+        assert_ne!(e.kind(), io::ErrorKind::InvalidData);
+        // NXDOMAIN：就算带了记录也不用
+        let nx = https_response(&[https_record(1, &[0], &[(5, ech1)], 30)], 3);
+        assert!(
+            decode_https(&nx, "a.bc", 443, WS)
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
+        // 太大的应答
+        let mut huge = https_response(&[https_record(1, &[0], &[(5, ech1)], 30)], 0);
+        huge.resize(MAX_HTTPS_RESPONSE + 1, 0);
+        assert!(
+            decode_https(&huge, "a.bc", 443, WS)
+                .unwrap_err()
+                .to_string()
+                .contains("太大")
+        );
+        // 问的不是这个名字
+        assert_eq!(
+            decode_https(&resp, "x.bc", 443, WS).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    /// 加一条 OPT（附加部分）：TTL 最高字节是扩展错误码，`data` 是选项。
+    fn with_opt(mut resp: Vec<u8>, extended: u8, data: &[u8]) -> Vec<u8> {
+        resp[11] += 1;
+        resp.extend_from_slice(&[0, 0, 41, 4, 0xd0, extended, 0, 0, 0]);
+        resp.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        resp.extend_from_slice(data);
+        resp
+    }
+
+    /// EDNS 的扩展错误码（BADVERS 的低 4 位是 0）不能当成成功；OPT 要唯一、完整。
+    #[test]
+    fn https_extended_rcode() {
+        let ech: &[u8] = &[0, 5, 0xfe, 0x0d, 0, 1, 0xaa];
+        let base = https_response(&[https_record(1, &[0], &[(5, ech)], 30)], 0);
+        let e = decode_https(&with_opt(base.clone(), 1, &[]), "a.bc", 443, WS).unwrap_err();
+        assert!(e.to_string().contains("EDNS"), "{e}");
+        // 一个正常的 OPT（带一个选项）可以
+        let ok = with_opt(base.clone(), 0, &[0, 10, 0, 2, 1, 2]);
+        assert_eq!(
+            decode_https(&ok, "a.bc", 443, WS).unwrap().candidates.len(),
+            1
+        );
+        // 两个 OPT
+        let two = with_opt(with_opt(base.clone(), 0, &[]), 1, &[]);
+        assert!(decode_https(&two, "a.bc", 443, WS).is_err());
+        // OPT 的数据被截断、选项的长度超出
+        let mut cut = with_opt(base.clone(), 0, &[0, 10, 0, 2, 1, 2]);
+        cut.pop();
+        assert!(decode_https(&cut, "a.bc", 443, WS).is_err());
+        let bad_option = with_opt(base, 0, &[0, 10, 0, 9, 1, 2]);
+        assert!(decode_https(&bad_option, "a.bc", 443, WS).is_err());
     }
 }

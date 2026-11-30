@@ -11,6 +11,8 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 # Xcode 设的这些变量会让 build.rs、过程宏这些主机上的代码按 iOS 编译
 unset SDKROOT PLATFORM_NAME IPHONEOS_DEPLOYMENT_TARGET TARGETED_DEVICE_FAMILY
+# C/C++ 依赖（BoringSSL）按 App 的最低系统版本编，不然默认是 SDK 的版本，链接时报版本不对；和 project.yml 的 deploymentTarget 一致
+export IPHONEOS_DEPLOYMENT_TARGET=17.0
 
 PROFILE="${PROFILE:-release}"
 if [ "$PROFILE" = release ]; then

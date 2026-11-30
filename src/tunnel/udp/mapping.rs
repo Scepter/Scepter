@@ -11,8 +11,8 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
-use super::{Held, Reply, answer_dns, deliver};
-use crate::dial::{self, Packet, PacketRecv, PacketSend};
+use super::{Reply, answer_dns, deliver};
+use crate::dial::{self, Budget, Held, Packet, PacketRecv, PacketSend};
 use crate::dns::Lease;
 use crate::outbound::Node;
 use crate::session::{Address, Metadata, Network};
@@ -307,7 +307,7 @@ impl Mapping {
             FlowState::Forward { channel, targets } => {
                 match self.channels.get_mut(channel) {
                     Some(Channel::Ready { conn, .. }) => {
-                        transmit(conn.as_mut(), targets, &data.data, self.source)
+                        transmit(conn.as_mut(), targets, data, self.source)
                     }
                     // 通道还在建立。通道关闭时会一起删掉用它的 flow，正常不会是 None
                     _ => flow.hold(data),
@@ -518,6 +518,7 @@ impl Mapping {
                             Address::Ip(addr) if overridden => Some(*addr),
                             _ => None,
                         };
+                        let first = targets[0].clone();
                         flow.state = FlowState::Forward {
                             channel: channel.clone(),
                             targets,
@@ -527,7 +528,7 @@ impl Mapping {
                                 flush(flow, conn.as_mut(), self.source)
                             }
                             Some(Channel::Connecting { .. }) => {}
-                            None => self.connect(node, channel, to),
+                            None => self.connect(node, channel, to, first),
                         }
                     }
                     // 删掉 flow，下一个包会重新路由
@@ -597,8 +598,14 @@ impl Mapping {
 
     /// 建立经过 `node` 的通道。通道一般被很多 flow 共用，
     /// 所以有自己的时限，不算在哪个 flow 的路由时限里。
-    /// `to` 见 [`Node::connect_packet`]。
-    fn connect(&mut self, node: Arc<Node>, channel: ChannelKey, to: Option<SocketAddr>) {
+    /// `to`、`first` 见 [`Node::connect_packet`]。
+    fn connect(
+        &mut self,
+        node: Arc<Node>,
+        channel: ChannelKey,
+        to: Option<SocketAddr>,
+        first: Address,
+    ) {
         // 全内核的通道个数有上限：每个通道一个 socket、一块收包缓冲，socks 的还有一条控制连接。
         // 满了就不建，等它的 flow 删掉、下一个包重新路由；已有的通道和映射不受影响
         let permits = self.tunnel.udp_channels.clone();
@@ -630,12 +637,18 @@ impl Mapping {
             .insert(channel.clone(), Channel::Connecting { generation, permit });
         let tunnel = self.tunnel.clone();
         self.spawn(async move {
-            let result =
-                tokio::time::timeout(CONNECT_TIMEOUT, node.connect_packet(&tunnel.dns, to))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(io::Error::new(io::ErrorKind::TimedOut, "建立 UDP 通道超时"))
-                    });
+            let budget = {
+                let rejects = tunnel.clone();
+                Budget::new(tunnel.udp_buffer.clone(), move || {
+                    rejects.reject(Reject::UdpBuffer)
+                })
+            };
+            let connect = node.connect_packet(&tunnel.dns, to, &first, &budget);
+            let result = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "建立 UDP 通道超时"))
+                });
             Event::Connected {
                 channel,
                 generation,
@@ -667,12 +680,12 @@ fn flush(flow: &mut Flow, conn: &mut dyn PacketSend, source: SocketAddr) {
         return;
     };
     for data in flow.pending.drain(..) {
-        transmit(conn, targets, &data.data, source);
+        transmit(conn, targets, data, source);
     }
 }
 
 /// 把 flow 的一个包发往 `targets[0]`。发送失败只丢这一个包：UDP 本来就可能丢包，通道还能继续用。
-fn transmit(conn: &mut dyn PacketSend, targets: &mut [Address], data: &[u8], source: SocketAddr) {
+fn transmit(conn: &mut dyn PacketSend, targets: &mut [Address], data: Held, source: SocketAddr) {
     let Err(e) = conn.send_to(data, &targets[0]) else {
         return;
     };
@@ -866,7 +879,7 @@ limits: { udp-timeout: 3m }";
     struct Nop;
 
     impl PacketSend for Nop {
-        fn send_to(&mut self, _: &[u8], _: &Address) -> io::Result<()> {
+        fn send_to(&mut self, _: Held, _: &Address) -> io::Result<()> {
             Ok(())
         }
     }
