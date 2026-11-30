@@ -19,7 +19,7 @@ enum SharedLock {
         // 不阻塞地试：等锁期间后台时间用完就不再等（阻塞的 flock 没法取消）。
         // 每次试之前先进 gate：拿到锁的那一刻就已经在 gate 里，后台时间不会在这之间被交还
         while true {
-            guard gate?.enter() ?? true else { throw spectraError("App 进入后台，没有完成") }
+            guard gate?.enter() ?? true else { throw spectraError(gate?.refusal ?? "") }
             if flock(fd, LOCK_EX | LOCK_NB) == 0 { break }
             let error = errno
             gate?.leave()
@@ -47,6 +47,26 @@ protocol LockGate: AnyObject, Sendable {
     func enter() -> Bool
     /// 没拿到锁、或者放开锁之后调用。
     func leave()
+    /// `enter` 返回 false 时报的错。
+    var refusal: String { get }
+}
+
+extension LockGate {
+    var refusal: String { "App 进入后台，没有完成" }
+}
+
+/// 等锁有个期限：到了就不再等（扩展在生命周期队列上保存选择时用，不能让队列一直等锁，docs/design/app-ipc.md 第 4 节）。
+/// 只限制等锁，拿到锁之后照常做完。
+final class DeadlineGate: LockGate, @unchecked Sendable {
+    private let deadline: DispatchTime
+
+    init(seconds: Double) {
+        deadline = .now() + seconds
+    }
+
+    func enter() -> Bool { DispatchTime.now() < deadline }
+    func leave() {}
+    var refusal: String { "等共享锁超时" }
 }
 
 /// 扩展启动时一次取定的输入：配置和保存的选择在同一次持锁里读出来。
@@ -56,8 +76,9 @@ struct StartInputs {
     /// 选择文件读不出来或者坏了：当作没有，照常启动，记一条警告。
     let selectionProblem: String?
 
+    /// 等锁最多 10 秒：生命周期队列不能一直等（停止也排在它后面），等不到就让这次启动失败。
     static func read() throws -> StartInputs {
-        try SharedLock.run {
+        try SharedLock.run(gate: DeadlineGate(seconds: 10)) {
             let config = try Data(contentsOf: AppGroup.file(AppGroup.configFile))
             let saved = SavedSelections.load()
             return StartInputs(config: config, selections: saved.selections, selectionProblem: saved.problem)

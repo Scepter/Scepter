@@ -5,6 +5,8 @@ struct ConfigurationFile {
     let size: Int
     let modified: Date?
     let text: String
+    /// 内容的摘要：和扩展正在用的（RunInfo.configDigest）比，不一样就是新配置下次启动使用。
+    let digest: Data
 
     static func current() throws -> Self? {
         let url = try AppGroup.file(AppGroup.configFile)
@@ -13,7 +15,7 @@ struct ConfigurationFile {
             let name = UserDefaults(suiteName: AppGroup.id)?.string(forKey: AppGroup.importedNameKey)
             return try Self(name: name ?? AppGroup.configFile, size: data.count,
                             modified: url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                            text: AppGroup.configText(data))
+                            text: AppGroup.configText(data), digest: configDigest(data))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         }

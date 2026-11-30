@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import UIKit
 
@@ -85,7 +84,7 @@ enum GroupPreview {
     }
 
     private static func digest(_ data: Data) -> Data {
-        Data(SHA256.hash(data: data))
+        configDigest(data)
     }
 }
 
@@ -103,16 +102,22 @@ func withBackgroundTime<T>(_ work: @escaping @Sendable (_ gate: LockGate) throws
 }
 
 /// 一次后台时间和锁的进出。状态在后台线程（锁）和主线程（过期回调）之间共享，用 NSLock 保护。
+/// 过期时谁都不能再进去。在锁里的（只是读写小文件，毫秒级）等它出来、放开锁再交还：
+/// 正常情况下在过期回调返回之前就交还了；等了 1 秒还在锁里（不应该发生）就不在回调里交还，留给它出锁时交还
+/// ——持着锁交还后台时间会因为 0xdead10cc 被杀，不交还也会被杀，后者至少给了它做完的机会。
+/// `endBackgroundTask` 可以在任何线程上调。
 private final class BackgroundGate: LockGate, @unchecked Sendable {
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var id = UIBackgroundTaskIdentifier.invalid
     private var expired = false
     private var inside = false
 
-    func start(_ id: UIBackgroundTaskIdentifier) { lock.withLock { self.id = id } }
+    func start(_ id: UIBackgroundTaskIdentifier) {
+        condition.withLock { self.id = id }
+    }
 
     func enter() -> Bool {
-        lock.withLock {
+        condition.withLock {
             guard !expired else { return false }
             inside = true
             return true
@@ -120,28 +125,29 @@ private final class BackgroundGate: LockGate, @unchecked Sendable {
     }
 
     func leave() {
-        let end = lock.withLock { () -> Bool in
+        let late = condition.withLock { () -> Bool in
             inside = false
+            condition.broadcast()
             return expired
         }
-        // 过期时在锁里，过期回调没有交还，出来后交还
-        if end { DispatchQueue.main.async { self.finish() } }
+        // 过期回调没等到它出来：出来后交还
+        if late { finish() }
     }
 
-    /// 过期回调（主线程）：不在锁里就马上交还，在锁里就等 `leave`。
-    @MainActor
+    /// 过期回调（主线程）：不再让人进去；在锁里的等它出来（最多 1 秒，锁里只有小文件读写），再交还。
     func expire() {
-        let now = lock.withLock { () -> Bool in
+        let out = condition.withLock { () -> Bool in
             expired = true
+            let limit = Date().addingTimeInterval(1)
+            while inside, condition.wait(until: limit) {}
             return !inside
         }
-        if now { finish() }
+        if out { finish() }
     }
 
     /// 交还后台时间，只交一次。
-    @MainActor
     func finish() {
-        let id = lock.withLock { () -> UIBackgroundTaskIdentifier in
+        let id = condition.withLock { () -> UIBackgroundTaskIdentifier in
             let id = self.id
             self.id = .invalid
             return id

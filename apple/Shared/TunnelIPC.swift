@@ -1,0 +1,122 @@
+import CryptoKit
+import Foundation
+
+// App 和扩展之间的消息协议（docs/design/app-ipc.md 第 3 节）。两端编进同一份源码，JSON 编码。
+
+enum TunnelIPC {
+    /// 协议版本。App 更新后旧的扩展进程会一直跑到隧道重启，两边版本不同是正常情况：扩展回 `unsupported`。
+    static let version = 1
+}
+
+/// 扩展每次成功启动内核时生成，停止时丢掉。带状态的回复都带着它。
+/// 只用 `id` 判断是不是同一次运行；`started` 是墙钟，只用于显示，不用来比较新旧（时钟可能被调）。
+struct RunInfo: Codable, Equatable, Sendable {
+    let id: UUID
+    let started: Date
+    /// 这次运行用的配置内容的 SHA-256：和磁盘上的不一样时，新配置下次启动使用。
+    let configDigest: Data
+}
+
+/// 先解的最小信封：版本对不上（或者正文解不开）时也能拿到 id、按版本回复（docs/design/app-ipc.md 3.1）。
+struct TunnelEnvelope: Codable, Sendable {
+    /// 没有这个字段的是协议版本 1 之前的扩展（回复里没有信封）。
+    let version: Int?
+    let id: UInt64?
+}
+
+/// App 经 sendProviderMessage 发给扩展的请求。
+struct TunnelRequest: Codable, Sendable {
+    var version = TunnelIPC.version
+    /// App 内单调递增，只用于日志关联。
+    let id: UInt64
+    /// App 认为扩展正在跑的那一次运行。有副作用的命令必须带，扩展核对不上就不执行。
+    let run: UUID?
+    let command: TunnelCommand
+}
+
+enum TunnelCommand: Codable, Sendable {
+    /// 读全量分组快照。
+    case groups
+    /// 切换 selector，回复切换、保存的结果和之后取的一份快照。
+    case select(group: String, member: String)
+    /// 测一轮分组，测完（或者中断）才回复，测完时带新的快照。
+    case probe(group: String)
+
+    /// 有副作用：必须带 run。
+    var mutates: Bool {
+        if case .groups = self { return false }
+        return true
+    }
+
+    /// 日志里的名字（不带分组、成员名）。
+    var name: String {
+        switch self {
+        case .groups: "groups"
+        case .select: "select"
+        case .probe: "probe"
+        }
+    }
+}
+
+struct TunnelReply: Codable, Sendable {
+    var version = TunnelIPC.version
+    let id: UInt64
+    let result: TunnelResult
+}
+
+enum TunnelResult: Codable, Sendable {
+    case groups(GroupsSnapshot)
+    /// 切换已经生效。`saveError` 不为空时没能写进选择文件，下次启动不会用这个选择。
+    /// `snapshot` 是切换、保存之后取的一次采样（取不到时是 nil）：外层自动分组由内核异步重新算，可能还没跟上。
+    case selected(snapshot: GroupsSnapshot?, saveError: String?)
+    case failure(TunnelFailure)
+}
+
+/// 扩展在一次运行里的全量分组快照。
+struct GroupsSnapshot: Codable, Sendable {
+    let run: RunInfo
+    /// 这次运行里扩展每取一次快照就加一（都在扩展的串行队列上取）。只在同一次运行里比较，越大越新。
+    let revision: UInt64
+    let groups: [GroupState]
+}
+
+struct TunnelFailure: Codable, Error, LocalizedError, Sendable {
+    enum Kind: String, Codable, Sendable {
+        /// 扩展里没有运行中的内核。
+        case notRunning
+        /// 命令带的 run 不是现在这一次，没有执行。
+        case staleRun
+        /// 协议版本不同或者解不开。
+        case unsupported
+        /// 请求不合法（成员不存在、分组不能切换、名字里有 NUL）。
+        case invalid
+        /// 内核返回的错误。
+        case kernel
+        /// 长操作没做完就停了。
+        case interrupted
+        /// App 一侧：没发出去（`sendProviderMessage` 抛错）。扩展肯定没收到，命令没有执行。
+        case unsent
+        /// App 一侧：扩展没有回复（回调 nil）、超时。扩展可能已经执行了：命令的结果未知。
+        case transport
+        /// App 一侧：没发出去，系统说 VPN 配置过时了（`NEVPNError.configurationStale`），要重读。
+        case staleConfiguration
+    }
+
+    let kind: Kind
+    let message: String
+
+    init(_ kind: Kind, _ message: String) {
+        self.kind = kind
+        self.message = message
+    }
+
+    var errorDescription: String? { message }
+
+    /// 只读请求遇到它可以再试一次。
+    var isTransient: Bool { [.transport, .unsent, .staleConfiguration, .notRunning].contains(kind) }
+}
+
+/// 配置内容的摘要，App（判断新配置是否在用、校验预选）和扩展（RunInfo）用同一个函数。
+func configDigest(_ data: Data) -> Data {
+    Data(SHA256.hash(data: data))
+}

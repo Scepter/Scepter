@@ -15,7 +15,8 @@ struct PolicyPage: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var groups: [PolicyGroup] {
-        PolicyGroup.groups(from: vpn.groups, version: vpn.groupsVersion, probes: vpn.probes)
+        guard let policy = vpn.policy else { return [] }
+        return PolicyGroup.groups(from: policy.groups, origin: policy.origin, probes: vpn.probes)
     }
 
     var body: some View {
@@ -94,16 +95,38 @@ struct PolicyPage: View {
 
     // MARK: 状态
 
-    /// 没连接、连好了都不写；连接中、断开中等过渡状态写出状态（这时分组只读）。
+    /// 没连接、连好了都不写；连接中、断开中等过渡状态写出状态（这时分组只读）；
+    /// 连上了还显示着预览（或者反过来）、正在同步时写"正在同步"。同一来源的后台校准不写，免得回前台就闪一下。
     private var subtitle: String {
         if vpn.importedWhileRunning { return "新配置下次启动时使用" }
-        if vpn.offline || (vpn.groupSource == .live && vpn.status == .connected && vpn.liveLoaded) { return "" }
-        return vpn.status.displayName
+        if !vpn.offline && vpn.status != .connected { return vpn.status.displayName }
+        if vpn.syncingOtherSource { return "正在同步" }
+        return ""
     }
 
     private var emptyView: some View {
+        VStack(spacing: 0) {
+            // 有快照（只是没有分组）时，提示照常显示在上面；没同步上时给个重试（这里没有可以下拉的列表）
+            if vpn.policy != nil {
+                errorText
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                if case .failed = vpn.sync {
+                    Button("重试") { Task { await vpn.refresh() } }
+                        .padding(.top, 4)
+                }
+            }
+            emptyContent
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemGroupedBackground))
+    }
+
+    /// 手上什么都没有时才整页显示读取失败；有快照、只是没有分组时显示"没有分组"。
+    @ViewBuilder
+    private var emptyContent: some View {
         Group {
-            if let error = vpn.groupError {
+            if vpn.policy == nil, case .failed(let error) = vpn.sync {
                 ContentUnavailableView {
                     Label("读取分组失败", systemImage: "exclamationmark.triangle")
                 } description: {
@@ -111,24 +134,30 @@ struct PolicyPage: View {
                 } actions: {
                     Button("重试") { Task { await vpn.refresh() } }
                 }
-            } else if vpn.config == nil && vpn.groupSource == .preview {
+            } else if vpn.policy == nil && vpn.sync == .syncing {
+                ProgressView()
+            } else if vpn.config == nil && vpn.policy?.origin.isLive != true {
                 ContentUnavailableView("尚未导入配置", systemImage: "doc", description: Text("在「隧道」里导入配置文件"))
             } else {
                 ContentUnavailableView("没有分组", systemImage: "arrow.triangle.branch", description: Text("配置里没有分组"))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemGroupedBackground))
     }
 
-    /// 有分组时的错误（切换、测速失败等），放在内容最上面。
+    /// 有分组时的提示（操作失败、没保存、没同步上……，docs/design/app-ipc.md 5.6），放在内容最上面。
     @ViewBuilder
     private var errorText: some View {
-        if let error = vpn.groupError {
-            Text(error)
-                .font(.footnote)
-                .foregroundStyle(.red)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        let notices = vpn.policyNotices
+        if !notices.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(notices) { notice in
+                    Text(notice.text)
+                        .foregroundStyle(notice.tone == .error ? Color.red : Color.orange)
+                }
+            }
+            .font(.footnote)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -136,7 +165,7 @@ struct PolicyPage: View {
 
     private func listView(_ groups: [PolicyGroup]) -> some View {
         List {
-            if vpn.groupError != nil {
+            if !vpn.policyNotices.isEmpty {
                 Section { errorText }
             }
 
@@ -309,16 +338,16 @@ struct PolicyPage: View {
 
     // MARK: 操作
 
-    /// 不能切换时是 nil，节点不能点。带着算出这一份分组时的版本（见 PolicyGroup.version）。
+    /// 不能切换时是 nil，节点不能点。带着这一份分组的来源（见 PolicyGroup.origin）。
     private func selection(for group: PolicyGroup) -> ((String) -> Void)? {
         guard vpn.canSelect else { return nil }
-        return { member in vpn.select(group: group.name, member: member, version: group.version) }
+        return { member in vpn.select(group: group.name, member: member, origin: group.origin) }
     }
 
     /// 只在隧道运行时能测速（App 自己不拨号），不能时是 nil，不显示测速按钮。
     private func probe(_ group: PolicyGroup) -> (() -> Void)? {
         guard vpn.canProbe else { return nil }
-        return { vpn.probe(group: group.name, version: group.version) }
+        return { vpn.probe(group: group.name, origin: group.origin) }
     }
 }
 

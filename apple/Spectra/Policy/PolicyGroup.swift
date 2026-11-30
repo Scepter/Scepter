@@ -12,13 +12,14 @@ struct PolicyGroup: Identifiable {
     /// 没有当前节点时（load-balance）显示的状态。
     private let availability: PolicyStatus
     let isTesting: Bool
-    /// 算出这一份时的 `groupsVersion`。点选带着它，列表换过（另一个窗口换了配置等）就不执行。
-    let version: Int
+    /// 这一份分组从哪来（哪一次运行，或者哪份配置的预览）。点选、测速带着它，列表换过就不执行
+    /// （docs/design/app-ipc.md 3.2）。
+    let origin: PolicySnapshot.Origin
 
     var status: PolicyStatus { currentNode?.status ?? availability }
 
     /// 按显示顺序算出所有分组。`probes` 是手动测速的分组：测着、中断时不显示内核的旧结果。
-    static func groups(from states: [GroupState], version: Int, probes: [Data: ProbePhase]) -> [PolicyGroup] {
+    static func groups(from states: [GroupState], origin: PolicySnapshot.Origin, probes: [Data: ProbePhase]) -> [PolicyGroup] {
         let availability = Dictionary(
             states.map { state in
                 let id = Data(state.tag.utf8)
@@ -52,7 +53,7 @@ struct PolicyGroup: Identifiable {
                 },
                 availability: availability[id] ?? .untested,
                 isTesting: probes[id].map { if case .loading = $0 { true } else { false } } ?? false,
-                version: version
+                origin: origin
             )
         }
     }

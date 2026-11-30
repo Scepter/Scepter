@@ -10,7 +10,7 @@ func sameTag(_ a: String, _ b: String) -> Bool {
 
 /// 一个分组的状态：隧道运行时对应 spectra_groups 返回的 JSON；没运行时由 spectra_config_groups 的预览转换过来
 /// （成员都是 unknown，见 Spectra/GroupPreview.swift）。
-struct GroupState: Codable, Equatable {
+struct GroupState: Codable, Equatable, Sendable {
     let tag: String
     /// selector、url-test、fallback 或 load-balance。只有 selector 能手动切换。
     let type: String
@@ -20,7 +20,7 @@ struct GroupState: Codable, Equatable {
 }
 
 /// 分组的一个直接成员，健康状态按这个分组的测试条件。
-struct MemberState: Codable, Equatable {
+struct MemberState: Codable, Equatable, Sendable {
     let tag: String
     /// 配置里的 type：节点是协议（direct、socks、trojan），分组是分组的种类。
     let type: String
@@ -33,25 +33,6 @@ struct MemberState: Codable, Equatable {
         case tag, type, state, error
         case delayMs = "delay_ms"
     }
-}
-
-/// App 经 sendProviderMessage 发给扩展的命令。
-enum TunnelRequest: Codable {
-    case groups
-    case select(group: String, member: String)
-    /// 测一轮分组，测完（或者中断）才回复；结果之后用 .groups 读。
-    case probe(group: String)
-}
-
-/// 扩展的回复。
-struct TunnelResponse: Codable {
-    /// `.groups` 的结果。
-    var groups: [GroupState]?
-    /// `.select` 成功后生效的选择。
-    var selected: SavedSelection?
-    var error: String?
-    /// 这一轮已经切换，但没能保存。
-    var saveError: String?
 }
 
 /// 用户切换过的一个分组。

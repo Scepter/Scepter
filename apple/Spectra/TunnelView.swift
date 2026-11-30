@@ -13,7 +13,7 @@ struct TunnelView: View {
             Section("配置") {
                 Button("导入配置文件") { importing = true }
                 // 配置可能被别处换了（比如 devicectl 推送）：重读配置和分组
-                Button("重新读取") { vpn.loadConfig() }
+                Button("重新读取") { vpn.reloadConfig() }
                 if let config = vpn.config {
                     LabeledContent("文件", value: config.name)
                     LabeledContent("大小", value: "\(config.size) 字节")
