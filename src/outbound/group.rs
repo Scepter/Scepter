@@ -42,6 +42,18 @@ pub enum Kind {
     LoadBalance { idle: Duration },
 }
 
+impl Kind {
+    /// 配置里的 `type`。
+    pub fn name(&self) -> &'static str {
+        match self {
+            Kind::Selector => "selector",
+            Kind::UrlTest { .. } => "url-test",
+            Kind::Fallback { .. } => "fallback",
+            Kind::LoadBalance { .. } => "load-balance",
+        }
+    }
+}
+
 enum Policy {
     Selector,
     UrlTest {
@@ -425,34 +437,6 @@ impl fmt::Display for Picked {
         }
         f.write_str(&self.node.tag)
     }
-}
-
-/// selector 启动时的选择：宿主保存的（docs/design/groups.md 第 7 节）→ `default` → 第一个。
-/// 保存的成员已经不在分组里（改了配置）时忽略，记一条警告。
-pub fn initial_selection(
-    tag: &str,
-    members: &[Outbound],
-    default: Option<&str>,
-    saved: Option<&str>,
-) -> anyhow::Result<usize> {
-    let find = |name: &str| members.iter().position(|m| m.tag() == name);
-    let default = match default {
-        None => 0,
-        Some(name) => match find(name) {
-            Some(i) => i,
-            None => bail!("default `{name}` 不是这个分组的成员"),
-        },
-    };
-    let Some(saved) = saved else {
-        return Ok(default);
-    };
-    Ok(find(saved).unwrap_or_else(|| {
-        tracing::warn!(
-            "分组 {tag} 保存的选择 `{saved}` 已经不是成员，改用 {}",
-            members[default].tag()
-        );
-        default
-    }))
 }
 
 #[cfg(test)]

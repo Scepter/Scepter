@@ -1,5 +1,5 @@
 // spectra 内核的 C 接口，给 iOS / macOS 的 Network Extension 用（spectra_start / spectra_stop / spectra_groups /
-// spectra_select / spectra_probe 只在 Apple 系统上有）。
+// spectra_select / spectra_probe 只在 Apple 系统上有）。App 本身只用 spectra_config_groups 和 spectra_string_free。
 //
 // 约定：
 // - 传进来的字符串都是以 NUL 结尾的 UTF-8，只在调用期间有效（内核会自己复制）。
@@ -57,6 +57,17 @@ void spectra_set_logger(spectra_log_fn log, void *ctx, const char *filter);
 // exclude 来自 route-exclude；没开时都是空数组，只有网卡自己的网段进来，和桌面上一样。
 // dns 只有开了 system-dns 时才有（网卡地址的下一个），否则是空数组。
 char *spectra_tun_settings(const char *config, char **err);
+
+// 不需要实例：从配置和保存的分组选择算出各分组启动时的状态，给 App 在隧道没运行时显示、预选（不测速）。
+// 规则和 spectra_start 完全相同（default、保存的成员不在了回到 default、嵌套……），但只检查分组：
+// 路由、DNS、TUN 的错误要到 spectra_start 才报。不起线程、不碰网络，可以在任何线程上调用（内核的回调里除外）。
+// `selections` 和 spectra_start 的一样：JSON 对象 {"分组 tag": "成员 tag"}，可以是 NULL，格式不对时整个忽略。
+// 成功返回 JSON 数组（内层的分组在前，没有分组时是 []），配置或分组有错返回 NULL，错误写进 *err：
+// [{"tag":"auto","type":"url-test","members":["hk","jp"],"selected":"hk"},
+//  {"tag":"proxy","type":"selector","members":["auto","direct"],"selected":"auto"}]
+// members 是直接成员的 tag，按配置顺序（去掉重复）；selected 是启动时选中的直接成员：selector 按保存的 → default →
+// 第一个；url-test、fallback 是第一个（还没有测试结果）；load-balance 是轮询的第一个候选。
+char *spectra_config_groups(const char *config, const char *selections, char **err);
 
 // 找出 NE 打开的 utun 控制 socket，返回它的 fd（仍归 NE，不要关）。在 setTunnelNetworkSettings 完成后调用。
 // 进程里的 utun 控制 socket 不是正好一个时失败，返回 -1，错误写进 *err。只在 Apple 系统上有。

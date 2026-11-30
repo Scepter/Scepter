@@ -40,7 +40,14 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        # App 也链接内核的静态库，只用 spectra_config_groups（隧道没运行时显示、预选分组，docs/design/groups.md 7.1）。
+        # 链接时 dead strip 掉其余的代码；不要加 -all_load / -force_load
+        SWIFT_OBJC_BRIDGING_HEADER: Shared/Spectra-Bridging-Header.h
+        HEADER_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../ffi/include']
+        LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../target/aarch64-apple-ios/release']
+        OTHER_LDFLAGS: ['$(inherited)', '-lspectra_ffi', '-lc++']
     dependencies:
+      - target: RustBuild
       - target: PacketTunnel
         embed: true
       - sdk: NetworkExtension.framework
@@ -58,15 +65,23 @@ targets:
         INFOPLIST_FILE: PacketTunnel/Info.plist
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
-        SWIFT_OBJC_BRIDGING_HEADER: PacketTunnel/PacketTunnel-Bridging-Header.h
+        SWIFT_OBJC_BRIDGING_HEADER: Shared/Spectra-Bridging-Header.h
         HEADER_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../ffi/include']
         LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../target/aarch64-apple-ios/release']
         # BoringSSL 是 C++ 写的，要链 libc++
         OTHER_LDFLAGS: ['$(inherited)', '-lspectra_ffi', '-lc++']
-        ENABLE_USER_SCRIPT_SANDBOXING: NO
     dependencies:
+      - target: RustBuild
       - sdk: NetworkExtension.framework
-    preBuildScripts:
+
+# 编译内核的静态库。App 和扩展都链接它，都依赖这个 target，一次构建只跑一次 cargo
+aggregateTargets:
+  RustBuild:
+    targets: []
+    settings:
+      base:
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    buildScripts:
       - name: Build spectra-ffi
         basedOnDependencyAnalysis: false
         script: |

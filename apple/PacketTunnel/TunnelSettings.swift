@@ -1,12 +1,6 @@
 import Darwin
 import NetworkExtension
 
-func rustFailure(_ operation: String, _ detail: UnsafeMutablePointer<CChar>?) -> NSError {
-    guard let detail else { return spectraError("\(operation)失败") }
-    defer { spectra_string_free(detail) }
-    return spectraError("\(operation)失败，\(String(cString: detail))")
-}
-
 // 路由由内核按配置的 auto-route、route-exclude 算好，这里只负责装进系统。
 struct TunnelSettings: Decodable {
     struct Network: Decodable {

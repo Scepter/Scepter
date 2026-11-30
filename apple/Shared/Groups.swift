@@ -8,10 +8,11 @@ func sameTag(_ a: String, _ b: String) -> Bool {
     a.utf8.elementsEqual(b.utf8)
 }
 
-/// 内核里一个分组的状态，对应 spectra_groups 返回的 JSON。
+/// 一个分组的状态：隧道运行时对应 spectra_groups 返回的 JSON；没运行时由 spectra_config_groups 的预览转换过来
+/// （成员都是 unknown，见 Spectra/GroupPreview.swift）。
 struct GroupState: Codable, Equatable {
     let tag: String
-    /// selector、url-test 或 fallback。只有 selector 能手动切换。
+    /// selector、url-test、fallback 或 load-balance。只有 selector 能手动切换。
     let type: String
     let members: [MemberState]
     var selected: String
@@ -46,7 +47,7 @@ struct TunnelResponse: Codable {
     /// `.select` 成功后生效的选择。
     var selected: SavedSelection?
     var error: String?
-    /// 切换已经生效，但没能保存（重启后会恢复成原来的）。
+    /// 这一轮已经切换，但没能保存。
     var saveError: String?
 }
 
@@ -56,37 +57,59 @@ struct SavedSelection: Codable, Equatable {
     var member: String
 }
 
-/// 用户切换过的分组选择，扩展是唯一的写入者。
+/// 用户切换过的分组选择。两个写入者：隧道运行时扩展在切换成功后写，没运行时 App 写（离线预选）。
 /// 只记用户显式切换过的分组：没切换过的跟着配置里的 default 走（docs/design/groups.md 第 7 节）。
 /// 存成数组而不是字典：字典的键按 String 的 == 合并，规范等价的两个分组会互相覆盖。
 enum SavedSelections {
     static let file = "selections.json"
 
-    /// 读不出来或者格式不对时当作没有，并说明原因，不影响启动。
+    /// 严格地读：文件不存在是空数组；读到了但格式不对返回原因（选择当作空数组）；读不出来（权限、I/O）抛错。
+    /// 要在 `SharedLock` 里调用。
+    static func read() throws -> (selections: [SavedSelection], problem: String?) {
+        let data: Data
+        do {
+            data = try Data(contentsOf: AppGroup.file(file))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return ([], nil)
+        }
+        do {
+            return (try JSONDecoder().decode([SavedSelection].self, from: data), nil)
+        } catch {
+            return ([], "保存的分组选择格式不对，忽略：\(error.localizedDescription)")
+        }
+    }
+
+    /// 启动、预览用：什么问题都当作没有，并说明原因，不影响启动。要在 `SharedLock` 里调用。
     static func load() -> (selections: [SavedSelection], problem: String?) {
         do {
-            let url = try AppGroup.file(file)
-            guard FileManager.default.fileExists(atPath: url.path) else { return ([], nil) }
-            let data = try Data(contentsOf: url)
-            return (try JSONDecoder().decode([SavedSelection].self, from: data), nil)
+            return try read()
         } catch {
             return ([], "读取保存的分组选择失败，忽略：\(error.localizedDescription)")
         }
     }
 
-    static func save(_ selections: [SavedSelection]) throws {
-        try JSONEncoder().encode(selections).write(to: AppGroup.file(file), options: .atomic)
-    }
-
-    static func set(_ selections: inout [SavedSelection], group: String, member: String) {
-        if let i = selections.firstIndex(where: { sameTag($0.group, group) }) {
-            selections[i].member = member
-        } else {
-            selections.append(SavedSelection(group: group, member: member))
+    /// 记下一个选择：持锁重读最新的文件，只改这一个分组，原子写回。另一个进程同时改别的分组不会丢。
+    /// `check` 在锁里、读文件之前调用，抛错就不写。文件读不出来时不写（不把读不到的当成空表覆盖）；
+    /// 格式坏了的从空数组重建。
+    static func commit(
+        group: String, member: String, gate: LockGate? = nil, check: () throws -> Void = {}
+    ) throws {
+        try SharedLock.run(gate: gate) {
+            try check()
+            var selections = try read().selections
+            set(&selections, group: group, member: member)
+            try JSONEncoder().encode(selections).write(to: AppGroup.file(file), options: .atomic)
         }
     }
 
-    /// 交给 spectra_start 的 JSON 对象 {"分组": "成员"}。逐项编码，不经过 Swift 的字典。
+    /// 同一个分组（字节相同）只留一项：旧文件里出现多次的（后面的生效）在这里合成一项。
+    private static func set(_ selections: inout [SavedSelection], group: String, member: String) {
+        selections.removeAll { sameTag($0.group, group) }
+        selections.append(SavedSelection(group: group, member: member))
+    }
+
+    /// 交给 spectra_start、spectra_config_groups 的 JSON 对象 {"分组": "成员"}。逐项编码，不经过 Swift 的字典。
+    /// 同一个分组出现多次时，内核取后面的。
     static func json(_ selections: [SavedSelection]) -> String {
         let encoder = JSONEncoder()
         let pairs = selections.compactMap { item -> String? in

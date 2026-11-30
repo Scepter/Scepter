@@ -1,0 +1,294 @@
+//! 分组的规划：从配置算出每个分组的直接成员、启动时的选择和检查过的参数，不建任何运行时对象。
+//!
+//! 启动（[`build`](super::build)）和 App 的离线预览（[`Config::preview_groups`](super::Config::preview_groups)）
+//! 都从这里拿分组，规则只写这一份（docs/design/groups.md 第 8 节）。这里不能用到 `Node`、`Dns`、TLS：
+//! App 只链接预览这条路径，用到了就会把它们带进 App。
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+
+use super::{AutoGroupConfig, OutboundConfig};
+use crate::control::Selections;
+use crate::health::{Condition, TestUrl};
+use crate::outbound::GroupKind;
+
+/// 分组最多嵌套几层（只有节点的分组是 1 层）。实际配置很少超过 3 层；限制它是为了建分组的递归不会耗尽栈：
+/// 预检（`Config::hosted_tun`）、预览也走这里，栈溢出没法当成配置错误返回给 App。
+pub(super) const MAX_GROUP_DEPTH: usize = 16;
+
+/// 规划好的一个分组。
+pub(crate) struct PlannedGroup<'a> {
+    pub tag: &'a str,
+    /// 直接成员的 tag，去重后按书写顺序，不为空。
+    pub members: Vec<&'a str>,
+    /// 启动时选中的成员（`members` 的下标）。
+    pub selected: usize,
+    pub kind: GroupKind,
+    /// 自动分组的测试条件。selector 是 `None`：手动测试用所有 selector 共用的默认条件。
+    pub condition: Option<Condition>,
+    pub interval: Duration,
+}
+
+/// 检查所有出站的 tag，按依赖顺序（内层在前）规划所有分组，没被路由引用的也在。
+/// 成员图成环时报错，给出整条环。`selections` 是宿主保存的选择（见 [`Selections`]）。
+pub(crate) fn plan<'a>(
+    configs: &'a [OutboundConfig],
+    selections: &Selections,
+) -> anyhow::Result<Vec<PlannedGroup<'a>>> {
+    let mut by_tag = HashMap::new();
+    for c in configs {
+        let tag = c.tag();
+        // id 按第一个 `/` 切分 provider 和 tag（docs/design/providers.md 5.2）
+        if tag.contains('/') {
+            bail!("出站 tag `{tag}` 不能包含 `/`");
+        }
+        // YAML 的转义能写出 NUL。经过 C 字符串（FFI 的 spectra_select）时会被截断，可能切到别的成员
+        if tag.contains('\0') {
+            bail!("出站 tag `{}` 不能包含 NUL", tag.escape_debug());
+        }
+        if by_tag.insert(tag, c).is_some() {
+            bail!("出站 tag `{tag}` 重复");
+        }
+    }
+
+    let mut planner = Planner {
+        by_tag,
+        depths: HashMap::new(),
+        groups: Vec::new(),
+        path: Vec::new(),
+        selections,
+        reaches_lb: HashMap::new(),
+    };
+    for c in configs.iter().filter(|c| c.members().is_some()) {
+        planner.visit(c.tag())?;
+    }
+    for group in selections.keys() {
+        if !planner.groups.iter().any(|g| g.tag == group) {
+            tracing::debug!("保存的选择里的分组 `{group}` 已经不在配置里，忽略");
+        }
+    }
+    Ok(planner.groups)
+}
+
+/// 深度优先规划分组：成员是还没规划的分组时先规划它。
+struct Planner<'a, 's> {
+    by_tag: HashMap<&'a str, &'a OutboundConfig>,
+    /// 规划好的分组有几层（见 [`MAX_GROUP_DEPTH`]）。按层数检查，结果和分组的书写顺序无关。
+    /// 也用来判断一个分组是否已经规划好。
+    depths: HashMap<&'a str, usize>,
+    /// 规划好的分组，内层在前。
+    groups: Vec<PlannedGroup<'a>>,
+    /// 正在规划的分组，从外到内。再次遇到其中一个就是成环。
+    path: Vec<&'a str>,
+    selections: &'s Selections,
+    /// 规划好的分组里，经过（或者本身就是）load-balance 的，值是那个 load-balance 的 tag。
+    reaches_lb: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> Planner<'a, '_> {
+    /// `tag` 一定在 `by_tag` 里。是节点时什么都不做。
+    fn visit(&mut self, tag: &'a str) -> anyhow::Result<()> {
+        let config = self.by_tag[tag];
+        let Some(names) = config.members() else {
+            return Ok(());
+        };
+        if self.depths.contains_key(tag) {
+            return Ok(());
+        }
+        if let Some(start) = self.path.iter().position(|&t| t == tag) {
+            let mut cycle = self.path[start..].to_vec();
+            cycle.push(tag);
+            bail!("分组成环：{}", cycle.join(" → "));
+        }
+        self.path.push(tag);
+        // 正在规划的这一串已经超过上限，它们里最外层的那个一定超过了；先停下，不再往深处递归
+        if self.path.len() > MAX_GROUP_DEPTH {
+            bail!(
+                "分组嵌套超过 {MAX_GROUP_DEPTH} 层：{}",
+                self.path.join(" → ")
+            );
+        }
+        let mut members: Vec<&'a str> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut depth = 1;
+        for name in names {
+            let name = name.as_str();
+            // 重复的按第一次出现保留（docs/design/providers.md 6.2）
+            if !seen.insert(name) {
+                continue;
+            }
+            if !self.by_tag.contains_key(name) {
+                bail!("分组 {tag} 的成员 `{name}` 不存在");
+            }
+            self.visit(name)?;
+            members.push(name);
+            if let Some(d) = self.depths.get(name) {
+                depth = depth.max(d + 1);
+            }
+        }
+        self.path.pop();
+        if depth > MAX_GROUP_DEPTH {
+            bail!("分组 {tag} 嵌套超过 {MAX_GROUP_DEPTH} 层");
+        }
+        if members.is_empty() {
+            bail!("分组 {tag} 的 members 不能为空");
+        }
+        self.depths.insert(tag, depth);
+        // 自动分组按成员"现在的叶节点"评分，load-balance 没有固定的叶节点（下一次就轮到别的了），
+        // 所以自动分组经任何路径点名到 load-balance 都不行；selector → load-balance 可以
+        let lb_member = members
+            .iter()
+            .find_map(|&m| self.reaches_lb.get(m).map(|&lb| (m, lb)));
+        let is_lb = matches!(config, OutboundConfig::LoadBalance(_));
+        if let Some((member, lb)) = lb_member {
+            if !matches!(config, OutboundConfig::Selector(_)) {
+                bail!(
+                    "分组 {tag}：自动选择的分组不能经过 load-balance（成员 `{member}` 经过 `{lb}`），它没有固定的节点可以评分"
+                );
+            }
+            self.reaches_lb.insert(tag, lb);
+        } else if is_lb {
+            self.reaches_lb.insert(tag, tag);
+        }
+        let group = self
+            .group(tag, config, members)
+            .with_context(|| format!("分组 {tag}"))?;
+        self.groups.push(group);
+        Ok(())
+    }
+
+    /// 按种类检查参数。成员已经展开好。
+    fn group(
+        &self,
+        tag: &'a str,
+        config: &OutboundConfig,
+        members: Vec<&'a str>,
+    ) -> anyhow::Result<PlannedGroup<'a>> {
+        let (selected, kind, condition, interval) = match config {
+            OutboundConfig::Selector(c) => {
+                let saved = self.selections.get(tag).map(String::as_str);
+                let selected = initial_selection(tag, &members, c.default.as_deref(), saved)?;
+                let interval = super::default_interval();
+                (selected, GroupKind::Selector, None, interval)
+            }
+            OutboundConfig::UrlTest(c) => {
+                let tolerance = c.tolerance.unwrap_or(Duration::from_millis(50));
+                let kind = GroupKind::UrlTest {
+                    idle: c.idle,
+                    tolerance,
+                };
+                (0, kind, Some(auto_condition(c)?), c.interval)
+            }
+            OutboundConfig::Fallback(c) => {
+                if c.tolerance.is_some() {
+                    bail!("tolerance 只有 url-test 能写");
+                }
+                let kind = GroupKind::Fallback { idle: c.idle };
+                (0, kind, Some(auto_condition(c)?), c.interval)
+            }
+            OutboundConfig::LoadBalance(c) => {
+                if c.tolerance.is_some() {
+                    bail!("tolerance 只有 url-test 能写");
+                }
+                let kind = GroupKind::LoadBalance { idle: c.idle };
+                (0, kind, Some(auto_condition(c)?), c.interval)
+            }
+            OutboundConfig::Direct { .. }
+            | OutboundConfig::Socks(_)
+            | OutboundConfig::Trojan(_) => unreachable!("不是分组"),
+        };
+        Ok(PlannedGroup {
+            tag,
+            members,
+            selected,
+            kind,
+            condition,
+            interval,
+        })
+    }
+}
+
+/// selector 启动时的选择：宿主保存的（docs/design/groups.md 第 7 节）→ `default` → 第一个。
+/// `default` 不是成员时报错（保存的选择有效也一样）；保存的成员已经不在分组里（改了配置）时忽略，记一条警告。
+fn initial_selection(
+    tag: &str,
+    members: &[&str],
+    default: Option<&str>,
+    saved: Option<&str>,
+) -> anyhow::Result<usize> {
+    let find = |name: &str| members.iter().position(|&m| m == name);
+    let default = match default {
+        None => 0,
+        Some(name) => match find(name) {
+            Some(i) => i,
+            None => bail!("default `{name}` 不是这个分组的成员"),
+        },
+    };
+    let Some(saved) = saved else {
+        return Ok(default);
+    };
+    Ok(find(saved).unwrap_or_else(|| {
+        tracing::warn!(
+            "分组 {tag} 保存的选择 `{saved}` 已经不是成员，改用 {}",
+            members[default]
+        );
+        default
+    }))
+}
+
+/// 检查自动分组的测试参数，得到测试条件。
+fn auto_condition(c: &AutoGroupConfig) -> anyhow::Result<Condition> {
+    for (name, value) in [
+        ("interval", c.interval),
+        ("timeout", c.timeout),
+        ("idle", c.idle),
+    ] {
+        if value.is_zero() {
+            bail!("{name} 不能是 0");
+        }
+    }
+    if c.timeout > c.interval {
+        bail!("timeout 不能超过 interval");
+    }
+    // 计时用毫秒加减，太大会溢出；再长也没有意义
+    let max = Duration::from_secs(7 * 24 * 60 * 60);
+    if c.interval > max || c.idle > max {
+        bail!("interval、idle 不能超过 7 天");
+    }
+    if !(200..=599).contains(&c.expect) {
+        bail!("expect 要是 200 到 599 之间的状态码");
+    }
+    Ok(Condition {
+        url: TestUrl::parse(&c.url).context("url")?,
+        expect: c.expect,
+        timeout: c.timeout,
+    })
+}
+
+/// 一个分组启动时的状态，[`Config::preview_groups`](super::Config::preview_groups) 的结果，
+/// 序列化成 FFI 的 `spectra_config_groups` 返回的 JSON。没有健康状态：预览不测速。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct GroupPreview {
+    pub tag: String,
+    /// 配置里的 `type`，比如 `selector`。
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// 直接成员，去重后按书写顺序。
+    pub members: Vec<String>,
+    /// 启动时选中的直接成员：selector 按保存的 → `default` → 第一个；url-test、fallback 是第一个
+    /// （还没有测试结果）；load-balance 是轮询的第一个候选。
+    pub selected: String,
+}
+
+impl From<&PlannedGroup<'_>> for GroupPreview {
+    fn from(g: &PlannedGroup<'_>) -> Self {
+        GroupPreview {
+            tag: g.tag.to_string(),
+            kind: g.kind.name(),
+            members: g.members.iter().map(|m| m.to_string()).collect(),
+            selected: g.members[g.selected].to_string(),
+        }
+    }
+}

@@ -27,9 +27,7 @@ use crate::dns::Dns;
 use crate::session::{Address, Dial};
 
 pub use direct::Direct;
-pub use group::{
-    Group, GroupInfo, GroupSpec, Kind as GroupKind, MemberInfo, Picked, initial_selection,
-};
+pub use group::{Group, GroupInfo, GroupSpec, Kind as GroupKind, MemberInfo, Picked};
 pub use socks::Socks;
 pub use trojan::Trojan;
 

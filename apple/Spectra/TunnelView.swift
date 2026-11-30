@@ -3,19 +3,19 @@ import UniformTypeIdentifiers
 
 struct TunnelView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var vpn = TunnelController()
+    @ObservedObject var vpn: TunnelController
     #if BENCH
     @StateObject private var bench = BenchRunner()
     #endif
-    @State private var config: ConfigurationFile?
-    @State private var configError: String?
     @State private var importing = false
 
     var body: some View {
         Form {
             Section("配置") {
                 Button("导入配置文件") { importing = true }
-                if let config {
+                // 配置可能被别处换了（比如 devicectl 推送）：重读配置和分组
+                Button("重新读取") { vpn.loadConfig() }
+                if let config = vpn.config {
                     LabeledContent("文件", value: config.name)
                     LabeledContent("大小", value: "\(config.size) 字节")
                     if let modified = config.modified {
@@ -34,13 +34,13 @@ struct TunnelView: View {
                 } else {
                     Text("尚未导入配置").foregroundStyle(.secondary)
                 }
-                if let configError { Text(configError).foregroundStyle(.red) }
+                if let error = vpn.configError { Text(error).foregroundStyle(.red) }
             }
 
             Section("VPN") {
                 LabeledContent("状态", value: vpn.status.displayName)
                 Button("启动") { Task { await vpn.start() } }
-                    .disabled(config == nil || vpn.busy || !(vpn.status == .invalid || vpn.status == .disconnected))
+                    .disabled(vpn.config == nil || vpn.busy || !(vpn.status == .invalid || vpn.status == .disconnected))
                 Button("停止") { vpn.stop() }
                     .disabled(vpn.busy || ![.connecting, .connected, .reasserting].contains(vpn.status))
                 if let error = vpn.actionError { LabeledContent("操作失败", value: error) }
@@ -48,21 +48,23 @@ struct TunnelView: View {
             }
 
             if !vpn.groups.isEmpty || vpn.groupError != nil {
-                Section("分组") {
+                Section {
                     // 用下标当身份：tag 按字节区分，String 的 == 会把规范等价的名字当成同一个（见 Groups.swift）
                     ForEach(vpn.groups.indices, id: \.self) { index in
                         let group = vpn.groups[index]
+                        let version = vpn.groupsVersion
                         if group.type == "selector" {
                             Picker(group.tag, selection: Binding(
                                 get: { group.members.firstIndex { sameTag($0.tag, group.selected) } ?? -1 },
                                 set: { member in
-                                    Task { await vpn.select(group: group.tag, member: group.members[member].tag) }
+                                    vpn.select(group: group.tag, member: group.members[member].tag, version: version)
                                 }
                             )) {
                                 ForEach(group.members.indices, id: \.self) { i in
                                     Text(memberLabel(group.members[i])).tag(i)
                                 }
                             }
+                            .disabled(!vpn.canSelect)
                         } else {
                             LabeledContent("\(group.tag)（\(group.type)）", value: group.selected)
                             ForEach(group.members.indices, id: \.self) { i in
@@ -71,11 +73,18 @@ struct TunnelView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        Button("测速 \(group.tag)") { Task { await vpn.probe(group: group.tag) } }
-                            .font(.caption)
+                        // 测速只在运行时有：App 自己不拨号（docs/design/groups.md 7.1）
+                        if vpn.groupSource == .live && vpn.status == .connected && vpn.liveLoaded {
+                            Button("测速 \(group.tag)") { Task { await vpn.probe(group: group.tag) } }
+                                .font(.caption)
+                        }
                     }
-                    Button("刷新") { Task { await vpn.refreshGroups() } }
+                    Button("刷新") { Task { await vpn.refresh() } }
                     if let error = vpn.groupError { Text(error).foregroundStyle(.red) }
+                } header: {
+                    Text(groupHeader)
+                } footer: {
+                    if vpn.importedWhileRunning { Text("新配置下次启动时使用") }
                 }
             }
 
@@ -85,17 +94,12 @@ struct TunnelView: View {
         }
         .navigationTitle("Spectra")
         .fileImporter(isPresented: $importing, allowedContentTypes: [.yaml, .plainText]) { result in
-            do {
-                try ConfigurationFile.importFile(result.get())
-                loadConfig()
-            } catch let error as CocoaError where error.code == .userCancelled {
-                return
-            } catch {
-                configError = error.localizedDescription
-            }
+            // 取消选择时什么都不做
+            guard case .success(let url) = result else { return }
+            Task { await vpn.importConfig(url) }
         }
         .task {
-            loadConfig()
+            vpn.loadConfig()
             await vpn.reload()
             #if BENCH
             await bench.autorun(vpn: vpn)
@@ -103,8 +107,22 @@ struct TunnelView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
-            loadConfig()
+            vpn.loadConfig()
             Task { await vpn.reload() }
+        }
+    }
+
+    /// 分组区的标题：说明显示的是什么时候的状态。
+    private var groupHeader: String {
+        switch vpn.groupSource {
+        case .preview:
+            switch vpn.status {
+            case .invalid, .disconnected: return "分组（启动时）"
+            default: return "分组（启动时，\(vpn.status.displayName)）"
+            }
+        case .live:
+            if vpn.status == .connected && vpn.liveLoaded { return "分组" }
+            return "分组（\(vpn.status.displayName)）"
         }
     }
 
@@ -113,16 +131,6 @@ struct TunnelView: View {
         case "up": return "\(member.tag)  \(member.delayMs.map { "\($0) ms" } ?? "")"
         case "down": return "\(member.tag)  ✕ \(member.error ?? "")"
         default: return member.tag
-        }
-    }
-
-    private func loadConfig() {
-        do {
-            config = try ConfigurationFile.current()
-            configError = nil
-        } catch {
-            config = nil
-            configError = error.localizedDescription
         }
     }
 }

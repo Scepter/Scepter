@@ -1,6 +1,6 @@
 #!/bin/sh
 # 编译内核的 iOS 静态库：target/aarch64-apple-ios/<profile>/libspectra_ffi.a
-# Xcode 的 preBuild 会调用它；也可以手动跑。只有真机（模拟器没有 Network Extension）。
+# Xcode 的 RustBuild target 会调用它（App 和扩展都依赖它）；也可以手动跑。只有真机（模拟器没有 Network Extension）。
 # Xcode 固定用 release，因为 Debug 和 Release 配置都链接 release 目录。
 #   apple/build-rust.sh          # release
 #   PROFILE=debug apple/build-rust.sh

@@ -3,6 +3,9 @@
 //! 字段是 docs/design/config.yaml 的一个最小子集。
 
 pub(crate) mod build;
+mod plan;
+
+pub use plan::GroupPreview;
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -121,6 +124,17 @@ pub struct HostedTun {
 }
 
 impl Config {
+    /// 各分组启动时的状态（内层在前），不需要实例，也不建任何运行时对象：给 App 在隧道没运行时显示、预选
+    /// （docs/design/groups.md 7.1）。规则和启动时完全相同（同一份代码），但只检查分组，
+    /// 路由、DNS、TUN 的错误要到启动时才报。`selections` 和启动时传入的一样。
+    pub fn preview_groups(
+        &self,
+        selections: &crate::Selections,
+    ) -> anyhow::Result<Vec<GroupPreview>> {
+        let planned = plan::plan(&self.outbounds, selections)?;
+        Ok(planned.iter().map(GroupPreview::from).collect())
+    }
+
     /// 按托管模式检查整份配置（和 `Instance::start_hosted` 启动时的检查一样），
     /// 返回 App 要给网卡做的设置。App 在打开网卡之前调用。
     pub fn hosted_tun(&self) -> anyhow::Result<HostedTun> {

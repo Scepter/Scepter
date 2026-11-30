@@ -3,17 +3,64 @@ import SwiftUI
 
 @MainActor
 final class TunnelController: ObservableObject {
+    /// 显示的分组从哪来（docs/design/groups.md 7.1）。
+    enum GroupSource {
+        /// 隧道没运行：内核从配置和保存的选择算出的启动时的状态，不测速。
+        case preview
+        /// 扩展里运行中的内核。
+        case live
+    }
+
     @Published private(set) var status = NEVPNStatus.invalid
     @Published private(set) var busy = false
     @Published private(set) var actionError: String?
     @Published private(set) var disconnectError: String?
-    /// 内核里的分组，只在隧道连上时有。
-    @Published private(set) var groups: [GroupState] = []
+    /// 导入的配置文件（所有窗口共用一份，和分组一起更新）。
+    @Published private(set) var config: ConfigurationFile?
+    @Published private(set) var configError: String?
+    /// 隧道运行时导入了新配置：分组仍显示扩展正在用的，新配置下次启动使用。
+    @Published private(set) var importedWhileRunning = false
+    @Published private(set) var groups: [GroupState] = [] {
+        didSet { if !sameStructure(oldValue, groups) { groupsVersion += 1 } }
+    }
+    @Published private(set) var groupSource = GroupSource.preview {
+        didSet { if oldValue != groupSource { groupsVersion += 1 } }
+    }
+    /// 分组的结构（分组、种类、成员）、来源或预览的配置变了就加一；选中项、健康状态变了不算。
+    /// 点击带着渲染这一行时的版本，对不上就不执行：旧的行（另一个窗口换了配置、换了来源）上的点击
+    /// 不能被当成新列表上的操作。
+    @Published private(set) var groupsVersion = 0
     @Published private(set) var groupError: String?
-    /// 连接换了一轮（断开、换了配置）就加一，之前发出的请求迟到的回复不再采用。
+    /// 读到过 VPN 配置（或者确认没有）。之前状态未知：显示预览，但不能预选。
+    @Published private(set) var loaded = false
+    /// 这一轮 connected 已经从扩展读到过分组。之前显示的是旧的，不能切换。
+    @Published private(set) var liveLoaded = false
+    /// 状态变一次就加一，之前发出的请求迟到的结果不再采用。
     private var generation = 0
-    /// 发给扩展的请求一个接一个地发，回复按顺序处理，旧的快照不会盖过新的选择。
+    /// 发给扩展的请求一个接一个地发，回复按顺序处理，旧的快照不会盖过新的选择。换一轮就丢掉。
     private var requests: Task<Void, Never>?
+    /// 离线预选按点击的顺序一个接一个地写（连点 B、C，最后是 C）。**不随换一轮丢掉**：
+    /// 启动要等已经受理的都写完，否则扩展可能先读到旧的选择。
+    private var commits: Task<Void, Never>?
+    /// 预览的请求序号：只采用最后一次的结果。
+    private var previewRequest = 0
+    /// 当前预览所用配置的摘要。
+    private var previewDigest: Data? {
+        didSet { if oldValue != previewDigest { groupsVersion += 1 } }
+    }
+    /// 这一轮 connected 时看到的连接时间：重新读 VPN 配置时用它判断还是不是同一次连接。
+    private var sessionDate: Date?
+    /// 导入配置按顺序一个接一个地做，启动等它们完成（否则扩展可能先读到旧的配置）。
+    /// 结果是最后一次导入成不成功。
+    private var imports: Task<Bool, Never>?
+    /// 离线的"一段"：每离开一次离线状态（开始连接）就加一。离线预选带着点击时的这一段，
+    /// 轮到它时已经离开过就放弃：否则一次完整的连接、在线切换、断开之后，排着的旧点击会盖掉在线的新选择。
+    private var offlineEpoch = 0
+    /// 离线预选保存失败的：（分组，当时的配置摘要）。同一个分组、同一份配置保存成功才去掉。
+    /// 启动时对得上磁盘上现在的配置的，先报错、不启动。
+    private var failedCommits: [(group: String, digest: Data)] = []
+    /// 上一次从扩展读分组失败（groupError 是读取的错误）：之后读成功时清掉。
+    private var readFailed = false
 
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?
@@ -22,6 +69,18 @@ final class TunnelController: ObservableObject {
     deinit {
         if let observer { NotificationCenter.default.removeObserver(observer) }
         errorLookup?.cancel()
+    }
+
+    /// 隧道没在运行（也没在连接、断开），显示预览。
+    var offline: Bool { status == .invalid || status == .disconnected }
+
+    /// 现在能不能切换 selector。
+    var canSelect: Bool {
+        guard !busy else { return false }
+        switch groupSource {
+        case .preview: return loaded && offline && previewDigest != nil
+        case .live: return status == .connected && liveLoaded
+        }
     }
 
     private func savedManager() async throws -> NETunnelProviderManager? {
@@ -37,6 +96,7 @@ final class TunnelController: ObservableObject {
         defer { busy = false }
         do {
             observe(try await savedManager())
+            loaded = true
         } catch {
             actionError = error.localizedDescription
         }
@@ -48,6 +108,30 @@ final class TunnelController: ObservableObject {
         defer { busy = false }
         actionError = nil
         disconnectError = nil
+        // 等已经受理的导入、预选都写完。还有没保存成功的就先报错，不带着旧的选择启动；再按一次才启动
+        if let imported = await imports?.value, !imported {
+            // 只拦一次：再按就用现在的配置启动
+            imports = nil
+            actionError = "导入配置失败，这次没有启动；再按一次用现在的配置启动"
+            return
+        }
+        await commits?.value
+        var failed: [String] = []
+        if !failedCommits.isEmpty {
+            let digest: Data?
+            do {
+                digest = try GroupPreview.currentDigest()
+            } catch {
+                actionError = "读不出配置文件，没有启动：\(error.localizedDescription)"
+                return
+            }
+            failed = failedCommits.filter { $0.digest == digest }.map(\.group)
+            failedCommits.removeAll { $0.digest == digest }
+        }
+        if !failed.isEmpty {
+            actionError = "分组 \(failed.joined(separator: "、")) 的选择没能保存，这次没有启动；再按一次照原来的选择启动"
+            return
+        }
         errorLookup?.cancel()
         do {
             let profile = try await savedManager() ?? NETunnelProviderManager()
@@ -83,21 +167,105 @@ final class TunnelController: ObservableObject {
         statusChanged(connection)
     }
 
+    /// 重读分组：运行时从扩展读，没运行时重新预览。
+    func refresh() async {
+        if offline {
+            await refreshPreview()
+        } else {
+            await refreshGroups()
+        }
+    }
+
+    /// 重读配置文件（打开、回到前台、导入后、手动）：没运行时也重新预览；运行中仍显示扩展正在用的分组。
+    func loadConfig() {
+        do {
+            config = try ConfigurationFile.current()
+            configError = nil
+        } catch {
+            config = nil
+            configError = error.localizedDescription
+        }
+        if offline { Task { await refreshPreview() } }
+    }
+
+    /// 导入配置，排在之前的导入后面。
+    func importConfig(_ url: URL) async {
+        let previous = imports
+        let task = Task { [weak self] () -> Bool in
+            _ = await previous?.value
+            do {
+                try await ConfigurationFile.importFile(url)
+                guard let self else { return true }
+                self.importedWhileRunning = !self.offline
+                self.loadConfig()
+                return true
+            } catch {
+                self?.configError = error.localizedDescription
+                return false
+            }
+        }
+        imports = task
+        _ = await task.value
+    }
+
     /// 从扩展读一次分组状态。
     func refreshGroups() async {
         await send(.groups)
     }
 
-    func select(group: String, member: String) async {
-        await send(.select(group: group, member: member))
+    /// 切换 selector。在点击时（同步）取定分组、来源、这一轮和预览的摘要：分组按 tag（字节相同）从现在显示的
+    /// 列表里找，和摘要属于同一份预览，配置换了的话锁里核对摘要时就会放弃。
+    func select(group tag: String, member: String, version: Int) {
+        guard canSelect, version == groupsVersion, let group = groups.first(where: { sameTag($0.tag, tag) }),
+              group.members.contains(where: { sameTag($0.tag, member) }) else { return }
+        switch groupSource {
+        case .live:
+            let round = generation
+            Task { await send(.select(group: group.tag, member: member), round: round) }
+        case .preview:
+            guard let digest = previewDigest else { return }
+            let epoch = offlineEpoch
+            let previous = commits
+            commits = Task { [weak self] in
+                await previous?.value
+                await self?.commit(group: group, member: member, digest: digest, epoch: epoch)
+            }
+        }
     }
 
-    /// 测速放进队列就返回，结果要过一会儿才有：隔几秒读几次。
+    /// 写一个离线预选。点击之后离开过离线状态（比如从系统设置启动了）就放弃：迟到的离线点击不能变成在线的选择，
+    /// 也不能盖掉在线时的新选择。
+    private func commit(group: GroupState, member: String, digest: Data, epoch: Int) async {
+        guard offline, epoch == offlineEpoch else { return }
+        let result = await withBackgroundTime { gate in
+            try GroupPreview.commit(group: group, member: member, digest: digest, gate: gate)
+        }
+        let key = { (failed: (group: String, digest: Data)) in
+            sameTag(failed.group, group.tag) && failed.digest == digest
+        }
+        let current = offline && epoch == offlineEpoch
+        switch result {
+        case .success:
+            failedCommits.removeAll(where: key)
+            if current { groupError = nil }
+            await refreshPreview()
+        case .failure(let error as GroupPreview.ConfigChanged):
+            // 没写：配置换了，这次点击不算数，也不改之前的失败记录
+            if current { groupError = error.localizedDescription }
+            await refreshPreview(keepingError: true)
+        case .failure(let error):
+            // 读写文件失败：保留现在的预览（重读也可能失败，失败时会显示默认项，看起来像选择丢了）
+            if !failedCommits.contains(where: key) { failedCommits.append((group.tag, digest)) }
+            if current { groupError = error.localizedDescription }
+        }
+    }
+
     /// 测速放进队列就返回，结果要过一会儿才有（默认 timeout 5 秒，还可能排队）：受理后隔一会儿读一次，
-    /// 读十几秒。连接换了一轮就不读了。
+    /// 读十几秒。连接换了一轮就不读了。只在运行时有。
     func probe(group: String) async {
         let round = generation
-        guard await send(.probe(group: group)) else { return }
+        // 这一轮还没读到扩展的分组时，显示的是上一轮的，名字不一定对
+        guard liveLoaded, await send(.probe(group: group), round: round) else { return }
         for _ in 0..<8 {
             try? await Task.sleep(for: .milliseconds(1500))
             guard round == generation else { return }
@@ -105,11 +273,11 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    /// 扩展受理了（没有报错）返回 true。
+    /// 扩展受理了（没有报错）返回 true。`round` 是发起时的那一轮，轮到它时换了一轮就不发。
     @discardableResult
-    private func send(_ request: TunnelRequest) async -> Bool {
+    private func send(_ request: TunnelRequest, round: Int? = nil) async -> Bool {
         let previous = requests
-        let round = generation
+        let round = round ?? generation
         let task = Task { [weak self] () -> Bool in
             await previous?.value
             return await self?.perform(request, round: round) ?? false
@@ -121,10 +289,11 @@ final class TunnelController: ObservableObject {
     private func perform(_ request: TunnelRequest, round: Int) async -> Bool {
         guard round == generation, status == .connected,
               let session = manager?.connection as? NETunnelProviderSession else { return false }
-        // 等回复期间连接可能已经换了一轮
+        // 等回复期间连接可能已经换了一轮（同一次连接重新读了 VPN 配置不算，见 observe）
         let current = { [weak self] in
             guard let self else { return false }
-            return round == self.generation && self.status == .connected && self.manager?.connection === session
+            return round == self.generation && self.status == .connected
+                && self.manager?.connection.connectedDate == self.sessionDate
         }
         do {
             let message = try JSONEncoder().encode(request)
@@ -138,30 +307,62 @@ final class TunnelController: ObservableObject {
             guard current() else { return false }
             guard let reply else { throw spectraError("扩展没有回复") }
             let response = try JSONDecoder().decode(TunnelResponse.self, from: reply)
-            if let groups = response.groups { self.groups = groups }
-            if let selected = response.selected,
+            if let groups = response.groups {
+                self.groups = groups
+                groupSource = .live
+                liveLoaded = true
+                previewDigest = nil
+            }
+            if groupSource == .live, let selected = response.selected,
                let i = groups.firstIndex(where: { sameTag($0.tag, selected.group) }) {
                 groups[i].selected = selected.member
             }
-            // 读状态（.groups）没出错时不清掉之前操作的错误，比如测速后的自动刷新
-            if case .groups = request, response.error == nil {
+            let isRead: Bool
+            if case .groups = request { isRead = true } else { isRead = false }
+            // 读状态（.groups）成功时只清掉上一次读取的错误，不清掉之前操作的错误（比如测速后的自动刷新）
+            if isRead, response.error == nil {
+                if readFailed { groupError = nil }
+                readFailed = false
                 return true
             }
             groupError = response.error ?? response.saveError
+            readFailed = isRead
             return response.error == nil
         } catch {
             guard current() else { return false }
             groupError = error.localizedDescription
+            if case .groups = request { readFailed = true } else { readFailed = false }
             return false
         }
     }
 
-    /// 连接换了一轮：清掉上一轮的分组，丢掉还没回来的回复。
-    private func resetGroups() {
+    /// 重新预览。`keepingError`：保留刚才预选的错误（预览本身出错时仍然换成预览的错误）。
+    private func refreshPreview(keepingError: Bool = false) async {
+        previewRequest += 1
+        let request = previewRequest
+        let round = generation
+        let result = await withBackgroundTime { gate in try GroupPreview.compute(gate: gate) }
+        // 期间状态变了、或者又有更新的预览请求，这份就过时了
+        guard request == previewRequest, round == generation, offline else { return }
+        groupSource = .preview
+        switch result {
+        case .success(let snapshot):
+            groups = snapshot.groups
+            previewDigest = snapshot.digest
+            if !keepingError { groupError = snapshot.problem }
+        case .failure(let error):
+            groups = []
+            previewDigest = nil
+            groupError = error.localizedDescription
+        }
+    }
+
+    /// 换了一轮：之前的请求迟到的结果不再采用。分组先留着（只读），等新的数据来了再换。
+    /// 离线预选的队列不丢（见 `commits`）。
+    private func newRound() {
         generation += 1
-        groups = []
-        groupError = nil
-        // 上一轮还没回来的请求不再排在新一轮前面
+        liveLoaded = false
+        // 上一轮还没发出的请求不再排在新一轮前面（它们会因为 generation 变了而放弃）
         requests = nil
     }
 
@@ -169,11 +370,16 @@ final class TunnelController: ObservableObject {
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         errorLookup?.cancel()
+        // 重新读 VPN 配置（回到前台、开新窗口）拿到的是新对象，但可能还是同一次连接：状态和连上的时间都没变时
+        // 不算新的一轮，排着的请求照常发
+        let sameSession = manager != nil && profile?.connection.status == status
+            && profile?.connection.connectedDate == sessionDate
         manager = profile
-        resetGroups()
         guard let connection = profile?.connection else {
+            newRound()
             status = .invalid
             disconnectError = nil
+            Task { await refreshPreview() }
             return
         }
         observer = NotificationCenter.default.addObserver(
@@ -185,15 +391,35 @@ final class TunnelController: ObservableObject {
                 self.statusChanged(changed)
             }
         }
-        statusChanged(connection)
+        if sameSession {
+            statusChanged(connection)
+            if status == .connected { Task { await refreshGroups() } }
+        } else {
+            newRound()
+            statusChanged(connection, force: true)
+        }
     }
 
-    private func statusChanged(_ connection: NEVPNConnection) {
+    /// `force`：换了连接对象，即使状态一样也算新的一轮。
+    private func statusChanged(_ connection: NEVPNConnection, force: Bool = false) {
+        let previous = status
+        let wasOffline = offline
         status = connection.status
-        if status == .connected {
-            if groups.isEmpty { Task { await refreshGroups() } }
-        } else {
-            resetGroups()
+        if wasOffline && !offline { offlineEpoch += 1 }
+        // 记下这一轮看到的连接时间（不是连接对象此刻的：挂起期间重连过的话，旧对象也会更新）
+        if status != previous || force { sessionDate = connection.connectedDate }
+        if offline { importedWhileRunning = false }
+        if status != previous && !force { newRound() }
+        if status != previous || force {
+            switch status {
+            case .connected:
+                // 每进入一次 connected 都从扩展重读
+                Task { await refreshGroups() }
+            case .invalid, .disconnected:
+                Task { await refreshPreview() }
+            default:
+                break
+            }
         }
         if status == .disconnected || status == .invalid {
             fetchDisconnectError(connection)
@@ -216,6 +442,14 @@ final class TunnelController: ObservableObject {
             guard !Task.isCancelled, self?.manager?.connection === connection else { return }
             self?.disconnectError = message
         }
+    }
+}
+
+/// 两份分组列表的结构（分组、种类、成员，tag 按字节比较）是否相同，不看选中项和健康状态。
+private func sameStructure(_ a: [GroupState], _ b: [GroupState]) -> Bool {
+    a.count == b.count && zip(a, b).allSatisfy { x, y in
+        sameTag(x.tag, y.tag) && x.type == y.type && x.members.count == y.members.count
+            && zip(x.members, y.members).allSatisfy { sameTag($0.tag, $1.tag) }
     }
 }
 

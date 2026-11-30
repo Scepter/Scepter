@@ -26,8 +26,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let queue = DispatchQueue(label: "com.zayrick.spectra.tunnel.lifecycle", qos: .userInitiated)
     private let log = TunnelLog.shared
     private var state = State.idle
-    /// 用户切换过的分组选择，启动时从文件读出，切换成功后更新并写回。
-    private var selections: [SavedSelection] = []
     /// 内核运行期间监控默认网络，换了时通知内核。
     private var network: DefaultNetworkMonitor?
     #if BENCH
@@ -46,18 +44,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let run = TunnelRun(self)
             self.state = .starting(run, completionHandler)
             do {
-                let url = try AppGroup.file(AppGroup.configFile)
-                let config = try AppGroup.configText(Data(contentsOf: url))
+                // 配置和分组选择在同一次持锁里取定，之后不再读盘（docs/design/groups.md 第 7 节）：
+                // App 在这之前提交的选择这一轮就生效，之后提交的留给下一轮
+                let inputs = try StartInputs.read()
+                let config = try AppGroup.configText(inputs.config)
                 #if BENCH
                 self.log.install(filter: PerfSettings.load()?.log)
                 #else
                 self.log.install()
                 #endif
                 let settings = try TunnelSettings.parse(config).networkSettings()
+                if let problem = inputs.selectionProblem { self.log.write(SPECTRA_LOG_WARN, problem) }
+                let selections = SavedSelections.json(inputs.selections)
                 self.setTunnelNetworkSettings(settings) { [weak self, weak run] error in
                     guard let self, let run else { return }
                     self.queue.async {
-                        self.settingsApplied(to: run, config: config, error: error)
+                        self.settingsApplied(to: run, config: config, selections: selections, error: error)
                     }
                 }
                 // 系统若一直没有回调，让这次启动也能以可诊断的错误结束。
@@ -71,7 +73,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func settingsApplied(to run: TunnelRun, config: String, error: Error?) {
+    private func settingsApplied(to run: TunnelRun, config: String, selections: String, error: Error?) {
         guard case .starting(let current, let completion) = state, current === run else { return }
         do {
             if let error { throw spectraError("应用隧道网络设置失败，\(error.localizedDescription)") }
@@ -79,14 +81,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let fd = spectra_find_utun(&detail)
             guard fd >= 0 else { throw rustFailure("查找 utun", detail) }
 
-            let saved = SavedSelections.load()
-            if let problem = saved.problem { log.write(SPECTRA_LOG_WARN, problem) }
-            selections = saved.selections
-
             let context = Unmanaged.passRetained(run)
             // NE 持有原 fd。Rust 用 F_DUPFD_CLOEXEC 复制，并在停止时关闭自己的副本。
             guard let instance = spectra_start(
-                config, SavedSelections.json(selections), fd, rustExit, context.toOpaque(), &detail
+                config, selections, fd, rustExit, context.toOpaque(), &detail
             ) else {
                 context.release()
                 throw rustFailure("启动内核", detail)
@@ -200,11 +198,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 throw rustFailure("切换分组", detail)
             }
             response.selected = SavedSelection(group: group, member: member)
-            SavedSelections.set(&selections, group: group, member: member)
+            // 持锁重读再改这一项：App 离线时可能改过别的分组
             do {
-                try SavedSelections.save(selections)
+                try SavedSelections.commit(group: group, member: member)
             } catch {
-                let message = "已切换，但没能保存，重启后会恢复成原来的：\(error.localizedDescription)"
+                let message = "本轮已切换，但没能保存：\(error.localizedDescription)"
                 log.write(SPECTRA_LOG_WARN, message)
                 response.saveError = message
             }

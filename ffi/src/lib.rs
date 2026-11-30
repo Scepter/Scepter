@@ -180,6 +180,43 @@ fn parse_config(text: &str) -> anyhow::Result<spectra::Config> {
     spectra::Config::parse_with(text, &ne_defaults(cfg!(target_os = "ios")))
 }
 
+/// 宿主保存的分组选择，启动和离线预览共用。坏了当作没有（docs/design/groups.md 第 7 节），不让内核起不来。
+fn parse_selections(text: Option<&str>) -> spectra::Selections {
+    let Some(text) = text else {
+        return spectra::Selections::new();
+    };
+    serde_json::from_str(text).unwrap_or_else(|e| {
+        tracing::warn!("保存的分组选择格式不对，忽略: {e}");
+        spectra::Selections::new()
+    })
+}
+
+// ---------- 离线预览 ----------
+
+/// 不需要实例：从配置和保存的选择算出各分组启动时的状态，见 include/spectra.h 和
+/// [`spectra::Config::preview_groups`]。App 在隧道没运行时调用（docs/design/groups.md 7.1）。
+///
+/// # Safety
+/// `config` 指向 NUL 结尾的字符串；`selections` 为 NULL 或指向 NUL 结尾的字符串；`err` 为 NULL 或可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spectra_config_groups(
+    config: *const c_char,
+    selections: *const c_char,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    let result = guard(|| {
+        // SAFETY: 调用方保证
+        let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
+        let config = parse_config(text)?;
+        // SAFETY: 调用方保证
+        let selections = parse_selections(unsafe { opt_str(selections) }?);
+        let json = serde_json::to_vec(&config.preview_groups(&selections)?)?;
+        Ok(to_cstring(json).into_raw())
+    });
+    // SAFETY: 调用方保证
+    unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+}
+
 // ---------- 网卡设置 ----------
 
 /// # Safety
@@ -277,17 +314,6 @@ mod instance {
                 on_exit(self.ctx as *mut c_void, msg.as_ptr());
             }
         }
-    }
-
-    /// 启动时恢复的分组选择。宿主保存的文件坏了当作没有（docs/design/groups.md 第 7 节），不让内核起不来。
-    pub(crate) fn parse_selections(text: Option<&str>) -> spectra::Selections {
-        let Some(text) = text else {
-            return spectra::Selections::new();
-        };
-        serde_json::from_str(text).unwrap_or_else(|e| {
-            tracing::warn!("保存的分组选择格式不对，忽略: {e}");
-            spectra::Selections::new()
-        })
     }
 
     /// # Safety
@@ -626,6 +652,47 @@ route: { final: direct }";
         assert!(unsafe { spectra_tun_settings(ptr::null(), ptr::null_mut()) }.is_null());
     }
 
+    /// 离线预览：保存的选择生效；选择坏了当作没有；配置错了报错。
+    #[test]
+    fn config_groups() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds:
+  - { tag: proxy, type: selector, members: [auto, direct] }
+  - { tag: auto, type: url-test, members: [direct] }
+  - { tag: direct, type: direct }
+route: { final: proxy }";
+        let config = CString::new(text).unwrap();
+        let preview = |selections: Option<&str>| {
+            let selections = selections.map(|s| CString::new(s).unwrap());
+            let selections = selections.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+            let mut err = ptr::dangling_mut::<c_char>();
+            let json = unsafe { spectra_config_groups(config.as_ptr(), selections, &mut err) };
+            assert!(err.is_null(), "成功时清空 err");
+            serde_json::from_str::<serde_json::Value>(&take(json)).unwrap()
+        };
+        let auto = serde_json::json!({ "tag": "auto", "type": "url-test", "members": ["direct"], "selected": "direct" });
+        assert_eq!(
+            preview(Some(r#"{"proxy": "direct"}"#)),
+            serde_json::json!([auto, { "tag": "proxy", "type": "selector", "members": ["auto", "direct"], "selected": "direct" }])
+        );
+        for selections in [
+            None,
+            Some("not json"),
+            Some(r#"[{"group":"proxy","member":"direct"}]"#),
+        ] {
+            assert_eq!(preview(selections)[1]["selected"], "auto", "{selections:?}");
+        }
+
+        let bad = CString::new(text.replace("[auto, direct]", "[auto, nowhere]")).unwrap();
+        let mut err = ptr::null_mut();
+        assert!(unsafe { spectra_config_groups(bad.as_ptr(), ptr::null(), &mut err) }.is_null());
+        assert!(take(err).contains("nowhere"));
+        assert!(
+            unsafe { spectra_config_groups(ptr::null(), ptr::null(), ptr::null_mut()) }.is_null()
+        );
+    }
+
     #[cfg(target_vendor = "apple")]
     #[test]
     fn start_bad_fd() {
@@ -651,7 +718,7 @@ route: { final: direct }";
     #[cfg(target_vendor = "apple")]
     #[test]
     fn groups_api() {
-        use super::instance::{parse_selections, spectra_groups, spectra_select};
+        use super::instance::{spectra_groups, spectra_select};
         assert!(parse_selections(None).is_empty());
         assert!(parse_selections(Some("not json")).is_empty());
         assert!(parse_selections(Some("[1]")).is_empty());

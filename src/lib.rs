@@ -31,7 +31,7 @@ mod session;
 mod transport;
 mod tunnel;
 
-pub use crate::config::{Config, Defaults};
+pub use crate::config::{Config, Defaults, GroupPreview};
 pub use crate::control::{Control, GroupInfo, MemberInfo, Selections, Stats};
 pub use crate::instance::Instance;
 #[cfg(target_vendor = "apple")]
