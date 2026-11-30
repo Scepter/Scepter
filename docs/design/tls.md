@@ -92,7 +92,7 @@ tls:
     enabled: true
     # config: <base64>         # 写死的 ECHConfigList；和下面两项不能同时写
     # query-server-name: x     # 查谁的 HTTPS 记录，默认 server-name
-    # resolve: local           # 用哪个 DNS 服务器查，默认 server-resolve
+    # resolve: local           # 用哪个 DNS 服务器查，默认写出来的 server-resolve，都没写按分流表选
 ```
 
 ### 3.1 配置从哪来
@@ -100,7 +100,7 @@ tls:
 | 来源 | 做法 |
 |---|---|
 | `config` | 标准 base64 的完整 ECHConfigList（含 2 字节总长度）。build 时先限长度（8 KiB）再解码，再让 BoringSSL 实际解析一遍（`set_ech_config_list`）：外形对、内容坏的在加载时就报出来 |
-| DNS | 查 `query-server-name`（默认 `tls.server-name`）的 HTTPS 记录（类型 65），取 ServiceMode 记录的 SvcParam 5（ech）。用 `resolve`（默认节点的 `server-resolve`）指定的 DNS 服务器问；server 写 IP 时也一样，两个都没写就 build 报错。`query-server-name` 只决定查谁，不能代替内层的 `server-name`：严格 ECH 要求 `server-name`（或 server）是域名。build 时检查它的写法（标签 1 到 63 字节、字母数字连字符下划线、不以连字符开头结尾，`_8443._https.example.com` 这种服务名可以，最多一个末尾的点） |
+| DNS | 查 `query-server-name`（默认 `tls.server-name`）的 HTTPS 记录（类型 65），取 ServiceMode 记录的 SvcParam 5（ech）。用 `resolve` 指定的 DNS 服务器问，没写时用节点写出来的 `server-resolve`（server 写 IP 时也一样）；两个都没写就按分流表选（域名是要查的名字，`purpose=node`，见 README 4.6），不沿用按节点地址选出的那台——两个名字可能命中不同的规则。`query-server-name` 只决定查谁，不能代替内层的 `server-name`：严格 ECH 要求 `server-name`（或 server）是域名。build 时检查它的写法（标签 1 到 63 字节、字母数字连字符下划线、不以连字符开头结尾，`_8443._https.example.com` 这种服务名可以，最多一个末尾的点） |
 
 DNS 查询在 `Dns` 里加 `lookup_ech(server, name)`：复用 `Server::exchange`、`dns-inflight`、超时和在途合并；查询带 EDNS（1232 字节）。应答：
 

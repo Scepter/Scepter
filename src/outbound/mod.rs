@@ -179,9 +179,9 @@ impl Node {
         }
     }
 
-    /// 拨号时要问的 DNS 服务器：（配置字段，服务器 tag）。检查 DNS 拨号依赖成环用（docs/design/dns-detour.md 第 3 节）。
+    /// 拨号时要问的 DNS 服务器：（怎么来的：配置字段或分流表的哪一条，服务器 tag）。检查 DNS 拨号依赖成环用（docs/design/dns-detour.md 第 3 节）。
     /// direct 没有：经过它发 DNS 查询时目标是上游的 IP，不用解析。
-    pub fn dns_deps(&self) -> Vec<(&'static str, String)> {
+    pub fn dns_deps(&self) -> Vec<(String, String)> {
         match &self.kind {
             Kind::Direct(_) => Vec::new(),
             Kind::Socks(o) => o.dns_deps(),

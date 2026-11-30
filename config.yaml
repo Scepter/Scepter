@@ -9,9 +9,10 @@
 dns:
   servers:
     - tag: local                # 国内 DNS
-      address: udp://223.5.5.5  # 目前只支持 udp://IP，端口默认 53
-    - tag: remote               # 国外 DNS（还没有 detour，目前也是本机直接发出）
+      address: udp://223.5.5.5  # udp:// tcp:// tls:// https://，地址写 IP（docs/design/dns-transport.md）
+    - tag: remote               # 国外 DNS，这里从本机直接发出
       address: udp://1.1.1.1:53
+      # detour: proxy           # 经过出站（节点或分组）发出（docs/design/dns-detour.md）
   # fake-ip：不真解析，从地址池里发假 IP；连接假 IP 时内核换回域名（TUN 的流量也能按域名分流）
   #   - tag: fake
   #     type: fake-ip
@@ -19,7 +20,9 @@ dns:
   #     inet6-range: "fc00::/18"
   # 分流表：从上往下匹配，命中第一条就停止
   # 可以按 inbound（从哪个入站进来）、domain、purpose（谁在问）、outbound（哪个出站在拨号时问）匹配
-  #   purpose：client = 客户端发来的 DNS 查询，route = 路由规则需要 IP，dial = 出站准备连接
+  #   purpose：client = 客户端发来的 DNS 查询，route = 路由规则需要 IP，dial = 出站准备连接，
+  #            node = 代理节点解析自己的域名（没写 server-resolve 时）、查 ECH（tls.ech.resolve、server-resolve 都没写时）
+  #   outbound 写节点的 tag（不能写分组），只匹配 dial、node 的查询
   #   qtype：客户端查询的记录类型（A、AAAA、HTTPS、SVCB、MX……），要和 purpose: client 一起写
   rules:
     # 指向 fake 的规则要写 purpose: client 和 qtype（只能是 A、AAAA、HTTPS、SVCB）；
@@ -31,7 +34,10 @@ dns:
     - match: { inbound: dns-in, purpose: client }
       server: local             # 从 dns-in 进来的查询都问 local
     - match: { purpose: dial, outbound: direct }
-      server: local             # 直连拨号时，其他域名也问 local（写了 outbound 就只匹配 dial）
+      server: local             # 直连拨号时，其他域名也问 local（写了 outbound 就只匹配 dial、node）
+    - match: { purpose: node }
+      server: local             # 代理节点的域名问 local。如果 remote 写了 detour: proxy，
+                                # proxy 里的节点又靠 remote 解析自己，就成环了，加载时报错
   final: remote                 # 都没命中时用这个（不能是 fake）
   # reverse-mapping: true       # real-ip 反查：记下客户端查询拿到的真实 IP 是哪个域名的，
   #                             # 连接这个 IP 时用它匹配路由的域名规则（只是提示，出站还是连这个 IP）
@@ -97,7 +103,8 @@ outbounds:
   #   tolerance: 50ms
   #   idle: 30m
 
-  # server 写成域名时要加 server-resolve，指定用哪个 DNS 服务器解析它
+  # server 写成域名时，按 DNS 分流表选服务器解析它（purpose=node，上面那条规则）；
+  # 也可以用 server-resolve 直接指定，不查分流表
   # - tag: proxy-b
   #   type: socks
   #   server: proxy.example.com:1080

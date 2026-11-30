@@ -161,7 +161,7 @@ DNS 规则里写分组的 tag 时报错，而不是：
 - 静默接受：规则永远不会命中；
 - 展开成分组的所有后代：别的分组、规则直接走到同一个节点时也会命中，意思变了。
 
-阶段 1 确实不用改 DNS。阶段 2 的健康检查没有入站：`Query.inbound` 和规则匹配要改成 `Option<&str>`，没有入站时只匹配没写 `inbound` 条件的规则。被测的是 direct 时，测试地址的域名按 `purpose=dial, outbound=被测节点` 解析；是 socks 时，域名照旧交给远端，代理服务器自己的域名照旧按 `server-resolve` 解析。
+阶段 1 确实不用改 DNS。阶段 2 的健康检查没有入站：`Query.inbound` 和规则匹配要改成 `Option<&str>`，没有入站时只匹配没写 `inbound` 条件的规则。被测的是 direct 时，测试地址的域名按 `purpose=dial, outbound=被测节点` 解析；是 socks 时，域名照旧交给远端，代理服务器自己的域名照旧按 `server-resolve` 解析（没写时按 `purpose=node, outbound=被测节点` 查分流表，加载时就选好了）。
 
 ---
 

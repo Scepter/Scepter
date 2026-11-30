@@ -33,7 +33,7 @@
 | ① | 客户端程序 | 分流表，`purpose: client` |
 | ② | 路由规则（需要 IP 才能判断） | 分流表，`purpose: route` |
 | ③ | 直连出站（要知道连哪个 IP） | 分流表，`purpose: dial` |
-| ④ | 代理出站（要知道代理服务器在哪） | 代理出站上的 `server-resolve` |
+| ④ | 代理出站（要知道代理服务器在哪） | 分流表，`purpose: node`；或者代理出站上的 `server-resolve` 直接指定 |
 
 **不是每个时刻都会发生。** 比如在 fake-ip 模式下，① 返回的是假 IP，并没有真正解析；路由如果在遇到 IP 规则之前就命中了，② 也不会发生；走代理时，目标域名由远端解析，③ 也不会发生。
 
@@ -73,7 +73,7 @@ mihomo 为 ①② 和 ③ 各准备了一套 DNS 配置：
 
 所有 DNS 服务器都写在 `dns.servers` 里，"哪个域名该问哪个服务器"只在 `dns.rules` 里写**一次**。不再存在两套可能互相冲突的配置。
 
-（唯一的例外是时刻 ④，见 4.6 节。）
+（时刻 ④ 可以在节点上用 `server-resolve` 直接指定，不写时同样查这张表，见 4.6 节。）
 
 ### 想法二：每次解析都带上"是谁在问"
 
@@ -299,14 +299,28 @@ resolve:
 **代理：**
 
 ```yaml
-server: a.example.com
-server-resolve: local     # 节点自己的域名用哪个 DNS 解析
-target: remote            # 目标域名交给远端解析
+server: a.example.com:443
+server-resolve: local     # 节点自己的域名用哪个 DNS 解析，可以不写
 ```
+
+目标域名原样交给远端解析。
 
 trojan（可以叠 WebSocket）的 TLS、传输层设置见 [trojan.md](trojan.md)。
 
-`server-resolve` 对应时刻 ④：代理节点经常写成域名，连接它之前得先查出它的 IP。
+时刻 ④：代理节点经常写成域名，连接它之前得先查出它的 IP。写了 `server-resolve` 就问这台；没写时查分流表，
+查询是（节点的域名，`purpose=node`，`outbound=节点的 tag`，没有入站）。trojan 动态 ECH 的 HTTPS 记录同理
+（tls.md 第 3 节）。分流表加载后不变，所以建节点时就选好了，和直接写 tag 没有区别。
+
+```yaml
+- match: { outbound: [hk, jp] }     # 点名节点（写节点，不能写分组）；例外写在前面
+  server: other
+- match: { purpose: node }          # 其余代理节点（包括以后加的）都问 local
+  server: local
+# ……然后才是 geosite 这些宽的域名规则：命中第一条就停止，节点的域名也可能落进它们
+```
+
+单独有个 `node`，而不是并进 `dial`：常见的意图是"节点统一问直连的 DNS，直连访问的网站照常分流"，
+并进 `dial` 就得把节点一个个列出来。只写域名的规则两种都会命中。
 
 这一步最容易出的问题是**成环**。假如用 `remote`（`detour: proxy`）去查 `a.example.com`：
 
@@ -316,11 +330,13 @@ trojan（可以叠 WebSocket）的 TLS、传输层设置见 [trojan.md](trojan.m
     → 要连 proxy-a → 需要 a.example.com 的 IP → ……（死循环）
 ```
 
-最简单、一定不会成环的规定是：`server-resolve` 必须指向一个 `detour: direct` 的服务器，加载配置时检查，不满足就报错。第一版就这么做。
+节点没写 `server-resolve`、分流表又落到走代理的 `final` 时就是这样。加载配置时把 DNS 服务器的 `detour`、分组成员（包括没选中的）、
+节点解析自己要问的服务器合成一张图，有环就报出整条路径，指出是哪条规则选出的（[dns-detour.md](dns-detour.md) 第 3 节）。
+不成环的都允许（依赖链最多经过 8 台 DNS 服务器），比如节点 B 的域名借一个地址是 IP 的节点 A 去解析。没有"必须直连"这种一刀切的规定，
+也不自动挑一台直连的 DNS：那会把节点域名发给用户没选的服务器。
 
-但这只是一种**简化**，不是原理上的限制：只要不成环，借另一个代理去解析也是可以的。比如节点 B 的域名，通过一个地址已知、本身能直接连上的代理 A 去解析，并不会死循环。反过来，即使守住了"必须 direct"，以后有了 `detour` 和分组，`A → B → A` 这样的环仍然可能出现。所以等做 `detour` 和分组时，要把 DNS 服务器、节点解析、detour、分组之间的依赖整理成一张图，统一检查有没有环，而不是只靠这一条规定。
-
-这个设置写在出站上，而不放进分流表，是因为它和域名无关，只取决于"这是个代理节点"，写在节点旁边更直观。它对应 mihomo 的 `proxy-server-nameserver`。
+`server-resolve` 对应 mihomo 的 `proxy-server-nameserver`、sing-box 的 `domain_resolver`。不写时 mihomo 用普通的
+`nameserver` / `nameserver-policy`，sing-box 用 `route.default_domain_resolver`；这里是同一张分流表，靠 `purpose: node` 区分。
 
 ### 4.7 `limits` —— 资源上限
 

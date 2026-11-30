@@ -154,7 +154,7 @@ selector、url-test、fallback、load-balance 和健康检查（`health/`）已�
 | 和路由的关系 | detour **直接调用指定的出站**，不再走一遍路由（mihomo 的 DNS 可以绕回流量路由，不学） |
 | DNS 的 detour | DNS 上游通过注入的拨号能力发查询，DNS 模块本身不依赖出站列表 |
 | 内部拨号 | 已经做了：出站拿的是 `session::Dial`（目标 + 可选的入站 + 可选的路由解析结果），正常流量从 `Metadata::dial` 来，健康检查的入站为空。DNS detour 照这个用 |
-| 成环 | 节点解析（`server-resolve`）、DNS detour、出站 detour、分组成员合成一张依赖图，在 `build` 里统一检查，代替现在"server-resolve 必须直连"的简化规定（README 4.6） |
+| 成环 | 节点解析（`server-resolve`，或按分流表选出的服务器）、DNS detour、分组成员已经合成一张依赖图在 `build` 里检查（dns-detour.md 第 3 节）；以后的出站 detour 也要加进这张图 |
 
 DNS 和出站互相依赖（解析节点要 DNS，DNS 走 detour 要出站），排不成严格的上下层；靠这张图保证不成环。
 

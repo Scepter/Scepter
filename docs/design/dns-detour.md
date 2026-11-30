@@ -55,15 +55,25 @@ dns:
 |---|---|
 | DNS 服务器 | `detour` 指向的出站 |
 | 分组 | 所有直接成员（包括没选中的） |
-| socks、trojan 节点 | `server` 是域名时，`server-resolve` 指向的 DNS 服务器 |
-| trojan 节点，ECH 要查 DNS | `tls.ech.resolve`（不写时继承 `server-resolve`）指向的 DNS 服务器。节点地址是 IP 时这条边也在 |
+| socks、trojan 节点 | `server` 是域名时解析它的 DNS 服务器：`server-resolve`，没写时按分流表选出的那台 |
+| trojan 节点，ECH 要查 DNS | `tls.ech.resolve`，没写时用写出来的 `server-resolve`，都没写时按分流表选出的那台。节点地址是 IP 时这条边也在 |
 
-  direct 节点没有边：经过它发 DNS 查询时，目标就是上游的 IP，不用解析。DNS 分流规则也不是边（它决定问谁，不是怎么到达）。
+  direct 节点没有边：经过它发 DNS 查询时，目标就是上游的 IP，不用解析。
+- 按分流表选的那两种边，查询是（节点域名或 ECH 查询名，`purpose=node`，`outbound=节点`，没有入站，没有 qtype）。
+  分流表加载后不变，所以在建节点时就选好，存成固定的服务器，和显式写 tag 一样参与检查；运行时不再选。
+  直连出站的 `resolve.server: policy` 不一样，它按每次拨号的目标域名选，但 direct 本来就没有边。
+- 规则里的 `outbound` / `inbound` 写错（比如 `outbound` 写成分组，永远不命中）先报，再检查环：否则节点落到 `dns.final`，
+  先看到的是一个由它引出的环。
 - 有环时报出整条路径：
 
 ```text
 DNS 拨号依赖成环：DNS `remote` -detour-> 分组 `proxy` -成员-> 节点 `hk` -server-resolve-> DNS `remote`
+DNS 拨号依赖成环：DNS `remote` -detour-> `proxy` -成员-> `hk` -解析 hk.example（dns.final）-> DNS `remote`
 ```
+
+  第二种是节点没写 `server-resolve`、分流表落到了走代理的 `final`。常见的修法是在前面加一条
+  `{ match: { purpose: node }, server: local }`，让节点都问一台直连的 DNS。不自动挑一台直连的：
+  那样会把节点域名发给用户没选的服务器，有多台直连 DNS 时也没有唯一答案。
 
 ## 4. 名额和顺序（不自锁）
 

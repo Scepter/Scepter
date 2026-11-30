@@ -11,7 +11,7 @@ outbounds:
   - tag: hk
     type: trojan
     server: edge.example.net:443   # host:port，IPv6 写成 [::1]:443
-    server-resolve: local          # server 是域名时必须写，同 socks（README 4.6）
+    server-resolve: local          # server 是域名时用哪个 DNS 解析，不写按分流表选（purpose=node，README 4.6）
     password: secret
     udp: true                      # 默认 true
     tls:                           # trojan 一定走 TLS；整块可以不写
@@ -56,7 +56,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolve → Happy Eyeballs，d
 
 | 位置 | 做什么 |
 |---|---|
-| `outbound/server.rs` | 从 socks 抽出来的"连到配置里的节点"：`ServerAddr`（IP，或域名 + `server-resolve`）、build 时的检查、`connect`。socks、trojan 共用；以后 detour 换掉的是这里的 TCP |
+| `outbound/server.rs` | 从 socks 抽出来的"连到配置里的节点"：`ServerAddr`（IP，或域名 + `server-resolve` / 按分流表选出的服务器）、build 时的检查、`connect`。socks、trojan 共用；以后 detour 换掉的是这里的 TCP |
 | `transport/tls.rs` | build 时建好 `SSL_CTX`（按信任方式和 ALPN），连接时 `connect(stream)`。健康检查的 https 也用它，见 [tls.md](tls.md) |
 | `transport/ws.rs` | 自己写的最小客户端（见 3.2） |
 | `protocol/trojan.rs` | 只编解码，不碰网络 |

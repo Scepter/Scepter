@@ -46,6 +46,7 @@ impl Socks {
         let server = Server::new(
             &config.server,
             config.server_resolve.as_deref(),
+            &config.tag,
             dns,
             dialer,
         )?;
@@ -53,10 +54,10 @@ impl Socks {
     }
 
     /// 连这个节点要问的 DNS 服务器，见 [`Node::dns_deps`](super::Node::dns_deps)。
-    pub fn dns_deps(&self) -> Vec<(&'static str, String)> {
+    pub fn dns_deps(&self) -> Vec<(String, String)> {
         self.server
             .resolver()
-            .map(|tag| ("server-resolve", tag.to_owned()))
+            .map(|(how, tag)| (how.to_owned(), tag.to_owned()))
             .into_iter()
             .collect()
     }

@@ -419,7 +419,7 @@ fn default_idle() -> Duration {
 pub struct SocksOutboundConfig {
     pub tag: String,
     pub server: String,
-    /// `server` 是域名时用哪个 DNS 服务器解析它。是域名时必须写。
+    /// `server` 是域名时用哪个 DNS 服务器解析它。不写时按分流表选（purpose=node）。
     pub server_resolve: Option<String>,
     /// 用户名密码认证（RFC 1929），两个要么都写，要么都不写。
     pub username: Option<String>,
@@ -432,6 +432,8 @@ pub struct SocksOutboundConfig {
 pub struct TrojanOutboundConfig {
     pub tag: String,
     pub server: String,
+    /// 同 socks：`server` 是域名时用哪个 DNS 服务器解析它，不写时按分流表选。
+    /// 动态 ECH 没写 `tls.ech.resolve` 时只继承这里写出来的；两个都没写时按 ECH 的查询名另外查分流表。
     pub server_resolve: Option<String>,
     #[serde(deserialize_with = "secret")]
     pub password: String,
@@ -513,7 +515,8 @@ pub struct EchConfig {
     pub config: Option<String>,
     /// 查谁的 HTTPS 记录，默认 `tls.server-name`。
     pub query_server_name: Option<String>,
-    /// 用哪个 DNS 服务器查，默认节点的 `server-resolve`。
+    /// 用哪个 DNS 服务器查。不写时用节点写出来的 `server-resolve`，也没写时按查询名查分流表（purpose=node），
+    /// 不沿用按节点地址选出的那台。
     pub resolve: Option<String>,
 }
 
@@ -706,7 +709,7 @@ pub struct DnsMatchConfig {
     /// 是谁在问。
     #[serde(default, deserialize_with = "one_or_many")]
     pub purpose: Vec<PurposeConfig>,
-    /// 哪个出站在拨号时问。写了它，就只会匹配 purpose=dial 的查询。
+    /// 哪个出站在拨号时问（或哪个节点在解析自己）。写了它，就只会匹配 purpose 是 dial、node 的查询。
     #[serde(default, deserialize_with = "one_or_many")]
     pub outbound: Vec<String>,
     /// 客户端查询的记录类型。只有客户端的查询带着类型（内核自己解析时 A、AAAA 一起查），
@@ -755,6 +758,8 @@ pub enum PurposeConfig {
     Client,
     Route,
     Dial,
+    /// 代理节点解析自己的地址、动态 ECH 配置（没写 `server-resolve` / `tls.ech.resolve` 时）。
+    Node,
 }
 
 #[derive(Debug, Deserialize)]

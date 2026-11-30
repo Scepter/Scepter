@@ -57,6 +57,11 @@ impl RecordType {
     }
 }
 
+/// 只检查 `domain`（已经 normalize）能不能编码成查询：标签非空、不超过 63 字节，总长不超过 255。
+pub(super) fn check_name(domain: &str) -> io::Result<()> {
+    Name::encode(domain).map(drop)
+}
+
 /// 编码后的域名（不压缩），字母都转成小写，可以直接比较：`www.Example.com` → `3 www 7 example 3 com 0`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Name(Vec<u8>);

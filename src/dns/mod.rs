@@ -100,6 +100,9 @@ pub enum Purpose<'a> {
     Route,
     /// 出站准备连接，需要 IP。带着是哪个出站在问。
     Dial(&'a str),
+    /// 代理节点解析自己：节点 `server` 的域名、动态 ECH 的 HTTPS 记录，没写 `server-resolve` / `tls.ech.resolve` 时
+    /// 按分流表选（docs/design/README.md 4.6）。带着是哪个节点。
+    Node(&'a str),
 }
 
 impl Purpose<'_> {
@@ -108,6 +111,7 @@ impl Purpose<'_> {
             Purpose::Client => PurposeConfig::Client,
             Purpose::Route => PurposeConfig::Route,
             Purpose::Dial(_) => PurposeConfig::Dial,
+            Purpose::Node(_) => PurposeConfig::Node,
         }
     }
 }
@@ -360,9 +364,9 @@ impl Rule {
     }
 
     fn matches(&self, query: &Query) -> bool {
-        // 只有拨号时才有"哪个出站在问"
+        // 只有拨号、节点解析自己时才有"哪个出站在问"
         let outbound = match query.purpose {
-            Purpose::Dial(outbound) => Some(outbound),
+            Purpose::Dial(outbound) | Purpose::Node(outbound) => Some(outbound),
             _ => None,
         };
         self.common.matches(query.inbound, Some(query.domain))
@@ -588,10 +592,33 @@ impl Dns {
     /// 查分流表：这个查询该问哪个服务器。只选，不解析。
     /// 直连出站要先知道"这次该问谁"，才能判断能不能复用路由时的结果。
     pub fn pick(&self, query: &Query) -> &Arc<Server> {
-        self.rules
-            .iter()
-            .find(|r| r.matches(query))
-            .map_or(&self.final_server, |r| &r.server)
+        self.pick_at(query).1
+    }
+
+    /// 域名能不能编码成 DNS 查询（加载配置时检查节点的 `server`）。
+    pub fn check_name(domain: &str) -> anyhow::Result<()> {
+        Ok(message::check_name(domain)?)
+    }
+
+    /// 和 [`pick`](Self::pick) 一样查分流表，再说明是哪一条选的（`dns.rules 第 N 条` / `dns.final`）。
+    /// 加载配置时给没写 `server-resolve` 的节点选服务器用，报 DNS 拨号依赖成环时要指出是哪条规则。
+    /// 域名不能编码成查询（空标签、太长）时报错，别等到第一次拨号。
+    pub fn pick_why(&self, query: &Query) -> anyhow::Result<(Arc<Server>, String)> {
+        message::check_name(query.domain)?;
+        let (rule, server) = self.pick_at(query);
+        let why = match rule {
+            Some(i) => format!("dns.rules 第 {} 条", i + 1),
+            None => "dns.final".to_owned(),
+        };
+        Ok((server.clone(), why))
+    }
+
+    /// 命中的规则（序号，没有命中时为 None）和它选的服务器。
+    fn pick_at(&self, query: &Query) -> (Option<usize>, &Arc<Server>) {
+        match self.rules.iter().position(|r| r.matches(query)) {
+            Some(i) => (Some(i), &self.rules[i].server),
+            None => (None, &self.final_server),
+        }
     }
 
     /// 回答客户端发来的查询：按分流表选服务器。fake-ip 在本地回答；上游的话把查询转发过去，应答原样返回。

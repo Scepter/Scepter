@@ -1,7 +1,7 @@
 //! 连到配置里的代理节点：所有代理出站（socks、trojan……）共用。
 //!
-//! 节点地址是 IP，或者域名加上用哪个 DNS 服务器解析它（`server-resolve`，README 4.6，时刻 ④）。
-//! 连到节点本身是一次直连；以后有了 detour，换掉的是这里的 TCP。
+//! 节点地址是 IP，或者域名加上用哪个 DNS 服务器解析它：`server-resolve`，不写时按分流表选
+//! （`purpose: node`，README 4.6，时刻 ④）。连到节点本身是一次直连；以后有了出站的 detour，换掉的是这里的 TCP。
 
 use std::io;
 use std::net::SocketAddr;
@@ -11,7 +11,7 @@ use anyhow::{Context, bail};
 use tokio::net::TcpStream;
 
 use crate::dial::Dialer;
-use crate::dns::{Dns, Server as DnsServer};
+use crate::dns::{Dns, Purpose, Query, Server as DnsServer};
 use crate::session::Address;
 
 /// 代理节点的地址和连接它的方式。
@@ -26,14 +26,19 @@ enum ServerAddr {
         name: String,
         port: u16,
         resolve: Arc<DnsServer>,
+        /// 这台服务器是怎么来的，报 DNS 拨号依赖成环时用：`server-resolve`，或者按分流表选的哪一条。
+        how: String,
     },
 }
 
 impl Server {
-    /// `server` 是配置里的 `host:port`，`server_resolve` 是 DNS 服务器的 tag。
+    /// `server` 是配置里的 `host:port`，`server_resolve` 是 DNS 服务器的 tag，`node` 是节点自己的 tag。
+    /// `server` 是域名又没写 `server_resolve` 时，现在就按分流表选好（purpose=node，没有入站）：
+    /// 分流表加载后不变，选的结果和每次拨号时再选一样。
     pub fn new(
         server: &str,
         server_resolve: Option<&str>,
+        node: &str,
         dns: &Dns,
         dialer: &Dialer,
     ) -> anyhow::Result<Self> {
@@ -48,13 +53,28 @@ impl Server {
         let addr = match parsed {
             Address::Ip(addr) => ServerAddr::Ip(addr),
             Address::Domain(name, port) => {
-                let Some(resolve) = resolve else {
-                    bail!("server 是域名，需要写 server-resolve 指定用哪个 DNS 服务器解析它");
+                let (resolve, how) = match resolve {
+                    Some(resolve) => {
+                        Dns::check_name(&name).with_context(|| format!("server `{server}`"))?;
+                        (resolve, "server-resolve".to_owned())
+                    }
+                    None => {
+                        let (resolve, why) = dns
+                            .pick_why(&Query {
+                                domain: &name,
+                                inbound: None,
+                                purpose: Purpose::Node(node),
+                                qtype: None,
+                            })
+                            .with_context(|| format!("server `{server}`"))?;
+                        (resolve, format!("解析 {name}（{why}）"))
+                    }
                 };
                 ServerAddr::Domain {
                     name,
                     port,
                     resolve,
+                    how,
                 }
             }
         };
@@ -64,11 +84,11 @@ impl Server {
         })
     }
 
-    /// 连这个节点要问的 DNS 服务器（`server` 是域名时的 `server-resolve`），检查 DNS 拨号依赖成环时用。
-    pub fn resolver(&self) -> Option<&str> {
+    /// 连这个节点要问的 DNS 服务器（`server` 是域名时），和它是怎么来的。检查 DNS 拨号依赖成环时用。
+    pub fn resolver(&self) -> Option<(&str, &str)> {
         match &self.addr {
             ServerAddr::Ip(_) => None,
-            ServerAddr::Domain { resolve, .. } => Some(&resolve.tag),
+            ServerAddr::Domain { resolve, how, .. } => Some((how, &resolve.tag)),
         }
     }
 
@@ -96,6 +116,7 @@ impl Server {
                 name,
                 port,
                 resolve,
+                ..
             } => {
                 let (resolved, late) = dns.lookup(resolve, name).await?;
                 self.dialer.tcp_any(&resolved.ips, late, *port).await

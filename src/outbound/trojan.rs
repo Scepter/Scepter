@@ -17,7 +17,7 @@ use tokio_util::io::poll_read_buf;
 use super::server::Server;
 use crate::config::{TransportConfig, TrojanOutboundConfig, WsConfig};
 use crate::dial::{Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Stream};
-use crate::dns::Dns;
+use crate::dns::{Dns, Purpose, Query};
 use crate::protocol::trojan::{self, KEY_LEN, UdpHead};
 use crate::session::Address;
 use crate::transport::{tls, ws};
@@ -39,23 +39,24 @@ pub struct Trojan {
 enum EchSource {
     /// 配置里写死的。
     Static(Arc<[u8]>),
-    /// 查 `name` 的 HTTPS 记录，问 `server`。
+    /// 查 `name` 的 HTTPS 记录，问 `server`。`how`：这台服务器是怎么来的（报 DNS 拨号依赖成环时用）。
     Dns {
         server: Arc<crate::dns::Server>,
         name: String,
+        how: String,
     },
 }
 
 impl Trojan {
-    /// 连这个节点要问的 DNS 服务器：`server` 是域名时的 `server-resolve`，要从 DNS 查 ECH 时的
-    /// `tls.ech.resolve`（不写时继承 `server-resolve`，节点地址是 IP 时也算）。见 [`Node::dns_deps`](super::Node::dns_deps)。
-    pub fn dns_deps(&self) -> Vec<(&'static str, String)> {
+    /// 连这个节点要问的 DNS 服务器和它是怎么来的：`server` 是域名时解析它的，要从 DNS 查 ECH 时查 ECH 的
+    /// （见 [`ech_source`]）。见 [`Node::dns_deps`](super::Node::dns_deps)。
+    pub fn dns_deps(&self) -> Vec<(String, String)> {
         let mut deps = Vec::new();
-        if let Some(tag) = self.server.resolver() {
-            deps.push(("server-resolve", tag.to_owned()));
+        if let Some((how, tag)) = self.server.resolver() {
+            deps.push((how.to_owned(), tag.to_owned()));
         }
-        if let Some(EchSource::Dns { server, .. }) = &self.ech {
-            deps.push(("tls.ech.resolve", server.tag.clone()));
+        if let Some(EchSource::Dns { server, how, .. }) = &self.ech {
+            deps.push((how.clone(), server.tag.clone()));
         }
         deps
     }
@@ -67,6 +68,7 @@ impl Trojan {
         let server = Server::new(
             &config.server,
             config.server_resolve.as_deref(),
+            &config.tag,
             dns,
             dialer,
         )?;
@@ -101,6 +103,7 @@ impl Trojan {
                     tls_config.insecure,
                     &server_name,
                     config.server_resolve.as_deref(),
+                    &config.tag,
                     dns,
                 )
                 .context("tls.ech")?,
@@ -260,6 +263,7 @@ async fn ech_configs(
         EchSource::Dns {
             server: resolver,
             name,
+            ..
         } => {
             let candidates = dns.lookup_ech(resolver, name, server.port(), alpn).await?;
             for list in candidates.iter() {
@@ -282,6 +286,7 @@ fn ech_source(
     insecure: bool,
     server_name: &str,
     server_resolve: Option<&str>,
+    node: &str,
     dns: &Dns,
 ) -> anyhow::Result<EchSource> {
     use base64::Engine;
@@ -305,18 +310,6 @@ fn ech_source(
             Ok(EchSource::Static(list.into()))
         }
         None => {
-            // 用哪个 DNS 服务器查：resolve，默认节点的 server-resolve
-            let Some(tag) = config.resolve.as_deref().or(server_resolve) else {
-                bail!(
-                    "要从 DNS 查 ECH 配置，需要写 resolve（或者节点的 server-resolve）指定用哪个 DNS 服务器"
-                );
-            };
-            let resolver = dns
-                .server(tag)
-                .with_context(|| format!("resolve `{tag}`"))?;
-            if resolver.fake().is_some() {
-                bail!("resolve `{tag}` 是 fake-ip，查不了 ECH 配置");
-            }
             // 查谁：query-server-name，默认 server-name。只决定查谁，ECH 保护的还是 server-name。
             // 可以是 _8443._https.example.com 这样的服务名；最多一个末尾的点
             let raw = config.query_server_name.as_deref().unwrap_or(server_name);
@@ -336,9 +329,36 @@ fn ech_source(
             if !valid {
                 bail!("query-server-name `{raw}` 不是合法的域名");
             }
+            // 用哪个 DNS 服务器查：resolve，其次是写出来的 server-resolve，都没写就按分流表选。
+            // 不能用节点地址按分流表选出的那台：节点域名和 ECH 的查询名可能命中不同的规则
+            let (resolver, how) = match (config.resolve.as_deref(), server_resolve) {
+                (Some(tag), _) => (
+                    dns.server(tag)
+                        .with_context(|| format!("resolve `{tag}`"))?,
+                    "tls.ech.resolve".to_owned(),
+                ),
+                (None, Some(tag)) => (
+                    dns.server(tag)
+                        .with_context(|| format!("server-resolve `{tag}`"))?,
+                    "server-resolve（查 ECH）".to_owned(),
+                ),
+                (None, None) => {
+                    let (resolver, why) = dns.pick_why(&Query {
+                        domain: &name,
+                        inbound: None,
+                        purpose: Purpose::Node(node),
+                        qtype: None,
+                    })?;
+                    (resolver, format!("查 {name} 的 ECH（{why}）"))
+                }
+            };
+            if resolver.fake().is_some() {
+                bail!("DNS 服务器 `{}` 是 fake-ip，查不了 ECH 配置", resolver.tag);
+            }
             Ok(EchSource::Dns {
                 server: resolver,
                 name,
+                how,
             })
         }
     }
@@ -1223,18 +1243,21 @@ route: { final: x }";
         build("tls: { ech: { enabled: true, query-server-name: _8443._https.a.example. } }")
             .unwrap();
         assert!(error("tls: { server-name: 1.2.3.4, ech: { enabled: true } }").contains("域名"));
-        // server 是 IP、没有 server-resolve 也没写 resolve：不知道用哪个 DNS 服务器
+        // server 是 IP、没有 server-resolve 也没写 resolve：按分流表选（这里落到 dns.final）
         let config: TrojanOutboundConfig = serde_yaml_ng::from_str(
             "{ tag: t, server: '1.2.3.4:443', password: p, tls: { server-name: a.example, ech: { enabled: true } } }",
         )
         .unwrap();
-        let e = format!(
-            "{:#}",
-            Trojan::new(&config, &dns, &Dialer::default())
-                .err()
-                .unwrap()
+        let deps = Trojan::new(&config, &dns, &Dialer::default())
+            .unwrap()
+            .dns_deps();
+        assert_eq!(
+            deps,
+            [(
+                "查 a.example 的 ECH（dns.final）".to_owned(),
+                "d".to_owned()
+            )]
         );
-        assert!(e.contains("resolve"), "{e}");
 
         let long = vec!["x".repeat(200); 8].join(", ");
         assert!(error(&format!("tls: {{ alpn: [{long}] }}")).contains("alpn"));
@@ -1249,14 +1272,14 @@ route: { final: x }";
             .unwrap()
         );
         assert!(e.contains("password"), "{e}");
-        // server 是域名要写 server-resolve；端口不能是 0
+        // server 是域名可以不写 server-resolve（按分流表选）；端口不能是 0
         let bare = |server: &str| {
             let config: TrojanOutboundConfig =
                 serde_yaml_ng::from_str(&format!("{{ tag: t, server: '{server}', password: p }}"))
                     .unwrap();
             Trojan::new(&config, &dns, &Dialer::default()).is_ok()
         };
-        assert!(!bare("a.example.com:443"));
+        assert!(bare("a.example.com:443"));
         assert!(bare("1.2.3.4:443"));
         assert!(!bare("1.2.3.4:0"));
         // 密码不出现在 Debug 里
@@ -1264,6 +1287,81 @@ route: { final: x }";
             serde_yaml_ng::from_str("{ tag: t, server: '1.2.3.4:443', password: hunter2 }")
                 .unwrap();
         assert!(!format!("{config:?}").contains("hunter2"));
+    }
+
+    /// 没写 server-resolve、tls.ech.resolve 时按分流表选（purpose=node）：节点地址和 ECH 的查询名各选各的，
+    /// ECH 只继承写出来的 server-resolve，不继承按节点地址选出的那台。
+    #[test]
+    fn resolver_from_rules() {
+        let text = "dns:
+  servers:
+    - { tag: f, address: 'udp://1.1.1.1' }
+    - { tag: n, address: 'udp://1.1.1.2' }
+    - { tag: e, address: 'udp://1.1.1.3' }
+    - { tag: x, address: 'udp://1.1.1.4' }
+    - { tag: l, address: 'udp://1.1.1.5' }
+  rules:
+    - match: { purpose: dial }
+      server: x
+    - match: { purpose: node, outbound: only }
+      server: l
+    - match: { domain: node.example }
+      server: n
+    - match: { domain: ech.example }
+      server: e
+  final: f
+inbounds: []
+outbounds: []
+route: { final: x }";
+        let config = crate::config::Config::parse(text).unwrap();
+        let dns = Dns::new(&config.dns, &config.limits, &Dialer::default()).unwrap();
+        let deps = |tag: &str, extra: &str| {
+            let yaml = format!(
+                "{{ tag: {tag}, server: 'node.example:443', password: p, {extra} \
+                 tls: {{ ech: {{ enabled: true, query-server-name: ech.example }} }} }}"
+            );
+            let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+            Trojan::new(&config, &dns, &Dialer::default())
+                .unwrap()
+                .dns_deps()
+                .into_iter()
+                .map(|(how, tag)| format!("{how} -> {tag}"))
+                .collect::<Vec<_>>()
+        };
+        // purpose: dial 的规则接不住节点解析；节点地址、ECH 查询名分别命中自己的规则
+        assert_eq!(
+            deps("t", ""),
+            [
+                "解析 node.example（dns.rules 第 3 条） -> n",
+                "查 ech.example 的 ECH（dns.rules 第 4 条） -> e",
+            ]
+        );
+        // 写了 server-resolve：节点地址和 ECH 都问它
+        assert_eq!(
+            deps("t", "server-resolve: x,"),
+            ["server-resolve -> x", "server-resolve（查 ECH） -> x"]
+        );
+        // tls.ech.resolve 优先于 server-resolve
+        let config: TrojanOutboundConfig = serde_yaml_ng::from_str(
+            "{ tag: t, server: 'node.example:443', server-resolve: n, password: p, \
+             tls: { ech: { enabled: true, resolve: e } } }",
+        )
+        .unwrap();
+        let picked: Vec<_> = Trojan::new(&config, &dns, &Dialer::default())
+            .unwrap()
+            .dns_deps()
+            .into_iter()
+            .map(|(how, tag)| format!("{how} -> {tag}"))
+            .collect();
+        assert_eq!(picked, ["server-resolve -> n", "tls.ech.resolve -> e"]);
+        // outbound 条件点名节点
+        assert_eq!(
+            deps("only", ""),
+            [
+                "解析 node.example（dns.rules 第 2 条） -> l",
+                "查 ech.example 的 ECH（dns.rules 第 2 条） -> l",
+            ]
+        );
     }
 
     #[test]
