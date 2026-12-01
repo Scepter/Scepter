@@ -33,10 +33,8 @@ pub(crate) struct PlannedGroup<'a> {
 
 /// 检查所有出站的 tag，按依赖顺序（内层在前）规划所有分组，没被路由引用的也在。
 /// 成员图成环时报错，给出整条环。`selections` 是宿主保存的选择（见 [`Selections`]）。
-pub(crate) fn plan<'a>(
-    configs: &'a [OutboundConfig],
-    selections: &Selections,
-) -> anyhow::Result<Vec<PlannedGroup<'a>>> {
+/// 检查所有出站的 tag，按 tag 索引。
+fn index(configs: &[OutboundConfig]) -> anyhow::Result<HashMap<&str, &OutboundConfig>> {
     let mut by_tag = HashMap::new();
     for c in configs {
         let tag = c.tag();
@@ -52,9 +50,15 @@ pub(crate) fn plan<'a>(
             bail!("出站 tag `{tag}` 重复");
         }
     }
+    Ok(by_tag)
+}
 
+pub(crate) fn plan<'a>(
+    configs: &'a [OutboundConfig],
+    selections: &Selections,
+) -> anyhow::Result<Vec<PlannedGroup<'a>>> {
     let mut planner = Planner {
-        by_tag,
+        by_tag: index(configs)?,
         depths: HashMap::new(),
         groups: Vec::new(),
         path: Vec::new(),
@@ -309,4 +313,49 @@ impl GroupPreview {
                 .then(|| g.members[g.selected].to_string()),
         }
     }
+}
+
+/// 内核自己建的直连节点的 tag：配置里一个 `type: direct` 的节点也没有时用（docs/design/mode.md 第 4 节）。
+/// 带 `/`，配置里的 tag 不会和它重名；它不在出站表里，分组、规则不能引用它。
+pub(crate) const IMPLICIT_DIRECT: &str = "/direct";
+
+/// 全局、直连两个模式交给谁，从 `route.global`、`route.direct` 和它们的默认值算出来，检查过引用。
+/// 启动和离线预览（[`Config::preview_mode`](super::Config::preview_mode)）共用。
+pub(crate) struct ModeTargets<'a> {
+    /// 节点或分组。
+    pub global: &'a str,
+    /// direct 节点；`None` 是配置里没有，用内核自己建的 [`IMPLICIT_DIRECT`]。
+    pub direct: Option<&'a str>,
+}
+
+impl ModeTargets<'_> {
+    /// 直连模式实际交给的节点的 tag。
+    pub fn direct_tag(&self) -> &str {
+        self.direct.unwrap_or(IMPLICIT_DIRECT)
+    }
+}
+
+/// 和 [`plan`] 一样先检查所有出站的 tag：单独预览模式时也不会接受启动时通不过的配置。
+pub(crate) fn mode_targets(config: &super::Config) -> anyhow::Result<ModeTargets<'_>> {
+    let route = &config.route;
+    let by_tag = index(&config.outbounds)?;
+    let find = |tag: &str| by_tag.get(tag).copied();
+    let global = route.global.as_deref().unwrap_or(&route.final_outbound);
+    if find(global).is_none() {
+        bail!("route.global：出站 `{global}` 不存在");
+    }
+    let is_direct = |c: &OutboundConfig| matches!(c, OutboundConfig::Direct { .. });
+    let direct = match &route.direct {
+        Some(tag) => match find(tag) {
+            Some(c) if is_direct(c) => Some(tag.as_str()),
+            Some(_) => bail!("route.direct：`{tag}` 不是 direct 节点"),
+            None => bail!("route.direct：出站 `{tag}` 不存在"),
+        },
+        None => config
+            .outbounds
+            .iter()
+            .find(|c| is_direct(c))
+            .map(|c| c.tag()),
+    };
+    Ok(ModeTargets { global, direct })
 }

@@ -5,7 +5,7 @@ import os
 /// App 一侧的 IPC 诊断日志（docs/design/app-ipc.md 5.7）：真机上在"控制台"里按 subsystem 过滤。
 private let ipcLog = Logger(subsystem: "com.zayrick.spectra", category: "ipc")
 
-/// 策略页显示的一份分组（docs/design/app-ipc.md 1）：在线时是扩展的快照，离线时是预览。随时可以丢掉重新拉。
+/// 策略页显示的一份分组和出站模式（docs/design/app-ipc.md 1）：在线时是扩展的快照，离线时是预览。随时可以丢掉重新拉。
 struct PolicySnapshot {
     /// 这份分组从哪来，也是界面上一行的身份：点击带着渲染时的 origin，和现在的对不上就不执行。
     enum Origin: Equatable {
@@ -21,6 +21,8 @@ struct PolicySnapshot {
     }
 
     let groups: [GroupState]
+    /// 离线时没有配置文件是 nil。
+    let mode: ModeState?
     let origin: Origin
     /// 在线时扩展给的快照（排序、运行配置的摘要）。
     let live: GroupsSnapshot?
@@ -54,9 +56,23 @@ struct PolicyNotice: Identifiable {
     let tone: Tone
 }
 
-/// 在线切换生效了、但没写进选择文件的分组：下次启动不会用这个选择。
+/// 离线预选保存失败的一项。启动时还算数的先报错、不启动（docs/design/groups.md 第 7 节）。
+private struct FailedCommit {
+    let key: PolicyChoice.Key
+    /// 点击时预览所用配置的摘要。
+    let digest: Data
+    /// 点击时的离线"一段"（`offlineEpoch`）：在线保存成功只清在它之前点的。
+    let epoch: Int
+
+    /// 对这份配置还算不算数：分组的选择只对同一份配置，出站模式不分配置（`mode.json` 只有一份）。
+    func applies(to digest: Data?) -> Bool {
+        !key.perConfig || self.digest == digest
+    }
+}
+
+/// 在线切换生效了、但没写进文件的一项（分组或者出站模式）：下次启动不会用这个选择。
 private struct UnsavedSelection {
-    let group: String
+    let key: PolicyChoice.Key
     let message: String
 }
 
@@ -126,9 +142,8 @@ final class TunnelController: ObservableObject {
     /// 离线的"一段"：每离开一次离线状态（开始连接）就加一。离线预选带着点击时的这一段，
     /// 轮到它时已经离开过就放弃：否则一次完整的连接、在线切换、断开之后，排着的旧点击会盖掉在线的新选择。
     private var offlineEpoch = 0
-    /// 离线预选保存失败的：（分组，当时的配置摘要）。同一个分组、同一份配置保存成功才去掉。
-    /// 启动时对得上磁盘上现在的配置的，先报错、不启动。
-    private var failedCommits: [(group: String, digest: Data)] = []
+    /// 离线预选保存失败的。同一项之后保存成功了才去掉（见 `clearFailedCommits`）。
+    private var failedCommits: [FailedCommit] = []
 
     deinit {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
@@ -160,7 +175,7 @@ final class TunnelController: ObservableObject {
         return running != config.digest
     }
 
-    /// 现在能不能切换 selector。在线：和扩展同步上了才能（显示的可能已经过时）；离线：预选在锁里按摘要核对配置，
+    /// 现在能不能切换 selector 和出站模式。在线：和扩展同步上了才能（显示的可能已经过时）；离线：预选在锁里按摘要核对配置，
     /// 预览刷新的间隙也可以点，但预览算失败时不能。
     var canSelect: Bool {
         guard !busy, let policy else { return false }
@@ -183,7 +198,7 @@ final class TunnelController: ObservableObject {
         var notices: [PolicyNotice] = []
         if let policyError { notices.append(PolicyNotice(id: "action", text: policyError, tone: .error)) }
         for (index, item) in unsaved.enumerated() {
-            notices.append(PolicyNotice(id: "unsaved-\(index)", text: "分组 \(item.group)：\(item.message)", tone: .warning))
+            notices.append(PolicyNotice(id: "unsaved-\(index)", text: "\(item.key.title)：\(item.message)", tone: .warning))
         }
         if case .failed(let message) = sync, policy != nil {
             notices.append(PolicyNotice(id: "sync", text: "没能同步，显示的是之前的状态（下拉重试）：\(message)", tone: .warning))
@@ -351,11 +366,11 @@ final class TunnelController: ObservableObject {
                 actionError = "读不出配置文件，没有启动：\(error.localizedDescription)"
                 return
             }
-            failed = failedCommits.filter { $0.digest == digest }.map(\.group)
-            failedCommits.removeAll { $0.digest == digest }
+            failed = failedCommits.filter { $0.applies(to: digest) }.map(\.key.title)
+            failedCommits.removeAll { $0.applies(to: digest) }
         }
         if !failed.isEmpty {
-            actionError = "分组 \(failed.joined(separator: "、")) 的选择没能保存，这次没有启动；再按一次照原来的选择启动"
+            actionError = "\(failed.joined(separator: "、")) 的选择没能保存，这次没有启动；再按一次照原来的选择启动"
             return
         }
         errorLookup?.cancel()
@@ -481,7 +496,9 @@ final class TunnelController: ObservableObject {
             }
             if policy?.origin != origin { probes = [:] }
             unsaved = []
-            policy = PolicySnapshot(groups: snapshot.groups, origin: origin, live: nil, problem: snapshot.problem)
+            policy = PolicySnapshot(
+                groups: snapshot.groups, mode: snapshot.mode, origin: origin, live: nil, problem: snapshot.problem
+            )
             sync = .synced
         case .failure(let error):
             // 保留现在显示的（只读），标成没同步上
@@ -548,26 +565,43 @@ final class TunnelController: ObservableObject {
             unsaved = []
             policyError = nil
         }
-        policy = PolicySnapshot(groups: snapshot.groups, origin: origin, live: snapshot, problem: nil)
+        policy = PolicySnapshot(groups: snapshot.groups, mode: snapshot.mode, origin: origin, live: snapshot, problem: nil)
     }
 
     // MARK: 命令（docs/design/app-ipc.md 5.5）
 
     /// 切换 selector。点击时（同步）取定分组和这一行的 origin：分组按 tag（字节相同）从现在显示的列表里找。
     func select(group tag: String, member: String, origin: PolicySnapshot.Origin) {
-        guard canSelect, let policy, policy.origin == origin,
-              let group = policy.groups.first(where: { sameTag($0.tag, tag) }),
+        guard let group = policy?.groups.first(where: { sameTag($0.tag, tag) }),
               group.members.contains(where: { sameTag($0.tag, member) }) else { return }
+        choose(.member(group, member), origin: origin)
+    }
+
+    /// 切换出站模式（docs/design/mode.md）。`origin` 是渲染这个控件时的。
+    func setMode(_ mode: OutboundMode, origin: PolicySnapshot.Origin) {
+        guard policy?.mode != nil else { return }
+        choose(.mode(mode), origin: origin)
+    }
+
+    /// 在线排进命令队列发给扩展，离线排进预选队列写文件。
+    private func choose(_ choice: PolicyChoice, origin: PolicySnapshot.Origin) {
+        guard canSelect, policy?.origin == origin else { return }
         switch origin {
         case .live(let run):
-            enqueue { [weak self] in await self?.sendSelect(group: group.tag, member: member, run: run) }
+            // 点击之前受理的离线预选先写完：否则它迟到的写入会盖掉这次在线切换保存的
+            let pending = commits
+            let epoch = offlineEpoch
+            enqueue { [weak self] in
+                await pending?.value
+                await self?.send(choice, run: run, epoch: epoch)
+            }
         case .preview(let digest):
             guard let digest else { return }
             let epoch = offlineEpoch
             let previous = commits
             commits = Task { [weak self] in
                 await previous?.value
-                await self?.commit(group: group, member: member, digest: digest, epoch: epoch)
+                await self?.commit(choice, digest: digest, epoch: epoch)
             }
         }
     }
@@ -606,27 +640,33 @@ final class TunnelController: ObservableObject {
         return true
     }
 
-    private func sendSelect(group: String, member: String, run: UUID) async {
+    /// `epoch`：点击时的离线"一段"，保存成功时清掉在它之前点的离线预选的失败记录。
+    private func send(_ choice: PolicyChoice, run: UUID, epoch: Int) async {
         // 轮到它时显示的已经不是这次运行：丢掉；同一次运行但没同步上：不发，告诉用户
         guard await ready(for: run) else {
-            if policy?.origin == .live(run) { policyError = "没有切换到 \(member)：还没和扩展同步上，稍后再试" }
+            if policy?.origin == .live(run) { policyError = "没有切换到 \(choice.target)：还没和扩展同步上，稍后再试" }
             return
         }
         do {
-            let result = try await request(.select(group: group, member: member), run: run, timeout: 10)
+            let result = try await request(choice.command, run: run, timeout: 10)
             guard case .selected(let snapshot, let saveError) = result else {
                 throw TunnelFailure(.unsupported, "扩展的回复不对，重新连接一次 VPN")
             }
             // 快照可能已经被更新的盖过（丢掉），但切换、保存的结果属于这次操作，照样处理
             if let snapshot { apply(snapshot, establishing: false) }
+            // 已经写进文件：界面换了也要清（回复晚到时可能已经是离线预览了）
+            if saveError == nil {
+                clearFailedCommits(choice.key, digest: snapshot?.run.configDigest, before: epoch)
+            }
             guard policy?.origin == .live(run) else { return }
             policyError = nil
-            unsaved.removeAll { sameTag($0.group, group) }
-            if let saveError { unsaved.append(UnsavedSelection(group: group, message: saveError)) }
+            unsaved.removeAll { $0.key.same(choice.key) }
+            if let saveError { unsaved.append(UnsavedSelection(key: choice.key, message: saveError)) }
             if snapshot == nil {
                 // 切换生效了但没拿到快照：界面上还是旧的选择，正式校准一次（期间只读）
                 scheduleRefresh("select")
-            } else {
+            } else if case .member = choice {
+                // 外层自动分组由内核异步重新算；换模式的回复已经是确定的
                 followUp(run: run)
             }
         } catch {
@@ -667,18 +707,15 @@ final class TunnelController: ObservableObject {
 
     /// 写一个离线预选。点击之后离开过离线状态（比如从系统设置启动了）就放弃：迟到的离线点击不能变成在线的选择，
     /// 也不能盖掉在线时的新选择。
-    private func commit(group: GroupState, member: String, digest: Data, epoch: Int) async {
+    private func commit(_ choice: PolicyChoice, digest: Data, epoch: Int) async {
         guard offline, epoch == offlineEpoch else { return }
         let result = await withBackgroundTime { gate in
-            try GroupPreview.commit(group: group, member: member, digest: digest, gate: gate)
-        }
-        let key = { (failed: (group: String, digest: Data)) in
-            sameTag(failed.group, group.tag) && failed.digest == digest
+            try GroupPreview.commit(choice, digest: digest, gate: gate)
         }
         let current = offline && epoch == offlineEpoch
         switch result {
         case .success:
-            failedCommits.removeAll(where: key)
+            clearFailedCommits(choice.key, digest: digest)
             if current {
                 policyError = nil
                 scheduleRefresh("commit")
@@ -691,9 +728,17 @@ final class TunnelController: ObservableObject {
             }
         case .failure(let error):
             // 读写文件失败：保留现在的预览（重读也可能失败，失败时会显示默认项，看起来像选择丢了）
-            if !failedCommits.contains(where: key) { failedCommits.append((group.tag, digest)) }
+            // 同一项、同一份配置只记一条（记最新的这次点击）
+            failedCommits.removeAll { $0.key.same(choice.key) && $0.digest == digest }
+            failedCommits.append(FailedCommit(key: choice.key, digest: digest, epoch: epoch))
             if current { policyError = error.localizedDescription }
         }
+    }
+
+    /// 一项保存成功了：之前同一项保存失败的记录不再拦启动（`digest` 是这次保存对应的配置，
+    /// 只对按配置记的分组选择有意义）。`before`：只清这一段离线之前点的，之后点的失败照样算数。
+    private func clearFailedCommits(_ key: PolicyChoice.Key, digest: Data?, before: Int = .max) {
+        failedCommits.removeAll { $0.key.same(key) && $0.applies(to: digest) && $0.epoch < before }
     }
 
     /// 测一轮分组（docs/design/policy-ui.md 2.4）。`origin` 是渲染这个按钮时的。

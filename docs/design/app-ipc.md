@@ -14,7 +14,7 @@ App 只持有可以随时丢掉的显示快照，靠拉取校准，从不把一�
 |---|---|---|
 | VPN 配置、连接状态（`NEVPNStatus`） | 系统 | `NETunnelProviderManager`，常驻一个，状态变化看 `.NEVPNStatusDidChange` |
 | 这一次运行实际用的配置、分组选择、健康状态、以后的流量和连接 | 扩展里的内核 | `sendProviderMessage` 拉取（第 3 节），快照带运行身份和版本 |
-| 下次启动用的配置（`config.yaml`）、用户显式选过的分组（`selections.json`） | App Group 文件 | 持共享锁读写（[groups.md](groups.md) 第 7 节） |
+| 下次启动用的配置（`config.yaml`）、用户显式选过的分组（`selections.json`）和出站模式（`mode.json`，[mode.md](mode.md) 第 5 节） | App Group 文件 | 持共享锁读写（[groups.md](groups.md) 第 7 节） |
 | 日志（`spectra.log`） | 扩展写、App 读 | 文件，按 inode 加锁（`LogFile`）。App 只在前台读，在后台时间里不阻塞地加锁（和 `shared.lock` 同样的规则） |
 | 显示快照、请求队列、错误提示 | App 内存 | 随时可丢，重新拉取就能恢复 |
 
@@ -46,7 +46,7 @@ App 只持有可以随时丢掉的显示快照，靠拉取校准，从不把一�
 ```
 
 - **先解最小信封 `{ version, id }`，再解正文。** 两端都这样做：版本不同、正文解不开时，也能带着 `id` 回一个旧端也看得懂的 `unsupported`。
-- `version`：协议版本，现在是 2（加了连接表和日志）。**App 更新后，旧的扩展进程会一直跑到隧道重启**，两边版本不一致是正常情况，不是 bug。三种情况分开：
+- `version`：协议版本，现在是 3（2 加了连接表和日志，3 加了出站模式）。**App 更新后，旧的扩展进程会一直跑到隧道重启**，两边版本不一致是正常情况，不是 bug。三种情况分开：
 
   | 情况 | 哪一端发现 | 提示 |
   |---|---|---|
@@ -65,7 +65,7 @@ App 只持有可以随时丢掉的显示快照，靠拉取校准，从不把一�
 所有带状态的回复都带上：
 
 ```
-GroupsSnapshot { run: RunInfo, revision: UInt64, groups: [...] }
+GroupsSnapshot { run: RunInfo, revision: UInt64, groups: [...], mode: ModeState }
 ```
 
 - `revision`：这一次运行里扩展每取一次快照就加一。快照都在扩展的串行队列上取，所以**同一次运行里** revision 越大越新。
@@ -110,6 +110,7 @@ App 自己产生的失败也用同一个类型：
 |---|---|---|---|
 | `groups` | 无 | `groups` | 全量分组快照（`spectra_groups`） |
 | `select(group, member)` | 有，带 run | `selected` | 顺序：内核切换 → 持锁写选择文件（等锁最多 2 秒，写失败放进 `saveError`，切换仍然生效）→ 取一份快照 → 回复。切换生效之后不再回 `failure`：快照取不到时 `snapshot` 是空的，切换和保存的结果照样回。快照只是**当时的采样**：外层自动分组由内核异步重新算，可能还没跟上，App 过 0.5 秒再补读一次 |
+| `setMode(mode)` | 有，带 run | `selected` | 同 `select`：内核切换出站模式 → 持锁写 `mode.json` → 取一份快照（带着模式）→ 回复（[mode.md](mode.md)） |
 | `probe(group)` | 有，带 run | `groups` 或 `failure(interrupted)` | 受理后先不回复；内核测完时回调投递到扩展队列，在队列上**再核对还是不是这一次运行**，是就取一份快照回复，否则回 `interrupted` |
 | `connections(since, limit, active)` | 无 | `connections(run, page)` | 连接表的一页（`spectra_connections`，最多 64 条），游标属于 `run`。契约见 [connections.md](connections.md) 第 4 节 |
 | `closeConnection(id)` / `closeAllConnections` | 有，带 run | `closing(accepted)` | 请求关闭，受理了几条；受理不等于已经关闭，下一次读连接表才看到结果。结果未知时不重发 |

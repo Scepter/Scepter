@@ -115,7 +115,8 @@ route:
   # 只写 override 的规则改写目标后继续匹配
   # 可以按 inbound、port、domain、ip-cidr 匹配
   rules:
-    # direct 入站没有规则接住时会按目标直连回自己，形成环路
+    # direct 入站没有规则接住时会按目标直连回自己，形成环路。交给代理的也一样：切到直连模式
+    # （或者全局选中了直连）就会连回自己，所以端口转发要用 override 改写到实际的服务地址
     - match: { inbound: dns-in }
       action: hijack-dns
     # 发往 53 端口的连接当作 DNS 查询，由 DNS 模块按分流表回答（purpose=client）。TCP 和 UDP 都算
@@ -133,6 +134,12 @@ route:
     - match: { ip-cidr: [127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, "fc00::/7"] }
       outbound: direct
   final: select                 # 都没命中时用这个（可以是分组）
+
+  # 出站模式（docs/design/mode.md）：rule 按上面的规则；global、direct 时，命中的规则（或 final）
+  # 是交给出站的，一律换成下面的目标，劫持（hijack-dns）和 override 照常。App 里可以随时切换，保存的模式优先
+  # default-mode: rule          # rule | global | direct
+  # global: select              # 全局模式交给谁，默认 = final
+  # direct: direct              # 直连模式交给谁（direct 节点），默认 = 第一个 direct 节点
 
 # 资源上限，整个内核共用，不写就用默认值（下面写的就是默认值）
 # 内存紧的环境（比如 iOS）调小，括号里是参考起点。时长写 30s/5m/1h，大小写 KiB/MiB/GiB

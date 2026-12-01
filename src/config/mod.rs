@@ -16,6 +16,8 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 
+use crate::mode::{Mode, ModeInfo};
+
 /// 解析好的配置，没写的项已经按 [`Defaults`] 补齐。直接反序列化（不经过 [`Config::parse_with`]）时按桌面默认值补。
 #[derive(Debug, Deserialize)]
 #[serde(from = "ConfigInput")]
@@ -137,6 +139,17 @@ impl Config {
             .iter()
             .map(|g| GroupPreview::new(g, &kinds))
             .collect())
+    }
+
+    /// 启动时的出站模式和它的两个目标，给 App 在隧道没运行时显示、预选（docs/design/mode.md 第 6 节）。
+    /// 目标的默认值和检查与启动时是同一份代码。`saved` 是宿主保存的模式，和启动时传入的一样。
+    pub fn preview_mode(&self, saved: Option<Mode>) -> anyhow::Result<ModeInfo> {
+        let targets = plan::mode_targets(self)?;
+        Ok(ModeInfo {
+            mode: saved.unwrap_or(self.route.default_mode),
+            global: targets.global.to_string(),
+            direct: targets.direct_tag().to_string(),
+        })
     }
 
     /// 按托管模式检查整份配置（和 `Instance::start_hosted` 启动时的检查一样），
@@ -770,6 +783,13 @@ pub struct RouteConfig {
     /// 所有规则都没命中时用的出站。
     #[serde(rename = "final")]
     pub final_outbound: String,
+    /// 启动时的出站模式。宿主保存了用户选的模式时用保存的（docs/design/mode.md 第 5 节）。
+    #[serde(default)]
+    pub default_mode: Mode,
+    /// 全局模式交给谁（节点或分组），没写是 `final`。
+    pub global: Option<String>,
+    /// 直连模式交给谁，要是 `type: direct` 的节点。没写是第一个 direct 节点，一个也没有时内核自己建一个。
+    pub direct: Option<String>,
 }
 
 /// 写了 `outbound`（交给出站）或 `action`（特殊处理）的规则是终点，命中就结束，两者只能写一个。

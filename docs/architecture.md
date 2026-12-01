@@ -102,7 +102,7 @@ src/
 | `Instance` | 持有入站任务；启动时一次性检查配置和端口；`stop` 取消入站后等所有登记过的任务（连接、UDP 映射和它的子任务）结束；DNS 查询、连接尝试不另开任务 | 不初始化日志、不读文件、不建运行时 |
 | `config::build` | 把 tag 引用变成对象（路由规则直接拿着 `Outbound`），检查引用是否存在；分组按依赖顺序建，检查成环 | 运行时不再按字符串查找 |
 | `Metadata` | 一条连接的数据：入站、来源、目标、路由时的解析结果、real-ip 反查出的域名提示（只给域名规则用） | 不调 DNS、不做判断 |
-| `Router` | 按顺序匹配，返回 `Action`（`Forward(出站)` 或 `HijackDns`）和决定它的规则的名字（连接表、日志用）；途中执行修改类规则（`override`）；需要 IP 时惰性解析 | 不连接、不转发 |
+| `Router` | 按顺序匹配，返回 `Action`（`Forward(出站)` 或 `HijackDns`）和决定它的规则的名字（连接表、日志用）；途中执行修改类规则（`override`）；需要 IP 时惰性解析；出站模式是全局、直连时把"交给出站"换成模式的出站（[design/mode.md](design/mode.md)） | 不连接、不转发 |
 | `Tunnel` | 执行 Action：是分组就先选到节点（每条连接、每个 UDP flow 只选一次）；限时；转发；连接表（[connections.md](design/connections.md)） | 不解析协议 |
 | `UdpSession` | 一个入站会话的映射表：每个来源一个映射任务，任务里管 flow、通道、空闲回收，收回包 | 不碰入站协议（socks5 包头由入站处理） |
 | `Outbound` | `Node`（真正拨号）或 `Group`（从成员里选），`pick` 选到节点。`Node::connect` 返回通用的 `Stream`，`connect_packet` 返回报文通道 `Packet` | 不自己建 socket，走 `dial`；分组不拨号 |
@@ -167,7 +167,7 @@ DNS 和出站互相依赖（解析节点要 DNS，DNS 走 detour 要出站），
 | 构建 | 新配置（手写 + 各 provider 的片段）在旁边完整跑一遍 `build`，得到新的 `Tunnel`。失败就丢掉，继续用旧的 |
 | 发布 | `Instance` 持有"当前的 `Arc<Tunnel>`"，原子替换 |
 | 使用 | 一条连接开始时取一次，从路由到连接结束都用同一份；旧连接继续用旧的，直到结束 |
-| 跨版本的状态 | 放在 `Tunnel` 外面，不随替换丢失：fake-ip 映射表、DNS 缓存、分组的选中项（按 id）、全局额度（`limits` 的连接、映射名额和 UDP 缓冲预算，现在在 `Tunnel` 里）。地址或密码变了的节点，健康状态要重新测 |
+| 跨版本的状态 | 放在 `Tunnel` 外面，不随替换丢失：fake-ip 映射表、DNS 缓存、分组的选中项（按 id）、出站模式（[design/mode.md](design/mode.md)，现在在 `Router` 里）、全局额度（`limits` 的连接、映射名额和 UDP 缓冲预算，现在在 `Tunnel` 里）。地址或密码变了的节点，健康状态要重新测 |
 | 长寿命的 UDP 会话 | 一个 `UdpSession`（整个 TUN、一次 socks5 关联）可能比一次配置活得长，不能只在开始时取一次：新映射按当时的 `Tunnel` 建，已有的映射用到结束 |
 | 入站 | 第一版不随 provider 变化（[providers.md](design/providers.md) 第 3 节） |
 

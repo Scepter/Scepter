@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// App 和扩展共用的一把跨进程锁，保护配置和分组选择这两个文件（docs/design/groups.md 第 7 节）：
+/// App 和扩展共用的一把跨进程锁，保护配置、分组选择和出站模式这几个文件（docs/design/groups.md 第 7 节）：
 /// 选择的读改写、App 导入配置的最后一步替换、扩展启动时取快照都要拿着它。
 /// 锁的是一个不会被替换、删除的旁路文件：配置和选择都是原子替换写的，替换后 inode 就变了，锁不住。
 ///
@@ -69,19 +69,65 @@ final class DeadlineGate: LockGate, @unchecked Sendable {
     var refusal: String { "等共享锁超时" }
 }
 
-/// 扩展启动时一次取定的输入：配置和保存的选择在同一次持锁里读出来。
+/// App Group 里一个由 `SharedLock` 保护的小 JSON 文件的读法（docs/design/groups.md 第 7 节）。要在锁里调用。
+enum SavedFile {
+    /// 严格地读：文件不存在是 nil；读到了但格式不对返回原因（当作 nil）；读不出来（权限、I/O）抛错。
+    /// `what` 是提示里它的名字。
+    static func read<T: Decodable>(_ file: String, what: String) throws -> (value: T?, problem: String?) {
+        let data: Data
+        do {
+            data = try Data(contentsOf: AppGroup.file(file))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return (nil, nil)
+        }
+        do {
+            return (try JSONDecoder().decode(T.self, from: data), nil)
+        } catch {
+            return (nil, "保存的\(what)格式不对，忽略：\(error.localizedDescription)")
+        }
+    }
+
+    /// 启动、预览用：什么问题都当作没有，并说明原因，不影响启动。
+    static func load<T: Decodable>(_ file: String, what: String) -> (value: T?, problem: String?) {
+        do {
+            return try read(file, what: what)
+        } catch {
+            return (nil, "读取保存的\(what)失败，忽略：\(error.localizedDescription)")
+        }
+    }
+}
+
+/// 用户保存的策略：分组选择和出站模式。启动、预览时在同一次持锁里读出来，交给内核。
+struct SavedPolicy: Sendable {
+    let selections: [SavedSelection]
+    let mode: OutboundMode?
+    /// 文件读不出来或者坏了：当作没有，照常启动、预览，各记一条警告。
+    let problems: [String]
+
+    /// 要在 `SharedLock` 里调用。
+    static func load() -> SavedPolicy {
+        let selections = SavedSelections.load()
+        let mode = SavedMode.load()
+        return SavedPolicy(
+            selections: selections.selections, mode: mode.mode,
+            problems: [selections.problem, mode.problem].compactMap { $0 }
+        )
+    }
+
+    /// 交给 spectra_start、spectra_config_groups 的分组选择。
+    var selectionsJSON: String { SavedSelections.json(selections) }
+}
+
+/// 扩展启动时一次取定的输入：配置和保存的策略在同一次持锁里读出来。
 struct StartInputs {
     let config: Data
-    let selections: [SavedSelection]
-    /// 选择文件读不出来或者坏了：当作没有，照常启动，记一条警告。
-    let selectionProblem: String?
+    let saved: SavedPolicy
 
     /// 等锁最多 10 秒：生命周期队列不能一直等（停止也排在它后面），等不到就让这次启动失败。
     static func read() throws -> StartInputs {
         try SharedLock.run(gate: DeadlineGate(seconds: 10)) {
             let config = try Data(contentsOf: AppGroup.file(AppGroup.configFile))
-            let saved = SavedSelections.load()
-            return StartInputs(config: config, selections: saved.selections, selectionProblem: saved.problem)
+            return StartInputs(config: config, saved: SavedPolicy.load())
         }
     }
 }

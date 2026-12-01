@@ -68,7 +68,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let run = TunnelRun(self)
             self.state = .starting(run, completionHandler)
             do {
-                // 配置和分组选择在同一次持锁里取定，之后不再读盘（docs/design/groups.md 第 7 节）：
+                // 配置、分组选择和出站模式在同一次持锁里取定，之后不再读盘（docs/design/groups.md 第 7 节）：
                 // App 在这之前提交的选择这一轮就生效，之后提交的留给下一轮
                 let inputs = try StartInputs.read()
                 let config = try AppGroup.configText(inputs.config)
@@ -78,14 +78,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.log.install()
                 #endif
                 let settings = try TunnelSettings.parse(config).networkSettings()
-                if let problem = inputs.selectionProblem { self.log.write(SPECTRA_LOG_WARN, problem) }
-                let selections = SavedSelections.json(inputs.selections)
+                for problem in inputs.saved.problems { self.log.write(SPECTRA_LOG_WARN, problem) }
+                let saved = inputs.saved
                 let digest = configDigest(inputs.config)
                 self.setTunnelNetworkSettings(settings) { [weak self, weak run] error in
                     guard let self, let run else { return }
                     self.queue.async {
                         self.settingsApplied(
-                            to: run, config: config, digest: digest, selections: selections, error: error
+                            to: run, config: config, digest: digest, saved: saved, error: error
                         )
                     }
                 }
@@ -101,7 +101,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func settingsApplied(
-        to run: TunnelRun, config: String, digest: Data, selections: String, error: Error?
+        to run: TunnelRun, config: String, digest: Data, saved: SavedPolicy, error: Error?
     ) {
         guard case .starting(let current, let completion) = state, current === run else { return }
         do {
@@ -113,7 +113,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let context = Unmanaged.passRetained(run)
             // NE 持有原 fd。Rust 用 F_DUPFD_CLOEXEC 复制，并在停止时关闭自己的副本。
             guard let instance = spectra_start(
-                config, selections, fd, rustExit, context.toOpaque(), &detail
+                config, saved.selectionsJSON, saved.mode?.rawValue, fd, rustExit, context.toOpaque(), &detail
             ) else {
                 context.release()
                 throw rustFailure("启动内核", detail)
@@ -282,18 +282,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard spectra_select(instance, group, member, &detail) == 0 else {
                 throw TunnelFailure(.invalid, rustFailure("切换分组", detail).localizedDescription)
             }
-            // 已经生效，之后不再抛错：切换和保存的结果一定要回给 App。
-            // 持锁重读、只改这一项（App 离线时可能改过别的分组）；等锁最多 2 秒，不让生命周期队列一直等
-            var saveError: String?
-            do {
-                try SavedSelections.commit(group: group, member: member, gate: DeadlineGate(seconds: 2))
-            } catch {
-                let message = "本轮已切换，但没能保存：\(error.localizedDescription)"
-                log.write(SPECTRA_LOG_WARN, message)
-                saveError = message
+            // 持锁重读、只改这一项（App 离线时可能改过别的分组）
+            replySwitched(instance, run, reply) {
+                try SavedSelections.commit(group: group, member: member, gate: $0)
             }
-            // 切换、保存之后取一次采样；外层自动分组由内核异步重新算，可能还没跟上，App 之后会再读
-            reply(.selected(snapshot: try? snapshot(instance, run), saveError: saveError))
+        case .setMode(let mode):
+            var detail: UnsafeMutablePointer<CChar>?
+            guard spectra_set_mode(instance, mode.rawValue, &detail) == 0 else {
+                throw TunnelFailure(.invalid, rustFailure("切换出站模式", detail).localizedDescription)
+            }
+            replySwitched(instance, run, reply) { try SavedMode.commit(mode, gate: $0) }
         case .connections(let since, let limit, let active):
             let limit = UInt32(clamping: min(limit, Self.connectionPage))
             let page: ConnectionPage = try rustJSON("读连接") {
@@ -328,11 +326,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return try JSONDecoder().decode(T.self, from: Data(bytes: json, count: strlen(json)))
     }
 
-    /// 取一份全量分组快照，编上这次运行里的下一个序号。在队列上调。
+    /// 切换（分组或者出站模式）已经生效之后：保存，回复切换、保存的结果和之后取的一份快照。
+    /// 已经生效，之后不再抛错：结果一定要回给 App。`save` 等锁最多 2 秒，不让生命周期队列一直等。在队列上调。
+    private func replySwitched(
+        _ instance: OpaquePointer, _ run: RunInfo, _ reply: (TunnelResult) -> Void,
+        save: (LockGate) throws -> Void
+    ) {
+        var saveError: String?
+        do {
+            try save(DeadlineGate(seconds: 2))
+        } catch {
+            let message = "本轮已切换，但没能保存：\(error.localizedDescription)"
+            log.write(SPECTRA_LOG_WARN, message)
+            saveError = message
+        }
+        // 切换、保存之后取一次采样；外层自动分组由内核异步重新算，可能还没跟上，App 之后会再读
+        reply(.selected(snapshot: try? snapshot(instance, run), saveError: saveError))
+    }
+
+    /// 取一份全量分组快照和出站模式，编上这次运行里的下一个序号。在队列上调。
     private func snapshot(_ instance: OpaquePointer, _ run: RunInfo) throws -> GroupsSnapshot {
         let groups: [GroupState] = try rustJSON("读取分组") { spectra_groups(instance, &$0) }
+        let mode: ModeState = try rustJSON("读取出站模式") { spectra_mode(instance, &$0) }
         revision += 1
-        return GroupsSnapshot(run: run, revision: revision, groups: groups)
+        return GroupsSnapshot(run: run, revision: revision, groups: groups, mode: mode)
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {

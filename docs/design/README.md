@@ -1,6 +1,6 @@
 # DNS 配置模型说明
 
-配置文件：[config.yaml](config.yaml)　流程图：[diagrams.md](diagrams.md)　provider 与 id：[providers.md](providers.md)　TUN 接管方式：[tun.md](tun.md)
+配置文件：[config.yaml](config.yaml)　流程图：[diagrams.md](diagrams.md)　provider 与 id：[providers.md](providers.md)　TUN 接管方式：[tun.md](tun.md)　出站模式：[mode.md](mode.md)
 
 这份文档从零开始解释：一个连接在什么时候需要 DNS、mihomo 在这方面有什么问题、新配置是怎么解决的。先读第 1、2 节就能抓住要点，后面的内容是细节。
 

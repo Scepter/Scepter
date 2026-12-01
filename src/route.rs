@@ -14,6 +14,7 @@ use ipnet::IpNet;
 
 use crate::config::MatchConfig;
 use crate::dns::{Dns, Purpose, Query, RecordType};
+use crate::mode::{Mode, ModeCell, ModeInfo};
 use crate::outbound::Outbound;
 use crate::rule::{Common, any_of};
 use crate::session::{Address, Metadata};
@@ -37,9 +38,42 @@ impl fmt::Display for Action {
 
 pub struct Router {
     rules: Vec<Rule>,
-    final_action: Action,
-    /// 都没命中时规则的名字：`final`。
-    final_label: Arc<str>,
+    /// 都没命中时：`final`。
+    fallback: Decision,
+    /// 出站模式（docs/design/mode.md）。
+    mode: ModeCell,
+    /// 全局、直连模式下普通转发交给谁，规则名是 `mode=global`、`mode=direct`。
+    global: Decision,
+    direct: Decision,
+    /// 强制模式只匹配前这么多条：之后的规则都只是交给出站，不管哪条命中，结果都是模式的出站。
+    forced_scan: usize,
+}
+
+/// 路由的结果：动作，和决定它的规则的名字（给连接表和路由日志看）。
+struct Decision {
+    action: Action,
+    label: Arc<str>,
+}
+
+impl Decision {
+    fn forward(outbound: Outbound, label: &str) -> Self {
+        Decision {
+            action: Action::Forward(outbound),
+            label: label.into(),
+        }
+    }
+
+    fn parts(&self) -> (&Action, &Arc<str>) {
+        (&self.action, &self.label)
+    }
+}
+
+/// 出站模式用到的东西，由 config::build 建好。
+pub struct Modes {
+    /// 启动时的模式。
+    pub initial: Mode,
+    pub global: Outbound,
+    pub direct: Outbound,
 }
 
 pub struct Rule {
@@ -56,34 +90,70 @@ pub struct Rule {
 
 impl Router {
     /// 规则里的引用已经由 config::build 解析好，这里不再查 tag。
-    pub fn new(rules: Vec<Rule>, final_outbound: Outbound) -> Self {
+    pub fn new(rules: Vec<Rule>, final_outbound: Outbound, modes: Modes) -> Self {
+        let forced_scan = rules
+            .iter()
+            .rposition(|r| {
+                r.override_dst.is_some() || !matches!(r.action, Some(Action::Forward(_)))
+            })
+            .map_or(0, |i| i + 1);
         Router {
             rules,
-            final_action: Action::Forward(final_outbound),
-            final_label: "final".into(),
+            fallback: Decision::forward(final_outbound, "final"),
+            mode: ModeCell::new(modes.initial),
+            global: Decision::forward(modes.global, "mode=global"),
+            direct: Decision::forward(modes.direct, "mode=direct"),
+            forced_scan,
         }
+    }
+
+    pub fn mode(&self) -> ModeInfo {
+        ModeInfo {
+            mode: self.mode.get(),
+            global: self.global.action.to_string(),
+            direct: self.direct.action.to_string(),
+        }
+    }
+
+    /// 之后路由的连接用新模式，已经路由过的不受影响。
+    pub fn set_mode(&self, mode: Mode) {
+        self.mode.set(mode);
     }
 
     /// 可能会往 `meta.resolved` 里写入解析结果，可能改写 `meta.dst`。
     /// 返回动作和决定它的规则的名字（都没命中是 `final`），名字给连接表和路由日志看。
+    ///
+    /// 模式只在开始时读一次。强制模式下规则照样从上往下匹配（劫持、改写照常），
+    /// 只是终点规则交给出站时换成模式的出站（docs/design/mode.md 第 2 节）。
     pub async fn route(&self, meta: &mut Metadata, dns: &Dns) -> (&Action, &Arc<str>) {
+        let forced = match self.mode.get() {
+            Mode::Rule => None,
+            Mode::Global => Some(&self.global),
+            Mode::Direct => Some(&self.direct),
+        };
+        let rules = match forced {
+            Some(_) => &self.rules[..self.forced_scan],
+            None => &self.rules[..],
+        };
         let mut ctx = Context {
             meta,
             dns,
             queried: Vec::new(),
         };
-        for rule in &self.rules {
+        for rule in rules {
             if !rule.matches(&mut ctx).await {
                 continue;
             }
             if let Some(dst) = &rule.override_dst {
                 ctx.set_dst(dst.clone());
             }
-            if let Some(action) = &rule.action {
-                return (action, &rule.label);
+            match (&rule.action, forced) {
+                (None, _) => {}
+                (Some(Action::Forward(_)), Some(forced)) => return forced.parts(),
+                (Some(action), _) => return (action, &rule.label),
             }
         }
-        (&self.final_action, &self.final_label)
+        forced.unwrap_or(&self.fallback).parts()
     }
 }
 

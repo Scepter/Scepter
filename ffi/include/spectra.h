@@ -1,5 +1,6 @@
 // spectra 内核的 C 接口，给 iOS / macOS 的 Network Extension 用（spectra_start / spectra_stop / spectra_groups /
-// spectra_select / spectra_probe 只在 Apple 系统上有）。App 本身只用 spectra_config_groups 和 spectra_string_free。
+// spectra_select / spectra_mode / spectra_set_mode / spectra_probe 只在 Apple 系统上有）。
+// App 本身只用 spectra_config_groups、spectra_config_mode 和 spectra_string_free。
 //
 // 约定：
 // - 传进来的字符串都是以 NUL 结尾的 UTF-8，只在调用期间有效（内核会自己复制）。
@@ -81,6 +82,14 @@ char *spectra_tun_settings(const char *config, char **err);
 // 按保存的 → default → 第一个。url-test、fallback、load-balance 是 null：还没有测试结果，不算选择。
 char *spectra_config_groups(const char *config, const char *selections, char **err);
 
+// 不需要实例：启动时的出站模式和它的两个目标（docs/design/mode.md），给 App 在隧道没运行时显示、预选。
+// 目标的默认值和检查和 spectra_start 相同（同一份代码）。线程要求同 spectra_config_groups。
+// `mode` 和 spectra_start 的一样：保存的模式，NULL 时用配置的 route.default-mode。
+// 成功返回 JSON，配置有错返回 NULL，错误写进 *err：
+// {"mode":"rule","global":"select","direct":"direct"}
+// global 是全局模式交给的节点或分组，direct 是直连模式交给的 direct 节点（配置里没有时是内核自己建的 "/direct"）。
+char *spectra_config_mode(const char *config, const char *mode, char **err);
+
 // 找出 NE 打开的 utun 控制 socket，返回它的 fd（仍归 NE，不要关）。在 setTunnelNetworkSettings 完成后调用。
 // 进程里的 utun 控制 socket 不是正好一个时失败，返回 -1，错误写进 *err。只在 Apple 系统上有。
 int32_t spectra_find_utun(char **err);
@@ -95,10 +104,12 @@ typedef struct spectra_instance spectra_instance;
 // `selections` 是上次保存的分组选择，JSON 对象 {"分组 tag": "成员 tag"}，可以是 NULL。
 // 在入站开始收包之前生效。分组或成员已经不在配置里的项忽略（成员不在时回到 default / 第一个），
 // 格式不对时整个忽略，都只记一条警告，不会让启动失败。只应当保存用户自己切换过的分组，见 spectra_select。
-spectra_instance *spectra_start(const char *config, const char *selections, int32_t tun_fd,
+// `mode` 是上次保存的出站模式（rule、global、direct），可以是 NULL（用配置的 route.default-mode）；
+// 认不出来时记一条警告，用配置的。只应当保存用户自己切换过的模式，见 spectra_set_mode。
+spectra_instance *spectra_start(const char *config, const char *selections, const char *mode, int32_t tun_fd,
                                 spectra_exit_fn on_exit, void *exit_ctx, char **err);
 
-// 同一个 instance 上的 spectra_groups、spectra_select、spectra_probe、spectra_network_changed、spectra_stats、
+// 同一个 instance 上的 spectra_groups、spectra_select、spectra_mode、spectra_set_mode、spectra_probe、spectra_network_changed、spectra_stats、
 // spectra_connections、spectra_close_connection、spectra_close_all_connections、spectra_stop 必须由调用方串行
 // （比如都放在同一个串行队列上），spectra_stop 之后 instance 失效。内核因为出错自己停下后（on_exit 之后），
 // 在 spectra_stop 之前仍然可以调用。它们只读写内存，不等网络（耗时和分组的成员数成正比，还会写日志），
@@ -120,6 +131,14 @@ char *spectra_groups(const spectra_instance *instance, char **err);
 // 下次传给 spectra_start。
 int32_t spectra_select(const spectra_instance *instance, const char *group, const char *member,
                        char **err);
+
+// 现在的出站模式和两个目标，JSON，格式同 spectra_config_mode。失败返回 NULL，错误写进 *err。
+char *spectra_mode(const spectra_instance *instance, char **err);
+
+// 切换出站模式：`mode` 是 rule、global 或 direct。成功返回 0，失败（认不出来）返回 -1，错误写进 *err。
+// 之后路由的连接用新模式；已有的连接不关（要马上生效就 spectra_close_all_connections），DNS 缓存不清。
+// 内核不保存模式：成功后由 App 记下来，下次传给 spectra_start。
+int32_t spectra_set_mode(const spectra_instance *instance, const char *mode, char **err);
 
 // 测速完成的通知。`ok` 为 1：这一轮测完、选择已经按新结果算过，之后用 spectra_groups 读结果；为 0：中断（内核停了）。
 // 在内核的线程上调用，可能早于 spectra_probe 返回。回调里只能把消息投递出去然后马上返回，不能调用本实例的函数。

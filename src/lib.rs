@@ -25,6 +25,7 @@ mod health;
 mod inbound;
 mod instance;
 pub mod logs;
+mod mode;
 mod outbound;
 mod platform;
 mod protocol;
@@ -39,5 +40,6 @@ pub use crate::control::{
     ConnectionInfo, ConnectionPage, Control, GroupInfo, MemberInfo, Selections, Stats,
 };
 pub use crate::instance::Instance;
+pub use crate::mode::{Mode, ModeInfo};
 #[cfg(target_vendor = "apple")]
 pub use crate::platform::find_utun;

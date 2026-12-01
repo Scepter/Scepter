@@ -1,4 +1,4 @@
-//! 运行中的内核的控制接口：查看分组、手动切换，查看、关闭连接。给 App（经 FFI）和嵌入内核的程序用。
+//! 运行中的内核的控制接口：查看分组、手动切换，切换出站模式，查看、关闭连接。给 App（经 FFI）和嵌入内核的程序用。
 //!
 //! [`Control`] 可以 clone，和 [`Instance`](crate::Instance) 分开持有：FFI 把 `Instance`
 //! 移进等待它结束的任务里，App 仍然要能切换分组。所有调用都只读写内存，很快，不等网络。
@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 
+use crate::mode::{Mode, ModeInfo};
 pub use crate::outbound::{GroupInfo, MemberInfo};
 use crate::tunnel::Tunnel;
 pub use crate::tunnel::{ConnectionInfo, ConnectionPage};
@@ -117,6 +118,18 @@ impl Control {
     /// 把 selector 分组 `group` 切换到它的直接成员 `member`。之后的连接用新选择，已有的不受影响。
     pub fn select(&self, group: &str, member: &str) -> anyhow::Result<()> {
         self.find(group)?.select(member)
+    }
+
+    /// 现在的出站模式和两个强制模式的目标。只读内存。
+    pub fn mode(&self) -> ModeInfo {
+        self.tunnel.router().mode()
+    }
+
+    /// 切换出站模式（docs/design/mode.md）。之后路由的连接用新模式；已有的连接不关，也不清 DNS 缓存。
+    /// 内核不保存模式，宿主自己记下来，下次启动时传入。
+    pub fn set_mode(&self, mode: Mode) {
+        self.tunnel.router().set_mode(mode);
+        tracing::info!("出站模式切换为 {mode}");
     }
 
     /// 连接表里 `since` 之后的变化，最多 `limit` 条；`with_active` 时附上所有活跃连接的计数。

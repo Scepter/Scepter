@@ -47,29 +47,18 @@ struct SavedSelection: Codable, Equatable {
 enum SavedSelections {
     static let file = "selections.json"
 
-    /// 严格地读：文件不存在是空数组；读到了但格式不对返回原因（选择当作空数组）；读不出来（权限、I/O）抛错。
-    /// 要在 `SharedLock` 里调用。
+    private static let what = "分组选择"
+
+    /// 严格地读（见 `SavedFile.read`），没有就是空数组。要在 `SharedLock` 里调用。
     static func read() throws -> (selections: [SavedSelection], problem: String?) {
-        let data: Data
-        do {
-            data = try Data(contentsOf: AppGroup.file(file))
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return ([], nil)
-        }
-        do {
-            return (try JSONDecoder().decode([SavedSelection].self, from: data), nil)
-        } catch {
-            return ([], "保存的分组选择格式不对，忽略：\(error.localizedDescription)")
-        }
+        let read: (value: [SavedSelection]?, problem: String?) = try SavedFile.read(file, what: what)
+        return (read.value ?? [], read.problem)
     }
 
-    /// 启动、预览用：什么问题都当作没有，并说明原因，不影响启动。要在 `SharedLock` 里调用。
+    /// 启动、预览用（见 `SavedFile.load`），没有就是空数组。要在 `SharedLock` 里调用。
     static func load() -> (selections: [SavedSelection], problem: String?) {
-        do {
-            return try read()
-        } catch {
-            return ([], "读取保存的分组选择失败，忽略：\(error.localizedDescription)")
-        }
+        let loaded: (value: [SavedSelection]?, problem: String?) = SavedFile.load(file, what: what)
+        return (loaded.value ?? [], loaded.problem)
     }
 
     /// 记下一个选择：持锁重读最新的文件，只改这一个分组，原子写回。另一个进程同时改别的分组不会丢。

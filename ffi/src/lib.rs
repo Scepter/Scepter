@@ -185,6 +185,14 @@ fn parse_selections(text: Option<&str>) -> spectra::Selections {
     })
 }
 
+/// 宿主保存的出站模式，启动和离线预览共用。NULL 是没保存过；认不出来当作没有（同分组选择），用配置的。
+fn parse_mode(text: Option<&str>) -> Option<spectra::Mode> {
+    text?
+        .parse()
+        .inspect_err(|e| tracing::warn!("保存的出站模式不对，用配置的: {e}"))
+        .ok()
+}
+
 // ---------- 离线预览 ----------
 
 /// 不需要实例：从配置和保存的选择算出各分组启动时的状态，见 include/spectra.h 和
@@ -205,6 +213,28 @@ pub unsafe extern "C" fn spectra_config_groups(
         // SAFETY: 调用方保证
         let selections = parse_selections(unsafe { opt_str(selections) }?);
         let json = serde_json::to_vec(&config.preview_groups(&selections)?)?;
+        Ok(to_cstring(json).into_raw())
+    });
+    // SAFETY: 调用方保证
+    unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+}
+
+/// 不需要实例：启动时的出站模式和它的两个目标，见 include/spectra.h 和 [`spectra::Config::preview_mode`]。
+///
+/// # Safety
+/// `config` 指向 NUL 结尾的字符串；`mode` 为 NULL 或指向 NUL 结尾的字符串；`err` 为 NULL 或可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spectra_config_mode(
+    config: *const c_char,
+    mode: *const c_char,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    let result = guard(|| {
+        // SAFETY: 调用方保证
+        let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
+        // SAFETY: 调用方保证
+        let mode = parse_mode(unsafe { opt_str(mode) }?);
+        let json = serde_json::to_vec(&parse_config(text)?.preview_mode(mode)?)?;
         Ok(to_cstring(json).into_raw())
     });
     // SAFETY: 调用方保证
@@ -312,13 +342,14 @@ mod instance {
     }
 
     /// # Safety
-    /// `config` 指向 NUL 结尾的字符串；`selections` 为 NULL 或指向 NUL 结尾的字符串；
+    /// `config` 指向 NUL 结尾的字符串；`selections`、`mode` 为 NULL 或指向 NUL 结尾的字符串；
     /// `tun_fd` 是打开的 fd，调用期间有效；`err` 为 NULL 或可写；
     /// `exit_ctx` 由调用方保证在 `on_exit` 调用期间可用。
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn spectra_start(
         config: *const c_char,
         selections: *const c_char,
+        mode: *const c_char,
         tun_fd: i32,
         on_exit: Option<ExitFn>,
         exit_ctx: *mut c_void,
@@ -334,6 +365,8 @@ mod instance {
             let config = parse_config(text)?;
             // SAFETY: 调用方保证
             let selections = parse_selections(unsafe { opt_str(selections) }?);
+            // SAFETY: 调用方保证
+            let mode = parse_mode(unsafe { opt_str(mode) }?);
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .thread_name("spectra")
@@ -345,8 +378,12 @@ mod instance {
             }
             // SAFETY: 调用方保证 fd 在调用期间打开；内核只在启动时复制它
             let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(tun_fd) };
-            let instance =
-                runtime.block_on(spectra::Instance::start_hosted(config, fd, &selections))?;
+            let instance = runtime.block_on(spectra::Instance::start_hosted(
+                config,
+                fd,
+                &selections,
+                mode,
+            ))?;
             let control = instance.control();
             let (stop, mut stopped) = oneshot::channel();
             let (done_tx, done) = mpsc::channel();
@@ -515,6 +552,48 @@ mod instance {
             // SAFETY: 调用方保证
             let member = unsafe { opt_str(member) }?.context("member 是 NULL")?;
             instance.control.select(group, member)?;
+            Ok(0)
+        });
+        // SAFETY: 调用方保证
+        unsafe { finish(result, err) }.unwrap_or(-1)
+    }
+
+    /// 现在的出站模式和两个目标，JSON（[`spectra::ModeInfo`]），见 include/spectra.h。只读内存。
+    ///
+    /// # Safety
+    /// 同 [`spectra_groups`]。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn spectra_mode(
+        instance: *const Instance,
+        err: *mut *mut c_char,
+    ) -> *mut c_char {
+        let result = guard(|| {
+            // SAFETY: 调用方保证
+            let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
+            let json = serde_json::to_vec(&instance.control.mode())?;
+            Ok(to_cstring(json).into_raw())
+        });
+        // SAFETY: 调用方保证
+        unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+    }
+
+    /// 切换出站模式（`rule`、`global`、`direct`）。成功返回 0，失败返回 -1。只写内存。
+    /// 内核不保存模式，App 要自己记下来，下次传给 [`spectra_start`]。
+    ///
+    /// # Safety
+    /// 同 [`spectra_groups`]；`mode` 指向 NUL 结尾的字符串。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn spectra_set_mode(
+        instance: *const Instance,
+        mode: *const c_char,
+        err: *mut *mut c_char,
+    ) -> i32 {
+        let result = guard(|| {
+            // SAFETY: 调用方保证
+            let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
+            // SAFETY: 调用方保证
+            let mode = unsafe { opt_str(mode) }?.context("mode 是 NULL")?;
+            instance.control.set_mode(mode.parse()?);
             Ok(0)
         });
         // SAFETY: 调用方保证
@@ -766,6 +845,7 @@ route: { final: proxy }";
         let instance = unsafe {
             spectra_start(
                 config.as_ptr(),
+                ptr::null(),
                 ptr::null(),
                 -1,
                 None,

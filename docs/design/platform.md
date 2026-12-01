@@ -37,7 +37,7 @@
 
 ### 托管模式（iOS / macOS 的 Network Extension）
 
-`Instance::start_hosted(config, fd, selections)`：网卡由 App 打开，路由、系统 DNS 由 App 装进系统，内核只复制一份 fd
+`Instance::start_hosted(config, fd, selections, mode)`：网卡由 App 打开，路由、系统 DNS 由 App 装进系统，内核只复制一份 fd
 （`F_DUPFD_CLOEXEC`）来收发包。`Config::hosted_tun` 做同样的检查，返回 App 要给网卡做的设置（地址、MTU、DNS、
 要进和不进网卡的路由）。哪些流量进隧道由内核按配置决定，`auto-route`、`route-exclude` 的含义和桌面上一样，
 App 只负责装（iOS 上是 `includedRoutes`、`excludedRoutes`）；`strict-route` 托管模式下还不支持。

@@ -10,6 +10,7 @@ use crate::config::{self, Config};
 use crate::control::{Control, Selections};
 use crate::dial::Dialer;
 use crate::inbound::{self, Server};
+use crate::mode::Mode;
 #[cfg(desktop)]
 use crate::platform;
 use crate::tunnel::Tunnel;
@@ -89,7 +90,8 @@ impl Instance {
     /// Network Extension 进程自己建的 socket 本来就不走隧道（没开 `includeAllNetworks` 时）。
     /// 返回时所有入站都已经监听好，入站任务已经开始运行。
     ///
-    /// `selections` 是宿主保存的分组选择（见 [`Selections`]），没有就传空的。
+    /// `selections` 是宿主保存的分组选择（见 [`Selections`]），没有就传空的；
+    /// `mode` 是宿主保存的出站模式，没有就用配置的 `route.default-mode`。
     ///
     /// 只支持 Apple 系统（iOS、macOS）：tun-rs 对交来的 fd 有要求（Linux 上要是 `IFF_NO_PI` 的 TUN），
     /// Apple 上内核会先确认它是 utun；Android 的 VpnService 以后再加。
@@ -98,12 +100,17 @@ impl Instance {
         config: Config,
         tun_fd: std::os::fd::BorrowedFd<'_>,
         selections: &Selections,
+        mode: Option<Mode>,
     ) -> anyhow::Result<Self> {
         let tunnel = Arc::new(config::build::build_hosted(
             &config,
             &Dialer::default(),
             selections,
         )?);
+        // 入站开始接流量之前就是保存的模式
+        if let Some(mode) = mode {
+            tunnel.router().set_mode(mode);
+        }
         let mut servers = Vec::new();
         for inbound in config.inbounds {
             servers.push(inbound::bind_hosted(inbound, tunnel.clone(), tun_fd).await?);

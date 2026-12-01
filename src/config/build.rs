@@ -22,7 +22,7 @@ use crate::dial::{self, Dialer};
 use crate::dns::Dns;
 use crate::health::{Checker, Condition};
 use crate::outbound::{Group, GroupSpec, Node, Outbound};
-use crate::route::{Action, Router, Rule};
+use crate::route::{Action, Modes, Router, Rule};
 use crate::session::Address;
 use crate::tunnel::Tunnel;
 
@@ -126,7 +126,23 @@ fn build_with(
         rules.push(rule);
     }
     let final_outbound = outbound(&config.route.final_outbound).context("route.final")?;
-    let router = Router::new(rules, final_outbound);
+    let targets = plan::mode_targets(config)?;
+    let direct = match targets.direct {
+        Some(tag) => outbound(tag)?,
+        None => {
+            let implicit = OutboundConfig::Direct {
+                tag: plan::IMPLICIT_DIRECT.to_string(),
+                resolve: Default::default(),
+            };
+            Outbound::Node(Arc::new(Node::new(&implicit, &dns, dialer)?))
+        }
+    };
+    let modes = Modes {
+        initial: config.route.default_mode,
+        global: outbound(targets.global)?,
+        direct,
+    };
+    let router = Router::new(rules, final_outbound, modes);
 
     Ok(Tunnel::new(
         router,
@@ -533,6 +549,75 @@ outbounds: [{{ tag: direct, type: direct }}]
 route: {route}"
         );
         build(&Config::parse(&text)?, &Dialer::default())
+    }
+
+    /// 出站模式的目标：默认值、检查，启动（build）和预览（preview_mode）结果一致。
+    #[test]
+    fn mode_targets() {
+        let parse = |outbounds: &str, route: &str| {
+            Config::parse(&format!(
+                "dns: {{ servers: [{{ tag: d, address: 'udp://1.1.1.1' }}], final: d }}
+inbounds: []
+outbounds: {outbounds}
+route: {route}"
+            ))
+        };
+        let preview = |outbounds: &str, route: &str| {
+            let config = parse(outbounds, route)?;
+            let info = config.preview_mode(None)?;
+            let built = build(&config, &Dialer::default())?.router().mode();
+            assert_eq!(info, built, "预览和启动的结果一致");
+            anyhow::Ok((info.mode.to_string(), info.global, info.direct))
+        };
+        let found = |m: &str, g: &str, d: &str| (m.to_string(), g.to_string(), d.to_string());
+        let nodes = "[{ tag: s, type: socks, server: '127.0.0.1:1080' }, { tag: d1, type: direct }, { tag: d2, type: direct }]";
+        // global 默认是 final，direct 默认是第一个 direct 节点
+        assert_eq!(
+            preview(nodes, "{ final: s }").unwrap(),
+            found("rule", "s", "d1")
+        );
+        assert_eq!(
+            preview(
+                nodes,
+                "{ final: s, default-mode: global, global: d1, direct: d2 }"
+            )
+            .unwrap(),
+            found("global", "d1", "d2")
+        );
+        // 没有 direct 节点：内核自己建一个
+        let socks = "[{ tag: s, type: socks, server: '127.0.0.1:1080' }]";
+        assert_eq!(
+            preview(socks, "{ final: s }").unwrap(),
+            found("rule", "s", "/direct")
+        );
+        // 叫 direct 的不是 direct 节点：照样能启动，自己建的节点不和它重名
+        let named = "[{ tag: direct, type: socks, server: '127.0.0.1:1080' }]";
+        assert_eq!(
+            preview(named, "{ final: direct }").unwrap(),
+            found("rule", "direct", "/direct")
+        );
+        let errors = [
+            (nodes, "{ final: s, global: x }", "route.global"),
+            (nodes, "{ final: s, direct: s }", "不是 direct 节点"),
+            (nodes, "{ final: s, direct: x }", "route.direct"),
+            (
+                nodes,
+                "{ final: s, default-mode: Global }",
+                "unknown variant",
+            ),
+            (
+                "[{ tag: '/direct', type: socks, server: '127.0.0.1:1080' }]",
+                "{ final: '/direct' }",
+                "不能包含 `/`",
+            ),
+        ];
+        // 预览自己就要报出来（App 只调预览），启动当然也通不过
+        for (outbounds, route, want) in errors {
+            let e = parse(outbounds, route).and_then(|c| c.preview_mode(None).map(drop));
+            let e = format!("{:#}", e.unwrap_err());
+            assert!(e.contains(want), "{route}: {e}");
+            assert!(preview(outbounds, route).is_err(), "{route}");
+        }
     }
 
     /// 根目录的 config.yaml 是范本，配置结构改了它也要跟着改。

@@ -6,7 +6,8 @@ import Foundation
 enum TunnelIPC {
     /// 协议版本。App 更新后旧的扩展进程会一直跑到隧道重启，两边版本不同是正常情况：扩展回 `unsupported`。
     /// 2：加了连接表、日志和流量（docs/design/connections.md）。
-    static let version = 2
+    /// 3：加了出站模式（docs/design/mode.md）。
+    static let version = 3
 }
 
 /// 扩展每次成功启动内核时生成，停止时丢掉。带状态的回复都带着它。
@@ -36,10 +37,12 @@ struct TunnelRequest: Codable, Sendable {
 }
 
 enum TunnelCommand: Codable, Sendable {
-    /// 读全量分组快照。
+    /// 读全量分组快照（带着出站模式）。
     case groups
     /// 切换 selector，回复切换、保存的结果和之后取的一份快照。
     case select(group: String, member: String)
+    /// 切换出站模式，回复同 `select`。
+    case setMode(OutboundMode)
     /// 测一轮分组，测完（或者中断）才回复，测完时带新的快照。
     case probe(group: String)
     /// 读连接表 `since` 之后的变化，`active` 时附上所有活跃连接的计数（docs/design/connections.md 第 4 节）。
@@ -57,7 +60,7 @@ enum TunnelCommand: Codable, Sendable {
     var mutates: Bool {
         switch self {
         case .groups, .connections, .logs, .stats: false
-        case .select, .probe, .closeConnection, .closeAllConnections: true
+        case .select, .setMode, .probe, .closeConnection, .closeAllConnections: true
         }
     }
 
@@ -66,6 +69,7 @@ enum TunnelCommand: Codable, Sendable {
         switch self {
         case .groups: "groups"
         case .select: "select"
+        case .setMode: "setMode"
         case .probe: "probe"
         case .connections: "connections"
         case .closeConnection: "closeConnection"
@@ -84,7 +88,7 @@ struct TunnelReply: Codable, Sendable {
 
 enum TunnelResult: Codable, Sendable {
     case groups(GroupsSnapshot)
-    /// 切换已经生效。`saveError` 不为空时没能写进选择文件，下次启动不会用这个选择。
+    /// 切换（分组或者出站模式）已经生效。`saveError` 不为空时没能写进文件，下次启动不会用这个选择。
     /// `snapshot` 是切换、保存之后取的一次采样（取不到时是 nil）：外层自动分组由内核异步重新算，可能还没跟上。
     case selected(snapshot: GroupsSnapshot?, saveError: String?)
     /// 连接表的一页，属于 `run` 这次运行（游标也属于它）。
@@ -98,12 +102,13 @@ enum TunnelResult: Codable, Sendable {
     case failure(TunnelFailure)
 }
 
-/// 扩展在一次运行里的全量分组快照。
+/// 扩展在一次运行里的全量分组快照，和同一时刻的出站模式。
 struct GroupsSnapshot: Codable, Sendable {
     let run: RunInfo
     /// 这次运行里扩展每取一次快照就加一（都在扩展的串行队列上取）。只在同一次运行里比较，越大越新。
     let revision: UInt64
     let groups: [GroupState]
+    let mode: ModeState
 }
 
 struct TunnelFailure: Codable, Error, LocalizedError, Sendable {
@@ -114,7 +119,7 @@ struct TunnelFailure: Codable, Error, LocalizedError, Sendable {
         case staleRun
         /// 协议版本不同或者解不开。
         case unsupported
-        /// 请求不合法（成员不存在、分组不能切换、名字里有 NUL）。
+        /// 请求不合法（成员不存在、分组不能切换、名字里有 NUL、模式不认识）。
         case invalid
         /// 内核返回的错误。
         case kernel

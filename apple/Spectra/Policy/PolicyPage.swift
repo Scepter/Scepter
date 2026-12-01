@@ -41,6 +41,13 @@ struct PolicyPage: View {
             .navigationTitle("策略")
             .navigationSubtitle(subtitle)
             .toolbar {
+                // 放在工具栏：四种布局、没有分组时都有（只有节点的配置也能切换）
+                if let policy = vpn.policy, let mode = policy.mode {
+                    ToolbarItem(placement: .topBarLeading) {
+                        modeMenu(mode, origin: policy.origin)
+                    }
+                }
+
                 if layout == .tabs, let group = selectedTabGroup(groups), let testLatency = probe(group) {
                     ToolbarItem(placement: .primaryAction) {
                         PolicyLatencyTestButton(isTesting: group.isTesting, action: testLatency)
@@ -91,6 +98,34 @@ struct PolicyPage: View {
             presentedGroupID = nil
             dismissingGroupIDs = []
         }
+    }
+
+    // MARK: 出站模式
+
+    /// 规则 / 全局 / 直连（docs/design/mode.md）。全局、直连下面写实际交给谁。
+    private func modeMenu(_ state: ModeState, origin: PolicySnapshot.Origin) -> some View {
+        let selection = Binding(
+            get: { state.mode },
+            set: { vpn.setMode($0, origin: origin) }
+        )
+        return Menu {
+            Picker("出站模式", selection: selection) {
+                ForEach(OutboundMode.allCases, id: \.self) { mode in
+                    Label {
+                        Text(mode.title)
+                        if let target = state.target(mode) { Text(target) }
+                    } icon: {
+                        Image(systemName: mode.symbol)
+                    }
+                    .tag(mode)
+                }
+            }
+        } label: {
+            Label(state.mode.title, systemImage: state.mode.symbol)
+                .labelStyle(.titleAndIcon)
+        }
+        .disabled(!vpn.canSelect)
+        .accessibilityLabel("出站模式：\(state.mode.title)")
     }
 
     // MARK: 状态

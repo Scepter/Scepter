@@ -224,6 +224,10 @@ impl Tunnel {
         &self.groups
     }
 
+    pub fn router(&self) -> &Router {
+        &self.router
+    }
+
     pub fn checker(&self) -> &Arc<Checker> {
         &self.checker
     }
@@ -507,6 +511,7 @@ fn log_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::Mode;
     use crate::session::Network;
 
     /// reset 关掉正在转发的连接，之后的连接不受之前的 reset 影响。
@@ -698,6 +703,96 @@ route:
         let resolved = meta.resolved.expect("上游回答了，记着是谁回答的");
         assert!(resolved.ips.is_empty(), "两种都没有可用的地址");
         assert_eq!(resolved.missing, None);
+    }
+
+    /// 按 `mode` 路由到 `dst`，返回动作、规则名和路由后的目标。
+    async fn decide(tunnel: &Tunnel, mode: Mode, dst: &str) -> (String, String, Address) {
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new(
+            "in".into(),
+            Network::Tcp,
+            addr,
+            Address::parse(dst).unwrap(),
+        );
+        tunnel.router.set_mode(mode);
+        let (action, rule) = tunnel.router.route(&mut meta, &tunnel.dns).await;
+        (action.to_string(), rule.to_string(), meta.dst)
+    }
+
+    /// 强制模式：终点规则交给出站时换成模式的出站（global 默认 = final，direct 默认 = 第一个 direct 节点），
+    /// 劫持照常；最后一条劫持之后的规则不看，不会为 ip-cidr 解析域名。
+    #[tokio::test]
+    async fn forced_modes_replace_forward_only() {
+        let (dns, asked) = recording_dns(Some([10, 1, 2, 3]), None).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { port: 53 }, action: hijack-dns },
+              { match: { domain: x.test }, outbound: b },
+              { match: { ip-cidr: 10.0.0.0/8 }, outbound: b }]",
+        );
+        let label = |mode, dst| {
+            let tunnel = &tunnel;
+            async move {
+                let (action, rule, _) = decide(tunnel, mode, dst).await;
+                (action, rule)
+            }
+        };
+        let pair = |a: &str, r: &str| (a.to_string(), r.to_string());
+        assert_eq!(
+            label(Mode::Rule, "x.test:443").await,
+            pair("b", "#2 domain=x.test")
+        );
+        assert_eq!(
+            label(Mode::Global, "x.test:443").await,
+            pair("c", "mode=global")
+        );
+        assert_eq!(
+            label(Mode::Direct, "x.test:443").await,
+            pair("a", "mode=direct")
+        );
+        assert_eq!(
+            label(Mode::Global, "y.test:443").await,
+            pair("c", "mode=global")
+        );
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "强制模式不看 ip-cidr 规则"
+        );
+        assert_eq!(
+            label(Mode::Global, "y.test:53").await,
+            pair("hijack-dns", "#1 port=53")
+        );
+        assert_eq!(
+            label(Mode::Rule, "y.test:443").await,
+            pair("b", "#3 ip-cidr=10.0.0.0/8")
+        );
+        assert_eq!(*asked.lock().unwrap(), vec![1]);
+    }
+
+    /// 第一条终点规则获胜：交给出站的规则写在同条件的劫持前面时，强制模式下也是它结束匹配（换成模式的出站），
+    /// 被遮住的劫持不会因为换了模式而生效。
+    #[tokio::test]
+    async fn forced_mode_keeps_rule_order() {
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { port: 53 }, outbound: b }, { match: { port: 53 }, action: hijack-dns }]",
+        );
+        let (action, rule, _) = decide(&tunnel, Mode::Global, "x.test:53").await;
+        assert_eq!((action.as_str(), rule.as_str()), ("c", "mode=global"));
+    }
+
+    /// 强制模式下改写照常：`override + outbound` 先改写目标，再交给模式的出站。
+    #[tokio::test]
+    async fn forced_mode_keeps_override() {
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { port: 80 }, outbound: b, override: 'z.test:81' }]",
+        );
+        let (action, rule, dst) = decide(&tunnel, Mode::Global, "x.test:80").await;
+        assert_eq!((action.as_str(), rule.as_str()), ("c", "mode=global"));
+        assert_eq!(dst, Address::parse("z.test:81").unwrap());
     }
 
     /// 直连复用路由的结果时，补查路由没查的 AAAA（问同一个服务器）：IPv4 连不上时靠它连上。
