@@ -1,5 +1,7 @@
 name: Spectra
 options:
+  # 界面是中文：系统格式化的单位、日期，系统弹窗、按钮也用中文（不写的话是英文，比如字节数会写成"Zero KB"）
+  developmentLanguage: zh-Hans
   deploymentTarget:
     iOS: "26.0"
   # 不写的话 XcodeGen 按字母选第一个（Bench）

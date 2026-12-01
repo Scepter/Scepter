@@ -2,9 +2,13 @@ import SwiftUI
 
 /// 日志页：实时（扩展进程的日志缓冲）和文件（告警、错误和生命周期）两个来源，见 LogFeed。
 struct LogView: View {
+    @ObservedObject var vpn: TunnelController
     @ObservedObject var feed: LogFeed
     /// 只显示不低于这个级别的（只是显示的过滤，记不记由扩展的过滤规则决定）。
     @State private var minimum = Level.info
+    /// 停在最底下：有新日志时跟着滚到底。往上翻看时不动，回到底部又接着跟。
+    @State private var following = true
+    @State private var scrollPhase = ScrollPhase.idle
 
     /// 数和内核的级别一样（SPECTRA_LOG_*），越小越严重；「全部」连 trace 也显示。
     enum Level: Int, CaseIterable, Identifiable {
@@ -65,7 +69,11 @@ struct LogView: View {
             } else {
                 Text("文件里只有告警、错误和隧道的启动、停止，隧道没在运行时也能看。").font(.footnote).foregroundStyle(.secondary)
             }
-            if let error = feed.error { Text(error).foregroundStyle(.red) }
+            if feed.source == .live, vpn.confirmedOffline {
+                Text("隧道没有运行，看「文件」里的告警和生命周期").font(.footnote).foregroundStyle(.secondary)
+            } else if let error = feed.source == .live ? feed.liveError : feed.fileError {
+                Text(error).foregroundStyle(.red)
+            }
             Divider()
             ScrollViewReader { proxy in
                 ScrollView {
@@ -77,7 +85,21 @@ struct LogView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .onChange(of: text, initial: true) { _, _ in
+                // 只管第一次显示停在底部；之后跟不跟由 following 决定
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .onScrollPhaseChange { _, phase in scrollPhase = phase }
+                // 只看用户自己滚动的结果：新内容撑高、程序滚到底时位置也会变，那不算离开底部
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 24
+                } action: { _, atBottom in
+                    if scrollPhase != .idle { following = atBottom }
+                }
+                .onChange(of: text) {
+                    if following { proxy.scrollTo("bottom", anchor: .bottom) }
+                }
+                // 换了来源是另一份内容，从底部开始看
+                .onChange(of: feed.source) {
+                    following = true
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
@@ -86,7 +108,12 @@ struct LogView: View {
         .navigationTitle("日志")
         .toolbar {
             Button(feed.paused ? "继续" : "暂停") { feed.paused.toggle() }
-            Button("清空") { Task { await feed.clear() } }
+            Button("清空") {
+                let source = feed.source
+                // 清空后是空的，自然在底部：接着跟新日志
+                following = true
+                Task { await feed.clear(source) }
+            }
         }
         .task { await feed.watch() }
     }

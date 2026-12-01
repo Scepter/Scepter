@@ -11,8 +11,12 @@ struct ConnectionsView: View {
 
     enum Showing: Hashable { case active, closed }
 
+    /// 只用属于现在这次连接的（`ConnectionFeed.isCurrent`）：重连后、确认离线后，上一次的表不当成现在的。
+    private var active: [Connection] { feed.isCurrent ? feed.active : [] }
+    private var closed: [Connection] { feed.isCurrent ? feed.closed : [] }
+
     private var shown: [Connection] {
-        let list = showing == .active ? feed.active : feed.closed
+        let list = showing == .active ? active : closed
         let words = search.trimmingCharacters(in: .whitespaces)
         guard !words.isEmpty else { return list }
         return list.filter { $0.searchText.localizedCaseInsensitiveContains(words) }
@@ -21,13 +25,14 @@ struct ConnectionsView: View {
     var body: some View {
         List {
             Picker("显示", selection: $showing) {
-                Text("活跃 \(feed.active.count)").tag(Showing.active)
-                Text("最近关闭 \(feed.closed.count)").tag(Showing.closed)
+                Text("活跃 \(active.count)").tag(Showing.active)
+                Text("最近关闭 \(closed.count)").tag(Showing.closed)
             }
             .pickerStyle(.segmented)
             .listRowBackground(Color.clear)
 
-            if vpn.status != .connected {
+            // 只在确实没开着时说，连接中、重新连接时不说
+            if vpn.confirmedOffline {
                 Text("隧道没有运行").foregroundStyle(.secondary)
             }
             if let error = feed.syncError { Text("没有同步上：\(error)").foregroundStyle(.orange) }
@@ -36,7 +41,8 @@ struct ConnectionsView: View {
                 Text("有些关闭记录已经被挤掉了，这里不完整").font(.footnote).foregroundStyle(.secondary)
             }
 
-            if let run = feed.run {
+            // 只显示这一次连接的：重连后回到页面时，上一次连接的表不当成现在的（新的一轮读完就出来）
+            if let run = feed.run, feed.isCurrent {
                 ForEach(shown) { connection in
                     let key = ConnectionKey(run: run, id: connection.id)
                     NavigationLink(value: key) {
@@ -52,10 +58,10 @@ struct ConnectionsView: View {
         }
         .navigationTitle("连接")
         .searchable(text: $search, prompt: "目标、域名、出站、规则")
-        .navigationDestination(for: ConnectionKey.self) { key in ConnectionDetail(feed: feed, key: key) }
+        .navigationDestination(for: ConnectionKey.self) { key in ConnectionDetail(vpn: vpn, feed: feed, key: key) }
         .toolbar {
             Button("全部关闭", role: .destructive) { closingAllRun = feed.run }
-                .disabled(feed.active.isEmpty)
+                .disabled(active.isEmpty)
         }
         .confirmationDialog(
             "关闭所有连接？",
@@ -74,8 +80,16 @@ struct ConnectionsView: View {
 
 private struct ConnectionRow: View {
     let connection: Connection
-    /// 活跃连接的速度（有的话显示速度，否则显示累计字节）。
+    /// 活跃连接的速度。
     let speed: TrafficSpeed?
+
+    /// 活跃的一直显示速度（还没算出来是 —），关闭的显示累计字节：同一行不在两种单位之间来回换。
+    private var traffic: String {
+        guard connection.phase == "closed" else {
+            return speed.map(speedText) ?? "↑— ↓—"
+        }
+        return "↑\(bytes(connection.upload)) ↓\(connection.download.map(bytes) ?? "—")"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -87,7 +101,7 @@ private struct ConnectionRow: View {
             HStack {
                 Text(connection.route).lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Text(speed.map(speedText) ?? "↑\(bytes(connection.upload)) ↓\(connection.download.map(bytes) ?? "—")")
+                Text(traffic)
                     .monospacedDigit()
             }
             .font(.caption)
@@ -96,18 +110,48 @@ private struct ConnectionRow: View {
     }
 }
 
-/// 一条连接的详情。连接结束后还能看（从最近关闭里找）；被挤出最近关闭了、换了运行就说一声。
+/// 一条连接的详情。连接结束后还能看（从最近关闭里找）；确实不在了（被挤出最近关闭、换了运行）才说一声，
+/// 暂时找不到（关闭记录还没读到、隧道正在重新连接）时保持上一次的样子。
 /// 自己也算一个在看的页面：从列表点进来后列表的 `.task` 可能已经结束，详情照样每秒更新。
 private struct ConnectionDetail: View {
+    /// 看着它：重连、确认离线时马上按新的状态判断（见 ConnectionFeed.connection）。
+    @ObservedObject var vpn: TunnelController
     @ObservedObject var feed: ConnectionFeed
     let key: ConnectionKey
+    @State private var last: Connection?
+    /// 确认过不在了：之后重连、新的一轮还没读完（又是"还不确定"）时也不再显示旧的。
+    @State private var gone = false
 
     var body: some View {
-        content.task { await feed.watch() }
+        content
+            .task { await feed.watch() }
+            // 记住最近一次找到的，还不确定时接着显示它
+            .onChange(of: found, initial: true) { if let found { last = found } }
+            .onChange(of: isGone, initial: true) { if isGone { gone = true } }
+    }
+
+    private var found: Connection? {
+        if case .found(let connection) = feed.connection(key) { return connection }
+        return nil
+    }
+
+    private var isGone: Bool {
+        if case .gone = feed.connection(key) { return true }
+        return false
+    }
+
+    /// 现在要显示的：找到了是最新的，还不确定时是上一次的，确实不在了是 nil。
+    private var shown: Connection? {
+        if gone { return nil }
+        return switch feed.connection(key) {
+        case .found(let connection): connection
+        case .unresolved: last
+        case .gone: nil
+        }
     }
 
     @ViewBuilder private var content: some View {
-        if let c = feed.connection(key) {
+        if let c = shown {
             Form {
                 Section("概况") {
                     LabeledContent("状态", value: c.status)
@@ -136,8 +180,8 @@ private struct ConnectionDetail: View {
                     LabeledContent("出站", value: c.chain.isEmpty ? "—" : c.chain.joined(separator: " → "))
                 }
                 Section {
-                    if let speed = feed.speeds[key.id] {
-                        LabeledContent("速度", value: speedText(speed)).monospacedDigit()
+                    if c.phase != "closed" {
+                        LabeledContent("速度", value: feed.speeds[key.id].map(speedText) ?? "—").monospacedDigit()
                     }
                     LabeledContent("上行", value: bytes(c.upload))
                     LabeledContent("下行", value: c.download.map(bytes) ?? "无法单独统计")
@@ -155,8 +199,11 @@ private struct ConnectionDetail: View {
             .textSelection(.enabled)
             .navigationTitle(c.title)
             .navigationBarTitleDisplayMode(.inline)
-        } else {
+        } else if gone || isGone {
             ContentUnavailableView("连接已经不在记录里了", systemImage: "clock.arrow.circlepath")
+        } else {
+            // 还不确定、手上也没有上一次的：什么都不显示，读到了直接出内容
+            Color.clear
         }
     }
 }
@@ -197,16 +244,6 @@ private extension Connection {
             .compactMap { $0 }
             .joined(separator: " ")
     }
-}
-
-func bytes(_ count: UInt64) -> String {
-    ByteCountFormatter.string(fromByteCount: Int64(clamping: count), countStyle: .binary)
-}
-
-/// `↑12 KB/s ↓1.3 MB/s`，下行没法算时是 `—`。
-func speedText(_ speed: TrafficSpeed) -> String {
-    let rate = { (value: Double) in bytes(UInt64(max(value, 0).rounded())) + "/s" }
-    return "↑\(rate(speed.upload)) ↓\(speed.download.map(rate) ?? "—")"
 }
 
 private func date(_ ms: UInt64) -> Date {

@@ -55,7 +55,7 @@ struct PolicyCardPresentation: View {
     let usesGlass: Bool
     /// 不能测速时为 nil，不显示测速按钮。
     let testLatency: (() -> Void)?
-    let select: ((String) -> Void)?
+    let select: (String) -> Void
     /// 开始关闭时调用：弹簧还没停，页面就可以再点了。
     let dismissBegan: () -> Void
     /// 弹簧完全停下、可以移除面板时调用。
@@ -111,7 +111,7 @@ private struct PolicyPanelContents: View {
     @Binding var phase: CornerFlight.Phase
     let animation: Animation?
     let testLatency: (() -> Void)?
-    let select: ((String) -> Void)?
+    let select: (String) -> Void
 
     private var isExpanded: Bool { phase == .expanded }
     @State private var isScrolledUnderHeader = false

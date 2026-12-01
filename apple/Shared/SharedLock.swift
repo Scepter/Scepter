@@ -101,8 +101,18 @@ enum SavedFile {
 struct SavedPolicy: Sendable {
     let selections: [SavedSelection]
     let mode: OutboundMode?
-    /// 文件读不出来或者坏了：当作没有，照常启动、预览，各记一条警告。
-    let problems: [String]
+    let problems: Problems
+
+    /// 文件读不出来或者坏了：当作没有，照常启动、预览，各记一条警告。按文件分开：App 把分组选择的问题显示在策略页，
+    /// 出站模式的显示在首页。
+    struct Problems: Equatable, Sendable {
+        var selections: String?
+        var mode: String?
+
+        static let none = Problems()
+
+        var all: [String] { [selections, mode].compactMap { $0 } }
+    }
 
     /// 要在 `SharedLock` 里调用。
     static func load() -> SavedPolicy {
@@ -110,7 +120,7 @@ struct SavedPolicy: Sendable {
         let mode = SavedMode.load()
         return SavedPolicy(
             selections: selections.selections, mode: mode.mode,
-            problems: [selections.problem, mode.problem].compactMap { $0 }
+            problems: Problems(selections: selections.problem, mode: mode.problem)
         )
     }
 

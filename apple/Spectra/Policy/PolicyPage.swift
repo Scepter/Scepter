@@ -15,8 +15,8 @@ struct PolicyPage: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var groups: [PolicyGroup] {
-        guard let policy = vpn.policy else { return [] }
-        return PolicyGroup.groups(from: policy.groups, origin: policy.origin, probes: vpn.probes)
+        guard let policy = vpn.displayedPolicy else { return [] }
+        return PolicyGroup.groups(from: policy.groups, origin: policy.origin, probing: vpn.probing)
     }
 
     var body: some View {
@@ -41,13 +41,6 @@ struct PolicyPage: View {
             .navigationTitle("策略")
             .navigationSubtitle(subtitle)
             .toolbar {
-                // 放在工具栏：四种布局、没有分组时都有（只有节点的配置也能切换）
-                if let policy = vpn.policy, let mode = policy.mode {
-                    ToolbarItem(placement: .topBarLeading) {
-                        modeMenu(mode, origin: policy.origin)
-                    }
-                }
-
                 if layout == .tabs, let group = selectedTabGroup(groups), let testLatency = probe(group) {
                     ToolbarItem(placement: .primaryAction) {
                         PolicyLatencyTestButton(isTesting: group.isTesting, action: testLatency)
@@ -100,43 +93,11 @@ struct PolicyPage: View {
         }
     }
 
-    // MARK: 出站模式
-
-    /// 规则 / 全局 / 直连（docs/design/mode.md）。全局、直连下面写实际交给谁。
-    private func modeMenu(_ state: ModeState, origin: PolicySnapshot.Origin) -> some View {
-        let selection = Binding(
-            get: { state.mode },
-            set: { vpn.setMode($0, origin: origin) }
-        )
-        return Menu {
-            Picker("出站模式", selection: selection) {
-                ForEach(OutboundMode.allCases, id: \.self) { mode in
-                    Label {
-                        Text(mode.title)
-                        if let target = state.target(mode) { Text(target) }
-                    } icon: {
-                        Image(systemName: mode.symbol)
-                    }
-                    .tag(mode)
-                }
-            }
-        } label: {
-            Label(state.mode.title, systemImage: state.mode.symbol)
-                .labelStyle(.titleAndIcon)
-        }
-        .disabled(!vpn.canSelect)
-        .accessibilityLabel("出站模式：\(state.mode.title)")
-    }
-
     // MARK: 状态
 
-    /// 没连接、连好了都不写；连接中、断开中等过渡状态写出状态（这时分组只读）；
-    /// 连上了还显示着预览（或者反过来）、正在同步时写"正在同步"。同一来源的后台校准不写，免得回前台就闪一下。
+    /// 只写持续的状态。连接中、断开中、同步中这些过渡状态不写：一闪而过，只会打扰。
     private var subtitle: String {
-        if vpn.importedWhileRunning { return "新配置下次启动时使用" }
-        if !vpn.offline && vpn.status != .connected { return vpn.status.displayName }
-        if vpn.syncingOtherSource { return "正在同步" }
-        return ""
+        vpn.importedWhileRunning ? "新配置下次启动时使用" : ""
     }
 
     private var emptyView: some View {
@@ -146,7 +107,7 @@ struct PolicyPage: View {
                 errorText
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
-                if case .failed = vpn.sync {
+                if vpn.syncFailure != nil {
                     Button("重试") { Task { await vpn.refresh() } }
                         .padding(.top, 4)
                 }
@@ -161,7 +122,7 @@ struct PolicyPage: View {
     @ViewBuilder
     private var emptyContent: some View {
         Group {
-            if vpn.policy == nil, case .failed(let error) = vpn.sync {
+            if vpn.policy == nil, let error = vpn.syncFailure {
                 ContentUnavailableView {
                     Label("读取分组失败", systemImage: "exclamationmark.triangle")
                 } description: {
@@ -169,10 +130,12 @@ struct PolicyPage: View {
                 } actions: {
                     Button("重试") { Task { await vpn.refresh() } }
                 }
-            } else if vpn.policy == nil && vpn.sync == .syncing {
-                ProgressView()
-            } else if vpn.config == nil && vpn.policy?.origin.isLive != true {
-                ContentUnavailableView("尚未导入配置", systemImage: "doc", description: Text("在「隧道」里导入配置文件"))
+            } else if vpn.config == nil && (vpn.policy.map { !$0.origin.isLive } ?? vpn.confirmedOffline) {
+                // 显示的是预览，或者还没有快照但确认没在运行：运行中的隧道可能用着已经不在磁盘上的配置，分组马上就到
+                ContentUnavailableView("尚未导入配置", systemImage: "doc", description: Text("在「设置」里导入配置文件"))
+            } else if vpn.policy == nil {
+                // 还没读到：什么都不显示，读到了直接出内容（不先闪「没有分组」或转圈）
+                Color.clear
             } else {
                 ContentUnavailableView("没有分组", systemImage: "arrow.triangle.branch", description: Text("配置里没有分组"))
             }
@@ -180,27 +143,18 @@ struct PolicyPage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// 有分组时的提示（操作失败、没保存、没同步上……，docs/design/app-ipc.md 5.6），放在内容最上面。
-    @ViewBuilder
+    /// 分组的提示（切换失败、没保存、没同步上……，docs/design/app-ipc.md 5.6），放在内容最上面。
+    private var notices: [PolicyNotice] { vpn.policyNotices(.groups) }
+
     private var errorText: some View {
-        let notices = vpn.policyNotices
-        if !notices.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(notices) { notice in
-                    Text(notice.text)
-                        .foregroundStyle(notice.tone == .error ? Color.red : Color.orange)
-                }
-            }
-            .font(.footnote)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        PolicyNoticeList(notices: notices)
     }
 
     // MARK: 列表
 
     private func listView(_ groups: [PolicyGroup]) -> some View {
         List {
-            if !vpn.policyNotices.isEmpty {
+            if !notices.isEmpty {
                 Section { errorText }
             }
 
@@ -373,15 +327,15 @@ struct PolicyPage: View {
 
     // MARK: 操作
 
-    /// 不能切换时是 nil，节点不能点。带着这一份分组的来源（见 PolicyGroup.origin）。
-    private func selection(for group: PolicyGroup) -> ((String) -> Void)? {
-        guard vpn.canSelect else { return nil }
-        return { member in vpn.select(group: group.name, member: member, origin: group.origin) }
+    /// 点节点。带着这一份分组的来源（见 PolicyGroup.origin）；受不受理由 TunnelController 决定。
+    private func selection(for group: PolicyGroup) -> (String) -> Void {
+        { member in vpn.select(group: group.name, member: member, origin: group.origin) }
     }
 
     /// 只在隧道运行时能测速（App 自己不拨号），不能时是 nil，不显示测速按钮。
     private func probe(_ group: PolicyGroup) -> (() -> Void)? {
-        guard vpn.canProbe else { return nil }
+        // 跟着显示的是不是运行中的分组走，不跟同步状态：校准时按钮不消失，点了排队
+        guard group.origin.isLive else { return nil }
         return { vpn.probe(group: group.name, origin: group.origin) }
     }
 }

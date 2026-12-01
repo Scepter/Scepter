@@ -83,11 +83,18 @@ final class BenchRunner: ObservableObject {
         }
     }
 
+    /// 整个 App 一个：标签页在各自的 UIHostingController 里，拿不到 SwiftUI 环境里的对象。
+    static let shared = BenchRunner()
+
+    /// `-autobench` 每个进程只跑一次（每个窗口都会叫 autorun）。
+    private var autoran = false
+
     /// 带 `-autobench` 启动时（devicectl 推送计划后启动 App）：连上隧道，跑完计划，再断开，
     /// 所以每一轮都是新的扩展进程（以采样里的 pid 为准）。再带 `-novpn` 时不连隧道，测同一网络不经过隧道的基线。
     func autorun(vpn: TunnelController) async {
         let arguments = ProcessInfo.processInfo.arguments
-        guard arguments.contains("-autobench") else { return }
+        guard arguments.contains("-autobench"), !autoran else { return }
+        autoran = true
         reload()
         guard let plan else { return }
         let tunnel = !arguments.contains("-novpn")
@@ -108,10 +115,11 @@ final class BenchRunner: ObservableObject {
             // 给旧的扩展进程留点时间退出；这期间又连上了的话不是这一轮启动的，不跑
             guard (try? await Task.sleep(for: .seconds(2))) != nil, idle() else { return }
         }
-        await vpn.start()
-        // 这一轮发起的连接，不管有没有跑完都断开
-        defer { vpn.stop() }
-        guard await Self.wait(seconds: 30, until: { vpn.status == .connected }) else { return }
+        // 只有这一轮自己连上的才在结束时断开：已经在运行（别处启动的）、没连上时不碰；
+        // 跑的期间被停掉又被别人连上了，那是别人的连接，也不碰
+        guard await vpn.start() == .connected else { return }
+        let epoch = vpn.connectionEpoch
+        defer { if vpn.connectionEpoch == epoch { vpn.stop() } }
         await run(plan)
     }
 

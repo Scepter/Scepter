@@ -16,10 +16,10 @@ enum PolicyChoice: Sendable {
         }
     }
 
-    /// 选的是哪一项：同一项后面的选择覆盖前面的，保存失败的记录按它找。
+    /// 选的是哪一项：同一项后面的选择覆盖前面的，待确认的选择、保存失败的记录按它找。
     var key: Key {
         switch self {
-        case .member(let group, _): .group(group.tag)
+        case .member(let group, _): .group(Data(group.tag.utf8))
         case .mode: .mode
         }
     }
@@ -32,17 +32,10 @@ enum PolicyChoice: Sendable {
         }
     }
 
-    enum Key: Sendable {
-        case group(String)
+    /// 分组按 tag 的 UTF-8 字节区分（和 PolicyGroup 的 ID 一样，见 Groups.swift 的 sameTag）。
+    enum Key: Hashable, Sendable {
+        case group(Data)
         case mode
-
-        func same(_ other: Key) -> Bool {
-            switch (self, other) {
-            case (.group(let a), .group(let b)): sameTag(a, b)
-            case (.mode, .mode): true
-            default: false
-            }
-        }
 
         /// 保存的选择是不是跟着配置的：分组的选择只对有这个分组的配置有意义，出站模式换了配置也照样用。
         var perConfig: Bool {
@@ -53,7 +46,7 @@ enum PolicyChoice: Sendable {
         /// 提示里的名字。
         var title: String {
             switch self {
-            case .group(let tag): "分组 \(tag)"
+            case .group(let tag): "分组 \(String(decoding: tag, as: UTF8.self))"
             case .mode: "出站模式"
             }
         }
@@ -66,14 +59,6 @@ extension OutboundMode {
         case .rule: "规则"
         case .global: "全局"
         case .direct: "直连"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .rule: "arrow.triangle.branch"
-        case .global: "globe"
-        case .direct: "arrow.right"
         }
     }
 }
@@ -89,7 +74,7 @@ enum GroupPreview {
         /// 没有配置文件时是 nil（也没有分组）。
         let digest: Data?
         /// 选择、模式文件读不出来或者坏了（预览当作没有）。
-        let problem: String?
+        let problems: SavedPolicy.Problems
     }
 
     /// spectra_config_groups 返回的一项。
@@ -121,7 +106,7 @@ enum GroupPreview {
             }
             return (config, SavedPolicy.load())
         }
-        guard let data else { return Snapshot(groups: [], mode: nil, digest: nil, problem: nil) }
+        guard let data else { return Snapshot(groups: [], mode: nil, digest: nil, problems: .none) }
         let text = try AppGroup.configText(data)
         let items: [Item] = try configJSON("读取分组") { spectra_config_groups(text, saved.selectionsJSON, &$0) }
         let mode: ModeState = try configJSON("读取出站模式") { spectra_config_mode(text, saved.mode?.rawValue, &$0) }
@@ -132,8 +117,7 @@ enum GroupPreview {
                 selected: item.selected
             )
         }
-        let problem = saved.problems.isEmpty ? nil : saved.problems.joined(separator: "\n")
-        return Snapshot(groups: groups, mode: mode, digest: digest(data), problem: problem)
+        return Snapshot(groups: groups, mode: mode, digest: digest(data), problems: saved.problems)
     }
 
     /// 调一个返回 JSON 的离线函数（`call` 把错误写进参数），解成 `T`。

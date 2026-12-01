@@ -17,9 +17,10 @@ struct TrafficPoint: Identifiable {
     let segment: Int
 }
 
-/// 隧道页的速度和流量图的数据（docs/design/connections.md 第 7 节）：隧道页看得见时每秒读一次内核的计数，
+/// 首页的速度和流量图的数据（docs/design/connections.md 第 7 节）：首页看得见时每秒读一次内核的计数，
 /// 两次读数的字节差除以内核取数的时间差就是速度。所有窗口共用一个，只发一份请求。
-/// 图上只有 App 实际看到的那段时间：页面不在看时不读，那段是缺口。
+/// 图上只有 App 实际看到的那段时间：页面不在看时不读，那段是缺口。同一次运行的图和累计在连接中、重新连接期间保留，
+/// 换了运行、确认没在运行才清空。
 @MainActor
 final class TrafficFeed: ObservableObject {
     /// 最近一次的速度。刚开始、刚断开过时没有。
@@ -41,10 +42,14 @@ final class TrafficFeed: ObservableObject {
     private lazy var poller = Poller(every: .seconds(1)) { [weak self] in await self?.poll() }
     /// 读数属于哪一次运行、哪一次连接：换了就清空重来。
     private var run: UUID?
-    private var epoch: Int?
+    /// 手上的读数属于哪一次连接（`TunnelController.connectionEpoch`）。首页不在看时不读，
+    /// 重连后回到首页的第一帧只能显示和现在这次连接对得上的。
+    private(set) var epoch: Int?
     /// 上一次的读数。
     private var last: KernelStats?
     private var segment = 0
+    /// 上一次开始读的时间（App 这边的时钟）。
+    private var polled: ContinuousClock.Instant?
     private var nextID = 0
     /// 扩展的协议版本和 App 不同时是哪一次连接（`TunnelController.connectionEpoch`）：重连之前不再读。
     private var incompatible: Int?
@@ -59,9 +64,18 @@ final class TrafficFeed: ObservableObject {
 
     private func poll() async {
         guard vpn.isForeground else { return }
-        guard vpn.status == .connected else { return reset(run: nil, epoch: nil) }
+        if vpn.confirmedOffline { return reset(run: nil, epoch: nil) }
+        // 重新连接、断开中：保留同一次运行的，速度不再是现在的
+        guard vpn.status == .connected else {
+            if speed != nil { speed = nil }
+            return
+        }
+        // 隔了很久才又读（从后台回来、页面刚出现）：手上的速度是很久以前的，读到新的之前不显示
+        let now = ContinuousClock.now
+        if let polled, now - polled > .milliseconds(Self.maxGap), speed != nil { speed = nil }
+        polled = now
         let epoch = vpn.connectionEpoch
-        // 换了一次连接：上一次的读数马上不算了，不等这次读到（读失败时也不能把旧的当成这次的显示）
+        // 换了一次连接（中间离线过）：上一次的读数马上不算了，不等这次读到（读失败时也不能把旧的当成这次的显示）
         if epoch != self.epoch { reset(run: nil, epoch: epoch) }
         guard incompatible != epoch else { return }
         let result: TunnelResult

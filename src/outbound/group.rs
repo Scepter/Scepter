@@ -16,7 +16,7 @@ use anyhow::{Context, bail};
 use tokio::time::Instant;
 
 use super::{Node, Outbound};
-use crate::health::{Checker, Condition, State};
+use crate::health::{Checker, Condition, Record, State};
 
 pub struct Group {
     tag: String,
@@ -32,6 +32,10 @@ pub struct Group {
     /// 结果多久算过期（见 [`Record::state`](crate::health::Record::state)）。selector 用默认的。
     interval: Duration,
     checker: Arc<Checker>,
+    /// 给快照看的成员测试结果，和 `members` 一一对应（docs/design/policy-ui.md 2.4）。调度器在这个分组的一轮测完时
+    /// （它和它经过的子组都不忙，见 [`publish`](Self::publish)）整份换掉，快照只读它：测到一半时看到的还是上一轮，
+    /// 不会一半新一半旧。路由、自动选择仍按健康表实时算。
+    published: RwLock<Arc<[Option<Record>]>>,
 }
 
 /// 分组的种类和它的参数。
@@ -121,9 +125,11 @@ impl Group {
                 next: AtomicUsize::new(0),
             },
         };
+        let published = RwLock::new(vec![None; spec.members.len()].into());
         Group {
             tag: spec.tag,
             id: spec.id,
+            published,
             members: spec.members.into(),
             selected: AtomicUsize::new(spec.selected),
             policy,
@@ -303,6 +309,16 @@ impl Group {
         true
     }
 
+    /// 把健康表里成员现在的结果发布给快照。调度器在分组不忙（一轮测完）时调用，和 [`recompute`](Self::recompute) 同时。
+    pub fn publish(&self) {
+        let records: Arc<[Option<Record>]> = self
+            .members
+            .iter()
+            .map(|m| self.checker.health.get(&self.condition, &m.peek_node().tag))
+            .collect();
+        *self.published.write().unwrap_or_else(|e| e.into_inner()) = records;
+    }
+
     /// 配置里的 `type`，比如 `selector`。
     pub fn kind(&self) -> &'static str {
         match &self.policy {
@@ -313,15 +329,20 @@ impl Group {
         }
     }
 
-    /// 给面板、FFI 看的快照。只读，不改变任何状态，不算"用到"。
+    /// 给面板、FFI 看的快照。只读，不改变任何状态，不算"用到"。测试结果是最近一次发布的（见 [`publish`](Self::publish)）。
     pub fn info(&self) -> GroupInfo {
         let now = Instant::now();
+        let published = self
+            .published
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let members = self
             .members
             .iter()
-            .map(|m| {
-                let node = m.peek_node();
-                let record = self.checker.health.get(&self.condition, &node.tag);
+            .zip(published.iter())
+            .map(|(m, record)| {
+                let record = record.clone();
                 let state = record
                     .as_ref()
                     .map_or(State::Unknown, |r| r.state(self.interval, now));
@@ -482,6 +503,41 @@ route: { final: proxy }";
         // 只能选直接成员；失败时不改变选择
         assert!(proxy.select("a").is_err());
         assert_eq!(proxy.info().selected, "c");
+    }
+
+    /// 快照里的测试结果是发布过的那份：健康表里已经有了新结果、还没发布时（一轮测到一半）看到的还是上一轮。
+    #[test]
+    fn info_shows_published_results() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds:
+  - { tag: auto, type: url-test, members: [a, b] }
+  - { tag: a, type: direct }
+  - { tag: b, type: direct }
+route: { final: auto }";
+        let tunnel = build(&Config::parse(text).unwrap(), &Default::default()).unwrap();
+        let auto = tunnel.groups()[0].clone();
+        let health = &tunnel.checker().health;
+        let states = || -> Vec<_> { auto.info().members.iter().map(|m| m.state).collect() };
+        let now = Instant::now();
+
+        health.record(auto.condition(), "a", Ok(Duration::from_millis(50)), now);
+        assert_eq!(states(), ["unknown", "unknown"], "还没发布");
+        auto.publish();
+        assert_eq!(states(), ["up", "unknown"]);
+        assert_eq!(auto.info().members[0].delay_ms, Some(50));
+
+        // 下一轮测到一半：a 失败了、b 还没回来。快照还是上一轮的
+        health.record(
+            auto.condition(),
+            "a",
+            Err(crate::health::Failure::Timeout),
+            now,
+        );
+        assert_eq!(states(), ["up", "unknown"]);
+        health.record(auto.condition(), "b", Ok(Duration::from_millis(80)), now);
+        auto.publish();
+        assert_eq!(states(), ["down", "up"]);
     }
 
     /// 每次 pick 前进一个；读状态（peek、info）不前进。

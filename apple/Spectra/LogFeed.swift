@@ -15,7 +15,9 @@ final class LogFeed: ObservableObject {
     /// 有日志没读到（扩展那边已经挤掉了）。
     @Published private(set) var gap = false
     @Published private(set) var fileText = ""
-    @Published private(set) var error: String?
+    /// 两个来源各自的错误：一边读失败不显示在另一边。
+    @Published private(set) var liveError: String?
+    @Published private(set) var fileError: String?
 
     private static let pageSize = 500
     private static let pagesPerRound = 4
@@ -41,7 +43,8 @@ final class LogFeed: ObservableObject {
     }
 
     /// 实时：只清掉显示的（扩展里的缓冲不动，之后的接着显示）。文件：删掉文件里的内容。
-    func clear() async {
+    /// `source` 是点「清空」时显示的来源。
+    func clear(_ source: Source) async {
         clears += 1
         switch source {
         case .live:
@@ -53,9 +56,9 @@ final class LogFeed: ObservableObject {
                     try LogFile.clear(at: AppGroup.file(AppGroup.logFile), gate: gate)
                 }.get()
                 fileText = ""
-                error = nil
+                fileError = nil
             } catch {
-                self.error = error.localizedDescription
+                fileError = error.localizedDescription
             }
         }
     }
@@ -68,15 +71,23 @@ final class LogFeed: ObservableObject {
         }
     }
 
+    /// 一轮实时日志读到的：读完一起交给界面（`commit`）。
+    private struct Round {
+        var process: UUID?
+        var next: UInt64
+        var records: [LogRecord] = []
+        var gap = false
+        /// 读到过这个进程的至少一页：换了进程时，没读到新进程从 0 开始的那页就不能换掉显示的。
+        var read = false
+    }
+
     private func pollLive() async {
-        guard vpn.status == .connected else {
-            error = "隧道没有运行，看「文件」里的告警和生命周期"
-            return
-        }
-        guard incompatible != vpn.connectionEpoch else { return }
+        // 没在运行时的提示由页面按状态显示（LogView），这里不写进错误：写进去就要等下一次读成功才消失
+        guard vpn.status == .connected, incompatible != vpn.connectionEpoch else { return }
         let epoch = vpn.connectionEpoch
+        var round = Round(process: process, next: next)
         for _ in 0..<Self.pagesPerRound {
-            let since = next
+            let since = round.next
             let result: TunnelResult
             do {
                 result = try await vpn.request(.logs(since: since, limit: Self.pageSize), run: nil, timeout: 8)
@@ -84,32 +95,42 @@ final class LogFeed: ObservableObject {
                 guard current(.live) else { return }
                 let failure = error as? TunnelFailure ?? TunnelFailure(.transport, error.localizedDescription)
                 if failure.kind == .unsupported { incompatible = epoch }
-                self.error = failure.message
-                return
+                liveError = failure.message
+                return commit(round, complete: false)
             }
             // 等回复期间轮询停了（之后可能又开了一轮）、进了后台、暂停、换了来源：这一页作废
             guard current(.live) else { return }
             guard case .logs(let process, let page) = result else {
-                error = "扩展的回复不对，重新连接一次 VPN"
-                return
+                liveError = "扩展的回复不对，重新连接一次 VPN"
+                return commit(round, complete: false)
             }
-            // 换了扩展进程：游标作废，从 0 读（这一页按旧游标读的，丢掉）
-            if process != self.process {
-                self.process = process
-                next = 0
-                records = []
-                gap = false
+            // 换了扩展进程：游标作废，从 0 读（这一页按旧游标读的，丢掉）。读到的整批换掉显示的（见 commit）
+            if process != round.process {
+                round = Round(process: process, next: 0)
                 if since != 0 { continue }
             }
             // 第一次读本来就只有保留着的，不算缺
-            if page.gap, since != 0 { gap = true }
-            // 清空了显示之后读回来的还要：清空只是显示的起点，游标照常前进
-            records.append(contentsOf: page.records)
-            if records.count > Self.keep { records.removeFirst(records.count - Self.keep) }
-            next = page.next
+            if page.gap, since != 0 { round.gap = true }
+            round.records.append(contentsOf: page.records)
+            round.next = page.next
+            round.read = true
             if !page.more { break }
         }
-        error = nil
+        liveError = nil
+        commit(round, complete: true)
+    }
+
+    /// 把一轮读到的交给界面，游标跟着一起前进。同一个扩展进程：接在显示的后面（清空了显示之后读回来的也要：
+    /// 清空只是显示的起点）。换了扩展进程：整批换掉显示的，中间不出现空白；读到一半出错就不换，下一轮从头再读。
+    private func commit(_ round: Round, complete: Bool) {
+        let replacing = round.process != process
+        if replacing && !(complete && round.read) { return }
+        var records = replacing ? round.records : self.records + round.records
+        if records.count > Self.keep { records.removeFirst(records.count - Self.keep) }
+        process = round.process
+        next = round.next
+        self.records = records
+        gap = (replacing ? false : gap) || round.gap
     }
 
     /// 这一轮还算不算数。
@@ -125,10 +146,10 @@ final class LogFeed: ObservableObject {
             }.get()
             guard clears == self.clears, current(.file) else { return }
             fileText = text
-            error = nil
+            fileError = nil
         } catch {
             guard current(.file) else { return }
-            self.error = error.localizedDescription
+            fileError = error.localizedDescription
         }
     }
 }

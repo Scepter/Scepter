@@ -18,13 +18,10 @@ struct PolicyGroup: Identifiable {
 
     var status: PolicyStatus { currentNode?.status ?? availability }
 
-    /// 按显示顺序算出所有分组。`probes` 是手动测速的分组：测着、中断时不显示内核的旧结果。
-    static func groups(from states: [GroupState], origin: PolicySnapshot.Origin, probes: [Data: ProbePhase]) -> [PolicyGroup] {
+    /// 按显示顺序算出所有分组。`probing` 是正在手动测速的分组（只影响测速按钮，成员照旧显示内核发布的上一轮结果）。
+    static func groups(from states: [GroupState], origin: PolicySnapshot.Origin, probing: [Data: Int]) -> [PolicyGroup] {
         let availability = Dictionary(
-            states.map { state in
-                let id = Data(state.tag.utf8)
-                return (id, probes[id] == nil ? PolicyStatus.availability(of: state.members) : .untested)
-            },
+            states.map { (Data($0.tag.utf8), PolicyStatus.availability(of: $0.members)) },
             uniquingKeysWith: { first, _ in first }
         )
         return states.map { state in
@@ -32,15 +29,10 @@ struct PolicyGroup: Identifiable {
             let type = PolicyGroupType(rawValue: state.type) ?? .select
             let nodes = state.members.map { member in
                 let memberID = Data(member.tag.utf8)
-                let status: PolicyStatus
-                if probes[id] != nil {
-                    status = .untested
-                } else if member.type == PolicyGroupType.loadBalance.rawValue {
-                    // 嵌套的 load-balance 和分组本身一样显示可用数
-                    status = availability[memberID] ?? .untested
-                } else {
-                    status = PolicyStatus(member)
-                }
+                // 嵌套的 load-balance 和分组本身一样显示可用数
+                let status = member.type == PolicyGroupType.loadBalance.rawValue
+                    ? availability[memberID] ?? .untested
+                    : PolicyStatus(member)
                 return PolicyNode(id: memberID, name: member.tag, type: member.type, status: status)
             }
             return PolicyGroup(
@@ -52,7 +44,7 @@ struct PolicyGroup: Identifiable {
                     nodes.first { sameTag($0.name, selected) }
                 },
                 availability: availability[id] ?? .untested,
-                isTesting: probes[id].map { if case .loading = $0 { true } else { false } } ?? false,
+                isTesting: probing[id] != nil,
                 origin: origin
             )
         }

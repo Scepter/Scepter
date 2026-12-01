@@ -21,18 +21,16 @@ struct SpectraApp: App {
 
     var body: some Scene {
         WindowGroup {
-            TabView {
-                NavigationStack { TunnelView(vpn: vpn, traffic: traffic) }
-                    .tabItem { Label("隧道", systemImage: "network") }
-                PolicyPage(vpn: vpn)
-                    .tabItem { Label("策略", systemImage: "arrow.triangle.branch") }
-                NavigationStack { ConnectionsView(vpn: vpn, feed: connections) }
-                    .tabItem { Label("连接", systemImage: "point.3.connected.trianglepath.dotted") }
-                NavigationStack { LogView(feed: logs) }
-                    .tabItem { Label("日志", systemImage: "text.alignleft") }
-            }
-            // 隧道页、策略页都用：打开窗口时读配置、VPN 状态和分组
+            RootView(vpn: vpn, traffic: traffic, connections: connections, logs: logs)
+            // 打开窗口时读配置、VPN 状态和分组
             .task { await vpn.resume() }
+            #if BENCH
+            // 等 App 读到 VPN 状态再跑；多个窗口也只跑一次（BenchRunner.autorun）
+            .task(id: vpn.loaded) {
+                guard vpn.loaded else { return }
+                await BenchRunner.shared.autorun(vpn: vpn)
+            }
+            #endif
         }
         // 所有窗口合起来的状态，多窗口也只做一次（docs/design/app-ipc.md 5.3）：
         // 回到前台校准连接状态、刷新；进入后台不再自动重试

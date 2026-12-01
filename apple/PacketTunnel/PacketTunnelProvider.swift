@@ -78,7 +78,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.log.install()
                 #endif
                 let settings = try TunnelSettings.parse(config).networkSettings()
-                for problem in inputs.saved.problems { self.log.write(SPECTRA_LOG_WARN, problem) }
+                for problem in inputs.saved.problems.all { self.log.write(SPECTRA_LOG_WARN, problem) }
                 let saved = inputs.saved
                 let digest = configDigest(inputs.config)
                 self.setTunnelNetworkSettings(settings) { [weak self, weak run] error in

@@ -26,8 +26,16 @@ struct PolicySnapshot {
     let origin: Origin
     /// 在线时扩展给的快照（排序、运行配置的摘要）。
     let live: GroupsSnapshot?
-    /// 预览时选择文件读不出来或坏了（预览当作没有选择）。
-    let problem: String?
+    /// 预览时保存的选择、模式文件读不出来或坏了（预览当作没有）。在线时没有。
+    let problems: SavedPolicy.Problems
+}
+
+/// 一次启动的结果，只交给发起的人（docs/design/app-ipc.md 5.6）。
+enum StartOutcome: Equatable {
+    case connected
+    /// 被停掉了、或者已经在运行（别处启动的）：不是失败，不提示。
+    case cancelled
+    case failed(String)
 }
 
 /// 显示的分组和"现在应该显示的"同步上了没有（docs/design/app-ipc.md 5.4）。
@@ -38,22 +46,32 @@ enum PolicySync: Equatable {
     case synced
     /// 重试用尽还是失败：保留旧的快照，只读。
     case failed(String)
+
+    var failed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
 }
 
-/// 手动测速时一个分组怎么显示。
-enum ProbePhase: Equatable {
-    /// 正在测（编号是哪一次）：成员都转圈，不显示旧结果。
-    case loading(Int)
-    /// 测速中断或者出错：成员和分组都不显示结果。
-    case cleared
-}
-
-/// 策略页最上面的提示。
+/// 策略的提示（docs/design/app-ipc.md 5.6）。按归属显示：出站模式的在首页，分组的在策略页，两边都相关的两边都显示。
 struct PolicyNotice: Identifiable {
     enum Tone { case error, warning }
-    let id: String
+    enum Scope { case mode, groups }
+
+    enum ID: Hashable {
+        case choice(PolicyChoice.Key)
+        case unsaved(PolicyChoice.Key)
+        case sync
+        case modeFile
+        case selectionsFile
+    }
+
+    /// 按问题定的，同一个问题一直是同一个 ID（列表里不会因为别的提示出现、消失而换行）。
+    let id: ID
     let text: String
     let tone: Tone
+    /// nil：两边都相关（比如没同步上）。
+    let scope: Scope?
 }
 
 /// 离线预选保存失败的一项。启动时还算数的先报错、不启动（docs/design/groups.md 第 7 节）。
@@ -68,6 +86,35 @@ private struct FailedCommit {
     func applies(to digest: Data?) -> Bool {
         !key.perConfig || self.digest == digest
     }
+}
+
+/// 用户点了、还没确认的选择（docs/design/app-ipc.md 5.5）。界面马上按它显示（`displayedPolicy`），
+/// 只有这一次点击自己的结果能撤掉它：连点 B、C 时 B 的回复不会把界面拨回 B。
+private struct PendingChoice {
+    let choice: PolicyChoice
+    /// 第几次点击，同一项新的点击覆盖旧的。
+    let token: Int
+    /// 点击时显示的分组来源；换了来源（另一次运行、预览和在线互换）就作废。
+    let origin: PolicySnapshot.Origin
+    /// 已经成功，等这个编号（或者更新的）的刷新读到再撤掉：成功的回复里没有快照时，写入之后才开始的读取才能确认它。
+    var confirmedBy: Int?
+    /// 同一项较早的一次点击已经写进去了、还在等读：这次失败时回到它，不回到更早的确认状态（磁盘上已经是它了）。
+    var fallback: Fallback?
+
+    struct Fallback {
+        let choice: PolicyChoice
+        let confirmedBy: Int
+    }
+}
+
+/// 一次点击的结果（见 `TunnelController.settle`）。
+private enum Settlement {
+    /// 没生效（被拒、没发出去、配置换了、写文件失败）：马上回到确认的状态。
+    case failed
+    /// 生效了，回复里的快照已经采用：确认的状态就是它。
+    case applied
+    /// 生效了（或者结果未知），等这个编号的刷新读到。
+    case confirmedBy(Int)
 }
 
 /// 在线切换生效了、但没写进文件的一项（分组或者出站模式）：下次启动不会用这个选择。
@@ -86,7 +133,8 @@ final class TunnelController: ObservableObject {
     /// 读到过 VPN 配置（或者确认没有）。之前状态未知：显示预览，但不能预选。
     @Published private(set) var loaded = false
     @Published private(set) var busy = false
-    @Published private(set) var actionError: String?
+    /// 读系统里的 VPN 配置失败（读成功、或者启动时重新保存后清掉）。启动本身的失败由 `start()` 交给发起的人。
+    @Published private(set) var profileError: String?
     @Published private(set) var disconnectError: String?
     /// 导入的配置文件（所有窗口共用一份）。
     @Published private(set) var config: ConfigurationFile?
@@ -96,13 +144,25 @@ final class TunnelController: ObservableObject {
 
     @Published private(set) var policy: PolicySnapshot?
     @Published private(set) var sync = PolicySync.idle {
-        didSet { if sync != oldValue { wake() } }
+        didSet {
+            guard sync != oldValue else { return }
+            switch sync {
+            case .failed(let message): syncFailure = message
+            case .synced: syncFailure = nil
+            case .idle, .syncing: break
+            }
+            wake()
+        }
     }
-    /// 最近一次用户操作（切换、预选）的错误。下一次操作、或者在线 / 离线换了时清掉。
-    @Published private(set) var policyError: String?
+    /// 最近一次没同步上的原因，直到下一次读成功才清掉：重试期间提示留在原处，不先消失再出现。
+    @Published private(set) var syncFailure: String?
+    /// 切换的错误，按选择项各记各的（出站模式的显示在首页，分组的在策略页）。同一项之后成功了、或者换了来源时清掉。
+    @Published private var choiceErrors: [PolicyChoice.Key: String] = [:]
+    @Published private var pendingChoices: [PolicyChoice.Key: PendingChoice] = [:]
     @Published private var unsaved: [UnsavedSelection] = []
-    /// 手动测速的分组（tag 的 UTF-8 字节，见 PolicyGroup）的显示状态，没有的正常显示（docs/design/policy-ui.md 2.4）。
-    @Published private(set) var probes: [Data: ProbePhase] = [:]
+    /// 正在手动测速的分组（tag 的 UTF-8 字节，见 PolicyGroup）→ 这一次的编号（docs/design/policy-ui.md 2.4）。
+    /// 只管测速按钮转不转圈；成员显示的一直是内核发布的上一轮结果，测完整轮一起换。
+    @Published private(set) var probing: [Data: Int] = [:]
 
     // MARK: 内部状态
 
@@ -132,7 +192,15 @@ final class TunnelController: ObservableObject {
     /// 发给扩展的命令按点击顺序一个接一个地发（docs/design/app-ipc.md 5.5）。
     private var commands: Task<Void, Never>?
     /// 每次测速的编号：迟到的回复只认自己那一次。
+    /// 有一次启动从受理到有结果之间（比 `busy` 长：等结果期间不算忙，照样可以取消）。
+    private var starting = false
+    /// 最近一次连上的是哪一段在线期间（`offlineEpoch`）。在状态变化时就记下：连上后马上又断开，
+    /// 等结果的一方被叫醒时只看得到断开，靠它知道这次其实连上过。
+    private var connectedEpoch: Int?
+    /// 用户在哪一段在线期间（`offlineEpoch`）按了停止：那一段回到离线是自己停的，不算启动失败。
+    private var stoppedEpoch: Int?
     private var probeToken = 0
+    private var choiceToken = 0
 
     /// 导入配置按顺序一个接一个地做，启动等它们完成（否则扩展可能先读到旧的配置）。结果是最后一次导入成不成功。
     private var imports: Task<Bool, Never>?
@@ -144,6 +212,11 @@ final class TunnelController: ObservableObject {
     private var offlineEpoch = 0
     /// 离线预选保存失败的。同一项之后保存成功了才去掉（见 `clearFailedCommits`）。
     private var failedCommits: [FailedCommit] = []
+
+    /// 先同步读一次配置文件（很小）：第一帧就知道有没有配置，不会先显示「导入配置」再消失。
+    init() {
+        readConfig()
+    }
 
     deinit {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
@@ -161,6 +234,10 @@ final class TunnelController: ObservableObject {
     /// 隧道没在运行（也没在连接、断开），显示预览。
     var offline: Bool { status == .invalid || status == .disconnected }
 
+    /// 读到过 VPN 配置，而且确实没在运行。界面上「未连接」「隧道没有运行」只看它：
+    /// 读到之前状态是 `.invalid`，VPN 其实可能开着（App 重开时），不能先说没连再改口。
+    var confirmedOffline: Bool { loaded && offline }
+
     private enum Target { case live, preview }
 
     /// 现在应该显示的数据来源：过渡状态（连接中、断开中、重新连接中）是 nil，不读。
@@ -175,42 +252,67 @@ final class TunnelController: ObservableObject {
         return running != config.digest
     }
 
-    /// 现在能不能切换 selector 和出站模式。在线：和扩展同步上了才能（显示的可能已经过时）；离线：预选在锁里按摘要核对配置，
-    /// 预览刷新的间隙也可以点，但预览算失败时不能。
-    var canSelect: Bool {
+    /// 现在受不受理切换 selector 和出站模式。只决定点击算不算数，界面不随它变（docs/design/app-ipc.md 5.6）。
+    /// 在线：同一次运行在校准中也受理，命令排队等校准完再发（`ready(for:)`），校准失败时不受理；
+    /// 离线：预选在锁里按摘要核对配置，预览刷新的间隙也可以点，但预览算失败时不能。
+    private var canSelect: Bool {
         guard !busy, let policy else { return false }
         switch policy.origin {
-        case .live: return status == .connected && sync == .synced
+        case .live: return status == .connected && (sync == .synced || sync == .syncing)
         case .preview(let digest):
             // 预览算失败（比如配置写错了）时显示的是旧的：不让在上面预选
-            if case .failed = sync { return false }
-            return loaded && offline && digest != nil
+            return !sync.failed && loaded && offline && digest != nil
         }
     }
 
-    /// 现在能不能测速：只在运行时有，App 自己不拨号（docs/design/groups.md 7.1）。
-    var canProbe: Bool {
-        policy?.origin.isLive == true && status == .connected && sync == .synced
+    /// 现在受不受理测速：只在运行时有，App 自己不拨号（docs/design/groups.md 7.1）。和切换一样，校准中排队。
+    private var canProbe: Bool {
+        policy?.origin.isLive == true && status == .connected && (sync == .synced || sync == .syncing)
     }
 
-    /// 策略页最上面的提示（docs/design/app-ipc.md 5.6）。
-    var policyNotices: [PolicyNotice] {
+    /// 界面显示的分组和出站模式：确认的状态（`policy`）叠上还没确认的选择。界面只读它，内部的核对只看 `policy`。
+    var displayedPolicy: PolicySnapshot? {
+        guard let policy else { return nil }
+        let pending = pendingChoices.values.filter { $0.origin == policy.origin }
+        guard !pending.isEmpty else { return policy }
+        var groups = policy.groups
+        var mode = policy.mode
+        for item in pending {
+            switch item.choice {
+            case .member(let group, let member):
+                if let index = groups.firstIndex(where: { sameTag($0.tag, group.tag) }) { groups[index].selected = member }
+            case .mode(let selected):
+                mode = mode.map { ModeState(mode: selected, global: $0.global, direct: $0.direct) }
+            }
+        }
+        return PolicySnapshot(groups: groups, mode: mode, origin: policy.origin, live: policy.live, problems: policy.problems)
+    }
+
+    /// `scope` 这一边要显示的提示（docs/design/app-ipc.md 5.6）：归它的，加上两边都相关的。
+    func policyNotices(_ scope: PolicyNotice.Scope) -> [PolicyNotice] {
+        let scopeOf = { (key: PolicyChoice.Key) -> PolicyNotice.Scope in key == .mode ? .mode : .groups }
         var notices: [PolicyNotice] = []
-        if let policyError { notices.append(PolicyNotice(id: "action", text: policyError, tone: .error)) }
-        for (index, item) in unsaved.enumerated() {
-            notices.append(PolicyNotice(id: "unsaved-\(index)", text: "\(item.key.title)：\(item.message)", tone: .warning))
+        // 按选择项排好，免得字典的顺序让提示换位置
+        for (key, message) in choiceErrors.sorted(by: { $0.key.title < $1.key.title }) {
+            notices.append(PolicyNotice(id: .choice(key), text: message, tone: .error, scope: scopeOf(key)))
         }
-        if case .failed(let message) = sync, policy != nil {
-            notices.append(PolicyNotice(id: "sync", text: "没能同步，显示的是之前的状态（下拉重试）：\(message)", tone: .warning))
+        for item in unsaved {
+            notices.append(PolicyNotice(
+                id: .unsaved(item.key), text: "\(item.key.title)：\(item.message)", tone: .warning, scope: scopeOf(item.key)
+            ))
         }
-        if let problem = policy?.problem { notices.append(PolicyNotice(id: "problem", text: problem, tone: .warning)) }
-        return notices
-    }
-
-    /// 同步中，而且显示的不是现在该显示的来源（比如连上了、还显示着预览）：页面上标出来。
-    var syncingOtherSource: Bool {
-        guard sync == .syncing, let policy, let target else { return false }
-        return policy.origin.isLive != (target == .live)
+        if let syncFailure {
+            notices.append(PolicyNotice(
+                id: .sync, text: "没能同步，显示的是之前的状态（下拉重试）：\(syncFailure)", tone: .warning, scope: nil
+            ))
+        }
+        if let problem = policy?.problems.mode {
+            notices.append(PolicyNotice(id: .modeFile, text: problem, tone: .warning, scope: .mode))
+        }
+        if let problem = policy?.problems.selections {
+            notices.append(PolicyNotice(id: .selectionsFile, text: problem, tone: .warning, scope: .groups))
+        }
+        return notices.filter { $0.scope == nil || $0.scope == scope }
     }
 
     // MARK: 生命周期（docs/design/app-ipc.md 5.2、5.3）
@@ -279,8 +381,9 @@ final class TunnelController: ObservableObject {
                 do {
                     self.bind(try await self.savedManager())
                     self.loaded = true
+                    self.profileError = nil
                 } catch {
-                    self.actionError = error.localizedDescription
+                    self.profileError = error.localizedDescription
                 }
             }
             self.reloading = nil
@@ -296,6 +399,7 @@ final class TunnelController: ObservableObject {
         manager = profile
         updateStatus()
         guard changed else { return }
+        wake()
         if offline, let connection = profile?.connection {
             fetchDisconnectError(connection)
         } else {
@@ -311,12 +415,13 @@ final class TunnelController: ObservableObject {
         guard new != status else { return }
         let wasOffline = offline
         status = new
+        // 等状态的（启动的结果、排队的命令）自己再看一遍
+        defer { wake() }
         ipcLog.info("VPN 状态 \(new.rawValue, privacy: .public)")
         if wasOffline && !offline { offlineEpoch += 1 }
-        // 不再是连上的：正在测的不再转圈，显示为空，直到下次测完或者换了数据
-        if new != .connected {
-            probes = probes.mapValues { _ in .cleared }
-        }
+        if new == .connected { connectedEpoch = offlineEpoch }
+        // 不再是连上的：测速按钮不再转圈（结果照旧显示上一轮的）
+        if new != .connected { probing = [:] }
         if offline, let connection {
             fetchDisconnectError(connection)
         } else {
@@ -343,18 +448,39 @@ final class TunnelController: ObservableObject {
 
     // MARK: 启动、停止、配置
 
-    func start() async {
-        guard !busy else { return }
+    /// 启动，等到这一次启动有结果：连上了、被停掉了，或者失败（包括扩展在连上之前就失败、原因稍后才从系统读到的）。
+    /// 结果只交给调用的人（发起启动的那个窗口），别的窗口不弹（docs/design/app-ipc.md 5.6）。
+    @discardableResult
+    func start() async -> StartOutcome {
+        // 同时只有一次启动在等结果：别的窗口这时再按不会冒领它的结果
+        guard !starting else { return .cancelled }
+        starting = true
+        defer { starting = false }
+        switch await launch() {
+        case .failed(let message): return .failed(message)
+        case .alreadyRunning: return .cancelled
+        case .started(let epoch): return await outcome(after: epoch)
+        }
+    }
+
+    private enum Launch {
+        /// 带着启动前的 `offlineEpoch`：这次启动离开离线后是它加一。
+        case started(Int)
+        /// 已经在连接、运行（别处启动的）：不算这一次的。
+        case alreadyRunning
+        case failed(String)
+    }
+
+    /// 启动前的准备和 `startVPNTunnel`。只有这一段是 `busy`：之后等结果期间照样可以取消。
+    private func launch() async -> Launch {
         busy = true
         defer { busy = false }
-        actionError = nil
         disconnectError = nil
         // 等已经受理的导入、预选都写完。还有没保存成功的就先报错，不带着旧的选择启动；再按一次才启动
         if let imported = await imports?.value, !imported {
             // 只拦一次：再按就用现在的配置启动
             imports = nil
-            actionError = "导入配置失败，这次没有启动；再按一次用现在的配置启动"
-            return
+            return .failed("导入配置失败，这次没有启动；再按一次用现在的配置启动")
         }
         await commits?.value
         var failed: [String] = []
@@ -363,15 +489,13 @@ final class TunnelController: ObservableObject {
             do {
                 digest = try GroupPreview.currentDigest()
             } catch {
-                actionError = "读不出配置文件，没有启动：\(error.localizedDescription)"
-                return
+                return .failed("读不出配置文件，没有启动：\(error.localizedDescription)")
             }
             failed = failedCommits.filter { $0.applies(to: digest) }.map(\.key.title)
             failedCommits.removeAll { $0.applies(to: digest) }
         }
         if !failed.isEmpty {
-            actionError = "\(failed.joined(separator: "、")) 的选择没能保存，这次没有启动；再按一次照原来的选择启动"
-            return
+            return .failed("\(failed.joined(separator: "、")) 的选择没能保存，这次没有启动；再按一次照原来的选择启动")
         }
         errorLookup?.cancel()
         do {
@@ -381,7 +505,7 @@ final class TunnelController: ObservableObject {
                 break
             default:
                 bind(profile)
-                return
+                return .alreadyRunning
             }
             let proto = (profile.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
             proto.providerBundleIdentifier = AppGroup.providerID
@@ -394,17 +518,57 @@ final class TunnelController: ObservableObject {
             try await profile.loadFromPreferences()
             bind(profile)
             loaded = true
+            profileError = nil
+            let epoch = offlineEpoch
             try profile.connection.startVPNTunnel()
             updateStatus()
+            return .started(epoch)
         } catch {
-            actionError = error.localizedDescription
             if let connection = manager?.connection { fetchDisconnectError(connection) }
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// 等 `startVPNTunnel` 之后的结果。按"离开离线的那一段"（`offlineEpoch` 是 `epoch + 1`）认这次启动，不认连接对象：
+    /// 保存 VPN 配置可能让系统通知重读、换掉连接对象，但还是这一次启动。
+    /// 连上了；回到离线（这次结束了，向系统读断开的原因；自己停的不算失败）；或者过了 10 秒还没离开离线（系统没受理）。
+    /// 连接中不设期限：那一段由系统和扩展负责，自己判超时会报出失败、隧道却随后连上了。调用的任务取消了就不再等。
+    private func outcome(after epoch: Int) async -> StartOutcome {
+        let attempt = epoch + 1
+        let deadline = ContinuousClock.now + .seconds(10)
+        let timer = Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            self?.wake()
+        }
+        defer { timer.cancel() }
+        while true {
+            if Task.isCancelled || offlineEpoch > attempt { return .cancelled }  // 不等了；之后又有一段在线，不是这次的
+            if connectedEpoch == attempt { return .connected }
+            if offlineEpoch == attempt {
+                if offline { break }
+            } else if ContinuousClock.now >= deadline {
+                updateStatus()
+                if offlineEpoch == epoch { break }
+                continue
+            }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { waiters.append($0) }
+            } onCancel: {
+                Task { @MainActor [weak self] in self?.wake() }
+            }
+        }
+        if stoppedEpoch == attempt { return .cancelled }
+        do {
+            try await manager?.connection.fetchLastDisconnectError()
+            return .failed("启动失败，系统没有给出原因")
+        } catch {
+            return .failed(error.localizedDescription)
         }
     }
 
     func stop() {
         guard let connection = manager?.connection else { return }
-        actionError = nil
+        stoppedEpoch = offlineEpoch
         connection.stopVPNTunnel()
         updateStatus()
     }
@@ -460,18 +624,20 @@ final class TunnelController: ObservableObject {
     }
 
     /// 按现在的数据来源刷新，新的取消旧的。
-    private func scheduleRefresh(_ reason: String) {
+    /// 返回这次刷新的编号：之后结束的刷新（`refreshed`）编号都不比它小。
+    @discardableResult
+    private func scheduleRefresh(_ reason: String) -> Int {
         cancelRefresh()
+        let id = refreshID
         // 后台不刷新，回到前台时 resume 会刷新。在那之前显示的不算同步上（在线命令等着，见 ready(for:)）
         guard active else {
             if sync == .synced { sync = .syncing }
-            return
+            return id
         }
         guard let target else {
             sync = .idle
-            return
+            return id
         }
-        let id = refreshID
         sync = .syncing
         refreshTask = Task { [weak self] in
             switch target {
@@ -479,6 +645,7 @@ final class TunnelController: ObservableObject {
             case .live: await self?.refreshLive(id: id, reason: reason)
             }
         }
+        return id
     }
 
     private func refreshPreview(id: Int) async {
@@ -487,17 +654,23 @@ final class TunnelController: ObservableObject {
         let result = await withBackgroundTime { gate in try GroupPreview.compute(gate: gate) }
         // 期间又有新的刷新、或者不再是离线了，这份就过时了
         guard id == refreshID, offline else { return }
+        defer { refreshed(id) }
         switch result {
         case .success(let snapshot):
             let origin = PolicySnapshot.Origin.preview(snapshot.digest)
             if policy?.origin.isLive != false {
                 // 从在线（或者什么都没有）换到预览：在线的提示不再适用
-                policyError = nil
+                choiceErrors = [:]
             }
-            if policy?.origin != origin { probes = [:] }
+            if policy?.origin != origin {
+                // 换了来源（比如换了配置）：这边的测速、待确认的选择、切换的错误都不适用了
+                probing = [:]
+                pendingChoices = [:]
+                choiceErrors = [:]
+            }
             unsaved = []
             policy = PolicySnapshot(
-                groups: snapshot.groups, mode: snapshot.mode, origin: origin, live: nil, problem: snapshot.problem
+                groups: snapshot.groups, mode: snapshot.mode, origin: origin, live: nil, problems: snapshot.problems
             )
             sync = .synced
         case .failure(let error):
@@ -523,6 +696,7 @@ final class TunnelController: ObservableObject {
                 apply(snapshot, establishing: true)
                 staleReloads = 0
                 sync = .synced
+                refreshed(id)
                 return
             } catch {
                 guard id == refreshID else { return }
@@ -543,6 +717,7 @@ final class TunnelController: ObservableObject {
                 }
                 ipcLog.error("读分组失败（\(reason, privacy: .public)）：\(failure.message, privacy: .public)")
                 sync = .failed(failure.message)
+                refreshed(id)
                 return
             }
         }
@@ -558,14 +733,15 @@ final class TunnelController: ObservableObject {
             if let current = policy?.live, snapshot.revision <= current.revision { return }
         } else {
             guard establishing else { return }
-            // 新的一次运行：上一次的测速遮罩、没保存的提示、操作错误都不适用了；
+            // 新的一次运行：上一次的测速、没保存的提示、操作错误都不适用了；
             // 新的点击不排在上一次运行没发完的命令后面（它们轮到时会因为运行不对而放弃）
             commands = nil
-            probes = [:]
+            probing = [:]
+            pendingChoices = [:]
             unsaved = []
-            policyError = nil
+            choiceErrors = [:]
         }
-        policy = PolicySnapshot(groups: snapshot.groups, mode: snapshot.mode, origin: origin, live: snapshot, problem: nil)
+        policy = PolicySnapshot(groups: snapshot.groups, mode: snapshot.mode, origin: origin, live: snapshot, problems: .none)
     }
 
     // MARK: 命令（docs/design/app-ipc.md 5.5）
@@ -586,6 +762,17 @@ final class TunnelController: ObservableObject {
     /// 在线排进命令队列发给扩展，离线排进预选队列写文件。
     private func choose(_ choice: PolicyChoice, origin: PolicySnapshot.Origin) {
         guard canSelect, policy?.origin == origin else { return }
+        let key = choice.key
+        // 同一项已经在等同样的选择：不重复发（B → C → B 照常发）
+        if let pending = pendingChoices[key], pending.origin == origin, sameTag(pending.choice.target, choice.target) { return }
+        choiceToken += 1
+        let token = choiceToken
+        // 上一次点击已经生效、在等读的，或者它自己带着的退路，带到这一次：这次失败时回到磁盘上已经是的那个
+        let previous = pendingChoices[key].flatMap { $0.origin == origin ? $0 : nil }
+        let fallback = previous.flatMap { entry in
+            entry.confirmedBy.map { PendingChoice.Fallback(choice: entry.choice, confirmedBy: $0) } ?? entry.fallback
+        }
+        pendingChoices[key] = PendingChoice(choice: choice, token: token, origin: origin, fallback: fallback)
         switch origin {
         case .live(let run):
             // 点击之前受理的离线预选先写完：否则它迟到的写入会盖掉这次在线切换保存的
@@ -593,17 +780,56 @@ final class TunnelController: ObservableObject {
             let epoch = offlineEpoch
             enqueue { [weak self] in
                 await pending?.value
-                await self?.send(choice, run: run, epoch: epoch)
+                await self?.send(choice, token: token, run: run, epoch: epoch)
             }
         case .preview(let digest):
-            guard let digest else { return }
+            guard let digest else { return settle(choice, token: token, .failed) }
             let epoch = offlineEpoch
             let previous = commits
             commits = Task { [weak self] in
                 await previous?.value
-                await self?.commit(choice, digest: digest, epoch: epoch)
+                await self?.commit(choice, token: token, digest: digest, epoch: epoch)
             }
         }
+    }
+
+    /// 一次点击有结果了。只有这一项最新的点击能决定界面显示什么；较早的点击写进去了、还在等读的，记成最新这次的退路。
+    private func settle(_ choice: PolicyChoice, token: Int, _ result: Settlement) {
+        let key = choice.key
+        guard var entry = pendingChoices[key] else { return }
+        guard entry.token == token else {
+            switch result {
+            case .confirmedBy(let refresh): entry.fallback = .init(choice: choice, confirmedBy: refresh)
+            case .applied: entry.fallback = nil  // 确认的状态已经是它了
+            case .failed: return
+            }
+            pendingChoices[key] = entry
+            return
+        }
+        switch result {
+        case .applied:
+            pendingChoices[key] = nil
+        case .confirmedBy(let refresh):
+            entry.confirmedBy = refresh
+            entry.fallback = nil
+            pendingChoices[key] = entry
+        case .failed:
+            pendingChoices[key] = entry.fallback.map {
+                PendingChoice(choice: $0.choice, token: token, origin: entry.origin, confirmedBy: $0.confirmedBy)
+            }
+        }
+    }
+
+    /// 编号 `id` 的刷新结束了：在它之前（含）开始等的都有了结果。读成功是确认的状态，读失败就显示原来的
+    /// （旧的，页面上提示没同步上），不一直按点击显示。
+    private func refreshed(_ id: Int) {
+        var waiting: [PolicyChoice.Key: PendingChoice] = [:]
+        for (key, var entry) in pendingChoices {
+            if let refresh = entry.confirmedBy, refresh <= id { continue }
+            if let fallback = entry.fallback, fallback.confirmedBy <= id { entry.fallback = nil }
+            waiting[key] = entry
+        }
+        pendingChoices = waiting
     }
 
     private func enqueue(_ work: @escaping @MainActor () async -> Void) {
@@ -624,7 +850,7 @@ final class TunnelController: ObservableObject {
         return active && policy?.origin == .live(run) && status == .connected && sync == .synced
     }
 
-    /// 同步状态、前后台变了：叫醒等着的命令，它们自己再看一遍。
+    /// 同步状态、前后台、隧道状态、连接对象变了：叫醒等着的（排队的命令、启动的结果），它们自己再看一遍。
     private func wake() {
         let waiting = waiters
         waiters = []
@@ -641,12 +867,20 @@ final class TunnelController: ObservableObject {
     }
 
     /// `epoch`：点击时的离线"一段"，保存成功时清掉在它之前点的离线预选的失败记录。
-    private func send(_ choice: PolicyChoice, run: UUID, epoch: Int) async {
+    private func send(_ choice: PolicyChoice, token: Int, run: UUID, epoch: Int) async {
+        let key = choice.key
         // 轮到它时显示的已经不是这次运行：丢掉；同一次运行但没同步上：不发，告诉用户
         guard await ready(for: run) else {
-            if policy?.origin == .live(run) { policyError = "没有切换到 \(choice.target)：还没和扩展同步上，稍后再试" }
+            settle(choice, token: token, .failed)
+            // 没发出去。换了运行就不说（页面已经是另一份了）；还是这次运行就说清楚为什么
+            guard policy?.origin == .live(run) else { return }
+            choiceErrors[key] = status == .connected
+                ? "没有切换到 \(choice.target)：没和扩展同步上，下拉重试"
+                : "没有切换到 \(choice.target)：隧道已经不在运行"
             return
         }
+        // 这次运行用的配置：保存成功时按它清掉之前的保存失败记录（回复里不一定带快照）
+        let digest = policy?.live?.run.configDigest
         do {
             let result = try await request(choice.command, run: run, timeout: 10)
             guard case .selected(let snapshot, let saveError) = result else {
@@ -656,34 +890,39 @@ final class TunnelController: ObservableObject {
             if let snapshot { apply(snapshot, establishing: false) }
             // 已经写进文件：界面换了也要清（回复晚到时可能已经是离线预览了）
             if saveError == nil {
-                clearFailedCommits(choice.key, digest: snapshot?.run.configDigest, before: epoch)
+                clearFailedCommits(key, digest: snapshot?.run.configDigest ?? digest, before: epoch)
             }
             guard policy?.origin == .live(run) else { return }
-            policyError = nil
-            unsaved.removeAll { $0.key.same(choice.key) }
-            if let saveError { unsaved.append(UnsavedSelection(key: choice.key, message: saveError)) }
+            choiceErrors[key] = nil
+            unsaved.removeAll { $0.key == key }
+            if let saveError { unsaved.append(UnsavedSelection(key: key, message: saveError)) }
             if snapshot == nil {
-                // 切换生效了但没拿到快照：界面上还是旧的选择，正式校准一次（期间只读）
-                scheduleRefresh("select")
-            } else if case .member = choice {
+                // 切换生效了但没拿到快照：校准一次，读到了再撤掉待确认的选择
+                settle(choice, token: token, .confirmedBy(scheduleRefresh("select")))
+            } else {
+                // 快照已经采用：和撤掉待确认的选择在同一次更新里，界面直接是确认的状态
+                settle(choice, token: token, .applied)
                 // 外层自动分组由内核异步重新算；换模式的回复已经是确定的
-                followUp(run: run)
+                if case .member = choice { followUp(run: run) }
             }
         } catch {
-            guard policy?.origin == .live(run) else { return }
+            guard policy?.origin == .live(run) else { return settle(choice, token: token, .failed) }
             let failure = error as? TunnelFailure ?? TunnelFailure(.transport, error.localizedDescription)
             switch failure.kind {
             case .unsent, .staleConfiguration:
                 // 没发出去：肯定没执行
-                policyError = "切换没有发出去：\(failure.message)"
+                settle(choice, token: token, .failed)
+                choiceErrors[key] = "切换没有发出去：\(failure.message)"
                 if failure.kind == .staleConfiguration { recoverStale() }
             case .transport:
                 // 结果未知：不重发（可能盖掉之后的操作），重新读一次让界面是真实状态。读到的只能说明现在选中了谁，
                 // 不能说明保存了没有
-                policyError = "不确定切换有没有生效：\(failure.message)"
-                scheduleRefresh("select")
+                choiceErrors[key] = "不确定切换有没有生效：\(failure.message)"
+                settle(choice, token: token, .confirmedBy(scheduleRefresh("select")))
             default:
-                policyError = failure.message
+                // 被拒绝（运行换了、参数不对、内核拒绝）：肯定没生效，马上回到确认的状态，再读一次
+                settle(choice, token: token, .failed)
+                choiceErrors[key] = failure.message
                 scheduleRefresh("select")
             }
         }
@@ -707,38 +946,42 @@ final class TunnelController: ObservableObject {
 
     /// 写一个离线预选。点击之后离开过离线状态（比如从系统设置启动了）就放弃：迟到的离线点击不能变成在线的选择，
     /// 也不能盖掉在线时的新选择。
-    private func commit(_ choice: PolicyChoice, digest: Data, epoch: Int) async {
-        guard offline, epoch == offlineEpoch else { return }
+    private func commit(_ choice: PolicyChoice, token: Int, digest: Data, epoch: Int) async {
+        let key = choice.key
+        guard offline, epoch == offlineEpoch else { return settle(choice, token: token, .failed) }
         let result = await withBackgroundTime { gate in
             try GroupPreview.commit(choice, digest: digest, gate: gate)
         }
-        let current = offline && epoch == offlineEpoch
+        // 结果回来时还是点击时那份预览（同一段离线、同一份配置）才在界面上说
+        let current = offline && epoch == offlineEpoch && policy?.origin == .preview(digest)
         switch result {
         case .success:
-            clearFailedCommits(choice.key, digest: digest)
-            if current {
-                policyError = nil
-                scheduleRefresh("commit")
-            }
+            clearFailedCommits(key, digest: digest)
+            guard current else { return settle(choice, token: token, .failed) }
+            choiceErrors[key] = nil
+            // 写进去了：重新预览，读到了再撤掉待确认的选择（之前就开始的预览读不到这次写的）
+            settle(choice, token: token, .confirmedBy(scheduleRefresh("commit")))
         case .failure(let error as GroupPreview.ConfigChanged):
             // 没写：配置换了，这次点击不算数，也不改之前的失败记录
+            settle(choice, token: token, .failed)
             if current {
-                policyError = error.localizedDescription
+                choiceErrors[key] = error.localizedDescription
                 scheduleRefresh("commit")
             }
         case .failure(let error):
             // 读写文件失败：保留现在的预览（重读也可能失败，失败时会显示默认项，看起来像选择丢了）
             // 同一项、同一份配置只记一条（记最新的这次点击）
-            failedCommits.removeAll { $0.key.same(choice.key) && $0.digest == digest }
-            failedCommits.append(FailedCommit(key: choice.key, digest: digest, epoch: epoch))
-            if current { policyError = error.localizedDescription }
+            settle(choice, token: token, .failed)
+            failedCommits.removeAll { $0.key == key && $0.digest == digest }
+            failedCommits.append(FailedCommit(key: key, digest: digest, epoch: epoch))
+            if current { choiceErrors[key] = error.localizedDescription }
         }
     }
 
     /// 一项保存成功了：之前同一项保存失败的记录不再拦启动（`digest` 是这次保存对应的配置，
     /// 只对按配置记的分组选择有意义）。`before`：只清这一段离线之前点的，之后点的失败照样算数。
     private func clearFailedCommits(_ key: PolicyChoice.Key, digest: Data?, before: Int = .max) {
-        failedCommits.removeAll { $0.key.same(key) && $0.applies(to: digest) && $0.epoch < before }
+        failedCommits.removeAll { $0.key == key && $0.applies(to: digest) && $0.epoch < before }
     }
 
     /// 测一轮分组（docs/design/policy-ui.md 2.4）。`origin` 是渲染这个按钮时的。
@@ -747,33 +990,31 @@ final class TunnelController: ObservableObject {
     func probe(group: String, origin: PolicySnapshot.Origin) {
         let id = Data(group.utf8)
         guard canProbe, policy?.origin == origin, case .live(let run) = origin else { return }
-        if case .loading = probes[id] { return }
+        guard probing[id] == nil else { return }
         probeToken += 1
         let token = probeToken
-        probes[id] = .loading(token)
-        // 已经是别的一次测速、或者换了数据（遮罩被清掉了）：不再动它
-        let current = { [weak self] in self?.probes[id] == .loading(token) }
+        probing[id] = token
+        // 已经是别的一次测速、或者换了数据（转圈被清掉了）：不再动它
+        let current = { [weak self] in self?.probing[id] == token }
+        let finish = { [weak self] in if current() { self?.probing[id] = nil } }
         enqueue { [weak self] in
             guard let self, current() else { return }
-            guard await self.ready(for: run), current() else {
-                if current() { self.probes[id] = .cleared }
-                return
-            }
+            guard await self.ready(for: run), current() else { return finish() }
             self.post(.probe(group: group), run: run, timeout: 120) { [weak self] result in
                 guard let self else { return }
+                // 不管结果如何这次测速都结束了。中断、出错、超时不另外报错：内核没发布这一轮，成员照旧显示上一轮的
+                finish()
                 switch result {
                 case .success(.groups(let snapshot)):
-                    // 测完：回复里是测完后取的快照。可能已经被更新的盖过，但这次测速照样结束
+                    // 测完：回复里是测完后取的快照，整轮的新结果一起到。可能已经被更新的盖过（丢掉）
                     self.apply(snapshot, establishing: false)
-                    if current() { self.probes[id] = nil }
                 case .failure(let failure) where failure.kind == .staleRun:
-                    // 扩展已经是另一次运行了：安静地撤掉转圈，校准一次（不重发）
-                    if current() { self.probes[id] = .cleared }
+                    // 扩展已经是另一次运行了：校准一次（不重发）
                     if self.policy?.origin == .live(run) { self.scheduleRefresh("probe") }
+                case .failure(let failure) where failure.kind == .staleConfiguration:
+                    self.recoverStale()
                 default:
-                    // 中断、出错、超时：这个分组显示为空，直到下次测完（不另外报错）
-                    if current() { self.probes[id] = .cleared }
-                    if case .failure(let failure) = result, failure.kind == .staleConfiguration { self.recoverStale() }
+                    break
                 }
             }
         }
@@ -884,19 +1125,5 @@ private final class Once: @unchecked Sendable {
         }
         if won { timer?.cancel() }
         return won
-    }
-}
-
-extension NEVPNStatus {
-    var displayName: String {
-        switch self {
-        case .invalid:       return "无有效 VPN 配置"
-        case .disconnected:  return "已断开"
-        case .connecting:    return "连接中"
-        case .connected:     return "已连接"
-        case .reasserting:   return "重新连接中"
-        case .disconnecting: return "正在断开"
-        @unknown default:    return "未知（\(rawValue)）"
-        }
     }
 }

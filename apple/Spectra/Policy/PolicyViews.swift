@@ -146,11 +146,10 @@ struct PolicyGroupRow: View {
     }
 }
 
-/// 分组的成员。只有手动选择的分组、能切换的时候（见 TunnelController.canSelect）能点。
+/// 分组的成员。手动选择的分组能点；受不受理由 TunnelController 决定，卡片样子不跟着变。
 struct PolicyNodeGrid: View {
     let group: PolicyGroup
-    /// 不能切换时为 nil。
-    let select: ((String) -> Void)?
+    let select: (String) -> Void
 
     static let minimumColumnWidth: CGFloat = 150
     static let spacing: CGFloat = 8
@@ -161,9 +160,9 @@ struct PolicyNodeGrid: View {
 
         LazyVGrid(columns: columns, spacing: Self.spacing) {
             ForEach(group.nodes) { node in
-                let card = PolicyNodeCard(node: node, isCurrent: node.id == currentID, isTesting: group.isTesting)
+                let card = PolicyNodeCard(node: node, isCurrent: node.id == currentID)
 
-                if group.type == .select, let select {
+                if group.type == .select {
                     Button { select(node.name) } label: { card }
                         .buttonStyle(.plain)
                 } else {
@@ -177,7 +176,6 @@ struct PolicyNodeGrid: View {
 private struct PolicyNodeCard: View {
     let node: PolicyNode
     let isCurrent: Bool
-    let isTesting: Bool
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -195,16 +193,12 @@ private struct PolicyNodeCard: View {
 
                 Spacer(minLength: 0)
 
-                // 测着时所有成员都转圈，不显示旧结果
-                if isTesting {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    if let text = node.status.text {
-                        Text(text)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(node.status.color)
-                    }
+                // 测速中照旧显示上一轮的结果，测完整轮一起换（只有测速按钮转圈）
+                if let text = node.status.text {
+                    Text(text)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(node.status.color)
+                        .contentTransition(.numericText())
                 }
             }
             .frame(minHeight: 14)
@@ -299,7 +293,7 @@ struct PolicyLatencyTestButton: View {
             .frame(minWidth: 28, minHeight: 28)
         }
         .buttonStyle(.borderless)
-        .disabled(isTesting)
+        // 测着时再点不会重复测（TunnelController 去重），不用 disabled：转圈不该变灰
         .accessibilityLabel(isTesting ? "正在测速" : "测速")
     }
 }
@@ -328,5 +322,23 @@ struct PolicyGroupIcon: View {
             .frame(width: size, height: size)
             .background(color.gradient, in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
             .accessibilityHidden(true)
+    }
+}
+
+/// 策略页的提示（docs/design/app-ipc.md 5.6）。没有提示时什么都不画。首页的提示在警告按钮里（HomeWarnings）。
+struct PolicyNoticeList: View {
+    let notices: [PolicyNotice]
+
+    var body: some View {
+        if !notices.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(notices) { notice in
+                    Text(notice.text)
+                        .foregroundStyle(notice.tone == .error ? Color.red : Color.orange)
+                }
+            }
+            .font(.footnote)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }

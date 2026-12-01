@@ -255,6 +255,7 @@ impl Scheduler {
                 continue;
             }
             group.recompute(now);
+            group.publish();
             self.unpublished[group.id()] = false;
             // 不忙就是这一轮测完了：手动测试按新结果算过了
             done.append(&mut self.armed[group.id()]);
