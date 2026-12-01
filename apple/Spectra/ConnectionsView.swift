@@ -24,13 +24,6 @@ struct ConnectionsView: View {
 
     var body: some View {
         List {
-            Picker("显示", selection: $showing) {
-                Text("活跃 \(active.count)").tag(Showing.active)
-                Text("最近关闭 \(closed.count)").tag(Showing.closed)
-            }
-            .pickerStyle(.segmented)
-            .listRowBackground(Color.clear)
-
             // 只在确实没开着时说，连接中、重新连接时不说
             if vpn.confirmedOffline {
                 Text("隧道没有运行").foregroundStyle(.secondary)
@@ -56,12 +49,22 @@ struct ConnectionsView: View {
                 }
             }
         }
-        .navigationTitle("连接")
+        // 标题是现在看的那一组，点标题弹出菜单切换
+        .navigationTitle(showing == .active ? "活跃连接" : "最近关闭")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarTitleMenu {
+            Picker("显示", selection: $showing) {
+                Text("活跃 \(active.count)").tag(Showing.active)
+                Text("最近关闭 \(closed.count)").tag(Showing.closed)
+            }
+        }
         .searchable(text: $search, prompt: "目标、域名、出站、规则")
         .navigationDestination(for: ConnectionKey.self) { key in ConnectionDetail(vpn: vpn, feed: feed, key: key) }
         .toolbar {
-            Button("全部关闭", role: .destructive) { closingAllRun = feed.run }
-                .disabled(active.isEmpty)
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("全部关闭", systemImage: "xmark.circle", role: .destructive) { closingAllRun = feed.run }
+                    .disabled(active.isEmpty)
+            }
         }
         .confirmationDialog(
             "关闭所有连接？",
