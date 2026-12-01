@@ -16,10 +16,17 @@ pub use crate::tunnel::{ConnectionInfo, ConnectionPage};
 /// 下次启动时交给内核（docs/design/groups.md 第 7 节）。成员已经不在分组里时忽略，回到默认。
 pub type Selections = HashMap<String, String>;
 
-/// 运行中各项资源用了多少（对照 `limits` 里的上限）。
-/// 除了 `*_rejects` 是累计值，都是某一时刻的计数。各项分别读取，不是同一瞬间的快照。
+/// 运行中各项资源用了多少（对照 `limits` 里的上限），和一共传了多少字节。
+/// 除了 `upload`、`download` 和 `*_rejects` 是累计值，都是某一时刻的计数。各项分别读取，不是同一瞬间的快照。
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct Stats {
+    /// 这次运行一共的上行、下行字节（累计值），按客户端这一侧算，包括已经关闭的连接和不属于哪条连接的流量
+    /// （共用通道的 UDP 回包、TUN 的 system-dns），见 docs/design/connections.md 第 3 节。
+    /// 宿主隔一段时间读一次，两次相减就是速度。
+    pub upload: u64,
+    pub download: u64,
+    /// 读的时候这次运行开始多久了（单调时钟，毫秒）。算速度用它的差，不用宿主收到的时间。
+    pub uptime_ms: u64,
     /// 内核登记过、还没结束的任务（连接、UDP 映射和它的子任务、DNS 查询……）。
     pub tasks: usize,
     pub tcp_connections: usize,

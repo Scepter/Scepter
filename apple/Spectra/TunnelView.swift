@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct TunnelView: View {
     @ObservedObject var vpn: TunnelController
+    @ObservedObject var traffic: TrafficFeed
     #if BENCH
     @StateObject private var bench = BenchRunner()
     #endif
@@ -46,11 +47,17 @@ struct TunnelView: View {
                 if let error = vpn.disconnectError { LabeledContent("最近断开原因", value: error) }
             }
 
+            if vpn.status == .connected {
+                TrafficSection(traffic: traffic)
+            }
+
             #if BENCH
             BenchSection(runner: bench, vpn: vpn)
             #endif
         }
         .navigationTitle("Spectra")
+        // 隧道页看得见时读流量（没连着时 TrafficFeed 自己不读）
+        .task { await traffic.watch() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.yaml, .plainText]) { result in
             // 取消选择时什么都不做
             guard case .success(let url) = result else { return }

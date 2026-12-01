@@ -136,11 +136,13 @@ int32_t spectra_probe(const spectra_instance *instance, const char *group, spect
 // iOS 上可以用 NWPathMonitor 判断。`instance` 为 NULL 时什么都不做。
 void spectra_network_changed(const spectra_instance *instance);
 
-// 内核各项资源此刻的用量，JSON（用 spectra_string_free 释放；失败返回 NULL，错误写进 *err）：
-// {"tasks":..,"tcp_connections":..,"udp_mappings":..,"udp_flows":..,"udp_channels":..,"udp_buffer":..,
+// 内核各项资源此刻的用量和一共传了多少字节，JSON（用 spectra_string_free 释放；失败返回 NULL，错误写进 *err）：
+// {"upload":..,"download":..,"uptime_ms":..,"tasks":..,"tcp_connections":..,"udp_mappings":..,"udp_flows":..,"udp_channels":..,"udp_buffer":..,
 //  "dns_inflight":..,"dns_cache":..,"fake_ip":..,"reverse_mapping":..,
 //  "udp_mapping_rejects":..,"udp_flow_rejects":..,"udp_channel_rejects":..,"tcp_connection_rejects":..,
 //  "system_dns_rejects":..,"udp_buffer_rejects":..,"udp_reply_queue_rejects":..}
+// upload、download 是这次运行一共的上行、下行字节（客户端这一侧，含已经关闭的连接），uptime_ms 是读的时候这次运行
+// 开始多久了（单调时钟，毫秒）：隔一段时间读一次，字节差除以 uptime_ms 的差就是速度。
 // *_rejects 是启动以来名额满了被拒绝的累计次数，其余是计数（udp_buffer 是字节）。各项分别读取，不是同一瞬间的快照。
 // 和 spectra_groups 一样要和同一个 instance 上的其他调用串行。
 char *spectra_stats(const spectra_instance *instance, char **err);
@@ -153,10 +155,11 @@ char *spectra_stats(const spectra_instance *instance, char **err);
 //    "resolved":{"ips":["1.2.3.4"],"server":"dns"},"rule":"#3 domain=+.example.com","chain":["proxy","hk"],
 //    "upload":1200,"download":53000,"start":1733000000000,"phase":"active",
 //    "end":1733000005000,"reason":"closed","error":".."}],
-//  "next":42,"more":false,"gap":false,"active":[[7,1200,53000],[9,80,null]]}
+//  "next":42,"more":false,"gap":false,"sampled":5000,"active":[[7,1200,53000],[9,80,null]]}
 // domain、domainSource、override、resolved、rule、end、reason、error 没有时不出现。phase 是 connecting、active
 // 或 closed；reason 是 done、error、closed、idle、network-changed、stopped。download 为 null：没法按这条连接算
-// （共用通道的 UDP flow）。gap：since 之后有关闭记录被挤掉了。active 是 [id, upload, download]，按 id 排。
+// （共用通道的 UDP flow）。gap：since 之后有关闭记录被挤掉了。active 是 [id, upload, download]，按 id 排；
+// sampled 是读的时候这次运行开始多久了（毫秒，同 spectra_stats 的 uptime_ms），算每条连接的速度用。
 char *spectra_connections(const spectra_instance *instance, uint64_t since, uint32_t limit, bool with_active,
                           char **err);
 

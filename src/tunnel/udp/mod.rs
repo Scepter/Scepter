@@ -146,6 +146,7 @@ impl UdpSession {
         let Some(query) = hold(&self.tunnel, query) else {
             return;
         };
+        self.tunnel.connections.count_upload(query.data().len());
         let tunnel = self.tunnel.clone();
         let inbound = self.inbound.clone();
         let replies = self.reply_tx.clone();
@@ -207,10 +208,12 @@ async fn answer_dns(
     if conn.is_some_and(Handle::close_requested) {
         return;
     }
-    if deliver(replies, tunnel, client, dst, &answer)
-        && let Some(conn) = conn
-    {
-        conn.download(answer.len());
+    if deliver(replies, tunnel, client, dst, &answer) {
+        match conn {
+            Some(conn) => conn.download(answer.len()),
+            // system-dns 不进连接表，只记进总量
+            None => tunnel.connections.count_download(answer.len()),
+        }
     }
 }
 
@@ -308,6 +311,11 @@ route: {{ final: direct }}",
         query.extend_from_slice(b"example\x03com\x00\x00\x01\x00\x01");
         session.submit_dns(addr(), "172.19.0.2:53".parse().unwrap(), &query);
         assert_eq!(tunnel.stats().udp_buffer, query.len());
+        assert_eq!(
+            tunnel.stats().upload,
+            query.len() as u64,
+            "system-dns 的查询记进总量"
+        );
 
         // 等查询真的发到上游，再换网
         let mut buf = [0u8; 512];
@@ -352,6 +360,12 @@ route: {{ final: direct }}",
         assert_eq!(
             (flow.phase, flow.upload, flow.download),
             ("active", 4, None)
+        );
+        let stats = tunnel.stats();
+        assert_eq!(
+            (stats.upload, stats.download),
+            (4, 4),
+            "共用通道的回包分不到 flow，总量里有"
         );
         assert_eq!(flow.chain, ["direct"]);
         assert_eq!(flow.rule.as_deref(), Some("final"));

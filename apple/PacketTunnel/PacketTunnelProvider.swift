@@ -308,6 +308,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let accepted = spectra_close_all_connections(instance)
             guard accepted >= 0 else { throw TunnelFailure(.kernel, "关闭连接失败") }
             reply(.closing(accepted: Int(accepted)))
+        case .stats:
+            let stats: KernelStats = try rustJSON("读计数") { spectra_stats(instance, &$0) }
+            reply(.stats(run: run, stats: stats))
         case .logs:
             break // 上面已经回复
         }

@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -26,11 +26,32 @@ const ERROR_LIMIT: usize = 256;
 const RESOLVED_LIMIT: usize = 8;
 
 /// 一次运行的连接表，归 `Tunnel` 所有。
-#[derive(Default)]
 pub struct Connections {
+    /// 表建好（这次运行开始）的时间。读数带着距它多久（[`uptime_ms`](Self::uptime_ms)），宿主按它算速度。
+    born: Instant,
     state: Mutex<State>,
     /// 内核在停止：之后结束的连接记成 `stopped`（宿主关闭的除外）。
     stopping: AtomicBool,
+    /// 这次运行一共传了多少字节（客户端这一侧，口径同每条连接），包括已经关闭的连接，
+    /// 和不属于哪条连接的流量（共用通道的 UDP 回包、TUN 的 system-dns）。宿主拿它算总速度、画流量图。
+    total: Totals,
+}
+
+impl Default for Connections {
+    fn default() -> Self {
+        Connections {
+            born: Instant::now(),
+            state: Mutex::default(),
+            stopping: AtomicBool::default(),
+            total: Totals::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Totals {
+    upload: AtomicU64,
+    download: AtomicU64,
 }
 
 #[derive(Default)]
@@ -215,6 +236,32 @@ impl Connections {
         }
     }
 
+    /// 不属于哪条连接的上行，只记进总量（TUN 的 system-dns 查询）。
+    pub fn count_upload(&self, bytes: usize) {
+        self.total.upload.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// 不属于哪条连接的下行，只记进总量（共用通道的 UDP 回包、system-dns 的应答）。
+    pub fn count_download(&self, bytes: usize) {
+        self.total
+            .download
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// 这次运行开始多久了（单调时钟，毫秒）。和读数一起给宿主：两次读数的字节差除以它的差就是速度，
+    /// 不受 IPC 来回快慢的影响。只在同一次运行里比较。
+    pub fn uptime_ms(&self) -> u64 {
+        self.born.elapsed().as_millis() as u64
+    }
+
+    /// 这次运行一共的 `(上行, 下行)` 字节。
+    pub fn totals(&self) -> (u64, u64) {
+        (
+            self.total.upload.load(Ordering::Relaxed),
+            self.total.download.load(Ordering::Relaxed),
+        )
+    }
+
     /// 内核开始停止：之后结束的连接记成 `stopped`（宿主关闭的除外）。
     pub fn stopping(&self) {
         self.stopping.store(true, Ordering::Relaxed);
@@ -278,12 +325,14 @@ impl Connections {
             state.active.values().map(traffic).collect::<Vec<_>>()
         });
         let gap = since < state.evicted;
+        let sampled = self.uptime_ms();
         drop(state);
         ConnectionPage {
             connections,
             next,
             more,
             gap,
+            sampled,
             active: active.map(|mut active| {
                 active.sort_unstable_by_key(|t| t.0);
                 active
@@ -391,9 +440,11 @@ impl Handle {
 
     pub fn upload(&self, bytes: usize) {
         self.entry.upload.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.table.count_upload(bytes);
     }
 
     pub fn download(&self, bytes: usize) {
+        self.table.count_download(bytes);
         self.entry
             .download
             .fetch_add(bytes as u64, Ordering::Relaxed);
@@ -514,6 +565,8 @@ pub struct ConnectionPage {
     pub more: bool,
     /// `since` 之后有关闭记录已经被挤掉了。
     pub gap: bool,
+    /// 读的时候这次运行开始多久了（毫秒，[`Connections::uptime_ms`]）：`active` 的计数是这时取的。
+    pub sampled: u64,
     /// 要了（`with_active`）才有：这时所有活跃连接的计数，按 id 排。不在里面的活跃行已经关了。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<Vec<Traffic>>,

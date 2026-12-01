@@ -21,6 +21,8 @@ final class ConnectionFeed: ObservableObject {
     @Published private(set) var syncError: String?
     /// 关闭连接的结果。
     @Published private(set) var actionError: String?
+    /// 活跃连接的速度：相邻两轮的计数相减，除以内核取数的时间差。刚出现的、漏了一轮的没有。
+    @Published private(set) var speeds: [UInt64: TrafficSpeed] = [:]
 
     /// 一次最多读几条、一轮最多连读几页（读不完等下一轮，见 docs/design/connections.md 第 4 节）。
     private static let pageSize = 64
@@ -34,6 +36,12 @@ final class ConnectionFeed: ObservableObject {
     private lazy var poller = Poller(every: .seconds(1)) { [weak self] in await self?.poll() }
     private var next: UInt64 = 0
     private var rows: [UInt64: Connection] = [:]
+    /// 上一轮的活跃名单：内核取数的时间（毫秒）和各条的计数。
+    private var lastTraffic: (sampled: UInt64, traffic: [UInt64: ConnectionTraffic])?
+    /// 两轮（按内核取数的时间）隔得比这久就不算速度。
+    private static let maxGap: UInt64 = 3000
+    /// 现在显示的是哪一次连接的（`TunnelController.connectionEpoch`）。
+    private var epoch: Int?
     /// 扩展的协议版本和 App 不同（App 更新了、扩展还是旧的）：重连之前不再拉，拉也是白拉。
     /// 记着是哪一次连接上发现的（`TunnelController.connectionEpoch`），重连之后就不算了。
     private var incompatible: Int?
@@ -58,8 +66,13 @@ final class ConnectionFeed: ObservableObject {
     private func poll() async {
         guard vpn.isForeground else { return }
         guard vpn.status == .connected else { return reset(run: nil) }
-        guard incompatible != vpn.connectionEpoch else { return }
         let epoch = vpn.connectionEpoch
+        // 换了一次连接：上一次的马上不算了，不等这次读到
+        if epoch != self.epoch {
+            self.epoch = epoch
+            reset(run: nil)
+        }
+        guard incompatible != epoch else { return }
         // 读到一半出错也把读到的显示出来
         defer { publish() }
         var pages = 0
@@ -72,14 +85,16 @@ final class ConnectionFeed: ObservableObject {
                     .connections(since: since, limit: Self.pageSize, active: pages == 0), run: nil, timeout: 8
                 )
             } catch {
-                guard current() else { return }
+                guard current(epoch) else { return }
                 let failure = error as? TunnelFailure ?? TunnelFailure(.transport, error.localizedDescription)
                 if failure.kind == .unsupported { incompatible = epoch }
                 syncError = failure.message
+                // 这一轮没拿到名单：手上的速度是上一轮的，不能当成现在的
+                if pages == 0 { speeds = [:] }
                 return
             }
-            // 等回复期间页面都走了（之后可能又开了一轮）、进了后台：这一轮作废，不能盖掉新一轮的结果
-            guard current() else { return }
+            // 等回复期间页面都走了（之后可能又开了一轮）、进了后台、断开重连了：这一轮作废
+            guard current(epoch) else { return }
             guard case .connections(let info, let page) = result else {
                 syncError = "扩展的回复不对，重新连接一次 VPN"
                 return
@@ -100,15 +115,16 @@ final class ConnectionFeed: ObservableObject {
         syncError = nil
     }
 
-    /// 这一轮还算不算数：轮询停了（任务取消）、进了后台就不算。
-    private func current() -> Bool {
-        !Task.isCancelled && vpn.isForeground
+    /// 这一轮还算不算数：轮询停了（任务取消）、进了后台、换了一次连接就不算。
+    private func current(_ epoch: Int) -> Bool {
+        !Task.isCancelled && vpn.isForeground && vpn.connectionEpoch == epoch
     }
 
     private func apply(_ page: ConnectionPage) {
         for connection in page.connections {
             if connection.phase == "closed" {
                 rows[connection.id] = nil
+                speeds[connection.id] = nil
                 remember(connection)
             } else {
                 rows[connection.id] = connection
@@ -122,8 +138,31 @@ final class ConnectionFeed: ObservableObject {
                 rows[id]?.upload = t.upload
                 rows[id]?.download = t.download
             }
+            measure(alive, sampled: page.sampled)
         }
         next = page.next
+    }
+
+    /// 和上一轮的名单比，算出每条的速度。只用每轮第一页的名单（同一时刻取的），不用翻页时完整行里的字节。
+    private func measure(_ traffic: [UInt64: ConnectionTraffic], sampled: UInt64) {
+        // 迟到的旧名单直接丢掉
+        if let last = lastTraffic, sampled <= last.sampled { return }
+        defer { lastTraffic = (sampled, traffic) }
+        guard let last = lastTraffic, sampled - last.sampled <= Self.maxGap else {
+            speeds = [:]
+            return
+        }
+        let interval = Double(sampled - last.sampled) / 1000
+        var speeds: [UInt64: TrafficSpeed] = [:]
+        for (id, t) in traffic {
+            guard let before = last.traffic[id], t.upload >= before.upload else { continue }
+            var download: Double?
+            if let current = t.download, let previous = before.download, current >= previous {
+                download = Double(current - previous) / interval
+            }
+            speeds[id] = TrafficSpeed(upload: Double(t.upload - before.upload) / interval, download: download)
+        }
+        self.speeds = speeds
     }
 
     /// 关闭行按关闭的先后到达，放在最前面。不按结束时间排：那是墙钟，可能被调。
@@ -145,6 +184,8 @@ final class ConnectionFeed: ObservableObject {
         self.run = run
         next = 0
         rows = [:]
+        speeds = [:]
+        lastTraffic = nil
         closed = []
         active = []
         historyGap = false

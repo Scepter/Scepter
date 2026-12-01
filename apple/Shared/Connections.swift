@@ -71,6 +71,8 @@ struct ConnectionPage: Codable, Sendable {
     let more: Bool
     /// since 之后有关闭记录被挤掉了。
     let gap: Bool
+    /// 读的时候这次运行开始多久了（单调时钟，毫秒）：`active` 的计数是这时取的。
+    let sampled: UInt64
     /// 要了才有：这时所有活跃连接的计数，按 id 排。
     let active: [ConnectionTraffic]?
 }
@@ -92,4 +94,22 @@ struct LogPage: Codable, Sendable {
     let next: UInt64
     let gap: Bool
     let more: Bool
+}
+
+/// 内核的计数（spectra_stats 的 JSON），只解码 App 用到的。
+struct KernelStats: Codable, Sendable {
+    /// 这次运行一共的上行、下行字节（客户端这一侧，含已经关闭的连接和不属于哪条连接的流量）。
+    let upload: UInt64
+    let download: UInt64
+    /// 读的时候这次运行开始多久了（单调时钟，毫秒）。两次读数的字节差除以它的差就是速度。
+    let uptimeMs: UInt64
+    let tcpConnections: Int
+    let udpFlows: Int
+
+    enum CodingKeys: String, CodingKey {
+        case upload, download
+        case uptimeMs = "uptime_ms"
+        case tcpConnections = "tcp_connections"
+        case udpFlows = "udp_flows"
+    }
 }

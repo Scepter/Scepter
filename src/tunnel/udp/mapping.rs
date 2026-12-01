@@ -845,10 +845,12 @@ async fn read(
                 if lease.is_none_or(|lease| lease.valid()) {
                     let from = channel.dedicated.clone().unwrap_or(from);
                     let len = range.len();
-                    if deliver(&replies, &tunnel, client, from, &buf[range])
-                        && let Some(owner) = &owner
-                    {
-                        owner.conn.download(len);
+                    if deliver(&replies, &tunnel, client, from, &buf[range]) {
+                        // 共用通道上分不清是哪个 flow 的，只记进总量
+                        match &owner {
+                            Some(owner) => owner.conn.download(len),
+                            None => tunnel.connections.count_download(len),
+                        }
                     }
                 }
                 Ok(())

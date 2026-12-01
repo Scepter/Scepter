@@ -5,7 +5,7 @@ import Foundation
 
 enum TunnelIPC {
     /// 协议版本。App 更新后旧的扩展进程会一直跑到隧道重启，两边版本不同是正常情况：扩展回 `unsupported`。
-    /// 2：加了连接表和日志（docs/design/connections.md）。
+    /// 2：加了连接表、日志和流量（docs/design/connections.md）。
     static let version = 2
 }
 
@@ -50,11 +50,13 @@ enum TunnelCommand: Codable, Sendable {
     case closeAllConnections
     /// 读扩展进程的日志缓冲 `since` 之后的日志。
     case logs(since: UInt64, limit: Int)
+    /// 读内核的计数（这次运行一共的字节数等），App 隔一秒读一次算速度、画流量图。
+    case stats
 
     /// 有副作用：必须带 run。
     var mutates: Bool {
         switch self {
-        case .groups, .connections, .logs: false
+        case .groups, .connections, .logs, .stats: false
         case .select, .probe, .closeConnection, .closeAllConnections: true
         }
     }
@@ -69,6 +71,7 @@ enum TunnelCommand: Codable, Sendable {
         case .closeConnection: "closeConnection"
         case .closeAllConnections: "closeAllConnections"
         case .logs: "logs"
+        case .stats: "stats"
         }
     }
 }
@@ -90,6 +93,8 @@ enum TunnelResult: Codable, Sendable {
     case closing(accepted: Int)
     /// 日志的一页。日志缓冲属于扩展进程，不属于某次运行：`process` 换了，游标就作废了，从 0 读。
     case logs(process: UUID, page: LogPage)
+    /// 内核的计数，属于 `run` 这次运行（字节数从这次运行开始算）。
+    case stats(run: RunInfo, stats: KernelStats)
     case failure(TunnelFailure)
 }
 

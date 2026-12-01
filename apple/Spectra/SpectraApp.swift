@@ -9,18 +9,20 @@ struct SpectraApp: App {
     /// 连接页、日志页的数据，所有窗口共用：同一份数据只有一个在拉（docs/design/app-ipc.md 第 6 节）。
     @StateObject private var connections: ConnectionFeed
     @StateObject private var logs: LogFeed
+    @StateObject private var traffic: TrafficFeed
 
     init() {
         let vpn = TunnelController()
         _vpn = StateObject(wrappedValue: vpn)
         _connections = StateObject(wrappedValue: ConnectionFeed(vpn: vpn))
         _logs = StateObject(wrappedValue: LogFeed(vpn: vpn))
+        _traffic = StateObject(wrappedValue: TrafficFeed(vpn: vpn))
     }
 
     var body: some Scene {
         WindowGroup {
             TabView {
-                NavigationStack { TunnelView(vpn: vpn) }
+                NavigationStack { TunnelView(vpn: vpn, traffic: traffic) }
                     .tabItem { Label("隧道", systemImage: "network") }
                 PolicyPage(vpn: vpn)
                     .tabItem { Label("策略", systemImage: "arrow.triangle.branch") }

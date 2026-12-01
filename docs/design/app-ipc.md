@@ -113,6 +113,7 @@ App 自己产生的失败也用同一个类型：
 | `probe(group)` | 有，带 run | `groups` 或 `failure(interrupted)` | 受理后先不回复；内核测完时回调投递到扩展队列，在队列上**再核对还是不是这一次运行**，是就取一份快照回复，否则回 `interrupted` |
 | `connections(since, limit, active)` | 无 | `connections(run, page)` | 连接表的一页（`spectra_connections`，最多 64 条），游标属于 `run`。契约见 [connections.md](connections.md) 第 4 节 |
 | `closeConnection(id)` / `closeAllConnections` | 有，带 run | `closing(accepted)` | 请求关闭，受理了几条；受理不等于已经关闭，下一次读连接表才看到结果。结果未知时不重发 |
+| `stats` | 无 | `stats(run, stats)` | 内核的计数（`spectra_stats`）：这次运行一共的字节数、取数时间、连接数。App 隔一秒读一次算总速度、画流量图（[connections.md](connections.md) 第 7 节） |
 | `logs(since, limit)` | 无 | `logs(process, page)` | 扩展进程的日志缓冲的一页（`spectra_logs`，最多 500 条、约 64 KiB）。内核没在运行也能读（启动失败的日志也在）。缓冲属于进程，游标属于 `process`（扩展进程启动时生成的 UUID），换了就从 0 读 |
 
 ## 4. 扩展端规则
@@ -229,3 +230,4 @@ App 用 `os.Logger`（subsystem `com.zayrick.spectra`，category `ipc`）记每�
 | `apple/Shared/Connections.swift` | 连接表、日志缓冲的数据类型 |
 | `apple/Spectra/Poller.swift` | 页面看得见时定时拉（第 6 节第 3 条） |
 | `apple/Spectra/ConnectionFeed.swift`、`LogFeed.swift` | 连接页、日志页的数据：游标、拼接、关闭命令 |
+| `apple/Spectra/TrafficFeed.swift`、`TrafficChart.swift` | 隧道页的速度和流量图 |

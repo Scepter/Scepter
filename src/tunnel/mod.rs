@@ -196,7 +196,11 @@ impl Tunnel {
     /// 现在各项资源用了多少，见 [`Stats`](crate::Stats)。只读计数，很快。
     pub fn stats(&self) -> crate::Stats {
         let used = |limit: usize, s: &Semaphore| limit - s.available_permits();
+        let (upload, download) = self.connections.totals();
         let mut stats = crate::Stats {
+            upload,
+            download,
+            uptime_ms: self.connections.uptime_ms(),
             tasks: self.tasks.len(),
             tcp_connections: used(self.limits.tcp_connections, &self.tcp_connections),
             udp_mappings: used(self.limits.udp_mappings, &self.udp_mappings),
@@ -842,6 +846,8 @@ route:
         );
         assert_eq!(c.chain, ["a"]);
         assert_eq!((c.upload, c.download), (5, Some(5)));
+        let stats = tunnel.stats();
+        assert_eq!((stats.upload, stats.download), (5, 5), "总量和这条连接一样");
 
         assert!(tunnel.connections().close(c.id));
         let e = tokio::time::timeout(Duration::from_secs(1), serving)

@@ -39,7 +39,9 @@ struct ConnectionsView: View {
             if let run = feed.run {
                 ForEach(shown) { connection in
                     let key = ConnectionKey(run: run, id: connection.id)
-                    NavigationLink(value: key) { ConnectionRow(connection: connection) }
+                    NavigationLink(value: key) {
+                        ConnectionRow(connection: connection, speed: feed.speeds[connection.id])
+                    }
                         .swipeActions {
                             if connection.phase != "closed" {
                                 Button("关闭", role: .destructive) { feed.close(key) }
@@ -72,6 +74,8 @@ struct ConnectionsView: View {
 
 private struct ConnectionRow: View {
     let connection: Connection
+    /// 活跃连接的速度（有的话显示速度，否则显示累计字节）。
+    let speed: TrafficSpeed?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -83,7 +87,7 @@ private struct ConnectionRow: View {
             HStack {
                 Text(connection.route).lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Text("↑\(bytes(connection.upload)) ↓\(connection.download.map(bytes) ?? "—")")
+                Text(speed.map(speedText) ?? "↑\(bytes(connection.upload)) ↓\(connection.download.map(bytes) ?? "—")")
                     .monospacedDigit()
             }
             .font(.caption)
@@ -132,6 +136,9 @@ private struct ConnectionDetail: View {
                     LabeledContent("出站", value: c.chain.isEmpty ? "—" : c.chain.joined(separator: " → "))
                 }
                 Section {
+                    if let speed = feed.speeds[key.id] {
+                        LabeledContent("速度", value: speedText(speed)).monospacedDigit()
+                    }
                     LabeledContent("上行", value: bytes(c.upload))
                     LabeledContent("下行", value: c.download.map(bytes) ?? "无法单独统计")
                 } header: {
@@ -192,8 +199,14 @@ private extension Connection {
     }
 }
 
-private func bytes(_ count: UInt64) -> String {
+func bytes(_ count: UInt64) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(clamping: count), countStyle: .binary)
+}
+
+/// `↑12 KB/s ↓1.3 MB/s`，下行没法算时是 `—`。
+func speedText(_ speed: TrafficSpeed) -> String {
+    let rate = { (value: Double) in bytes(UInt64(max(value, 0).rounded())) + "/s" }
+    return "↑\(rate(speed.upload)) ↓\(speed.download.map(rate) ?? "—")"
 }
 
 private func date(_ ms: UInt64) -> Date {
