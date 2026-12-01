@@ -121,7 +121,7 @@ fn build_with(
     }
     check_fake_ip(&dns.fake_nets(), &tuns, hosted)?;
     for (i, c) in config.route.rules.iter().enumerate() {
-        let rule = build_rule(c, &outbound, &check_inbound)
+        let rule = build_rule(c, i + 1, &outbound, &check_inbound)
             .with_context(|| format!("第 {} 条路由规则", i + 1))?;
         rules.push(rule);
     }
@@ -384,7 +384,7 @@ fn system_dns_rule(tag: &str, address: &[IpNet]) -> Rule {
         ip_cidr,
         ..Default::default()
     };
-    Rule::new(&matcher, None, Some(Action::HijackDns))
+    Rule::new(&matcher, None, Some(Action::HijackDns), "system-dns".into())
 }
 
 /// 检查 TUN 入站的设置。`hosted`：托管模式，路由、DNS 由 App 按内核给的设置（`Config::hosted_tun`）装进系统。
@@ -493,6 +493,7 @@ fn check_tun_address(address: &[IpNet]) -> anyhow::Result<()> {
 
 fn build_rule(
     c: &RuleConfig,
+    number: usize,
     outbound: &impl Fn(&str) -> anyhow::Result<Outbound>,
     check_inbound: &impl Fn(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<Rule> {
@@ -515,7 +516,8 @@ fn build_rule(
         // 只修改连接，继续往下匹配
         (None, None) => None,
     };
-    Ok(Rule::new(&c.matcher, override_dst, action))
+    let label = crate::route::label(number, &c.matcher);
+    Ok(Rule::new(&c.matcher, override_dst, action, label))
 }
 
 #[cfg(test)]

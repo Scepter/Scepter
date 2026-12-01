@@ -1,7 +1,7 @@
 # App 和扩展的交互规范
 
 iOS 上主 App（`apple/Spectra`）和 Network Extension（`apple/PacketTunnel`，里面跑着内核）之间怎么分工、怎么通信。
-策略页是第一个按这份规范做的功能；以后的流量图、连接列表等照第 6 节接入。
+策略页是第一个按这份规范做的功能；连接页、日志页按第 6 节接入（[connections.md](connections.md)），以后的流量图等照同样的方式。
 
 一句话：**系统管连接状态，扩展里的内核管"这一次运行"的真实状态，App Group 文件管"下一次启动"的输入；
 App 只持有可以随时丢掉的显示快照，靠拉取校准，从不把一次通信失败当成页面错误。**
@@ -46,7 +46,7 @@ App 只持有可以随时丢掉的显示快照，靠拉取校准，从不把一�
 ```
 
 - **先解最小信封 `{ version, id }`，再解正文。** 两端都这样做：版本不同、正文解不开时，也能带着 `id` 回一个旧端也看得懂的 `unsupported`。
-- `version`：协议版本，现在是 1。**App 更新后，旧的扩展进程会一直跑到隧道重启**，两边版本不一致是正常情况，不是 bug。三种情况分开：
+- `version`：协议版本，现在是 2（加了连接表和日志）。**App 更新后，旧的扩展进程会一直跑到隧道重启**，两边版本不一致是正常情况，不是 bug。三种情况分开：
 
   | 情况 | 哪一端发现 | 提示 |
   |---|---|---|
@@ -111,6 +111,9 @@ App 自己产生的失败也用同一个类型：
 | `groups` | 无 | `groups` | 全量分组快照（`spectra_groups`） |
 | `select(group, member)` | 有，带 run | `selected` | 顺序：内核切换 → 持锁写选择文件（等锁最多 2 秒，写失败放进 `saveError`，切换仍然生效）→ 取一份快照 → 回复。切换生效之后不再回 `failure`：快照取不到时 `snapshot` 是空的，切换和保存的结果照样回。快照只是**当时的采样**：外层自动分组由内核异步重新算，可能还没跟上，App 过 0.5 秒再补读一次 |
 | `probe(group)` | 有，带 run | `groups` 或 `failure(interrupted)` | 受理后先不回复；内核测完时回调投递到扩展队列，在队列上**再核对还是不是这一次运行**，是就取一份快照回复，否则回 `interrupted` |
+| `connections(since, limit, active)` | 无 | `connections(run, page)` | 连接表的一页（`spectra_connections`，最多 64 条），游标属于 `run`。契约见 [connections.md](connections.md) 第 4 节 |
+| `closeConnection(id)` / `closeAllConnections` | 有，带 run | `closing(accepted)` | 请求关闭，受理了几条；受理不等于已经关闭，下一次读连接表才看到结果。结果未知时不重发 |
+| `logs(since, limit)` | 无 | `logs(process, page)` | 扩展进程的日志缓冲的一页（`spectra_logs`，最多 500 条、约 64 KiB）。内核没在运行也能读（启动失败的日志也在）。缓冲属于进程，游标属于 `process`（扩展进程启动时生成的 UUID），换了就从 0 读 |
 
 ## 4. 扩展端规则
 
@@ -202,6 +205,8 @@ App 用 `os.Logger`（subsystem `com.zayrick.spectra`，category `ipc`）记每�
      - 连接列表：全量是"现在还活着的连接全集"。
      - 流量图：全量是"缓冲区里还留着的时间窗"，前面标一个缺口，**不能把缺的历史画成 0**。
    - 要分页时，所有页固定在第一页的截止游标上（同一个快照边界）；翻页期间边界过期就从头来。否则连接在翻页时关掉，会漏或者重复。
+   - 例外：连接表用的是**滚动追赶**（每页都是"到现在为止"的变化，App 每轮第一页拿一次活跃名单校准），不固定边界，
+     也没有游标过期，见 [connections.md](connections.md) 第 4 节。日志的缓冲序号连续，挤掉的只报缺口。
 3. **只在看得见时拉。** 按资源汇总所有窗口：有任何一个窗口的页面在看、且 App 在前台才拉；一个窗口关掉不停另一个窗口要的。
    进入后台就停（5.3）。频率按需要定（流量图 1 秒），同一资源同一时刻最多一个在途的拉取，回来了再排下一次。
 4. **回复要小。** 全量列表分页或者只给变化；不要每秒传几百 KB。
@@ -221,3 +226,6 @@ App 用 `os.Logger`（subsystem `com.zayrick.spectra`，category `ipc`）记每�
 | `apple/PacketTunnel/PacketTunnelProvider.swift` | 扩展端：运行身份、消息处理 |
 | `apple/Spectra/TunnelController.swift` | App 端：manager、生命周期、请求函数、策略的同步和命令 |
 | `apple/Spectra/SpectraApp.swift` | 前后台切换时调 `resume()` / `enterBackground()` |
+| `apple/Shared/Connections.swift` | 连接表、日志缓冲的数据类型 |
+| `apple/Spectra/Poller.swift` | 页面看得见时定时拉（第 6 节第 3 条） |
+| `apple/Spectra/ConnectionFeed.swift`、`LogFeed.swift` | 连接页、日志页的数据：游标、拼接、关闭命令 |

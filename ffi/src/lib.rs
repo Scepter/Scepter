@@ -1,20 +1,19 @@
 //! spectra 内核的 C 接口，给 iOS / macOS 的 Network Extension 用。接口说明和约定见 `include/spectra.h`。
 //!
 //! 内核本身不初始化日志、不建运行时（见 spectra 的 lib.rs），这两件事在这一层做：
-//! - 日志：全局装一个 tracing subscriber，每条日志格式化好后交给 App 设置的回调。
+//! - 日志：全局装一个 tracing subscriber，每条日志格式化好后放进进程里的日志缓冲（[`spectra_logs`] 读），
+//!   不低于 App 要求的级别的再交给 App 设置的回调。
 //! - 运行时：每个实例一个 tokio 多线程运行时（2 个工作线程，NE 的内存很紧），停止时一起销毁。
 
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use anyhow::{Context, anyhow};
 use ipnet::IpNet;
-use tracing::Level;
-use tracing_subscriber::fmt::MakeWriter;
+use spectra::logs::{LogBuffer, LogLevel};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::{EnvFilter, Registry, reload};
 
@@ -22,86 +21,60 @@ pub type LogFn = extern "C" fn(ctx: *mut c_void, level: i32, msg: *const c_char)
 
 // ---------- 日志 ----------
 
+/// 进程里最近的日志（docs/design/connections.md 第 5 节）：2048 条、256 KiB，NE 的内存很紧。
+static LOGS: LazyLock<Arc<LogBuffer>> = LazyLock::new(|| Arc::new(LogBuffer::new(2048, 256 << 10)));
+/// [`spectra_logs`] 一次最多返回的消息字节数（JSON 转义之前），一页能放进一次 IPC 回复。
+const LOG_PAGE_BYTES: usize = 64 << 10;
+
 /// App 设置的日志回调。`ctx` 存成整数：裸指针不是 Send / Sync，指向什么、能不能跨线程用由 App 保证。
 #[derive(Clone, Copy)]
 struct Sink {
     log: LogFn,
     ctx: usize,
+    /// 只把不低于这个级别的交给回调（[`level_code`] 的数，越小越严重）。
+    level: i32,
 }
 
 /// 读锁在回调期间一直拿着：[`spectra_set_logger`] 替换回调时拿写锁，等正在进行的回调都结束才返回，
 /// 所以它返回后旧的 `ctx` 不会再被用到。
 static SINK: RwLock<Option<Sink>> = RwLock::new(None);
-/// 全局 subscriber 只能装一次，之后只换过滤规则。
+/// 全局 subscriber 只能装一次，之后只换过滤规则。装上了才有日志缓冲。
 static FILTER: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
 /// [`spectra_set_logger`] 整个过程串行：换回调和换过滤规则要一起生效。
 static SET_LOGGER: Mutex<()> = Mutex::new(());
 
 thread_local! {
-    /// 这个线程正在执行日志回调。回调里再产生的日志（比如回调调用了会报错的 FFI 函数）直接丢掉：
+    /// 这个线程正在执行日志回调。回调里再产生的日志（比如回调调用了会报错的 FFI 函数）不再交给回调：
     /// 再去拿 SINK 的读锁，碰上排队等写锁的 set_logger 就会死锁。
     static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
 }
 
-/// 每条日志一个 writer：fmt 层把整条日志写进来，drop 时交给回调。
-struct CallbackWriter {
-    level: i32,
-    buf: Vec<u8>,
-}
-
-impl io::Write for CallbackWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+/// 头文件里 `SPECTRA_LOG_*` 的数。
+fn level_code(level: LogLevel) -> i32 {
+    match level {
+        LogLevel::Error => 1,
+        LogLevel::Warn => 2,
+        LogLevel::Info => 3,
+        LogLevel::Debug => 4,
+        LogLevel::Trace => 5,
     }
 }
 
-impl Drop for CallbackWriter {
-    fn drop(&mut self) {
-        if IN_CALLBACK.get() {
-            return;
-        }
-        let Ok(sink) = SINK.read() else { return };
-        let Some(sink) = *sink else { return };
-        while self.buf.last() == Some(&b'\n') {
-            self.buf.pop();
-        }
-        let msg = to_cstring(std::mem::take(&mut self.buf));
-        IN_CALLBACK.set(true);
-        (sink.log)(sink.ctx as *mut c_void, self.level, msg.as_ptr());
-        IN_CALLBACK.set(false);
+/// 把一条日志交给 App 的回调（够级别的话）。
+fn forward(level: LogLevel, message: &str) {
+    if IN_CALLBACK.get() {
+        return;
     }
-}
-
-struct CallbackMakeWriter;
-
-impl<'a> MakeWriter<'a> for CallbackMakeWriter {
-    type Writer = CallbackWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        CallbackWriter {
-            level: 3,
-            buf: Vec::new(),
-        }
+    let Ok(sink) = SINK.read() else { return };
+    let Some(sink) = *sink else { return };
+    let level = level_code(level);
+    if level > sink.level {
+        return;
     }
-
-    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
-        let level = match *meta.level() {
-            Level::ERROR => 1,
-            Level::WARN => 2,
-            Level::INFO => 3,
-            Level::DEBUG => 4,
-            Level::TRACE => 5,
-        };
-        CallbackWriter {
-            level,
-            buf: Vec::new(),
-        }
-    }
+    let msg = to_cstring(message.as_bytes().to_vec());
+    IN_CALLBACK.set(true);
+    (sink.log)(sink.ctx as *mut c_void, level, msg.as_ptr());
+    IN_CALLBACK.set(false);
 }
 
 fn parse_filter(filter: Option<&str>) -> EnvFilter {
@@ -120,15 +93,11 @@ fn install_logger(filter: EnvFilter) {
         return;
     }
     let (filter, handle) = reload::Layer::new(filter);
-    let fmt = tracing_subscriber::fmt::layer()
-        .with_ansi(false)
-        .without_time()
-        .with_level(false)
-        .with_target(false)
-        .with_writer(CallbackMakeWriter);
     // 只装 tracing 的 subscriber，不接管 `log`（try_init 会顺带装 LogTracer，宿主已经有 log 的 logger 时，
     // 它在 subscriber 装好之后才失败，过滤规则就再也换不了）。别的代码已经装过 subscriber 时装不上，只能用别人的
-    let subscriber = tracing_subscriber::registry().with(filter).with(fmt);
+    let subscriber = tracing_subscriber::registry()
+        .with(filter)
+        .with(spectra::logs::layer(Some(LOGS.clone()), forward));
     if tracing::subscriber::set_global_default(subscriber).is_ok() {
         let _ = FILTER.set(handle);
         // panic 的信息也进日志，否则在 NE 里只能去翻系统日志
@@ -147,6 +116,7 @@ pub unsafe extern "C" fn spectra_set_logger(
     log: Option<LogFn>,
     ctx: *mut c_void,
     filter: *const c_char,
+    callback_level: i32,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: 调用方保证
@@ -156,9 +126,33 @@ pub unsafe extern "C" fn spectra_set_logger(
         *SINK.write().unwrap_or_else(|e| e.into_inner()) = log.map(|log| Sink {
             log,
             ctx: ctx as usize,
+            level: callback_level,
         });
         install_logger(filter);
     }));
+}
+
+/// 进程里最近的日志，`since` 之后的最多 `limit` 条，JSON（[`spectra::logs::LogPage`]），见 include/spectra.h。
+///
+/// # Safety
+/// `err` 为 NULL 或可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spectra_logs(
+    since: u64,
+    limit: u32,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    let result = guard(|| {
+        if FILTER.get().is_none() {
+            anyhow::bail!(
+                "日志缓冲没有装上（还没调用过 spectra_set_logger，或者进程里已经有别的 tracing subscriber）"
+            );
+        }
+        let page = LOGS.read(since, limit as usize, LOG_PAGE_BYTES);
+        Ok(to_cstring(serde_json::to_vec(&page)?).into_raw())
+    });
+    // SAFETY: 调用方保证
+    unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
 }
 
 // ---------- 配置 ----------
@@ -392,8 +386,9 @@ mod instance {
     /// 所有分组的状态，JSON 数组，内层的分组在前。只读内存，不等网络。格式见 `include/spectra.h`。
     ///
     /// # Safety
-    /// `instance` 是 [`spectra_start`] 返回的、还没 stop 过的句柄。同一个句柄上的 `spectra_groups`、
-    /// `spectra_select`、`spectra_probe`、`spectra_stop` 由调用方串行，`spectra_stop` 之后句柄失效。
+    /// `instance` 是 [`spectra_start`] 返回的、还没 stop 过的句柄。同一个句柄上的这些函数（`spectra_groups`、
+    /// `spectra_select`、`spectra_probe`、`spectra_connections`……）和 `spectra_stop` 由调用方串行，
+    /// `spectra_stop` 之后句柄失效。
     /// `err` 为 NULL 或可写。
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn spectra_groups(
@@ -441,6 +436,63 @@ mod instance {
         });
         // SAFETY: 调用方保证
         unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+    }
+
+    /// 连接表里 `since` 之后的变化，JSON（[`spectra::ConnectionPage`]），见 include/spectra.h。只读内存。
+    ///
+    /// # Safety
+    /// 同 [`spectra_groups`]。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn spectra_connections(
+        instance: *const Instance,
+        since: u64,
+        limit: u32,
+        with_active: bool,
+        err: *mut *mut c_char,
+    ) -> *mut c_char {
+        let result = guard(|| {
+            // SAFETY: 调用方保证
+            let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
+            let page = instance
+                .control
+                .connections(since, limit as usize, with_active);
+            Ok(to_cstring(serde_json::to_vec(&page)?).into_raw())
+        });
+        // SAFETY: 调用方保证
+        unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+    }
+
+    /// 请求关闭一条连接：受理了（还活跃）返回 1，没有这条活跃的连接返回 0，`instance` 为 NULL 返回 -1。
+    /// 受理不等于已经关闭。
+    ///
+    /// # Safety
+    /// 同 [`spectra_groups`]。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn spectra_close_connection(instance: *const Instance, id: u64) -> i32 {
+        catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: 调用方保证
+            match unsafe { instance.as_ref() } {
+                Some(instance) => i32::from(instance.control.close_connection(id)),
+                None => -1,
+            }
+        }))
+        .unwrap_or(-1)
+    }
+
+    /// 请求关闭现在所有的连接，返回受理了几条；`instance` 为 NULL 返回 -1。
+    ///
+    /// # Safety
+    /// 同 [`spectra_groups`]。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn spectra_close_all_connections(instance: *const Instance) -> i64 {
+        catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: 调用方保证
+            match unsafe { instance.as_ref() } {
+                Some(instance) => instance.control.close_all_connections() as i64,
+                None => -1,
+            }
+        }))
+        .unwrap_or(-1)
     }
 
     /// 把 selector 分组 `group` 切换到它的直接成员 `member`。成功返回 0，失败返回 -1。只写内存，不等网络。
@@ -745,6 +797,64 @@ route: { final: proxy }";
             unsafe { spectra_select(ptr::null(), group.as_ptr(), member.as_ptr(), &mut err) };
         assert_eq!(result, -1);
         assert!(take(err).contains("NULL"));
+        use super::instance::{
+            spectra_close_all_connections, spectra_close_connection, spectra_connections,
+        };
+        assert!(unsafe { spectra_connections(ptr::null(), 0, 10, true, &mut err) }.is_null());
+        assert!(take(err).contains("NULL"));
+        assert_eq!(unsafe { spectra_close_connection(ptr::null(), 1) }, -1);
+        assert_eq!(unsafe { spectra_close_all_connections(ptr::null()) }, -1);
+    }
+
+    /// 装上日志后：缓冲里有全部日志，回调只收够级别的；游标接着读。
+    #[test]
+    fn logs_api() {
+        extern "C" fn collect(ctx: *mut c_void, level: i32, msg: *const c_char) {
+            let seen = unsafe { &*(ctx as *const Mutex<Vec<(i32, String)>>) };
+            let msg = unsafe { CStr::from_ptr(msg) }.to_str().unwrap().to_string();
+            seen.lock().unwrap().push((level, msg));
+        }
+        let seen: &Mutex<Vec<(i32, String)>> = Box::leak(Box::new(Mutex::new(Vec::new())));
+        let filter = CString::new("info").unwrap();
+        let ctx = seen as *const _ as *mut c_void;
+        unsafe { spectra_set_logger(Some(collect), ctx, filter.as_ptr(), 2) };
+        tracing::info!("logs_api 一条 info");
+        tracing::warn!("logs_api 一条 warn");
+        tracing::debug!("logs_api 过滤掉的 debug");
+
+        let mut err = ptr::null_mut();
+        let page: serde_json::Value =
+            serde_json::from_str(&take(unsafe { spectra_logs(0, 1000, &mut err) })).unwrap();
+        let mine: Vec<&str> = page["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["message"].as_str().unwrap())
+            .filter(|m| m.starts_with("logs_api"))
+            .collect();
+        assert_eq!(mine, ["logs_api 一条 info", "logs_api 一条 warn"]);
+        let next = page["next"].as_u64().unwrap();
+        let later: serde_json::Value =
+            serde_json::from_str(&take(unsafe { spectra_logs(next, 1000, &mut err) })).unwrap();
+        assert!(
+            !later["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["message"].as_str().unwrap().starts_with("logs_api"))
+        );
+
+        unsafe { spectra_set_logger(None, ptr::null_mut(), ptr::null(), 0) };
+        let got = seen.lock().unwrap();
+        let mine: Vec<_> = got
+            .iter()
+            .filter(|(_, m)| m.starts_with("logs_api"))
+            .collect();
+        assert_eq!(
+            mine,
+            [&(2, "logs_api 一条 warn".to_string())],
+            "回调只收 WARN 以上"
+        );
     }
 
     #[cfg(target_vendor = "apple")]

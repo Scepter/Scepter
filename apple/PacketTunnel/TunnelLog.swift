@@ -8,7 +8,9 @@ private let rustLog: @convention(c) (UnsafeMutableRawPointer?, Int32, UnsafePoin
     sink.write(level, String(cString: message))
 }
 
-/// 扩展的日志：写进共享目录的日志文件（App 的「日志」页读它），WARN、ERROR 同时发到系统日志。
+/// 扩展的日志文件：内核的告警、错误（回调只收 WARN 以上，INFO 以下只进内核的日志缓冲，App 隧道连着时经 IPC 读，
+/// docs/design/connections.md 第 5 节），和扩展自己的生命周期日志。写进共享目录的文件，隧道没在运行时
+/// （启动失败、被系统停掉）App 也能读到；WARN、ERROR 同时发到系统日志。
 ///
 /// 内核的回调在它的工作线程上，这里只把这一行放进内存里的待写列表就返回；日志队列上一次取走所有待写的行，
 /// 一次写进文件。连接多的时候日志很密，逐行打开、加锁、写、关文件会占掉内核大部分 CPU（真机实测）。
@@ -41,7 +43,7 @@ final class TunnelLog {
 
     func install(filter: String? = nil) {
         // shared 在扩展进程内常驻。替换或清除回调时 Rust 会等待正在执行的回调返回。
-        spectra_set_logger(rustLog, Unmanaged.passUnretained(self).toOpaque(), filter)
+        spectra_set_logger(rustLog, Unmanaged.passUnretained(self).toOpaque(), filter, SPECTRA_LOG_WARN)
     }
 
     func write(_ level: Int32, _ message: String) {

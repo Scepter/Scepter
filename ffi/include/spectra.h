@@ -11,6 +11,7 @@
 #ifndef SPECTRA_H
 #define SPECTRA_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -34,12 +35,22 @@ typedef void (*spectra_log_fn)(void *ctx, int32_t level, const char *msg);
 // 不能在回调里调用 spectra_stop：它要等内核的线程结束，而回调就在内核的线程上，会永远等下去。
 typedef void (*spectra_exit_fn)(void *ctx, const char *msg);
 
-// 设置日志回调。全局只有一个，可以重复调用替换；`log` 为 NULL 时不再输出日志。
-// `filter` 是 RUST_LOG 的写法（比如 "info"、"spectra=debug"），NULL 时用 "info"。
-// 进程里已经有别的 tracing subscriber 时装不上，回调不会被调用；过滤规则同时会设置 Rust `log` crate 的全局级别
-// （只影响同一进程里也用 Rust `log` 的代码）。
+// 装上日志，设置日志回调。第一次调用时装上进程里的日志缓冲（spectra_logs 读它），之后可以重复调用替换回调和规则；
+// `log` 为 NULL 时不再调用回调（缓冲照样记）。
+// `filter` 是 RUST_LOG 的写法（比如 "info"、"spectra=debug"），NULL 时用 "info"：决定记下哪些日志。
+// `callback_level` 是 SPECTRA_LOG_*：只有不低于这个级别的才交给回调（比如 SPECTRA_LOG_WARN 只收告警和错误，
+// INFO 只进缓冲，不跨 FFI）。
+// 进程里已经有别的 tracing subscriber 时装不上，回调不会被调用，spectra_logs 报错。
 // 它会等正在进行的回调都结束才返回，返回后旧的 `ctx` 不会再被用到。
-void spectra_set_logger(spectra_log_fn log, void *ctx, const char *filter);
+void spectra_set_logger(spectra_log_fn log, void *ctx, const char *filter, int32_t callback_level);
+
+// 进程里最近的日志（2048 条、256 KiB，满了挤掉最旧的；不属于某个 instance，启动失败的日志也在），
+// `since` 之后的，最多 `limit` 条（至少 1 条），消息合计约 64 KiB。第一次传 0，之后传上一次的 next。
+// 设计见 docs/design/connections.md 第 5 节。用 spectra_string_free 释放；失败返回 NULL，错误写进 *err：
+// {"records":[{"seq":12,"time":1733000000000,"level":"info","message":"..."}],"next":12,"gap":false,"more":false}
+// time 是 Unix 毫秒；level 是 error、warn、info、debug、trace。gap：since 之后有日志已经被挤掉了。
+// more：还没读完，马上再读一次。since 比最后一条还大（比如别的进程的游标）时当成 0。可以在任何线程上调用。
+char *spectra_logs(uint64_t since, uint32_t limit, char **err);
 
 // 配置里没写的项用这个平台的默认值，spectra_tun_settings 和 spectra_start 一样：tun 的 mtu 默认 4064；
 // iOS 上 limits 默认是内存受限环境的取值（docs/design/README.md 第 4.7 节），macOS 上和桌面一样。
@@ -88,7 +99,7 @@ spectra_instance *spectra_start(const char *config, const char *selections, int3
                                 spectra_exit_fn on_exit, void *exit_ctx, char **err);
 
 // 同一个 instance 上的 spectra_groups、spectra_select、spectra_probe、spectra_network_changed、spectra_stats、
-// spectra_stop 必须由调用方串行
+// spectra_connections、spectra_close_connection、spectra_close_all_connections、spectra_stop 必须由调用方串行
 // （比如都放在同一个串行队列上），spectra_stop 之后 instance 失效。内核因为出错自己停下后（on_exit 之后），
 // 在 spectra_stop 之前仍然可以调用。它们只读写内存，不等网络（耗时和分组的成员数成正比，还会写日志），
 // 可以在任何线程上调用（内核的回调里除外）。
@@ -133,6 +144,28 @@ void spectra_network_changed(const spectra_instance *instance);
 // *_rejects 是启动以来名额满了被拒绝的累计次数，其余是计数（udp_buffer 是字节）。各项分别读取，不是同一瞬间的快照。
 // 和 spectra_groups 一样要和同一个 instance 上的其他调用串行。
 char *spectra_stats(const spectra_instance *instance, char **err);
+
+// 连接表（docs/design/connections.md）：`since` 之后打开、更新、关闭了的连接，最多 `limit` 条（至少 1 条），
+// `with_active` 时附上所有活跃连接的计数。第一次传 0，之后传上一次的 next；换了 instance 从 0 读。
+// 用 spectra_string_free 释放；失败返回 NULL，错误写进 *err：
+// {"connections":[{"id":7,"network":"tcp","inbound":"tun","source":"172.19.0.1:50000",
+//    "destination":"198.18.0.3:443","domain":"example.com","domainSource":"fake-ip","override":"..",
+//    "resolved":{"ips":["1.2.3.4"],"server":"dns"},"rule":"#3 domain=+.example.com","chain":["proxy","hk"],
+//    "upload":1200,"download":53000,"start":1733000000000,"phase":"active",
+//    "end":1733000005000,"reason":"closed","error":".."}],
+//  "next":42,"more":false,"gap":false,"active":[[7,1200,53000],[9,80,null]]}
+// domain、domainSource、override、resolved、rule、end、reason、error 没有时不出现。phase 是 connecting、active
+// 或 closed；reason 是 done、error、closed、idle、network-changed、stopped。download 为 null：没法按这条连接算
+// （共用通道的 UDP flow）。gap：since 之后有关闭记录被挤掉了。active 是 [id, upload, download]，按 id 排。
+char *spectra_connections(const spectra_instance *instance, uint64_t since, uint32_t limit, bool with_active,
+                          char **err);
+
+// 请求关闭一条连接（TCP 连接或 UDP flow）：受理了返回 1，没有这条活跃的连接返回 0，`instance` 为 NULL 返回 -1。
+// 受理不等于已经关闭：连接结束后出现在 spectra_connections 的关闭记录里（reason 为 closed）。
+int32_t spectra_close_connection(const spectra_instance *instance, uint64_t id);
+
+// 请求关闭现在所有的连接，返回受理了几条；`instance` 为 NULL 返回 -1。之后新来的连接不受影响。
+int64_t spectra_close_all_connections(const spectra_instance *instance);
 
 // 停止并等它真正结束，然后释放 `instance`。会阻塞，不要在主线程调用。
 // 内核已经因为出错停下（on_exit 已调用）时也要调用它来释放（在 on_exit 之外的线程上）。每个 instance 只能调用一次。

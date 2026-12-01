@@ -138,6 +138,8 @@ impl Instance {
     ///
     /// 先撤销对系统的修改（路由不再指向 TUN），再停入站。
     pub async fn stop(mut self) {
+        // 之后结束的连接在连接表里记成"内核停止"
+        self.tunnel.connections().stopping();
         #[cfg(desktop)]
         self.takeovers.clear();
         // 调度器先停：它被取消后不会再开始新的测试；进行中的测试跟着它的 JoinSet 一起取消

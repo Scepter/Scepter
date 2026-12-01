@@ -45,7 +45,8 @@ xcrun devicectl device copy to --device '<UDID>' \
 
 1. iOS 同时只能连接一个 VPN。先断开 Shadowrocket 等其他 VPN，再在 Spectra 点「启动」。首次启动时允许系统添加 VPN 配置，等状态变为「已连接」。
 2. 在真机上用 Safari 打开 `http://1.1.1.1/cdn-cgi/trace`，确认页面显示 `ip=` 等字段。再打开一个 DNS 尚未缓存的域名，触发系统 DNS 查询。
-3. 打开「日志」，对照请求时间核对以下片段。直连 TCP 行的目标应为 `1.1.1.1`。
+3. 打开「日志」的「实时」，对照请求时间核对以下片段（隧道的启动、停止在「文件」里）。直连 TCP 行的目标应为 `1.1.1.1`。
+   「连接」页里能看到同样的连接：命中的规则、出站链和字节数。
 
    ```text
    入站 tun-in 接管 App 的 TUN 网卡 utunN，地址 [172.19.0.1/30]
@@ -54,7 +55,7 @@ xcrun devicectl device copy to --device '<UDID>' \
    [tun-in] udp ... => 172.19.0.2:53 -> hijack-dns
    ```
 
-可用以下命令把日志取回 Mac。
+日志文件只有告警、错误和隧道的启动、停止（内核的全部日志在扩展进程的缓冲里，经「实时」看）。可用以下命令把文件取回 Mac。
 
 ```sh
 xcrun devicectl device copy from --device '<UDID>' \

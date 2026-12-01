@@ -5,7 +5,8 @@ import Foundation
 
 enum TunnelIPC {
     /// 协议版本。App 更新后旧的扩展进程会一直跑到隧道重启，两边版本不同是正常情况：扩展回 `unsupported`。
-    static let version = 1
+    /// 2：加了连接表和日志（docs/design/connections.md）。
+    static let version = 2
 }
 
 /// 扩展每次成功启动内核时生成，停止时丢掉。带状态的回复都带着它。
@@ -41,11 +42,21 @@ enum TunnelCommand: Codable, Sendable {
     case select(group: String, member: String)
     /// 测一轮分组，测完（或者中断）才回复，测完时带新的快照。
     case probe(group: String)
+    /// 读连接表 `since` 之后的变化，`active` 时附上所有活跃连接的计数（docs/design/connections.md 第 4 节）。
+    case connections(since: UInt64, limit: Int, active: Bool)
+    /// 请求关闭一条连接。受理不等于已经关闭。
+    case closeConnection(id: UInt64)
+    /// 请求关闭现在所有的连接。
+    case closeAllConnections
+    /// 读扩展进程的日志缓冲 `since` 之后的日志。
+    case logs(since: UInt64, limit: Int)
 
     /// 有副作用：必须带 run。
     var mutates: Bool {
-        if case .groups = self { return false }
-        return true
+        switch self {
+        case .groups, .connections, .logs: false
+        case .select, .probe, .closeConnection, .closeAllConnections: true
+        }
     }
 
     /// 日志里的名字（不带分组、成员名）。
@@ -54,6 +65,10 @@ enum TunnelCommand: Codable, Sendable {
         case .groups: "groups"
         case .select: "select"
         case .probe: "probe"
+        case .connections: "connections"
+        case .closeConnection: "closeConnection"
+        case .closeAllConnections: "closeAllConnections"
+        case .logs: "logs"
         }
     }
 }
@@ -69,6 +84,12 @@ enum TunnelResult: Codable, Sendable {
     /// 切换已经生效。`saveError` 不为空时没能写进选择文件，下次启动不会用这个选择。
     /// `snapshot` 是切换、保存之后取的一次采样（取不到时是 nil）：外层自动分组由内核异步重新算，可能还没跟上。
     case selected(snapshot: GroupsSnapshot?, saveError: String?)
+    /// 连接表的一页，属于 `run` 这次运行（游标也属于它）。
+    case connections(run: RunInfo, page: ConnectionPage)
+    /// 关闭请求受理了几条（单条的是 0 或 1：0 是它已经不活跃了）。
+    case closing(accepted: Int)
+    /// 日志的一页。日志缓冲属于扩展进程，不属于某次运行：`process` 换了，游标就作废了，从 0 读。
+    case logs(process: UUID, page: LogPage)
     case failure(TunnelFailure)
 }
 

@@ -24,6 +24,7 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::JoinSet;
 
 use self::mapping::Mapping;
+use super::connections::Handle;
 use super::{Reject, Tunnel};
 use crate::dial::{self, Held};
 use crate::dns::Via;
@@ -152,7 +153,7 @@ impl UdpSession {
         let reset = tunnel.reset_signal();
         self.dns.spawn(self.tunnel.clone().track(async move {
             tokio::select! {
-                () = answer_dns(&tunnel, &inbound, client, Address::Ip(dst), query, &replies) => {}
+                () = answer_dns(&tunnel, &inbound, client, Address::Ip(dst), query, &replies, None) => {}
                 () = reset => {}
             }
         }));
@@ -187,7 +188,8 @@ fn hold(tunnel: &Tunnel, payload: &[u8]) -> Option<Held> {
 }
 
 /// 回答一个被劫持的 DNS 查询，应答交给会话，发送方是 `dst`（客户端原来的目标）。
-/// 查询期间一直占着它的预算。
+/// 查询期间一直占着它的预算。`conn` 是查询所属的 flow 的记录（TUN 的 `system-dns` 没有）：
+/// 应答记进它的下行；等上游回答期间它被关闭了，应答就不交了。
 async fn answer_dns(
     tunnel: &Tunnel,
     inbound: &str,
@@ -195,15 +197,24 @@ async fn answer_dns(
     dst: Address,
     query: Held,
     replies: &mpsc::Sender<Reply>,
+    conn: Option<&Handle>,
 ) {
-    match tunnel.dns.exchange(query.data(), inbound, Via::Udp).await {
-        Ok(answer) => deliver(replies, tunnel, client, dst, &answer),
+    let answer = match tunnel.dns.exchange(query.data(), inbound, Via::Udp).await {
+        Ok(answer) => answer,
         // 一个查询失败不影响其他查询；客户端自己会重试
-        Err(e) => tracing::debug!("{client} 的 DNS 查询失败: {e}"),
+        Err(e) => return tracing::debug!("{client} 的 DNS 查询失败: {e}"),
+    };
+    if conn.is_some_and(Handle::close_requested) {
+        return;
+    }
+    if deliver(replies, tunnel, client, dst, &answer)
+        && let Some(conn) = conn
+    {
+        conn.download(answer.len());
     }
 }
 
-/// 把一个回包交给会话。不等待：队列满了或者预算不够就丢，UDP 本来就可能丢包。
+/// 把一个回包交给会话，返回交出去了没有。不等待：队列满了或者预算不够就丢，UDP 本来就可能丢包。
 /// 会话已经关闭时也丢掉，映射马上会被取消。
 fn deliver(
     replies: &mpsc::Sender<Reply>,
@@ -211,13 +222,19 @@ fn deliver(
     client: SocketAddr,
     from: Address,
     data: &[u8],
-) {
+) -> bool {
     let Some(data) = Held::new(&tunnel.udp_buffer, data) else {
-        return tunnel.reject(Reject::UdpBuffer);
+        tunnel.reject(Reject::UdpBuffer);
+        return false;
     };
     let reply = Reply { client, from, data };
-    if let Err(TrySendError::Full(_)) = replies.try_send(reply) {
-        tunnel.reject(Reject::UdpReplyQueue);
+    match replies.try_send(reply) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            tunnel.reject(Reject::UdpReplyQueue);
+            false
+        }
+        Err(TrySendError::Closed(_)) => false,
     }
 }
 
@@ -307,5 +324,114 @@ route: {{ final: direct }}",
         .await
         .expect("reset 后查询应该结束、还回预算");
         assert!(session.dns.try_join_next().is_some(), "任务已经结束");
+    }
+
+    /// UDP flow 进连接表：上行按交出去的字节算，共用通道的下行是未知；请求关闭删掉 flow，下一个包是新记录。
+    #[tokio::test]
+    async fn udp_flow_is_tracked_and_closable() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let (n, from) = echo.recv_from(&mut buf).await.unwrap();
+                echo.send_to(&buf[..n], from).await.unwrap();
+            }
+        });
+        let tunnel = tunnel("");
+        let mut session = tunnel.udp_session("in".into());
+        let dst = Address::Ip(echo_addr);
+        session.submit(addr(), dst.clone(), b"ping");
+        let reply = tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap();
+        assert_eq!(reply.data(), b"ping");
+
+        let page = tunnel.connections().read(0, 10, true);
+        let flow = page.connections.last().unwrap().clone();
+        assert_eq!(
+            (flow.phase, flow.upload, flow.download),
+            ("active", 4, None)
+        );
+        assert_eq!(flow.chain, ["direct"]);
+        assert_eq!(flow.rule.as_deref(), Some("final"));
+
+        assert!(tunnel.connections().close(flow.id));
+        // 映射在自己的任务里处理关闭请求；会话要一直有人收，映射才转得动
+        let closed = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let page = tunnel.connections().read(page.next, 10, true);
+                if let Some(c) = page.connections.iter().find(|c| c.id == flow.id) {
+                    return c.clone();
+                }
+                tokio::select! {
+                    _ = session.recv() => {}
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .expect("flow 被删掉");
+        assert_eq!(closed.reason, Some(crate::tunnel::Reason::Closed));
+
+        session.submit(addr(), dst, b"again");
+        tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap();
+        let active = tunnel.connections().read(0, 10, true).active.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_ne!(active[0].0, flow.id, "新的 flow 是新记录");
+    }
+
+    /// 劫持的 DNS flow 在等上游回答时被关闭：迟到的应答不再交给客户端，关闭记录的字节也不变。
+    #[tokio::test]
+    async fn closed_dns_flow_drops_late_answer() {
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://{}' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ rules: [{{ match: {{ port: 53 }}, action: hijack-dns }}], final: direct }}",
+            upstream.local_addr().unwrap()
+        );
+        let config = crate::config::Config::parse(&text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let mut session = tunnel.udp_session("in".into());
+        let mut query = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7];
+        query.extend_from_slice(b"example\x03com\x00\x00\x01\x00\x01");
+        let dst = Address::Ip("10.0.0.53:53".parse().unwrap());
+        session.submit(addr(), dst, &query);
+
+        // 查询到了上游，先不回答
+        let mut buf = [0u8; 512];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(5), upstream.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let id = tunnel.connections().read(0, 10, true).active.unwrap()[0].0;
+        assert!(tunnel.connections().close(id));
+        // 关闭由映射处理；会话要有人收，映射才转得动
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while tunnel.connections().read(0, 10, true).active.unwrap().len() == 1 {
+                tokio::select! {
+                    _ = session.recv() => panic!("还没回答"),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .expect("flow 被删掉");
+
+        let mut answer = buf[..n].to_vec();
+        answer[2] |= 0x80;
+        upstream.send_to(&answer, from).await.unwrap();
+        let late = tokio::time::timeout(Duration::from_millis(300), session.recv()).await;
+        assert!(late.is_err(), "关闭之后的应答不交给客户端");
+        let closed = &tunnel.connections().read(0, 10, true).connections[0];
+        assert_eq!(closed.reason, Some(crate::tunnel::Reason::Closed));
+        assert_eq!(
+            (closed.upload, closed.download),
+            (query.len() as u64, Some(0))
+        );
     }
 }

@@ -4,14 +4,17 @@
 //! 2. 入站向客户端回复成功（socks5 要等连上之后才能回复，所以要分成两步）
 //! 3. [`Tunnel::serve`]：在客户端和对端之间转发，直到连接结束
 //!
-//! 连接统计、"关闭所有连接"（[`Tunnel::reset`]）也放在这里，入站不用各自实现。
+//! 连接统计、连接表（[`connections`]）、"关闭所有连接"（[`Tunnel::reset`]）也放在这里，入站不用各自实现。
 //!
 //! UDP 没有连接，按 flow 处理，见 [`udp`]。
 //!
 //! 内核起的任务都经过 [`Tunnel::track`] 登记，[`Instance::stop`](crate::Instance::stop) 靠它等所有任务真正结束。
 
+mod connections;
 mod rejects;
 mod udp;
+
+pub use self::connections::{ConnectionInfo, ConnectionPage, Reason};
 
 pub use self::udp::UdpSession;
 
@@ -21,10 +24,11 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TrackedFuture;
 
+use self::connections::{Connections, Counted, DomainSource, Handle, Registration, Route};
 pub use self::rejects::Reject;
 use self::rejects::Rejects;
 use crate::config::LimitsConfig;
@@ -79,6 +83,7 @@ pub struct Tunnel {
     limits: Limits,
     /// [`reset`](Self::reset) 时发一次，正在转发的连接、UDP 映射收到后结束。
     resets: watch::Sender<()>,
+    connections: Arc<Connections>,
 }
 
 struct Limits {
@@ -103,6 +108,12 @@ pub enum Peer {
     Remote(Stream),
     /// 被劫持的 DNS 查询，由 DNS 模块回答。
     Dns,
+}
+
+/// [`Tunnel::connect`] 的结果：对端，和这条连接在连接表里的登记（交给 [`Tunnel::serve`]，转发结束时关账）。
+pub struct Connected {
+    peer: Peer,
+    conn: Registration,
 }
 
 impl Tunnel {
@@ -147,6 +158,7 @@ impl Tunnel {
                 tcp_connections: limits.tcp_connections,
             },
             resets: watch::Sender::new(()),
+            connections: Arc::default(),
         }
     }
 
@@ -216,6 +228,11 @@ impl Tunnel {
         &self.dns
     }
 
+    /// 连接表，见 [`connections`]。
+    pub fn connections(&self) -> &Connections {
+        &self.connections
+    }
+
     #[cfg(test)]
     pub fn dns_arc(&self) -> &Arc<Dns> {
         &self.dns
@@ -244,13 +261,35 @@ impl Tunnel {
         self.rejects.note(kind);
     }
 
-    /// 整个过程（路由时的解析、出站的解析、TCP 连接、代理握手）共用一个时限。
-    pub async fn connect(&self, meta: &mut Metadata) -> io::Result<Peer> {
+    /// 登记进连接表，路由并连上对端。整个过程（路由时的解析、出站的解析、TCP 连接、代理握手）共用一个时限。
+    /// 期间被请求关闭（[`Control::close_connection`](crate::Control::close_connection)）就停下。
+    pub async fn connect(&self, meta: &mut Metadata) -> io::Result<Connected> {
+        let mut conn = self.connections.open(meta, Arc::new(Notify::new()));
+        let handle = conn.handle().clone();
+        let result = tokio::select! {
+            result = self.establish(meta, &handle) => result,
+            () = handle.closed() => Err(closed()),
+        };
+        match result {
+            Ok(peer) => {
+                handle.established(true);
+                // 没走到 serve 就结束（比如 socks5 回复成功时客户端断了）算出错；serve 会改成实际的结果
+                conn.fail(&"还没开始转发就结束了");
+                Ok(Connected { peer, conn })
+            }
+            Err(e) => {
+                conn.fail(&e);
+                Err(e)
+            }
+        }
+    }
+
+    async fn establish(&self, meta: &mut Metadata, conn: &Handle) -> io::Result<Peer> {
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         let timed_out = |meta: &Metadata| {
             io::Error::new(io::ErrorKind::TimedOut, format!("连接 {} 超时", meta.dst))
         };
-        let target = match tokio::time::timeout_at(deadline, self.route(meta)).await {
+        let target = match tokio::time::timeout_at(deadline, self.route(meta, conn)).await {
             Ok(target) => target?,
             Err(_) => return Err(timed_out(meta)),
         };
@@ -279,24 +318,24 @@ impl Tunnel {
         result.map(Peer::Remote)
     }
 
-    /// 路由，是分组的话选到节点，记一条日志。TCP 连接和 UDP flow 共用。
+    /// 路由，是分组的话选到节点，结果记进连接表（`conn`）和日志。TCP 连接和 UDP flow 共用。
     /// 只在这里选一次：之后拨号、建 UDP 通道、解析目标都用选出来的节点，期间切换选择也不影响它
     /// （docs/design/groups.md 3.1）。
     ///
     /// 路由前先反查一次目标 IP（[`Dns::reverse`]）：假 IP 换回域名，之后和客户端直接给出域名一样处理
     /// （UDP 的 flow 仍按假 IP 记，回包换回假 IP，见 udp/mapping.rs）；查不到映射的假 IP 不能猜，拒绝。
     /// 真实 IP 的反查结果只记成提示。
-    async fn route(&self, meta: &mut Metadata) -> io::Result<Target> {
-        // 日志要的原目标、反查结果只在要记日志时才复制和格式化：每条新连接、每个新的 UDP flow 都走这里
-        let log = tracing::enabled!(tracing::Level::INFO);
-        // 反查、规则（override）都可能改写目标，日志里都要
-        let original = log.then(|| meta.dst.clone());
+    async fn route(&self, meta: &mut Metadata, conn: &Handle) -> io::Result<Target> {
+        // 反查、规则（override）都可能改写目标，连接表和日志都要原来的
+        let original = meta.dst.clone();
+        let mut domain = None;
         if let Address::Ip(addr) = meta.dst {
             match self.dns.reverse(addr.ip()) {
                 Reversed::None => {}
-                Reversed::Fake(Some((domain, lease))) => {
-                    meta.dst = Address::Domain(domain.to_string(), addr.port());
+                Reversed::Fake(Some((name, lease))) => {
+                    meta.dst = Address::Domain(name.to_string(), addr.port());
                     meta.fake = Some(lease);
+                    domain = Some((name, DomainSource::FakeIp));
                 }
                 Reversed::Fake(None) => {
                     tracing::info!(
@@ -310,82 +349,80 @@ impl Tunnel {
                         format!("假 IP {} 没有对应的域名", addr.ip()),
                     ));
                 }
-                Reversed::Hint(domain) => meta.domain_hint = Some(domain),
+                Reversed::Hint(name) => {
+                    meta.domain_hint = Some(name.clone());
+                    domain = Some((name, DomainSource::Hint));
+                }
             }
         }
-        // 规则 override 时提示会清掉，日志要的是路由前的
-        let restored = log.then(|| (meta.dst.clone(), meta.domain_hint.clone()));
-        let action = self.router.route(meta, &self.dns).await;
+        // 规则 override 时会换掉目标，记下换之前的
+        let restored = meta.dst.clone();
+        let (action, rule) = self.router.route(meta, &self.dns).await;
         let target = match action {
             Action::Forward(outbound) => outbound.pick().map(Target::Forward),
             Action::HijackDns => Ok(Target::Dns),
         };
-        if let (Some(original), Some((restored, hint))) = (original, restored) {
-            self.log_route(meta, &original, &restored, hint, action, &target);
+        let route = Route {
+            domain,
+            override_dst: (meta.dst != restored).then(|| meta.dst.clone()),
+            resolved: meta
+                .resolved
+                .as_ref()
+                .map(|r| Route::resolved(&r.ips, &r.server.tag)),
+            rule: rule.clone(),
+            chain: match &target {
+                Ok(Target::Forward(picked)) => picked
+                    .groups
+                    .iter()
+                    .map(|g| g.tag().to_string())
+                    .chain([picked.node.tag.clone()])
+                    .collect(),
+                Ok(Target::Dns) => vec![action.to_string()],
+                Err(_) => Vec::new(),
+            },
+        };
+        if tracing::enabled!(tracing::Level::INFO) {
+            log_route(meta, &original, &route, action, &target);
         }
+        conn.routed(route);
         target
     }
 
-    /// 记一条路由日志：原目标，反查（fake-ip 换回的域名、real-ip 提示）、override 之后的目标，结果。
-    fn log_route(
+    /// 在客户端和对端之间转发，直到连接结束（或者被请求关闭），按结束的方式关账。
+    /// 字节数按客户端这一侧算（[`Counted`]）。
+    pub async fn serve<S>(
         &self,
-        m: &Metadata,
-        original: &Address,
-        restored: &Address,
-        hint: Option<Arc<str>>,
-        action: &Action,
-        target: &io::Result<Target>,
-    ) {
-        let mut dst = original.to_string();
-        if restored != original {
-            dst.push_str(&format!(" (fake-ip {restored})"));
-        } else if let Some(hint) = hint {
-            dst.push_str(&format!(" (hint {hint})"));
-        }
-        if m.dst != *restored {
-            dst.push_str(&format!(" (override {})", m.dst));
-        }
-        let action = match (action, target) {
-            (_, Ok(Target::Forward(picked))) => picked.to_string(),
-            (Action::Forward(outbound), Err(e)) => format!("{} ({e})", outbound.tag()),
-            _ => action.to_string(),
-        };
-        match &m.resolved {
-            Some(r) => tracing::info!(
-                "[{}] {} {} => {dst} ({:?} @{}) -> {action}",
-                m.inbound,
-                m.network,
-                m.source,
-                r.ips,
-                r.server.tag
-            ),
-            None => tracing::info!(
-                "[{}] {} {} => {dst} -> {action}",
-                m.inbound,
-                m.network,
-                m.source
-            ),
-        }
-    }
-
-    /// 在客户端和对端之间转发，直到连接结束。
-    pub async fn serve<S>(&self, meta: &Metadata, peer: Peer, client: &mut S) -> io::Result<()>
+        meta: &Metadata,
+        connected: Connected,
+        client: &mut S,
+    ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        match peer {
+        let Connected { peer, mut conn } = connected;
+        // 开始转发了：connect 预设的"还没开始转发"不再适用。被 abort（内核停止）时就按 done / stopped 记
+        conn.end(Reason::Done);
+        let handle = conn.handle().clone();
+        let mut client = Counted::new(client, &handle);
+        let result = match peer {
             // 一边关闭写方向后，另一个方向继续转发，直到两边都结束
-            Peer::Remote(mut remote) => {
-                tokio::select! {
-                    copied = tokio::io::copy_bidirectional(client, &mut remote) => copied.map(drop),
-                    () = self.reset_signal() => Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "网络变了，关闭连接",
-                    )),
+            Peer::Remote(mut remote) => tokio::select! {
+                copied = tokio::io::copy_bidirectional(&mut client, &mut remote) => copied.map(drop),
+                () = self.reset_signal() => {
+                    conn.end(Reason::NetworkChanged);
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "网络变了，关闭连接"));
                 }
-            }
-            Peer::Dns => self.serve_dns(meta, client).await,
+                () = handle.closed() => Err(closed()),
+            },
+            Peer::Dns => tokio::select! {
+                result = self.serve_dns(meta, &mut client) => result,
+                () = handle.closed() => Err(closed()),
+            },
+        };
+        if let Err(e) = &result {
+            conn.fail(e);
         }
+        result
     }
 
     /// 在 TCP 上回答 DNS 查询（RFC 1035 4.2.2）：每个报文前面有 2 字节的长度。
@@ -424,6 +461,45 @@ impl Tunnel {
     }
 }
 
+/// 连接被宿主关闭时返回的错误。
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "连接被关闭")
+}
+
+/// 记一条路由日志：原目标，反查（fake-ip 换回的域名、real-ip 提示）、override 之后的目标，解析结果，选到的出站。
+fn log_route(
+    m: &Metadata,
+    original: &Address,
+    route: &Route,
+    action: &Action,
+    target: &io::Result<Target>,
+) {
+    let mut dst = original.to_string();
+    match &route.domain {
+        Some((name, DomainSource::FakeIp)) => dst.push_str(&format!(" (fake-ip {name})")),
+        Some((name, DomainSource::Hint)) => dst.push_str(&format!(" (hint {name})")),
+        None => {}
+    }
+    if let Some(to) = &route.override_dst {
+        dst.push_str(&format!(" (override {to})"));
+    }
+    if let Some((ips, server)) = &route.resolved {
+        dst.push_str(&format!(" ({ips:?} @{server})"));
+    }
+    let action = match (action, target) {
+        (_, Ok(Target::Forward(picked))) => picked.to_string(),
+        (Action::Forward(outbound), Err(e)) => format!("{} ({e})", outbound.tag()),
+        _ => action.to_string(),
+    };
+    tracing::info!(
+        "[{}] {} {} => {dst} -> {action} [{}]",
+        m.inbound,
+        m.network,
+        m.source,
+        route.rule
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,9 +522,11 @@ route: { final: direct }";
             tokio::spawn(async move {
                 // 两头都开着、不发东西，连接自己不会结束
                 let _ends = (client_end, remote_end);
-                tunnel
-                    .serve(&meta, Peer::Remote(Box::new(remote)), &mut client)
-                    .await
+                let connected = Connected {
+                    peer: Peer::Remote(Box::new(remote)),
+                    conn: tunnel.connections.open(&meta, Arc::new(Notify::new())),
+                };
+                tunnel.serve(&meta, connected, &mut client).await
             })
         };
         let first = serve(tunnel.clone());
@@ -541,7 +619,8 @@ route:
             addr,
             Address::Domain(domain.into(), 443),
         );
-        let Ok(Target::Forward(picked)) = tunnel.route(&mut meta).await else {
+        let conn = tunnel.connections.open(&meta, Arc::new(Notify::new()));
+        let Ok(Target::Forward(picked)) = tunnel.route(&mut meta, conn.handle()).await else {
             panic!("应该转发")
         };
         (picked.node.tag.to_string(), meta)
@@ -638,7 +717,7 @@ route:
             Address::Domain("v.test".into(), port),
         );
         let peer = tunnel.connect(&mut meta).await.expect("靠补查的 AAAA 连上");
-        assert!(matches!(peer, Peer::Remote(_)));
+        assert!(matches!(peer.peer, Peer::Remote(_)));
         listener.accept().await.unwrap();
         assert_eq!(
             *asked.lock().unwrap(),
@@ -725,5 +804,106 @@ route:
         listener.accept().await.unwrap();
         assert_eq!(*route_asked.lock().unwrap(), vec![28, 1]);
         assert!(dial_asked.lock().unwrap().is_empty(), "不问拨号的服务器");
+    }
+
+    /// TCP 连接进连接表：命中的规则、出站链、两个方向的字节；请求关闭让转发结束，记成 closed。
+    #[tokio::test]
+    async fn tcp_connection_is_tracked_and_closable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                stream.write_all(&buf[..n]).await.unwrap();
+            }
+        });
+        let (dns, _) = recording_dns(None, None).await;
+        let rules = format!("[{{ match: {{ port: {} }}, outbound: a }}]", addr.port());
+        let tunnel = tunnel_with(dns, &rules);
+        let source = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new("in".into(), Network::Tcp, source, Address::Ip(addr));
+        let connected = tunnel.connect(&mut meta).await.unwrap();
+        let (mut client, mut user) = tokio::io::duplex(64);
+        let serving = {
+            let tunnel = tunnel.clone();
+            tokio::spawn(async move { tunnel.serve(&meta, connected, &mut client).await })
+        };
+        user.write_all(b"hello").await.unwrap();
+        let mut echo = [0u8; 5];
+        user.read_exact(&mut echo).await.unwrap();
+
+        let page = tunnel.connections().read(0, 10, true);
+        let c = &page.connections[0];
+        assert_eq!(c.phase, "active");
+        assert_eq!(
+            c.rule.as_deref(),
+            Some(format!("#1 port={}", addr.port()).as_str())
+        );
+        assert_eq!(c.chain, ["a"]);
+        assert_eq!((c.upload, c.download), (5, Some(5)));
+
+        assert!(tunnel.connections().close(c.id));
+        let e = tokio::time::timeout(Duration::from_secs(1), serving)
+            .await
+            .expect("关闭请求让转发结束")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+        let page = tunnel.connections().read(page.next, 10, true);
+        assert_eq!(page.connections[0].reason, Some(Reason::Closed));
+        assert_eq!(page.connections[0].error, None, "关闭不带错误文本");
+        assert!(page.active.unwrap().is_empty());
+    }
+
+    /// 转发中的连接被 abort（内核停止）：记成 stopped，不是"还没开始转发"。
+    #[tokio::test]
+    async fn aborted_relay_is_stopped() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+            drop(stream);
+        });
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(dns, "[]");
+        let source = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new("in".into(), Network::Tcp, source, Address::Ip(addr));
+        let connected = tunnel.connect(&mut meta).await.unwrap();
+        let (mut client, _user) = tokio::io::duplex(64);
+        let serving = {
+            let tunnel = tunnel.clone();
+            tokio::spawn(async move { tunnel.serve(&meta, connected, &mut client).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tunnel.connections().stopping();
+        serving.abort();
+        let _ = serving.await;
+        let c = &tunnel.connections().read(0, 10, true).connections[0];
+        assert_eq!(
+            (c.reason, c.error.as_deref()),
+            (Some(Reason::Stopped), None)
+        );
+    }
+
+    /// 路由失败（假 IP 没有映射这类）也留一条关闭记录，带着错误。
+    #[tokio::test]
+    async fn failed_connect_is_recorded() {
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(dns, "[]");
+        // 端口 1 上没有服务
+        let dst = Address::Ip("127.0.0.1:1".parse().unwrap());
+        let mut meta = Metadata::new(
+            "in".into(),
+            Network::Tcp,
+            "127.0.0.1:2".parse().unwrap(),
+            dst,
+        );
+        assert!(tunnel.connect(&mut meta).await.is_err());
+        let c = &tunnel.connections().read(0, 10, true).connections[0];
+        assert_eq!((c.phase, c.reason), ("closed", Some(Reason::Error)));
+        assert_eq!(c.chain, ["c"], "路由成功了，拨号失败");
+        assert!(c.error.is_some());
     }
 }

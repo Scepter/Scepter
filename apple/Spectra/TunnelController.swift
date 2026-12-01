@@ -137,6 +137,12 @@ final class TunnelController: ObservableObject {
 
     // MARK: 派生状态
 
+    /// App 在前台。后台不拉数据（docs/design/app-ipc.md 5.3）。
+    var isForeground: Bool { active }
+
+    /// 第几次连接：每离开一次离线状态（开始连接）加一。按连接记的状态（比如扩展版本不兼容）带着它，换了就不算了。
+    var connectionEpoch: Int { offlineEpoch }
+
     /// 隧道没在运行（也没在连接、断开），显示预览。
     var offline: Bool { status == .invalid || status == .disconnected }
 
@@ -730,7 +736,9 @@ final class TunnelController: ObservableObject {
 
     // MARK: 请求（docs/design/app-ipc.md 第 3 节）
 
-    private func request(_ command: TunnelCommand, run: UUID?, timeout: Double) async throws -> TunnelResult {
+    /// 发一个请求给扩展，等回复。别的页面（连接、日志）也经过它发，不自己发 IPC（docs/design/app-ipc.md 5.1）。
+    /// 回复是 `failure` 的抛 `TunnelFailure`。
+    func request(_ command: TunnelCommand, run: UUID?, timeout: Double) async throws -> TunnelResult {
         try await withCheckedThrowingContinuation { continuation in
             post(command, run: run, timeout: timeout) { continuation.resume(with: $0) }
         }

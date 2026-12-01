@@ -54,6 +54,8 @@ webpki-roots = "1.0.12"
 # 测试用虚拟时间（start_paused）
 tokio = { version = "1.53.3", features = ["full", "test-util"] }
 brotli = { version = "8", default-features = false, features = ["std"] }
+# 核对连接表、日志序列化出的 JSON（FFI 返回的就是它）
+serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"

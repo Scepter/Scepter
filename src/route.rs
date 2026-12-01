@@ -7,7 +7,8 @@
 //! 遇到第一条需要 IP 的规则时才解析域名，结果记在 Metadata 上，后面的规则直接用。
 //! 路由可以修改 Metadata，但不碰网络：执行动作是 Tunnel 的事。
 
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::sync::Arc;
 
 use ipnet::IpNet;
 
@@ -37,6 +38,8 @@ impl fmt::Display for Action {
 pub struct Router {
     rules: Vec<Rule>,
     final_action: Action,
+    /// 都没命中时规则的名字：`final`。
+    final_label: Arc<str>,
 }
 
 pub struct Rule {
@@ -47,6 +50,8 @@ pub struct Rule {
     override_dst: Option<Address>,
     /// 没有就继续匹配。
     action: Option<Action>,
+    /// 显示用的名字：`#序号 条件`，内置的规则是它的名字（见 [`Rule::new`]）。
+    label: Arc<str>,
 }
 
 impl Router {
@@ -55,11 +60,13 @@ impl Router {
         Router {
             rules,
             final_action: Action::Forward(final_outbound),
+            final_label: "final".into(),
         }
     }
 
     /// 可能会往 `meta.resolved` 里写入解析结果，可能改写 `meta.dst`。
-    pub async fn route(&self, meta: &mut Metadata, dns: &Dns) -> &Action {
+    /// 返回动作和决定它的规则的名字（都没命中是 `final`），名字给连接表和路由日志看。
+    pub async fn route(&self, meta: &mut Metadata, dns: &Dns) -> (&Action, &Arc<str>) {
         let mut ctx = Context {
             meta,
             dns,
@@ -73,10 +80,10 @@ impl Router {
                 ctx.set_dst(dst.clone());
             }
             if let Some(action) = &rule.action {
-                return action;
+                return (action, &rule.label);
             }
         }
-        &self.final_action
+        (&self.final_action, &self.final_label)
     }
 }
 
@@ -146,13 +153,20 @@ impl Context<'_> {
 }
 
 impl Rule {
-    pub fn new(m: &MatchConfig, override_dst: Option<Address>, action: Option<Action>) -> Self {
+    /// `label` 是显示用的名字：用户的规则用 [`label`] 生成，内置的规则是它的名字（比如 `system-dns`）。
+    pub fn new(
+        m: &MatchConfig,
+        override_dst: Option<Address>,
+        action: Option<Action>,
+        label: String,
+    ) -> Self {
         Rule {
             common: Common::new(&m.inbound, &m.domain),
             port: m.port.clone(),
             ip_cidr: m.ip_cidr.clone(),
             override_dst,
             action,
+            label: label.into(),
         }
     }
 
@@ -171,5 +185,69 @@ impl Rule {
         }
         // 最后才判断 IP：只有前面的条件都满足，才值得为它解析
         self.ip_cidr.is_empty() || ctx.ip_in(&self.ip_cidr).await
+    }
+}
+
+/// 用户规则显示用的名字：配置里的序号（从 1 开始）加上条件，比如 `#3 domain=+.example.com,a.test port=443`。
+/// 每种条件最多列 3 项，多的写成 `…`；整个最长 [`LABEL_LIMIT`] 字节（含省略号）。
+pub fn label(number: usize, m: &MatchConfig) -> String {
+    fn add<T: fmt::Display>(label: &mut String, key: &str, items: &[T]) {
+        if items.is_empty() {
+            return;
+        }
+        let _ = write!(label, " {key}=");
+        for (i, item) in items.iter().take(3).enumerate() {
+            let _ = write!(label, "{}{item}", if i == 0 { "" } else { "," });
+        }
+        if items.len() > 3 {
+            label.push_str(",…");
+        }
+    }
+    let mut label = format!("#{number}");
+    add(&mut label, "inbound", &m.inbound);
+    add(&mut label, "domain", &m.domain);
+    add(&mut label, "ip-cidr", &m.ip_cidr);
+    add(&mut label, "port", &m.port);
+    if label.len() > LABEL_LIMIT {
+        let mut end = LABEL_LIMIT - '…'.len_utf8();
+        while !label.is_char_boundary(end) {
+            end -= 1;
+        }
+        label.truncate(end);
+        label.push('…');
+    }
+    label
+}
+
+/// 规则名字最长多少字节：每条连接都带着它，不能太长。
+const LABEL_LIMIT: usize = 120;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 规则名字：每种条件最多列 3 项，整个不超过上限（含省略号）。
+    #[test]
+    fn rule_labels() {
+        let m = MatchConfig {
+            domain: vec![
+                "a.test".into(),
+                "b.test".into(),
+                "c.test".into(),
+                "d.test".into(),
+            ],
+            port: vec![443],
+            ..Default::default()
+        };
+        assert_eq!(label(3, &m), "#3 domain=a.test,b.test,c.test,… port=443");
+        let long = MatchConfig {
+            domain: vec!["字".repeat(100)],
+            ..Default::default()
+        };
+        let label = label(1, &long);
+        assert!(
+            label.len() <= LABEL_LIMIT && label.ends_with('…'),
+            "{label}"
+        );
     }
 }

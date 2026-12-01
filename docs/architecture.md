@@ -63,8 +63,9 @@ UDP 没有连接，分两层：
 
 ```text
 src/
-├── lib.rs            对外只有 Config、Instance 和 Control；内核边界写在模块注释里
-├── control.rs        运行中的控制接口：查看、切换分组
+├── lib.rs            对外只有 Config、Instance、Control 和 logs；内核边界写在模块注释里
+├── control.rs        运行中的控制接口：查看、切换分组，查看、关闭连接
+├── logs.rs           最近日志的缓冲和 tracing Layer，宿主自己决定装不装
 ├── main.rs           命令行外壳
 ├── instance.rs       生命周期：启动、等待、停止
 ├── config/
@@ -76,6 +77,7 @@ src/
 ├── route.rs          匹配规则 → Action（只判断，不执行）
 ├── tunnel/
 │   ├── mod.rs        执行 Action：连出站、转发、劫持 DNS；登记内核起的任务，停止时等它们结束
+│   ├── connections.rs  连接表：每条 TCP 连接、每个 UDP flow 一条记录，字节计数，关闭请求
 │   └── udp/
 │       ├── mod.rs    UdpSession：按来源分给映射，收回包；缓冲预算
 │       └── mapping.rs  一个来源的映射：按 flow 路由、按实际节点共用通道
@@ -100,8 +102,8 @@ src/
 | `Instance` | 持有入站任务；启动时一次性检查配置和端口；`stop` 取消入站后等所有登记过的任务（连接、UDP 映射和它的子任务）结束；DNS 查询、连接尝试不另开任务 | 不初始化日志、不读文件、不建运行时 |
 | `config::build` | 把 tag 引用变成对象（路由规则直接拿着 `Outbound`），检查引用是否存在；分组按依赖顺序建，检查成环 | 运行时不再按字符串查找 |
 | `Metadata` | 一条连接的数据：入站、来源、目标、路由时的解析结果、real-ip 反查出的域名提示（只给域名规则用） | 不调 DNS、不做判断 |
-| `Router` | 按顺序匹配，返回 `Action`（`Forward(出站)` 或 `HijackDns`）；途中执行修改类规则（`override`）；需要 IP 时惰性解析 | 不连接、不转发 |
-| `Tunnel` | 执行 Action：是分组就先选到节点（每条连接、每个 UDP flow 只选一次）；限时；转发；以后的连接统计也放这里 | 不解析协议 |
+| `Router` | 按顺序匹配，返回 `Action`（`Forward(出站)` 或 `HijackDns`）和决定它的规则的名字（连接表、日志用）；途中执行修改类规则（`override`）；需要 IP 时惰性解析 | 不连接、不转发 |
+| `Tunnel` | 执行 Action：是分组就先选到节点（每条连接、每个 UDP flow 只选一次）；限时；转发；连接表（[connections.md](design/connections.md)） | 不解析协议 |
 | `UdpSession` | 一个入站会话的映射表：每个来源一个映射任务，任务里管 flow、通道、空闲回收，收回包 | 不碰入站协议（socks5 包头由入站处理） |
 | `Outbound` | `Node`（真正拨号）或 `Group`（从成员里选），`pick` 选到节点。`Node::connect` 返回通用的 `Stream`，`connect_packet` 返回报文通道 `Packet` | 不自己建 socket，走 `dial`；分组不拨号 |
 | `dial` | 建 TCP/UDP socket、Happy Eyeballs、防回环（`Protect`）；以后 detour 也接在这里 | 不决定该连哪个 IP（那是出站的 `resolve` 设置） |

@@ -1,0 +1,95 @@
+import Foundation
+
+// 连接表和日志缓冲的数据（docs/design/connections.md）：扩展从内核拿到 JSON 解成这些类型，放进 IPC 回复交给 App。
+// 字段和 spectra_connections / spectra_logs 的 JSON 一一对应，见 ffi/include/spectra.h。
+
+/// 一条连接（TCP 连接或 UDP flow），活跃的或者已经关闭的。
+struct Connection: Codable, Equatable, Identifiable, Sendable {
+    struct Resolved: Codable, Equatable, Sendable {
+        let ips: [String]
+        let server: String
+    }
+
+    let id: UInt64
+    /// tcp 或 udp。
+    let network: String
+    let inbound: String
+    let source: String
+    /// 客户端要去的地址（反查、改写之前）。
+    let destination: String
+    /// 目标是 IP 时反查到的域名，`domainSource` 是 fake-ip 或 hint。
+    let domain: String?
+    let domainSource: String?
+    /// 规则改写后的目标。
+    let override: String?
+    /// 路由时为了匹配 IP 规则解析到的地址，不一定是实际连的。
+    let resolved: Resolved?
+    /// 命中的规则：`#序号 条件`、`final` 或内置的 `system-dns`。路由之前没有。
+    let rule: String?
+    /// 分组从外到内，最后是节点；劫持的 DNS 是 hijack-dns；还没路由、路由失败时是空的。
+    let chain: [String]
+    var upload: UInt64
+    /// nil：没法按这条连接算（共用通道的 UDP flow）。
+    var download: UInt64?
+    /// Unix 毫秒。
+    let start: UInt64
+    /// connecting、active 或 closed。
+    let phase: String
+    let end: UInt64?
+    /// done、error、closed、idle、network-changed、stopped。
+    let reason: String?
+    let error: String?
+}
+
+/// 活跃连接的 `[id, upload, download]`。
+struct ConnectionTraffic: Codable, Equatable, Sendable {
+    let id: UInt64
+    let upload: UInt64
+    let download: UInt64?
+
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        id = try container.decode(UInt64.self)
+        upload = try container.decode(UInt64.self)
+        download = try container.decodeIfPresent(UInt64.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.unkeyedContainer()
+        try container.encode(id)
+        try container.encode(upload)
+        if let download { try container.encode(download) } else { try container.encodeNil() }
+    }
+}
+
+/// 一次读连接表的结果（docs/design/connections.md 第 4 节）。
+struct ConnectionPage: Codable, Sendable {
+    /// 打开、更新、关闭了的连接（各自最新的样子），按序号从小到大。
+    let connections: [Connection]
+    let next: UInt64
+    /// 还没读完，马上再读一次。
+    let more: Bool
+    /// since 之后有关闭记录被挤掉了。
+    let gap: Bool
+    /// 要了才有：这时所有活跃连接的计数，按 id 排。
+    let active: [ConnectionTraffic]?
+}
+
+struct LogRecord: Codable, Equatable, Identifiable, Sendable {
+    let seq: UInt64
+    /// Unix 毫秒。
+    let time: UInt64
+    /// error、warn、info、debug、trace。
+    let level: String
+    let message: String
+
+    var id: UInt64 { seq }
+}
+
+/// 一次读日志缓冲的结果。
+struct LogPage: Codable, Sendable {
+    let records: [LogRecord]
+    let next: UInt64
+    let gap: Bool
+    let more: Bool
+}

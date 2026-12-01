@@ -63,7 +63,8 @@ impl fmt::Display for Address {
 }
 
 /// 传输层协议。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Network {
     Tcp,
     /// 一个 UDP flow：同一个来源发往同一个目标的一串包。

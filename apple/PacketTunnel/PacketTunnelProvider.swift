@@ -42,6 +42,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private let queue = DispatchQueue(label: "com.zayrick.spectra.tunnel.lifecycle", qos: .userInitiated)
     private let log = TunnelLog.shared
+    /// 这个扩展进程的身份：日志缓冲属于进程，App 靠它知道游标还能不能接着用（TunnelResult.logs）。
+    private static let process = UUID()
+    /// 一次回复最多几条连接、几条日志（docs/design/connections.md 第 6 节）。
+    private static let connectionPage = 64
+    private static let logPage = 500
     private var state = State.idle
     /// 这次运行里取过的快照数（docs/design/app-ipc.md 3.2）。只在队列上改。
     private var revision: UInt64 = 0
@@ -153,7 +158,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func failStart(_ run: TunnelRun, error: Error) {
         guard case .starting(let current, let completion) = state, current === run else { return }
         state = .idle
-        spectra_set_logger(nil, nil, nil)
+        spectra_set_logger(nil, nil, nil, 0)
         log.write(SPECTRA_LOG_ERROR, "启动失败，\(error.localizedDescription)")
         log.flush()
         completion(error as NSError)
@@ -171,7 +176,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         spectra_stop(instance)
         // spectra_stop 会等待 on_exit 返回，之后才能释放传给 Rust 的上下文。
         context.release()
-        spectra_set_logger(nil, nil, nil)
+        spectra_set_logger(nil, nil, nil, 0)
     }
 
     fileprivate func kernelExited(_ run: TunnelRun, message: String) {
@@ -228,6 +233,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// 处理一个请求，用 `reply` 回复（测速测完才回复）。不能执行时抛 `TunnelFailure`，由调用方回复。在队列上调。
     private func handle(_ request: TunnelRequest, reply: @escaping (TunnelResult) -> Void) throws {
+        // 日志缓冲属于进程，不管内核在不在运行都能读（启动失败的日志也在里面）
+        if case .logs(let since, let limit) = request.command {
+            let page: LogPage = try rustJSON("读日志") { spectra_logs(since, UInt32(clamping: min(limit, Self.logPage)), &$0) }
+            return reply(.logs(process: Self.process, page: page))
+        }
         guard case .running(_, let instance, let run) = state else {
             throw TunnelFailure(.notRunning, "隧道没有在运行")
         }
@@ -284,17 +294,40 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             // 切换、保存之后取一次采样；外层自动分组由内核异步重新算，可能还没跟上，App 之后会再读
             reply(.selected(snapshot: try? snapshot(instance, run), saveError: saveError))
+        case .connections(let since, let limit, let active):
+            let limit = UInt32(clamping: min(limit, Self.connectionPage))
+            let page: ConnectionPage = try rustJSON("读连接") {
+                spectra_connections(instance, since, limit, active, &$0)
+            }
+            reply(.connections(run: run, page: page))
+        case .closeConnection(let id):
+            let accepted = spectra_close_connection(instance, id)
+            guard accepted >= 0 else { throw TunnelFailure(.kernel, "关闭连接失败") }
+            reply(.closing(accepted: Int(accepted)))
+        case .closeAllConnections:
+            let accepted = spectra_close_all_connections(instance)
+            guard accepted >= 0 else { throw TunnelFailure(.kernel, "关闭连接失败") }
+            reply(.closing(accepted: Int(accepted)))
+        case .logs:
+            break // 上面已经回复
         }
+    }
+
+    /// 调一个返回 JSON 的内核函数（`call` 把错误写进参数），解成 `T`。失败抛 `TunnelFailure(.kernel)`。
+    private func rustJSON<T: Decodable>(
+        _ what: String, _ call: (inout UnsafeMutablePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+    ) throws -> T {
+        var detail: UnsafeMutablePointer<CChar>?
+        guard let json = call(&detail) else {
+            throw TunnelFailure(.kernel, rustFailure(what, detail).localizedDescription)
+        }
+        defer { spectra_string_free(json) }
+        return try JSONDecoder().decode(T.self, from: Data(bytes: json, count: strlen(json)))
     }
 
     /// 取一份全量分组快照，编上这次运行里的下一个序号。在队列上调。
     private func snapshot(_ instance: OpaquePointer, _ run: RunInfo) throws -> GroupsSnapshot {
-        var detail: UnsafeMutablePointer<CChar>?
-        guard let json = spectra_groups(instance, &detail) else {
-            throw TunnelFailure(.kernel, rustFailure("读取分组", detail).localizedDescription)
-        }
-        defer { spectra_string_free(json) }
-        let groups = try JSONDecoder().decode([GroupState].self, from: Data(bytes: json, count: strlen(json)))
+        let groups: [GroupState] = try rustJSON("读取分组") { spectra_groups(instance, &$0) }
         revision += 1
         return GroupsSnapshot(run: run, revision: revision, groups: groups)
     }

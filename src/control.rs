@@ -1,4 +1,4 @@
-//! 运行中的内核的控制接口：查看分组、手动切换。给 App（经 FFI）和嵌入内核的程序用。
+//! 运行中的内核的控制接口：查看分组、手动切换，查看、关闭连接。给 App（经 FFI）和嵌入内核的程序用。
 //!
 //! [`Control`] 可以 clone，和 [`Instance`](crate::Instance) 分开持有：FFI 把 `Instance`
 //! 移进等待它结束的任务里，App 仍然要能切换分组。所有调用都只读写内存，很快，不等网络。
@@ -10,6 +10,7 @@ use anyhow::Context;
 
 pub use crate::outbound::{GroupInfo, MemberInfo};
 use crate::tunnel::Tunnel;
+pub use crate::tunnel::{ConnectionInfo, ConnectionPage};
 
 /// 启动时恢复的分组选择：`{分组 tag → 成员 tag}`。由宿主保存：切换成功后宿主自己记下来，
 /// 下次启动时交给内核（docs/design/groups.md 第 7 节）。成员已经不在分组里时忽略，回到默认。
@@ -109,5 +110,22 @@ impl Control {
     /// 把 selector 分组 `group` 切换到它的直接成员 `member`。之后的连接用新选择，已有的不受影响。
     pub fn select(&self, group: &str, member: &str) -> anyhow::Result<()> {
         self.find(group)?.select(member)
+    }
+
+    /// 连接表里 `since` 之后的变化，最多 `limit` 条；`with_active` 时附上所有活跃连接的计数。
+    /// 第一次传 0，之后传上一次的 `next`。契约见 docs/design/connections.md 第 4 节。只读内存。
+    pub fn connections(&self, since: u64, limit: usize, with_active: bool) -> ConnectionPage {
+        self.tunnel.connections().read(since, limit, with_active)
+    }
+
+    /// 请求关闭一条连接（TCP 连接或者 UDP flow）。还活跃就受理，返回 true；受理不等于已经关闭，
+    /// 连接结束后出现在 [`connections`](Self::connections) 的关闭记录里。
+    pub fn close_connection(&self, id: u64) -> bool {
+        self.tunnel.connections().close(id)
+    }
+
+    /// 请求关闭现在所有的连接，返回受理了几条。之后新来的连接不受影响。
+    pub fn close_all_connections(&self) -> usize {
+        self.tunnel.connections().close_all()
     }
 }
