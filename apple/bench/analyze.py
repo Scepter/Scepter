@@ -18,7 +18,7 @@ COUNTERS = ["tasks", "tcp_connections", "udp_mappings", "udp_flows", "udp_channe
             "dns_inflight", "dns_cache", "fake_ip", "reverse_mapping"]
 # 累计值，算这一步的增量
 REJECTS = ["udp_mapping_rejects", "udp_flow_rejects", "udp_channel_rejects", "tcp_connection_rejects",
-           "system_dns_rejects", "udp_buffer_rejects", "udp_reply_queue_rejects"]
+           "system_dns_rejects", "udp_buffer_rejects", "udp_reply_queue_rejects", "tcp_drop_wait_rejects"]
 
 
 def load(path):

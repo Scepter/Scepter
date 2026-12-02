@@ -39,7 +39,7 @@ use self::packet::Proto;
 use crate::config::{TunConfig, tun_peer};
 use crate::platform::{self, TunDevice};
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::{Tunnel, UdpSession};
+use crate::tunnel::{ReplyKind, Tunnel, UdpSession};
 
 /// 网卡刚建好时地址可能还没生效（比如还在做重复地址检测），监听会报"地址不可用"，最多再试几次。
 const LISTEN_RETRIES: u32 = 3;
@@ -246,6 +246,14 @@ struct Stack {
 }
 
 impl Stack {
+    /// `ip` 是不是网卡某个网段的定向广播地址。
+    fn is_broadcast(&self, ip: IpAddr) -> bool {
+        self.sides.iter().any(|side| match side.net {
+            IpNet::V4(net) => net.prefix_len() < 31 && ip == IpAddr::V4(net.broadcast()),
+            IpNet::V6(_) => false,
+        })
+    }
+
     /// 原地改写 TCP 包，返回 true 表示要写回网卡，false 表示丢掉。
     fn tcp(&self, buf: &mut [u8], p: &packet::Packet) -> bool {
         let Some(side) = self
@@ -336,6 +344,17 @@ async fn forward<D: TunDevice>(
                 receiving.set(receive(&device, buf));
             }
             reply = session.recv() => {
+                if reply.kind == ReplyKind::Unreachable {
+                    // 网卡网段的定向广播地址发出的包不回（内核不知道网段，这里才查得到）
+                    if let (Address::Ip(from), Some(quote)) = (&reply.from, reply.quote())
+                        && !stack.is_broadcast(reply.client.ip())
+                        && let Some(packet) =
+                            packet::unreachable(from.ip(), reply.client.ip(), quote, reply.data())
+                    {
+                        write(&device, &packet).await;
+                    }
+                    continue;
+                }
                 // 写回网卡的包要有源 IP。上游 socks5 回包的地址是域名，或者和客户端不是同一种 IP 时，
                 // 构造不出这个包，只能丢
                 let packet = match &reply.from {
@@ -374,12 +393,13 @@ async fn inbound<D: TunDevice>(
     buf: &mut [u8],
 ) {
     let mut whole;
-    let buf = match fragments.push(buf, Instant::now()) {
-        Push::Whole => buf,
+    // 重组出来的包没有原来的首片，拒绝时没法照实引用，不回 ICMP
+    let (buf, reassembled) = match fragments.push(buf, Instant::now()) {
+        Push::Whole => (buf, false),
         Push::Pending => return,
         Push::Done(packet) => {
             whole = packet;
-            &mut whole[..]
+            (&mut whole[..], true)
         }
     };
     let Some(p) = packet::parse(buf) else {
@@ -401,7 +421,12 @@ async fn inbound<D: TunDevice>(
                 session.submit_dns(p.src, p.dst, p.payload(buf));
             } else {
                 let dst = Address::from_ip(p.dst.ip(), p.dst.port());
-                session.submit(p.src, dst, p.payload(buf));
+                let header = if reassembled {
+                    &[][..]
+                } else {
+                    p.udp_header(buf)
+                };
+                session.submit_quoted(p.src, dst, header, p.payload(buf));
             }
         }
     }
@@ -431,10 +456,9 @@ async fn handle_tcp(
         bail!("找不到转换端口 {} 对应的连接", peer.port());
     };
     let dst = Address::from_ip(flow.dst.ip(), flow.dst.port());
-    let mut meta = Metadata::new(tag, Network::Tcp, flow.client, dst);
-    let remote = tunnel.connect(&mut meta).await?;
-    tunnel.serve(&meta, remote, &mut stream).await?;
-    Ok(())
+    let meta = Metadata::new(tag, Network::Tcp, flow.client, dst);
+    // 拒绝时零 linger 关闭：系统发出的 RST 经转换表改回原来的地址、端口写回网卡
+    super::relay_tcp(&tunnel, meta, &mut stream).await
 }
 
 #[cfg(test)]
@@ -492,12 +516,17 @@ mod tests {
 
         /// 同 [`start`](Self::start)，`limits` 是配置里 limits 的值。
         async fn with_limits(dns: SocketAddr, echo: SocketAddr, limits: &str) -> Self {
+            Self::with_config(dns, echo, "", limits).await
+        }
+
+        /// 同 [`with_limits`](Self::with_limits)，`rules` 是放在内置改写规则前面的规则（每条后面带逗号）。
+        async fn with_config(dns: SocketAddr, echo: SocketAddr, rules: &str, limits: &str) -> Self {
             let text = format!(
                 "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
 inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
-  rules: [{{ match: {{ ip-cidr: 192.0.2.1/32 }}, override: '{echo}' }}]
+  rules: [{rules} {{ match: {{ ip-cidr: 192.0.2.1/32 }}, override: '{echo}' }}]
   final: direct
 limits: {limits}"
             );
@@ -533,6 +562,21 @@ limits: {limits}"
 
         async fn send(&self, packet: Vec<u8>) {
             self.inject.send(packet).await.unwrap();
+        }
+
+        /// 等下一个写回网卡的包，原样返回。
+        async fn next_raw(&mut self) -> Vec<u8> {
+            tokio::time::timeout(TIMEOUT, self.sent.recv())
+                .await
+                .expect("等不到包")
+                .unwrap()
+        }
+
+        /// `wait` 内没有写回网卡的包。
+        async fn quiet(&mut self, wait: Duration) {
+            if let Ok(packet) = tokio::time::timeout(wait, self.sent.recv()).await {
+                panic!("不该有包：{packet:?}");
+            }
         }
 
         /// 等下一个写回网卡的包，返回（解析结果, 原始包）。
@@ -657,6 +701,133 @@ limits: {limits}"
             let (p, packet) = host.next().await;
             assert_eq!((p.src, p.dst, p.payload(&packet)), (remote, client, data));
         }
+    }
+
+    /// 规则拒绝的 UDP：`default` 回 ICMP 端口不可达（引用客户端发的原包），记住的目标再来的包不重新路由，
+    /// ICMP 每秒最多一个；`drop` 不回应；同一个映射发往别的目标照常；切到全局模式后不再拒绝。
+    #[tokio::test]
+    async fn udp_reject() {
+        let dns = udp_server(fake_dns).await;
+        let echo = udp_server(|data| data.to_vec()).await;
+        let mut host = Host::with_config(
+            dns,
+            echo,
+            "{ match: { port: 9 }, action: reject }, { match: { port: 10 }, action: reject, reject: drop },",
+            "{}",
+        )
+        .await;
+        let client = v4(CLIENT, 5000);
+        let rejected = v4(REMOTE, 9);
+
+        let sent = udp(client, rejected, b"knock");
+        host.send(sent.clone()).await;
+        let icmp = host.next_raw().await;
+        assert_eq!(&icmp[12..16], &REMOTE, "ICMP 从原来的目标发出");
+        assert_eq!(&icmp[16..20], &CLIENT);
+        assert_eq!((icmp[20], icmp[21]), (3, 3), "端口不可达");
+        assert_eq!(&icmp[28..], &sent[..], "引用整个原包");
+
+        // 一秒内重发：直接丢，不回 ICMP
+        host.send(sent.clone()).await;
+        // drop：不回应
+        host.send(udp(client, v4(REMOTE, 10), b"knock")).await;
+        host.quiet(Duration::from_millis(300)).await;
+        // 同一个映射发往别的目标照常
+        let remote = v4(REMOTE, 7);
+        host.send(udp(client, remote, b"ping")).await;
+        assert_eq!(host.next().await.0.src, remote);
+
+        let stats = host.tunnel.stats();
+        assert_eq!(
+            (stats.route_rejects, stats.route_drops),
+            (2, 1),
+            "记住的目标再来不算"
+        );
+        let page = host.tunnel.connections().read(0, 16, false);
+        let info = page
+            .connections
+            .iter()
+            .find(|c| c.destination == rejected.to_string())
+            .unwrap();
+        assert_eq!(info.reason, Some(crate::tunnel::Reason::Rejected));
+        assert_eq!((info.upload, info.download), (0, Some(0)));
+        assert_eq!(
+            page.connections
+                .iter()
+                .filter(|c| c.destination == rejected.to_string())
+                .count(),
+            1
+        );
+
+        assert_eq!(
+            host.tunnel.stats().udp_buffer,
+            0,
+            "回过 ICMP 的包不再占预算"
+        );
+        // 过了一秒再发，再回一个 ICMP，还是不重新路由
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        host.send(sent.clone()).await;
+        assert_eq!(host.next_raw().await[20], 3);
+        assert_eq!(host.tunnel.stats().route_rejects, 2);
+
+        // 全局模式下规则里的拒绝不生效：下一个包就按模式重新路由
+        host.tunnel.router().set_mode(crate::mode::Mode::Global);
+        host.send(sent).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let page = host.tunnel.connections().read(0, 16, false);
+        assert!(
+            page.connections
+                .iter()
+                .any(|c| c.destination == rejected.to_string()
+                    && c.rule.as_deref() == Some("mode=global"))
+        );
+        assert_eq!(host.tunnel.stats().route_rejects, 2);
+    }
+
+    /// 被拒绝的目标每个映射最多记 32 个，第 33 个挤掉最早的；从判决起记 10 秒，期间一直发包也不续期。
+    #[tokio::test(start_paused = true)]
+    async fn udp_reject_memory() {
+        let dns = udp_server(fake_dns).await;
+        let echo = udp_server(|data| data.to_vec()).await;
+        let mut host = Host::with_config(
+            dns,
+            echo,
+            "{ match: { ip-cidr: 198.51.100.0/24 }, action: reject, reject: drop },",
+            "{}",
+        )
+        .await;
+        let client = v4(CLIENT, 5000);
+        let target = |i: u8| v4([198, 51, 100, i], 443);
+        let rejects = |host: &Host| host.tunnel.stats().route_rejects;
+        // 让映射处理完：路由是映射的子任务
+        let settle = || tokio::time::sleep(Duration::from_millis(50));
+
+        for i in 1..=33 {
+            host.send(udp(client, target(i), b"x")).await;
+            settle().await;
+        }
+        assert_eq!(rejects(&host), 33);
+        // 第 2 个还记着，第 1 个被挤掉了，要重新判决
+        host.send(udp(client, target(2), b"x")).await;
+        settle().await;
+        assert_eq!(rejects(&host), 33);
+        host.send(udp(client, target(1), b"x")).await;
+        settle().await;
+        assert_eq!(rejects(&host), 34);
+        assert_eq!(host.tunnel.stats().udp_buffer, 0, "丢掉的包不占预算");
+
+        // 一直往第 1 个发（每秒一个，映射不会空闲结束），到判决起 10 秒才重新判决
+        for _ in 0..9 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            host.send(udp(client, target(1), b"x")).await;
+            settle().await;
+        }
+        assert_eq!(rejects(&host), 34, "不到 10 秒，发包不续期也不重判");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        host.send(udp(client, target(1), b"x")).await;
+        settle().await;
+        assert_eq!(rejects(&host), 35);
+        host.quiet(Duration::from_millis(100)).await;
     }
 
     /// 系统 DNS 的查询不占 UDP 映射：映射名额满了也照样回答，每个查询换源端口也不会占满名额。

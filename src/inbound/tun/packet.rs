@@ -111,6 +111,11 @@ impl Packet {
         buf[self.l4 + 13] & 0x12 == 0x02
     }
 
+    /// IP 头到 UDP 头末尾的原始字节：规则拒绝时 ICMP 引用它（docs/design/reject.md 第 5 节）。
+    pub fn udp_header<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        &buf[..self.l4 + 8]
+    }
+
     /// UDP 的内容。
     pub fn payload<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
         let udp_len = usize::from(u16_at(buf, self.l4 + 4));
@@ -166,6 +171,46 @@ pub fn udp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> 
     .udp(src.port(), dst.port());
     let mut packet = Vec::with_capacity(builder.size(payload.len()));
     builder.write(&mut packet, payload).ok()?;
+    Some(packet)
+}
+
+/// 构造 ICMP 端口不可达（IPv4 type 3 code 3，IPv6 type 1 code 4），告诉 `to` 它发往 `from` 的 UDP 包被拒绝了。
+/// 引用原包：`quote` 是它的 IP 头到 UDP 头末尾，`payload` 是它的载荷，截断到总长 576（IPv4）/ 1280（IPv6）字节
+/// （RFC 1812 4.3.2.3、RFC 4443 2.4）。不该回应时返回 None：两边不是同一种 IP，`to` 不是单播地址，
+/// 任一边是组播、广播、未指定、环回、IPv4 映射的地址（RFC 1122 3.2.2，见 `unreachable_allowed`）。
+pub fn unreachable(from: IpAddr, to: IpAddr, quote: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+    use etherparse::{Icmpv4Type, Icmpv6Type, icmpv4, icmpv6};
+    if !crate::tunnel::unreachable_allowed(from, to) {
+        return None;
+    }
+    // 引用的部分：包头在前，载荷截断到总长上限
+    let quoted = |limit: usize| {
+        let mut quoted = Vec::with_capacity(limit.min(quote.len() + payload.len()));
+        quoted.extend_from_slice(&quote[..quote.len().min(limit)]);
+        let room = limit - quoted.len();
+        quoted.extend_from_slice(&payload[..payload.len().min(room)]);
+        quoted
+    };
+    let mut packet = Vec::new();
+    match (from, to) {
+        (IpAddr::V4(f), IpAddr::V4(t)) => {
+            let quoted = quoted(576 - 20 - 8);
+            let builder = PacketBuilder::ipv4(f.octets(), t.octets(), TTL).icmpv4(
+                Icmpv4Type::DestinationUnreachable(icmpv4::DestUnreachableHeader::Port),
+            );
+            packet.reserve(builder.size(quoted.len()));
+            builder.write(&mut packet, &quoted).ok()?;
+        }
+        (IpAddr::V6(f), IpAddr::V6(t)) => {
+            let quoted = quoted(1280 - 40 - 8);
+            let builder = PacketBuilder::ipv6(f.octets(), t.octets(), TTL).icmpv6(
+                Icmpv6Type::DestinationUnreachable(icmpv6::DestUnreachableCode::Port),
+            );
+            packet.reserve(builder.size(quoted.len()));
+            builder.write(&mut packet, &quoted).ok()?;
+        }
+        _ => return None,
+    }
     Some(packet)
 }
 
@@ -276,6 +321,112 @@ pub fn checksums_ok(buf: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 一段数据的反码和（加上 `seed`）。校验和对的话，连同校验和字段一起算是 0xffff。
+    fn ones_sum(data: &[u8], seed: u32) -> u16 {
+        let mut sum = seed;
+        for chunk in data.chunks(2) {
+            sum += u32::from(u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]));
+        }
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u16
+    }
+
+    /// 客户端发出的 UDP 包，解析好。
+    fn sent(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> (Vec<u8>, Packet) {
+        let packet = udp(src, dst, payload).unwrap();
+        let parsed = parse(&packet).unwrap();
+        (packet, parsed)
+    }
+
+    /// IPv4 端口不可达：type 3 code 3，两个校验和都对，引用原包的前面（IP 头 + UDP 头 + 载荷），总长不超过 576。
+    #[test]
+    fn unreachable_v4() {
+        let client: SocketAddr = "172.19.0.1:5000".parse().unwrap();
+        let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        for size in [0, 10, 2000] {
+            let payload: Vec<u8> = (0..size).map(|i| i as u8).collect();
+            let (original, p) = sent(client, target, &payload);
+            let icmp = unreachable(
+                target.ip(),
+                client.ip(),
+                p.udp_header(&original),
+                p.payload(&original),
+            )
+            .unwrap();
+            assert!(icmp.len() <= 576);
+            assert_eq!(icmp[0] >> 4, 4);
+            assert_eq!(icmp[9], 1, "协议是 ICMP");
+            assert_eq!(&icmp[12..16], &[192, 0, 2, 1], "源地址是客户端原来的目标");
+            assert_eq!(&icmp[16..20], &[172, 19, 0, 1]);
+            assert_eq!(ones_sum(&icmp[..20], 0), 0xffff, "IP 头校验和");
+            let message = &icmp[20..];
+            assert_eq!((message[0], message[1]), (3, 3));
+            assert_eq!(ones_sum(message, 0), 0xffff, "ICMP 校验和");
+            let quoted = &message[8..];
+            assert_eq!(quoted, &original[..quoted.len()], "照实引用原包");
+            assert_eq!(quoted.len(), original.len().min(576 - 28));
+        }
+    }
+
+    /// IPv6 端口不可达：type 1 code 4，校验和（含伪头）对，总长不超过 1280。
+    #[test]
+    fn unreachable_v6() {
+        let client: SocketAddr = "[fdfe:dcba:9876::1]:5000".parse().unwrap();
+        let target: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        for size in [0, 3000] {
+            let payload = vec![7u8; size];
+            let (original, p) = sent(client, target, &payload);
+            let icmp = unreachable(
+                target.ip(),
+                client.ip(),
+                p.udp_header(&original),
+                p.payload(&original),
+            )
+            .unwrap();
+            assert!(icmp.len() <= 1280);
+            assert_eq!(icmp[6], 58, "下一个头是 ICMPv6");
+            let sliced = etherparse::SlicedPacket::from_ip(&icmp).unwrap();
+            let Some(etherparse::TransportSlice::Icmpv6(message)) = sliced.transport else {
+                panic!("不是 ICMPv6");
+            };
+            let ip = |a: SocketAddr| match a.ip() {
+                IpAddr::V6(ip) => ip.octets(),
+                IpAddr::V4(_) => unreachable!(),
+            };
+            assert!(message.is_checksum_valid(ip(target), ip(client)));
+            assert_eq!((message.type_u8(), message.code_u8()), (1, 4));
+            let quoted = message.payload();
+            assert_eq!(quoted, &original[..quoted.len()]);
+            assert_eq!(quoted.len(), original.len().min(1280 - 48));
+        }
+    }
+
+    /// 不该回应的不回：组播、广播、未指定地址，两边不是同一种 IP。
+    #[test]
+    fn unreachable_only_unicast() {
+        let quote = [0u8; 28];
+        let client: IpAddr = "172.19.0.1".parse().unwrap();
+        for target in ["224.0.0.251", "255.255.255.255", "0.0.0.0", "2001:db8::1"] {
+            assert!(
+                unreachable(target.parse().unwrap(), client, &quote, &[]).is_none(),
+                "{target}"
+            );
+        }
+        assert!(
+            unreachable(
+                "192.0.2.1".parse().unwrap(),
+                "0.0.0.0".parse().unwrap(),
+                &quote,
+                &[]
+            )
+            .is_none()
+        );
+        let v6: IpAddr = "fdfe::1".parse().unwrap();
+        assert!(unreachable("ff02::fb".parse().unwrap(), v6, &quote, &[]).is_none());
+    }
 
     fn tcp_packet(src: SocketAddr, dst: SocketAddr, syn: bool, ack: bool) -> Vec<u8> {
         let builder = match (src, dst) {

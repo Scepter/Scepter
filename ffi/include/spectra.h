@@ -159,10 +159,12 @@ void spectra_network_changed(const spectra_instance *instance);
 // {"upload":..,"download":..,"uptime_ms":..,"tasks":..,"tcp_connections":..,"udp_mappings":..,"udp_flows":..,"udp_channels":..,"udp_buffer":..,
 //  "dns_inflight":..,"dns_cache":..,"fake_ip":..,"reverse_mapping":..,
 //  "udp_mapping_rejects":..,"udp_flow_rejects":..,"udp_channel_rejects":..,"tcp_connection_rejects":..,
-//  "system_dns_rejects":..,"udp_buffer_rejects":..,"udp_reply_queue_rejects":..}
+//  "system_dns_rejects":..,"udp_buffer_rejects":..,"udp_reply_queue_rejects":..,"tcp_drop_wait_rejects":..,
+//  "route_rejects":..,"route_drops":..}
 // upload、download 是这次运行一共的上行、下行字节（客户端这一侧，含已经关闭的连接），uptime_ms 是读的时候这次运行
 // 开始多久了（单调时钟，毫秒）：隔一段时间读一次，字节差除以 uptime_ms 的差就是速度。
-// *_rejects 是启动以来名额满了被拒绝的累计次数，其余是计数（udp_buffer 是字节）。各项分别读取，不是同一瞬间的快照。
+// *_rejects 是启动以来名额满了被拒绝的累计次数；route_rejects、route_drops 是被路由规则拒绝的累计次数和其中 drop 的
+// 次数（docs/design/reject.md 第 7 节），不是名额满。其余是计数（udp_buffer 是字节）。各项分别读取，不是同一瞬间的快照。
 // 和 spectra_groups 一样要和同一个 instance 上的其他调用串行。
 char *spectra_stats(const spectra_instance *instance, char **err);
 

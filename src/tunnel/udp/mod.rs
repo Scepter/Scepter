@@ -17,8 +17,9 @@
 mod mapping;
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::JoinSet;
@@ -39,14 +40,31 @@ const REPLY_QUEUE: usize = 64;
 pub struct Reply {
     /// 发给哪个客户端地址。
     pub client: SocketAddr,
-    /// 客户端看到的发送方。
+    /// 客户端看到的发送方。是 [`ReplyKind::Unreachable`] 时是客户端原来的目标。
     pub from: Address,
+    pub kind: ReplyKind,
     data: Held,
+}
+
+/// 回包是什么。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyKind {
+    /// 发给客户端的 UDP 包，载荷是 [`Reply::data`]。
+    Data,
+    /// `from` 拒绝了客户端发给它的包（规则 `reject`，docs/design/reject.md 第 5 节）：TUN 回一个 ICMP 端口不可达，
+    /// 引用 [`Reply::quote`]（原包包头）和 [`Reply::data`]（原包载荷）。只有交过包头
+    /// （[`UdpSession::submit_quoted`]）的入站才会收到，别的入站忽略它。
+    Unreachable,
 }
 
 impl Reply {
     pub fn data(&self) -> &[u8] {
         self.data.data()
+    }
+
+    /// 被拒绝的原包包头，见 [`ReplyKind::Unreachable`]。
+    pub fn quote(&self) -> Option<&[u8]> {
+        self.data.quote()
     }
 }
 
@@ -62,7 +80,8 @@ pub struct UdpSession {
     /// [`submit_dns`](Self::submit_dns) 交来的查询，一个查询一个任务。
     dns: JoinSet<()>,
     /// 自己留一个发送端，这样 `reply_rx` 永远不会因为没有发送端而结束。
-    reply_tx: mpsc::Sender<Reply>,
+    /// 交给映射的回包队列（自己留一个发送端，见上）和 ICMP 的总限频。
+    replies: Replies,
     reply_rx: mpsc::Receiver<Reply>,
 }
 
@@ -76,7 +95,7 @@ impl Tunnel {
             mappings: HashMap::new(),
             tasks: JoinSet::new(),
             dns: JoinSet::new(),
-            reply_tx,
+            replies: Replies::new(reply_tx),
             reply_rx,
         }
     }
@@ -86,10 +105,22 @@ impl UdpSession {
     /// 交给 Tunnel 一个包：`source` 发往 `dst`。不会等待，队列满了、预算不够或者映射太多时丢包。
     /// 先确定有地方放，再拿预算、复制。
     pub fn submit(&mut self, source: SocketAddr, dst: Address, payload: &[u8]) {
+        self.submit_quoted(source, dst, &[], payload);
+    }
+
+    /// 同 [`submit`](Self::submit)，带上收到这个包时的原始包头（IP 头到 UDP 头末尾）：规则拒绝时
+    /// 用它回 ICMP 端口不可达（[`ReplyKind::Unreachable`]）。空的、放不下的（超过 [`dial::HEADROOM`]）就不回。
+    pub fn submit_quoted(
+        &mut self,
+        source: SocketAddr,
+        dst: Address,
+        header: &[u8],
+        payload: &[u8],
+    ) {
         if let Some(queue) = self.mappings.get(&source) {
             match queue.try_reserve() {
                 Ok(slot) => {
-                    if let Some(payload) = hold(&self.tunnel, payload) {
+                    if let Some(payload) = hold(&self.tunnel, header, payload) {
                         slot.send((dst, payload));
                     }
                     return;
@@ -107,7 +138,7 @@ impl UdpSession {
             self.tunnel.reject(Reject::UdpMapping);
             return;
         };
-        let Some(payload) = hold(&self.tunnel, payload) else {
+        let Some(payload) = hold(&self.tunnel, header, payload) else {
             return;
         };
         let packet = (dst, payload);
@@ -118,7 +149,7 @@ impl UdpSession {
             self.tunnel.clone(),
             self.inbound.clone(),
             source,
-            self.reply_tx.clone(),
+            self.replies.clone(),
         );
         let run = mapping.run(rx, permit);
         self.tasks.spawn(self.tunnel.track(async move {
@@ -143,13 +174,13 @@ impl UdpSession {
                 return;
             }
         }
-        let Some(query) = hold(&self.tunnel, query) else {
+        let Some(query) = hold(&self.tunnel, &[], query) else {
             return;
         };
         self.tunnel.connections.count_upload(query.data().len());
         let tunnel = self.tunnel.clone();
         let inbound = self.inbound.clone();
-        let replies = self.reply_tx.clone();
+        let replies = self.replies.tx.clone();
         // 网络变了（Tunnel::reset）时和映射一样结束：上游查询的 socket 还在旧网卡上
         let reset = tunnel.reset_signal();
         self.dns.spawn(self.tunnel.clone().track(async move {
@@ -180,12 +211,110 @@ impl UdpSession {
 
 /// 客户端发来的包先拿预算再复制，预算不够时丢掉（记一次拒绝）。
 /// 发往出站的包前面留出包头的位置（[`dial::HEADROOM`]），代理协议加包头时不用再挪数据。
-fn hold(tunnel: &Tunnel, payload: &[u8]) -> Option<Held> {
-    let held = Held::with_headroom(&tunnel.udp_buffer, payload, dial::HEADROOM);
-    if held.is_none() {
-        tunnel.reject(Reject::UdpBuffer);
+fn hold(tunnel: &Tunnel, header: &[u8], payload: &[u8]) -> Option<Held> {
+    let mut held = Held::with_headroom(&tunnel.udp_buffer, payload, dial::HEADROOM);
+    match &mut held {
+        Some(held) => {
+            held.set_quote(header);
+        }
+        None => tunnel.reject(Reject::UdpBuffer),
     }
     held
+}
+
+/// ICMP 端口不可达最多引用多少字节载荷：IPv6 的错误包总长 1280 减去 IPv6 头、ICMPv6 头、被引用的 IPv6 和 UDP 头。
+/// 多的不留着：排队时只占用得上的预算。
+const UNREACHABLE_PAYLOAD: usize = 1280 - 40 - 8 - 40 - 8;
+
+/// 能不能为发往 `from` 的包给 `to` 回 ICMP 错误（RFC 1122 3.2.2）：两边都得是普通的单播地址，
+/// 不是未指定、组播、广播、环回、IPv4 映射的 IPv6 地址。TUN 构包时还会排除网卡网段的定向广播。
+pub fn unreachable_allowed(from: IpAddr, to: IpAddr) -> bool {
+    let ok = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => {
+            !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || ip.is_loopback())
+        }
+        IpAddr::V6(ip) => {
+            !(ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_loopback()
+                || ip.to_ipv4_mapped().is_some())
+        }
+    };
+    from.is_ipv4() == to.is_ipv4() && ok(from) && ok(to)
+}
+
+/// 每个会话（一块 TUN 网卡一个）每秒最多回几个 ICMP 端口不可达（docs/design/reject.md 第 5 节）。
+const UNREACHABLE_PER_SECOND: u32 = 64;
+
+/// ICMP 端口不可达的总限频，会话里所有映射共用：每一秒的窗口里最多 [`UNREACHABLE_PER_SECOND`] 个。
+/// 在占用回包队列之前检查，超出的不回（被拒绝的包照样丢），也不占那个目标每秒一次的额度。
+/// 每个映射里同一个目标每秒一个的限频在映射里，这里管轮换源端口、目标的客户端。
+#[derive(Default)]
+struct UnreachableLimit(Mutex<(Option<Instant>, u32)>);
+
+impl UnreachableLimit {
+    fn allow(&self) -> bool {
+        let now = Instant::now();
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (window, sent) = &mut *state;
+        if window.is_none_or(|start| now.duration_since(start) >= Duration::from_secs(1)) {
+            *window = Some(now);
+            *sent = 0;
+        }
+        *sent += 1;
+        *sent <= UNREACHABLE_PER_SECOND
+    }
+}
+
+/// 映射回包要用的：会话的回包队列和 ICMP 总限频。
+#[derive(Clone)]
+pub(super) struct Replies {
+    pub tx: mpsc::Sender<Reply>,
+    unreachable: Arc<UnreachableLimit>,
+}
+
+impl Replies {
+    /// 一个会话的：新的总限频。
+    pub(super) fn new(tx: mpsc::Sender<Reply>) -> Self {
+        Replies {
+            tx,
+            unreachable: Arc::default(),
+        }
+    }
+}
+
+/// 告诉客户端 `from` 拒绝了它的包（[`ReplyKind::Unreachable`]）。`data` 是被拒绝的那个包，
+/// 没有原包包头（不是 TUN 交来的）、地址不该回应、超出总限频、回包队列满了时不发。
+/// 原包就地截到引用得上的长度，多余的预算马上还回去。返回发出去没有：没发出去的不占这个目标每秒一次的额度。
+fn unreachable(
+    tunnel: &Tunnel,
+    replies: &Replies,
+    client: SocketAddr,
+    from: Address,
+    mut data: Held,
+) -> bool {
+    let (Some(_), Address::Ip(dst)) = (data.quote(), &from) else {
+        return false;
+    };
+    if !unreachable_allowed(dst.ip(), client.ip()) || !replies.unreachable.allow() {
+        return false;
+    }
+    let slot = match replies.tx.try_reserve() {
+        Ok(slot) => slot,
+        Err(TrySendError::Full(())) => {
+            tunnel.reject(Reject::UdpReplyQueue);
+            return false;
+        }
+        Err(TrySendError::Closed(())) => return false,
+    };
+    data.truncate(UNREACHABLE_PAYLOAD);
+    slot.send(Reply {
+        client,
+        from,
+        kind: ReplyKind::Unreachable,
+        data,
+    });
+    true
 }
 
 /// 回答一个被劫持的 DNS 查询，应答交给会话，发送方是 `dst`（客户端原来的目标）。
@@ -230,7 +359,12 @@ fn deliver(
         tunnel.reject(Reject::UdpBuffer);
         return false;
     };
-    let reply = Reply { client, from, data };
+    let reply = Reply {
+        client,
+        from,
+        kind: ReplyKind::Data,
+        data,
+    };
     match replies.try_send(reply) {
         Ok(()) => true,
         Err(TrySendError::Full(_)) => {
@@ -290,6 +424,49 @@ route: {{ final: direct }}
         let (tx, _rx) = mpsc::channel(8);
         deliver(&tx, &tunnel, addr(), from, &[0; 65 * 1024]);
         assert_eq!(tunnel.stats().udp_buffer_rejects, 1);
+    }
+
+    /// 回 ICMP 用被拒绝的原包就地截短：预算已经用完也回得出去，截下来的部分马上还回去；
+    /// 每个会话每秒最多 64 个，超出的返回 false（不占那个目标的额度）。
+    #[test]
+    fn unreachable_reuses_budget() {
+        let tunnel = tunnel("limits: { udp-buffer: 64KiB }");
+        let (tx, mut rx) = mpsc::channel(128);
+        let replies = Replies::new(tx);
+        let client: SocketAddr = "172.19.0.1:5000".parse().unwrap();
+        let from = Address::Ip("192.0.2.1:443".parse().unwrap());
+        let mut held = hold(&tunnel, &[0x45; 28], &[7; 64 * 1024]).unwrap();
+        assert!(held.quote().is_some());
+        assert_eq!(tunnel.stats().udp_buffer, 64 * 1024, "预算用完了");
+        assert!(unreachable(&tunnel, &replies, client, from.clone(), held));
+        assert_eq!(tunnel.stats().udp_buffer, UNREACHABLE_PAYLOAD);
+        assert_eq!(tunnel.stats().udp_buffer_rejects, 0);
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(reply.kind, ReplyKind::Unreachable);
+        assert_eq!(reply.quote(), Some(&[0x45; 28][..]));
+        assert_eq!(reply.data().len(), UNREACHABLE_PAYLOAD);
+        drop(reply);
+
+        // 没有原包包头（不是 TUN 交来的）、地址不该回应的不发
+        held = hold(&tunnel, &[], b"x").unwrap();
+        assert!(!unreachable(&tunnel, &replies, client, from.clone(), held));
+        held = hold(&tunnel, &[0x45; 28], b"x").unwrap();
+        let loopback = "127.0.0.1:5000".parse().unwrap();
+        assert!(!unreachable(
+            &tunnel,
+            &replies,
+            loopback,
+            from.clone(),
+            held
+        ));
+
+        // 总限频：这一秒里已经发了 1 个，再发 63 个就到顶
+        for _ in 0..63 {
+            let held = hold(&tunnel, &[0x45; 28], b"x").unwrap();
+            assert!(unreachable(&tunnel, &replies, client, from.clone(), held));
+        }
+        let held = hold(&tunnel, &[0x45; 28], b"x").unwrap();
+        assert!(!unreachable(&tunnel, &replies, client, from, held));
     }
 
     /// 网络变了（reset）时，等着上游回答的 system-dns 查询结束，占着的预算还回来。

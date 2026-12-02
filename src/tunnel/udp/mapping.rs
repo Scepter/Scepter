@@ -1,6 +1,6 @@
 //! 一个来源的 NAT 映射：它的 flow、经过各个出站的通道，以及收回包的任务。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -11,10 +11,12 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
-use super::{Reply, answer_dns, deliver};
+use super::{Replies, Reply, answer_dns, deliver, unreachable};
 use crate::dial::{self, Budget, Held, Packet, PacketRecv, PacketSend};
 use crate::dns::Lease;
+use crate::mode::Mode;
 use crate::outbound::Node;
+use crate::route::RejectMethod;
 use crate::session::{Address, Metadata, Network};
 use crate::tunnel::connections::{Handle, Reason, Registration};
 use crate::tunnel::{CONNECT_TIMEOUT, Reject, Target, Tunnel};
@@ -39,6 +41,12 @@ const LEASE_KEEP_ALIVE: Duration = Duration::from_secs(10);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// 每个映射最多同时回答几个被劫持的 DNS 查询，再多就丢。
 const DNS_CONCURRENCY: usize = 4;
+/// 每个映射最多记几个被规则拒绝的目标，满了淘汰最早记的（docs/design/reject.md 第 6 节）。
+const MAX_REJECTED: usize = 32;
+/// 被拒绝的目标从判决起记多久，命中不续期。期间发往它的包直接丢，不重新路由、不记连接。
+const REJECTED_TTL: Duration = Duration::from_secs(10);
+/// 同一个被拒绝的目标最多隔多久回一次 ICMP 端口不可达。
+const UNREACHABLE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 一个来源的 NAT 映射。所有状态只在它自己的任务里改，不用加锁；
 /// 路由、建通道、收包、回答 DNS 这些要等待的事放在子任务里，做完了发回一个 [`Event`]。
@@ -62,7 +70,9 @@ pub(super) struct Mapping {
     flow_pressure: u64,
     /// 下一次可以为了腾 flow 名额扫表的时间，见 [`evict_if_due`](Self::evict_if_due)。
     next_sweep: Instant,
-    replies: mpsc::Sender<Reply>,
+    replies: Replies,
+    /// 最近被规则拒绝的目标，按判决的先后，最多 [`MAX_REJECTED`] 个。
+    rejected: VecDeque<Rejected>,
     /// 有 flow 被请求关闭时唤醒（所有 flow 的连接表记录共用），见 [`close_requested`](Self::close_requested)。
     wake: Arc<Notify>,
 }
@@ -84,6 +94,18 @@ struct Flow {
     _permit: OwnedSemaphorePermit,
     /// 连接表里的记录，删掉 flow 时结束。删之前用 [`Registration::end`] 写下原因。
     conn: Registration,
+}
+
+/// 一个被规则拒绝的目标（flow 的 key：客户端原来的目标），见 [`MAX_REJECTED`]。
+struct Rejected {
+    dst: Address,
+    method: RejectMethod,
+    /// 到这个时间就不记了，下一个包重新路由。
+    until: Instant,
+    /// 上次为它回 ICMP 的时间。
+    notified: Option<Instant>,
+    /// 发往假 IP 时反查到的映射：地址被回收后可能给了别的域名，要重新路由。
+    lease: Option<Lease>,
 }
 
 impl Flow {
@@ -205,6 +227,11 @@ enum Route {
         lease: Option<Lease>,
     },
     Dns,
+    /// 被规则拒绝。`lease` 同 `Forward`。
+    Reject {
+        method: RejectMethod,
+        lease: Option<Lease>,
+    },
 }
 
 impl Mapping {
@@ -212,7 +239,7 @@ impl Mapping {
         tunnel: Arc<Tunnel>,
         inbound: Arc<str>,
         source: SocketAddr,
-        replies: mpsc::Sender<Reply>,
+        replies: Replies,
     ) -> Self {
         let flow_pressure = tunnel.udp_flow_pressure.load(Ordering::Relaxed);
         Mapping {
@@ -229,6 +256,7 @@ impl Mapping {
             next_sweep: Instant::now(),
             dns_queries: 0,
             replies,
+            rejected: VecDeque::new(),
             wake: Arc::new(Notify::new()),
         }
     }
@@ -327,7 +355,10 @@ impl Mapping {
             }
         }
         let Some(flow) = self.flows.get_mut(&dst) else {
-            return self.new_flow(dst, data);
+            if let Some(data) = self.still_rejected(&dst, data, now) {
+                self.new_flow(dst, data);
+            }
+            return;
         };
         flow.last_used = now;
         if let Some(lease) = &flow.lease
@@ -356,6 +387,53 @@ impl Mapping {
                 self.query_dns(dst, data, handle)
             }
         }
+    }
+
+    /// `dst` 最近被拒绝过、还记着：丢掉这个包（`default` 时按限频回 ICMP），返回 None。
+    /// 没记着，或者过期了、假 IP 的映射被回收了、现在是全局或直连模式（规则里的拒绝不生效）时，
+    /// 把包还回去，交给路由。
+    fn still_rejected(&mut self, dst: &Address, data: Held, now: Instant) -> Option<Held> {
+        let Some(i) = self.rejected.iter().position(|r| r.dst == *dst) else {
+            return Some(data);
+        };
+        let entry = &mut self.rejected[i];
+        let stale = now >= entry.until
+            || entry.lease.as_ref().is_some_and(|lease| !lease.valid())
+            || self.tunnel.router().current_mode() != Mode::Rule;
+        if stale {
+            self.rejected.remove(i);
+            return Some(data);
+        }
+        if entry.method == RejectMethod::Default
+            && entry
+                .notified
+                .is_none_or(|at| now.duration_since(at) >= UNREACHABLE_INTERVAL)
+            && unreachable(&self.tunnel, &self.replies, self.source, dst.clone(), data)
+        {
+            entry.notified = Some(now);
+        }
+        None
+    }
+
+    /// 记下一个刚被拒绝的目标。`notified`：判决时是不是已经回过 ICMP。
+    fn remember_rejected(
+        &mut self,
+        dst: Address,
+        method: RejectMethod,
+        lease: Option<Lease>,
+        notified: Option<Instant>,
+    ) {
+        self.rejected.retain(|r| r.dst != dst);
+        if self.rejected.len() >= MAX_REJECTED {
+            self.rejected.pop_front();
+        }
+        self.rejected.push_back(Rejected {
+            dst,
+            method,
+            until: Instant::now() + REJECTED_TTL,
+            notified,
+            lease,
+        });
     }
 
     /// 新目标：记下 flow，开始路由。
@@ -432,6 +510,10 @@ impl Mapping {
                         })
                     }
                     Target::Dns => Ok(Route::Dns),
+                    Target::Reject(method) => Ok(Route::Reject {
+                        method,
+                        lease: meta.fake.take(),
+                    }),
                 }
             };
             let result = tokio::time::timeout(CONNECT_TIMEOUT, route)
@@ -511,7 +593,7 @@ impl Mapping {
         let tunnel = self.tunnel.clone();
         let inbound = self.inbound.clone();
         let client = self.source;
-        let replies = self.replies.clone();
+        let replies = self.replies.tx.clone();
         self.spawn(async move {
             answer_dns(&tunnel, &inbound, client, dst, query, &replies, Some(&conn)).await;
             Event::Answered
@@ -531,6 +613,37 @@ impl Mapping {
                     return;
                 }
                 match result {
+                    Ok(Route::Reject { method, lease }) => {
+                        let mut flow = self.flows.remove(&dst).expect("上面找到了");
+                        // 期间被宿主关闭的就按关闭算，不记着
+                        if flow.conn.handle().close_requested() {
+                            flow.conn.end(Reason::Closed);
+                            return;
+                        }
+                        flow.conn.handle().rejected();
+                        flow.conn.end(Reason::Rejected);
+                        self.tunnel.count_reject(method);
+                        // 攒着的包都丢掉；`default` 回一次 ICMP，用第一个能引用的包（重组出来的包没法引用）
+                        let pending = std::mem::take(&mut flow.pending);
+                        let mut notified = None;
+                        if method == RejectMethod::Default {
+                            for data in pending {
+                                if unreachable(
+                                    &self.tunnel,
+                                    &self.replies,
+                                    self.source,
+                                    dst.clone(),
+                                    data,
+                                ) {
+                                    notified = Some(Instant::now());
+                                    break;
+                                }
+                            }
+                        }
+                        // flow 现在 drop：连接表关账，名额还回去
+                        drop(flow);
+                        self.remember_rejected(dst, method, lease, notified);
+                    }
                     Ok(Route::Dns) => {
                         flow.state = FlowState::Dns;
                         let conn = flow.conn.handle().clone();
@@ -622,7 +735,7 @@ impl Mapping {
                         receiver,
                         self.source,
                         self.tunnel.clone(),
-                        self.replies.clone(),
+                        self.replies.tx.clone(),
                     ));
                     for flow in self.flows.values_mut() {
                         if matches!(&flow.state, FlowState::Forward { channel: c, .. } if *c == channel)
@@ -942,7 +1055,7 @@ limits: { udp-timeout: 3m }";
         let config = crate::config::Config::parse(text).unwrap();
         let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
         let (replies, _) = mpsc::channel(1);
-        let mut mapping = Mapping::new(tunnel, "in".into(), addr(), replies);
+        let mut mapping = Mapping::new(tunnel, "in".into(), addr(), Replies::new(replies));
         assert_eq!(mapping.idle_timeout(), NO_CHANNEL_IDLE_TIMEOUT);
 
         let configured = Duration::from_secs(3 * 60);
@@ -1021,7 +1134,7 @@ route: { final: direct }";
         let config = crate::config::Config::parse(text).unwrap();
         let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
         let (replies, _) = mpsc::channel(1);
-        let mut mapping = Mapping::new(tunnel, "in".into(), addr(), replies);
+        let mut mapping = Mapping::new(tunnel, "in".into(), addr(), Replies::new(replies));
         let channel = ChannelKey {
             node: "direct".into(),
             dedicated: None,
@@ -1076,7 +1189,7 @@ limits: { udp-flows: 2 }";
         let config = crate::config::Config::parse(text).unwrap();
         let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
         let (replies, _) = mpsc::channel(1);
-        let mut mapping = Mapping::new(tunnel.clone(), "in".into(), addr(), replies);
+        let mut mapping = Mapping::new(tunnel.clone(), "in".into(), addr(), Replies::new(replies));
         let dst = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
         let held = || Held::new(&tunnel.udp_buffer, b"x").unwrap();
 
@@ -1111,8 +1224,18 @@ limits: { udp-flows: 2 }";
         let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
         let (replies, _) = mpsc::channel(1);
         let source = |port| SocketAddr::from(([127, 0, 0, 1], port));
-        let mut a = Mapping::new(tunnel.clone(), "in".into(), source(1), replies.clone());
-        let mut b = Mapping::new(tunnel.clone(), "in".into(), source(2), replies);
+        let mut a = Mapping::new(
+            tunnel.clone(),
+            "in".into(),
+            source(1),
+            Replies::new(replies.clone()),
+        );
+        let mut b = Mapping::new(
+            tunnel.clone(),
+            "in".into(),
+            source(2),
+            Replies::new(replies),
+        );
         let dst = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
         let held = || Held::new(&tunnel.udp_buffer, b"x").unwrap();
 

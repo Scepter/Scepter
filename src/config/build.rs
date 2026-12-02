@@ -520,11 +520,15 @@ fn build_rule(
         Some(dst) => Some(Address::parse(dst).context("override")?),
         None => None,
     };
+    if c.reject.is_some() && !matches!(c.action, Some(ActionConfig::Reject)) {
+        bail!("reject 只能和 action: reject 一起写");
+    }
     let action = match (&c.outbound, c.action) {
         (Some(tag), None) => Some(Action::Forward(outbound(tag)?)),
-        // 改写对劫持没有意义；想先改写再劫持，拆成两条
+        // 改写对劫持、拒绝没有意义；想先改写再劫持，拆成两条
         (None, Some(_)) if override_dst.is_some() => bail!("override 不能和 action 一起写"),
         (None, Some(ActionConfig::HijackDns)) => Some(Action::HijackDns),
+        (None, Some(ActionConfig::Reject)) => Some(Action::Reject(c.reject.unwrap_or_default())),
         (Some(_), Some(_)) => bail!("outbound 和 action 只能写一个"),
         (None, None) if override_dst.is_none() => {
             bail!("规则什么都没做：要写 outbound、action 或 override")
@@ -673,6 +677,23 @@ route: {route}"
             build_yaml("{ rules: [{ match: { inbound: x }, outbound: direct }], final: direct }")
                 .is_err()
         );
+    }
+
+    /// reject：方法只能和 action: reject 一起写；和 outbound、override 不能写在同一条。
+    #[test]
+    fn reject_rules() {
+        let rule = |r: &str| build_yaml(&format!("{{ rules: [{r}], final: direct }}"));
+        assert!(rule("{ match: { port: 80 }, action: reject }").is_ok());
+        assert!(rule("{ match: { port: 80 }, action: reject, reject: default }").is_ok());
+        assert!(rule("{ match: { port: 80 }, action: reject, reject: drop }").is_ok());
+        assert!(rule("{ match: { port: 80 }, action: reject, reject: reply }").is_err());
+        assert!(rule("{ match: { port: 80 }, reject: drop }").is_err());
+        assert!(rule("{ match: { port: 80 }, outbound: direct, reject: drop }").is_err());
+        assert!(rule("{ match: { port: 53 }, action: hijack-dns, reject: drop }").is_err());
+        assert!(rule("{ match: { port: 80 }, outbound: direct, action: reject }").is_err());
+        assert!(rule("{ match: { port: 80 }, action: reject, override: '10.0.0.5:80' }").is_err());
+        // final 只能是出站
+        assert!(build_yaml("{ final: reject }").is_err());
     }
 
     fn build_groups(outbounds: &str, selections: &[(&str, &str)]) -> anyhow::Result<Tunnel> {

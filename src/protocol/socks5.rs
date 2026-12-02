@@ -26,6 +26,8 @@ pub const PASSWORD_VERSION: u8 = 1;
 
 pub const REPLY_SUCCEEDED: u8 = 0;
 pub const REPLY_GENERAL_FAILURE: u8 = 1;
+/// 规则不允许这个连接（RFC 1928 第 6 节），规则 `reject` 时回复。
+pub const REPLY_NOT_ALLOWED: u8 = 2;
 pub const REPLY_COMMAND_NOT_SUPPORTED: u8 = 7;
 pub const REPLY_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 8;
 

@@ -17,6 +17,7 @@ use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 
 use crate::mode::{Mode, ModeInfo};
+use crate::route::RejectMethod;
 
 /// 解析好的配置，没写的项已经按 [`Defaults`] 补齐。直接反序列化（不经过 [`Config::parse_with`]）时按桌面默认值补。
 #[derive(Debug, Deserialize)]
@@ -801,6 +802,8 @@ pub struct RuleConfig {
     pub matcher: MatchConfig,
     pub outbound: Option<String>,
     pub action: Option<ActionConfig>,
+    /// `action: reject` 怎么拒绝，不写是 `default`（docs/design/reject.md）。只能和 `action: reject` 一起写。
+    pub reject: Option<RejectMethod>,
     /// 把目标改成这个地址（`host:port`），用来做端口转发、反向代理。后面的规则看到的是新目标。
     #[serde(rename = "override")]
     pub override_dst: Option<String>,
@@ -811,6 +814,8 @@ pub struct RuleConfig {
 pub enum ActionConfig {
     /// 把这条连接当作 DNS 查询，交给 DNS 模块回答。
     HijackDns,
+    /// 拒绝这条连接（UDP 是这个 flow），怎么拒绝看 `reject`。
+    Reject,
 }
 
 /// 同一条规则里，不同字段之间是"且"，同一字段的列表内是"或"。不写的字段不参与判断。

@@ -16,11 +16,12 @@ mod udp;
 
 pub use self::connections::{ConnectionInfo, ConnectionPage, Reason};
 
-pub use self::udp::UdpSession;
+pub use self::udp::{ReplyKind, UdpSession, unreachable_allowed};
 
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -36,11 +37,13 @@ use crate::dial::{Budget, Stream};
 use crate::dns::{Dns, Reversed, Via};
 use crate::health::{Checker, Key};
 use crate::outbound::{Group, Outbound, Picked};
-use crate::route::{Action, Router};
+use crate::route::{Action, RejectMethod, Router};
 use crate::session::{Address, Metadata};
 
 /// 从开始路由到连接建立，最多花多久。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// `reject: drop` 的 TCP 连接最多挂多久（从判决起，收到数据不续期），docs/design/reject.md 第 4 节。
+pub const DROP_WAIT: Duration = Duration::from_secs(30);
 /// 劫持的 DNS 连接上，多久没有收到一个完整的新查询就关闭（RFC 7766 建议几秒到几十秒）。
 /// 写应答也用这个限时。
 const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -76,6 +79,11 @@ pub struct Tunnel {
     system_dns_concurrency: usize,
     /// TCP 连接的名额，每条连接拿一个，结束时还回来。
     tcp_connections: Arc<Semaphore>,
+    /// 同时在等的 `reject: drop` TCP 连接（它们还各占着一个 `tcp_connections` 名额），满了改成立即拒绝。
+    drop_waits: Arc<Semaphore>,
+    /// 被规则拒绝的次数（TCP 按连接，UDP 按判决）和其中 `drop` 的次数，见 [`Stats`](crate::Stats)。
+    route_rejects: AtomicU64,
+    route_drops: AtomicU64,
     tasks: TaskTracker,
     /// 名额满了被拒绝的次数，限频告警。
     rejects: Arc<Rejects>,
@@ -100,6 +108,8 @@ enum Target {
     Forward(Picked),
     /// 被劫持的 DNS 查询，由 DNS 模块回答。
     Dns,
+    /// 被规则拒绝。
+    Reject(RejectMethod),
 }
 
 /// 客户端将要和谁通信。
@@ -108,12 +118,34 @@ pub enum Peer {
     Remote(Stream),
     /// 被劫持的 DNS 查询，由 DNS 模块回答。
     Dns,
+    /// 被规则拒绝。`drop` 时带着等待（[`DropWait`]）；等待名额满了的已经改成 `default`。
+    Reject(RejectMethod, Option<DropWait>),
+}
+
+/// 一条 `reject: drop` 的 TCP 连接的等待，判决时就定下：名额、截止时间、换网通知都从判决起算，
+/// 不会因为入站在 connect 和 serve 之间耽搁了而晚开始、错过这期间的换网。
+pub struct DropWait {
+    _permit: OwnedSemaphorePermit,
+    deadline: tokio::time::Instant,
+    reset: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
 /// [`Tunnel::connect`] 的结果：对端，和这条连接在连接表里的登记（交给 [`Tunnel::serve`]，转发结束时关账）。
 pub struct Connected {
     peer: Peer,
     conn: Registration,
+}
+
+impl Connected {
+    /// 被规则拒绝时是实际的方法（`drop` 等待名额满了的已经是 `default`）。入站据此回复：
+    /// socks5 在 `default` 时回复 `0x02`、`drop` 时不回复；裸 TCP 在 `default` 时零 linger 关闭（RST）。
+    /// 之后都照常交给 [`Tunnel::serve`]：`drop` 在那里等。
+    pub fn rejected(&self) -> Option<RejectMethod> {
+        match self.peer {
+            Peer::Reject(method, _) => Some(method),
+            _ => None,
+        }
+    }
 }
 
 impl Tunnel {
@@ -148,6 +180,9 @@ impl Tunnel {
             udp_timeout: limits.udp_timeout,
             system_dns_concurrency: limits.dns_inflight.saturating_mul(2),
             tcp_connections: Arc::new(Semaphore::new(limits.tcp_connections)),
+            drop_waits: Arc::new(Semaphore::new(drop_wait_limit(limits.tcp_connections))),
+            route_rejects: AtomicU64::new(0),
+            route_drops: AtomicU64::new(0),
             tasks: TaskTracker::new(),
             rejects,
             limits: Limits {
@@ -214,6 +249,9 @@ impl Tunnel {
             system_dns_rejects: self.rejects.count(Reject::SystemDns),
             udp_buffer_rejects: self.rejects.count(Reject::UdpBuffer),
             udp_reply_queue_rejects: self.rejects.count(Reject::UdpReplyQueue),
+            tcp_drop_wait_rejects: self.rejects.count(Reject::TcpDropWait),
+            route_rejects: self.route_rejects.load(Ordering::Relaxed),
+            route_drops: self.route_drops.load(Ordering::Relaxed),
             ..Default::default()
         };
         self.dns.fill_stats(&mut stats);
@@ -264,6 +302,14 @@ impl Tunnel {
         permit
     }
 
+    /// 执行了一次规则拒绝：TCP 每条连接一次，UDP 每次映射接受的判决一次（见 [`Stats::route_rejects`](crate::Stats)）。
+    pub(crate) fn count_reject(&self, method: RejectMethod) {
+        self.route_rejects.fetch_add(1, Ordering::Relaxed);
+        if method == RejectMethod::Drop {
+            self.route_drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// 名额满了，拒绝了一次（计数，限频告警）。
     pub fn reject(&self, kind: Reject) {
         self.rejects.note(kind);
@@ -279,6 +325,12 @@ impl Tunnel {
             () = handle.closed() => Err(closed()),
         };
         match result {
+            // 拒绝不算连上：留在 connecting，直接记成 rejected（没走到 serve 也是）
+            Ok(peer @ Peer::Reject(..)) => {
+                handle.rejected();
+                conn.end(Reason::Rejected);
+                Ok(Connected { peer, conn })
+            }
             Ok(peer) => {
                 handle.established(true);
                 // 没走到 serve 就结束（比如 socks5 回复成功时客户端断了）算出错；serve 会改成实际的结果
@@ -304,6 +356,27 @@ impl Tunnel {
         let picked = match target {
             Target::Forward(picked) => picked,
             Target::Dns => return Ok(Peer::Dns),
+            Target::Reject(method) => {
+                self.count_reject(method);
+                if method == RejectMethod::Default {
+                    return Ok(Peer::Reject(method, None));
+                }
+                // 等待的名额满了就立即拒绝，否则高频的 drop 会把 TCP 名额长期占满（docs/design/reject.md 第 4 节）
+                return Ok(match self.drop_waits.clone().try_acquire_owned() {
+                    Ok(permit) => Peer::Reject(
+                        method,
+                        Some(DropWait {
+                            _permit: permit,
+                            deadline: tokio::time::Instant::now() + DROP_WAIT,
+                            reset: Box::pin(self.reset_signal()),
+                        }),
+                    ),
+                    Err(_) => {
+                        self.reject(Reject::TcpDropWait);
+                        Peer::Reject(RejectMethod::Default, None)
+                    }
+                });
+            }
         };
         // 拨号和路由分开限时：拨号超时也要知道是哪个节点，见下面
         let result =
@@ -369,6 +442,8 @@ impl Tunnel {
         let target = match action {
             Action::Forward(outbound) => outbound.pick().map(Target::Forward),
             Action::HijackDns => Ok(Target::Dns),
+            // 拒绝真正执行时才计数（`count_reject`）：UDP 的判决回到映射时，flow 可能已经被关掉、重建了
+            Action::Reject(method) => Ok(Target::Reject(*method)),
         };
         let route = Route {
             domain,
@@ -385,7 +460,7 @@ impl Tunnel {
                     .map(|g| g.tag().to_string())
                     .chain([picked.node.tag.clone()])
                     .collect(),
-                Ok(Target::Dns) => vec![action.to_string()],
+                Ok(Target::Dns | Target::Reject(_)) => vec![action.to_string()],
                 Err(_) => Vec::new(),
             },
         };
@@ -408,6 +483,20 @@ impl Tunnel {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let Connected { peer, mut conn } = connected;
+        if let Peer::Reject(_, wait) = peer {
+            // connect 已经记成 rejected，被打断时改成相应的原因
+            if let Some(wait) = wait {
+                let handle = conn.handle().clone();
+                tokio::select! {
+                    // 客户端发的数据读出来丢掉，不算流量
+                    () = drain(client) => {}
+                    () = tokio::time::sleep_until(wait.deadline) => {}
+                    () = wait.reset => conn.end(Reason::NetworkChanged),
+                    () = handle.closed() => conn.end(Reason::Closed),
+                }
+            }
+            return Ok(());
+        }
         // 开始转发了：connect 预设的"还没开始转发"不再适用。被 abort（内核停止）时就按 done / stopped 记
         conn.end(Reason::Done);
         let handle = conn.handle().clone();
@@ -426,6 +515,7 @@ impl Tunnel {
                 result = self.serve_dns(meta, &mut client) => result,
                 () = handle.closed() => Err(closed()),
             },
+            Peer::Reject(..) => unreachable!("上面处理过了"),
         };
         if let Err(e) = &result {
             conn.fail(e);
@@ -467,6 +557,30 @@ impl Tunnel {
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS 应答写不出去"))??;
         }
     }
+}
+
+/// 同时最多几条 `reject: drop` 的 TCP 连接在等：`tcp-connections` 的八分之一，1 到 32 条。
+fn drop_wait_limit(tcp_connections: usize) -> usize {
+    (tcp_connections / 8).clamp(1, 32)
+}
+
+/// `drop` 的连接在等的时候最多读客户端多少字节，见 [`drain`]。
+const DRAIN_LIMIT: usize = 64 * 1024;
+
+/// `drop` 的连接在等的时候读客户端，只为发现它走了：读到 EOF（包括只关了写方向）或出错就返回。
+/// 读出的数据丢掉。读满 [`DRAIN_LIMIT`] 后不再读、一直等下去（交给上限和关闭），
+/// 不一直打开接收窗口让客户端白白发数据（docs/design/reject.md 第 4 节）。
+async fn drain<S: AsyncRead + Unpin>(client: &mut S) {
+    let mut buf = [0u8; 2048];
+    let mut read = 0;
+    while read < DRAIN_LIMIT {
+        let want = buf.len().min(DRAIN_LIMIT - read);
+        match client.read(&mut buf[..want]).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => read += n,
+        }
+    }
+    std::future::pending().await
 }
 
 /// 连接被宿主关闭时返回的错误。
@@ -793,6 +907,235 @@ route:
         let (action, rule, dst) = decide(&tunnel, Mode::Global, "x.test:80").await;
         assert_eq!((action.as_str(), rule.as_str()), ("c", "mode=global"));
         assert_eq!(dst, Address::parse("z.test:81").unwrap());
+    }
+
+    /// reject 在规则模式下拒绝；全局、直连模式下和交给出站一样换成模式的出站，不会掉进后面被它遮住的劫持
+    /// （docs/design/reject.md 第 3 节）。
+    #[tokio::test]
+    async fn forced_modes_replace_reject() {
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { domain: x.test }, action: reject },
+              { match: { domain: y.test }, action: reject, reject: drop },
+              { match: { port: 53 }, action: hijack-dns }]",
+        );
+        let label = |mode, dst| {
+            let tunnel = &tunnel;
+            async move {
+                let (action, rule, _) = decide(tunnel, mode, dst).await;
+                (action, rule)
+            }
+        };
+        let pair = |a: &str, r: &str| (a.to_string(), r.to_string());
+        assert_eq!(
+            label(Mode::Rule, "x.test:53").await,
+            pair("reject", "#1 domain=x.test")
+        );
+        assert_eq!(
+            label(Mode::Rule, "y.test:443").await,
+            pair("reject(drop)", "#2 domain=y.test")
+        );
+        assert_eq!(
+            label(Mode::Global, "x.test:53").await,
+            pair("c", "mode=global")
+        );
+        assert_eq!(
+            label(Mode::Direct, "y.test:443").await,
+            pair("a", "mode=direct")
+        );
+        // 没被拒绝的照常劫持
+        assert_eq!(
+            label(Mode::Global, "z.test:53").await,
+            pair("hijack-dns", "#3 port=53")
+        );
+    }
+
+    /// reject 不延长强制模式扫描的前缀：后面的 ip-cidr 规则、reject 规则都不看，不在本地解析。
+    #[tokio::test]
+    async fn reject_does_not_extend_forced_scan() {
+        let (dns, asked) = recording_dns(Some([10, 1, 2, 3]), None).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { port: 53 }, action: hijack-dns },
+              { match: { ip-cidr: 10.0.0.0/8 }, outbound: b },
+              { match: { domain: ads.test }, action: reject }]",
+        );
+        let (action, rule, _) = decide(&tunnel, Mode::Global, "ads.test:443").await;
+        assert_eq!((action.as_str(), rule.as_str()), ("c", "mode=global"));
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "强制模式不看 ip-cidr 规则"
+        );
+    }
+
+    fn connect_meta(dst: &str) -> Metadata {
+        let addr = "127.0.0.1:1".parse().unwrap();
+        Metadata::new(
+            "in".into(),
+            Network::Tcp,
+            addr,
+            Address::parse(dst).unwrap(),
+        )
+    }
+
+    /// 被拒绝的 TCP 连接：不拨号，connect 返回拒绝；连接表记 `rejected`、`chain` 是动作名、字节 0/0（下行已知），
+    /// 统计记下策略拒绝的次数。
+    #[tokio::test]
+    async fn connect_rejected() {
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { domain: x.test }, action: reject },
+              { match: { domain: y.test }, action: reject, reject: drop }]",
+        );
+        let mut meta = connect_meta("x.test:443");
+        let connected = tunnel.connect(&mut meta).await.unwrap();
+        assert_eq!(connected.rejected(), Some(RejectMethod::Default));
+        let (mut client, _peer) = tokio::io::duplex(64);
+        tunnel.serve(&meta, connected, &mut client).await.unwrap();
+
+        let page = tunnel.connections.read(0, 16, false);
+        let info = page.connections.last().unwrap();
+        assert_eq!(info.reason, Some(Reason::Rejected));
+        assert_eq!(info.chain, ["reject"]);
+        assert_eq!((info.upload, info.download), (0, Some(0)));
+        assert_eq!(info.error, None);
+
+        let mut meta = connect_meta("y.test:443");
+        let connected = tunnel.connect(&mut meta).await.unwrap();
+        assert_eq!(connected.rejected(), Some(RejectMethod::Drop));
+        // 没走到 serve 就结束的也是 rejected
+        drop(connected);
+        let page = tunnel.connections.read(0, 16, false);
+        let info = page.connections.last().unwrap();
+        assert_eq!(info.reason, Some(Reason::Rejected));
+        assert_eq!(info.chain, ["reject(drop)"]);
+
+        let stats = tunnel.stats();
+        assert_eq!((stats.route_rejects, stats.route_drops), (2, 1));
+        assert_eq!(stats.tcp_drop_wait_rejects, 0);
+    }
+
+    /// 同时在等的 drop 连接满了（tcp-connections / 8，至少 1），新的改成立即拒绝；等的结束后名额还回来。
+    #[tokio::test]
+    async fn drop_waits_are_limited() {
+        assert_eq!(super::drop_wait_limit(1), 1);
+        assert_eq!(super::drop_wait_limit(192), 24);
+        assert_eq!(super::drop_wait_limit(1024), 32);
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { port: 1 }, action: reject, reject: drop }]",
+        );
+        let first = tunnel.connect(&mut connect_meta("x.test:1")).await.unwrap();
+        assert_eq!(first.rejected(), Some(RejectMethod::Drop));
+        // 桌面默认 1024 个名额，最多 32 个在等
+        let mut waiting = vec![first];
+        for _ in 1..32 {
+            waiting.push(tunnel.connect(&mut connect_meta("x.test:1")).await.unwrap());
+        }
+        let over = tunnel.connect(&mut connect_meta("x.test:1")).await.unwrap();
+        assert_eq!(over.rejected(), Some(RejectMethod::Default));
+        let stats = tunnel.stats();
+        assert_eq!((stats.route_drops, stats.tcp_drop_wait_rejects), (33, 1));
+        waiting.pop();
+        let again = tunnel.connect(&mut connect_meta("x.test:1")).await.unwrap();
+        assert_eq!(again.rejected(), Some(RejectMethod::Drop));
+    }
+
+    /// drop 的连接挂到上限才结束，收到数据不续期；客户端关闭时提前结束；被宿主关闭时记 `closed`。
+    #[tokio::test(start_paused = true)]
+    async fn drop_waits_until_limit() {
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { port: 1 }, action: reject, reject: drop }]",
+        );
+        let serve = |tunnel: Arc<Tunnel>| {
+            let (client, mut peer) = tokio::io::duplex(64);
+            let task = tokio::spawn(async move {
+                let mut client = client;
+                let mut meta = connect_meta("x.test:1");
+                let connected = tunnel.connect(&mut meta).await.unwrap();
+                tunnel.serve(&meta, connected, &mut client).await
+            });
+            let writer = tokio::spawn(async move {
+                // 一直发数据也不续期
+                for _ in 0..40 {
+                    if peer.write_all(b"ping").await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                peer
+            });
+            (task, writer)
+        };
+        let start = tokio::time::Instant::now();
+        let (task, _writer) = serve(tunnel.clone());
+        task.await.unwrap().unwrap();
+        assert_eq!(start.elapsed(), DROP_WAIT);
+        assert_eq!(tunnel.stats().upload, 0, "读出的数据不算流量");
+
+        // 客户端关闭：马上结束
+        let start = tokio::time::Instant::now();
+        let (client, peer) = tokio::io::duplex(64);
+        drop(peer);
+        let mut meta = connect_meta("x.test:1");
+        let connected = tunnel.connect(&mut meta).await.unwrap();
+        let mut client = client;
+        tunnel.serve(&meta, connected, &mut client).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        // 被宿主关闭
+        let (task, _writer) = serve(tunnel.clone());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let id = tunnel
+            .connections
+            .read(0, 64, false)
+            .connections
+            .last()
+            .unwrap()
+            .id;
+        tunnel.connections.close(id);
+        task.await.unwrap().unwrap();
+        let page = tunnel.connections.read(0, 64, false);
+        let info = page.connections.iter().rev().find(|c| c.id == id).unwrap();
+        assert_eq!(info.reason, Some(Reason::Closed));
+    }
+
+    /// drop 的等待从判决起算：connect 之后、serve 之前换了网，serve 马上以 `network-changed` 结束，名额还回来。
+    #[tokio::test(start_paused = true)]
+    async fn drop_wait_starts_at_verdict() {
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { port: 1 }, action: reject, reject: drop }]",
+        );
+        let free = tunnel.drop_waits.available_permits();
+        let mut meta = connect_meta("x.test:1");
+        let connected = tunnel.connect(&mut meta).await.unwrap();
+        assert_eq!(tunnel.drop_waits.available_permits(), free - 1);
+        tunnel.reset();
+        let (mut client, _peer) = tokio::io::duplex(64);
+        let start = tokio::time::Instant::now();
+        tunnel.serve(&meta, connected, &mut client).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let page = tunnel.connections.read(0, 16, false);
+        assert_eq!(
+            page.connections.last().unwrap().reason,
+            Some(Reason::NetworkChanged)
+        );
+        assert_eq!(tunnel.drop_waits.available_permits(), free);
+
+        // 截止时间也从判决起算：connect 之后过了 20 秒才 serve，只再等 10 秒
+        let mut meta = connect_meta("x.test:1");
+        let connected = tunnel.connect(&mut meta).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let start = tokio::time::Instant::now();
+        tunnel.serve(&meta, connected, &mut client).await.unwrap();
+        assert_eq!(start.elapsed(), DROP_WAIT - Duration::from_secs(20));
     }
 
     /// 直连复用路由的结果时，补查路由没查的 AAAA（问同一个服务器）：IPv4 连不上时靠它连上。

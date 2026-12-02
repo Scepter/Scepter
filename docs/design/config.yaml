@@ -109,6 +109,10 @@ route:
     - match: { inbound: forward-in }
       override: example.com:80
 
+    # 拒绝（reject.md）：default 尽快告诉客户端，drop 不回应。全局、直连模式下不生效
+    - match: { domain-set: geosite:category-ads-all }
+      action: reject
+
     - match: { domain-set: geosite:cn }
       outbound: direct
     - match: { domain-set: geosite:geolocation-!cn }

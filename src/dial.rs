@@ -105,6 +105,8 @@ pub struct Held {
     buf: Vec<u8>,
     /// 数据（含加上的包头）从这里开始，之前是空位。
     start: usize,
+    /// 紧挨着数据前面存的原包包头有几个字节，见 [`set_quote`](Self::set_quote)。0 是没有。
+    quote: u8,
     _budget: OwnedSemaphorePermit,
 }
 
@@ -124,6 +126,7 @@ impl Held {
         Some(Held {
             buf,
             start: headroom,
+            quote: 0,
             _budget,
         })
     }
@@ -132,8 +135,41 @@ impl Held {
         &self.buf[self.start..]
     }
 
-    /// 在数据前面加上 `head`。空位不够时挪一次数据。
+    /// 把收到这个包时的原始包头（TUN 的 IP 头到 UDP 头末尾）存进数据前面的空位，拒绝时回 ICMP 引用它
+    /// （docs/design/reject.md 第 5 节）。空位放不下就不存，返回 false。不算预算：空位本来就在。
+    pub fn set_quote(&mut self, header: &[u8]) -> bool {
+        let Ok(len) = u8::try_from(header.len()) else {
+            return false;
+        };
+        if header.is_empty() || header.len() > self.start {
+            return false;
+        }
+        self.buf[self.start - header.len()..self.start].copy_from_slice(header);
+        self.quote = len;
+        true
+    }
+
+    /// [`set_quote`](Self::set_quote) 存的原包包头。加过代理协议的包头（[`prepend`](Self::prepend)）后就没有了。
+    pub fn quote(&self) -> Option<&[u8]> {
+        let len = usize::from(self.quote);
+        (len > 0).then(|| &self.buf[self.start - len..self.start])
+    }
+
+    /// 只留数据的前 `len` 字节，多出来的预算马上还回去（内存也缩小）。原包包头（[`quote`](Self::quote)）保留。
+    pub fn truncate(&mut self, len: usize) {
+        let data = self.buf.len() - self.start;
+        if len >= data {
+            return;
+        }
+        self.buf.truncate(self.start + len);
+        self.buf.shrink_to_fit();
+        // 预算只按数据算（见 with_headroom），分出多余的部分丢掉就还回去了
+        drop(self._budget.split(data - len));
+    }
+
+    /// 在数据前面加上 `head`。空位不够时挪一次数据。会覆盖 [`set_quote`](Self::set_quote) 存的包头。
     pub fn prepend(&mut self, head: &[u8]) {
+        self.quote = 0;
         if head.len() <= self.start {
             self.start -= head.len();
             self.buf[self.start..self.start + head.len()].copy_from_slice(head);
@@ -503,6 +539,32 @@ mod tests {
         assert!(Held::new(&budget, &[0; 7]).is_none(), "超出预算");
         drop(held);
         assert_eq!(budget.available_permits(), 10);
+    }
+
+    /// 原包包头存在空位里、不算预算；放不下就不存；加了代理协议的包头（原地或者挪数据）后就没有了，
+    /// 数据只有包头和载荷。
+    #[test]
+    fn held_quote() {
+        let budget = Arc::new(Semaphore::new(100));
+        let mut held = Held::with_headroom(&budget, b"data", 8).unwrap();
+        assert_eq!(held.quote(), None);
+        assert!(!held.set_quote(&[1; 9]), "空位放不下");
+        assert!(held.set_quote(&[1, 2, 3]));
+        assert_eq!(held.quote(), Some(&[1, 2, 3][..]));
+        assert_eq!(held.data(), b"data");
+        assert_eq!(budget.available_permits(), 96, "包头不算预算");
+        held.prepend(b"hd");
+        assert_eq!(held.quote(), None, "原地加包头后就没有了");
+        assert_eq!(held.data(), b"hddata");
+
+        drop(held);
+        let mut held = Held::with_headroom(&budget, b"data", 4).unwrap();
+        assert!(held.set_quote(&[1; 4]));
+        held.prepend(b"longhead");
+        assert_eq!(held.quote(), None, "挪数据后也没有了");
+        assert_eq!(held.data(), b"longheaddata");
+        drop(held);
+        assert_eq!(budget.available_permits(), 100);
     }
 
     #[test]

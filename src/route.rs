@@ -1,4 +1,4 @@
-//! 路由：决定一条连接怎么处理（交给哪个出站，或者劫持成 DNS）。
+//! 路由：决定一条连接怎么处理（交给哪个出站、劫持成 DNS，或者拒绝）。
 //!
 //! 从上往下匹配。规则分两类：
 //! - 有 [`Action`] 的（配置里写了 `outbound` 或 `action`）是终点，命中就停止；
@@ -11,6 +11,7 @@ use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use ipnet::IpNet;
+use serde::Deserialize;
 
 use crate::config::MatchConfig;
 use crate::dns::{Dns, Purpose, Query, RecordType};
@@ -25,6 +26,26 @@ pub enum Action {
     Forward(Outbound),
     /// 这条连接是 DNS 查询，交给 DNS 模块回答（配置里的 `action: hijack-dns`）。
     HijackDns,
+    /// 拒绝（配置里的 `action: reject`，docs/design/reject.md）。全局、直连模式下和 `Forward` 一样换成模式的出站。
+    Reject(RejectMethod),
+}
+
+/// 怎么拒绝（配置里的 `reject`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RejectMethod {
+    /// 尽快告诉客户端：socks5 回复 `0x02`，TCP 回 RST，TUN 的 UDP 回 ICMP 端口不可达。
+    #[default]
+    Default,
+    /// 不回应，让客户端自己超时（TCP 最多挂 [`DROP_WAIT`](crate::tunnel::DROP_WAIT)）。
+    Drop,
+}
+
+impl Action {
+    /// 出站模式是全局、直连时换成模式出站的终点：交给出站和拒绝（docs/design/reject.md 第 3 节）。
+    fn yields_to_mode(&self) -> bool {
+        matches!(self, Action::Forward(_) | Action::Reject(_))
+    }
 }
 
 impl fmt::Display for Action {
@@ -32,6 +53,8 @@ impl fmt::Display for Action {
         match self {
             Action::Forward(outbound) => f.write_str(outbound.tag()),
             Action::HijackDns => f.write_str("hijack-dns"),
+            Action::Reject(RejectMethod::Default) => f.write_str("reject"),
+            Action::Reject(RejectMethod::Drop) => f.write_str("reject(drop)"),
         }
     }
 }
@@ -45,7 +68,7 @@ pub struct Router {
     /// 全局、直连模式下普通转发交给谁，规则名是 `mode=global`、`mode=direct`。
     global: Decision,
     direct: Decision,
-    /// 强制模式只匹配前这么多条：之后的规则都只是交给出站，不管哪条命中，结果都是模式的出站。
+    /// 强制模式只匹配前这么多条：之后的规则都只是交给出站或拒绝，不管哪条命中，结果都是模式的出站。
     forced_scan: usize,
 }
 
@@ -94,7 +117,7 @@ impl Router {
         let forced_scan = rules
             .iter()
             .rposition(|r| {
-                r.override_dst.is_some() || !matches!(r.action, Some(Action::Forward(_)))
+                r.override_dst.is_some() || !r.action.as_ref().is_some_and(Action::yields_to_mode)
             })
             .map_or(0, |i| i + 1);
         Router {
@@ -115,6 +138,11 @@ impl Router {
         }
     }
 
+    /// 现在的模式。UDP 记着的拒绝在全局、直连模式下不用（docs/design/reject.md 第 6 节）。
+    pub fn current_mode(&self) -> Mode {
+        self.mode.get()
+    }
+
     /// 之后路由的连接用新模式，已经路由过的不受影响。
     pub fn set_mode(&self, mode: Mode) {
         self.mode.set(mode);
@@ -124,7 +152,7 @@ impl Router {
     /// 返回动作和决定它的规则的名字（都没命中是 `final`），名字给连接表和路由日志看。
     ///
     /// 模式只在开始时读一次。强制模式下规则照样从上往下匹配（劫持、改写照常），
-    /// 只是终点规则交给出站时换成模式的出站（docs/design/mode.md 第 2 节）。
+    /// 只是终点规则交给出站（或拒绝）时换成模式的出站（docs/design/mode.md 第 2 节）。
     pub async fn route(&self, meta: &mut Metadata, dns: &Dns) -> (&Action, &Arc<str>) {
         let forced = match self.mode.get() {
             Mode::Rule => None,
@@ -149,7 +177,7 @@ impl Router {
             }
             match (&rule.action, forced) {
                 (None, _) => {}
-                (Some(Action::Forward(_)), Some(forced)) => return forced.parts(),
+                (Some(action), Some(forced)) if action.yields_to_mode() => return forced.parts(),
                 (Some(action), _) => return (action, &rule.label),
             }
         }

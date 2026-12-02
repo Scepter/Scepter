@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use super::ACCEPT_ERROR_DELAY;
 use crate::dial;
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::Tunnel;
+use crate::tunnel::{ReplyKind, Tunnel};
 
 pub struct Listener {
     tcp: TcpListener,
@@ -57,10 +57,8 @@ async fn handle(
     // 监听 0.0.0.0 时，local_addr 是客户端实际连的那个 IP
     let local = stream.local_addr()?;
     let dst = Address::from_ip(local.ip(), local.port());
-    let mut meta = Metadata::new(tag, Network::Tcp, peer, dst);
-    let peer = tunnel.connect(&mut meta).await?;
-    tunnel.serve(&meta, peer, &mut stream).await?;
-    Ok(())
+    let meta = Metadata::new(tag, Network::Tcp, peer, dst);
+    super::relay_tcp(&tunnel, meta, &mut stream).await
 }
 
 /// 所有客户端共用一个 [`UdpSession`](crate::tunnel)，每个来源一个映射。
@@ -93,6 +91,10 @@ async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> a
                 }
             }
             reply = session.recv() => {
+                // 普通 socket 上没法回 ICMP（也不会收到：这里交的包不带原包包头）
+                if reply.kind != ReplyKind::Data {
+                    continue;
+                }
                 // 不等 socket 可写：发送缓冲满了就丢，原因同 socks 入站
                 if let Err(e) = dial::udp_send_now(&socket, reply.data(), Some(reply.client)) {
                     tracing::debug!("发回 {} 失败: {e}", reply.client);

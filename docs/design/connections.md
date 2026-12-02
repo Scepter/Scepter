@@ -40,14 +40,14 @@ concord 的连接表（owner 持有登记、关闭项带最终计数）；没有
 | `override` | 规则把目标改写成了什么（没改写时没有） |
 | `resolved` | 路由时为了匹配 IP 规则解析到的地址（最多 8 个）和回答的 DNS 服务器。**不是实际连的 IP**：direct 拨号可能另外解析，代理节点在远端解析 |
 | `rule` | 命中的终点规则：用户规则写成 `#序号 条件`（序号按配置顺序，从 1 开始，不算内置规则），`final`，内置的 `system-dns` |
-| `chain` | 这一次选出的出站链：分组从外到内，最后是节点。劫持的 DNS 是 `hijack-dns`，路由失败时是空的 |
+| `chain` | 这一次选出的出站链：分组从外到内，最后是节点。劫持的 DNS 是 `hijack-dns`，被规则拒绝的是 `reject` / `reject(drop)`（[reject.md](reject.md) 第 7 节），路由失败时是空的 |
 | `upload` / `download` | 字节数，见第 3 节。`download` 为 `null` 表示没法算（共用通道的 UDP） |
 | `start` | 开始的墙钟（Unix 毫秒），只用来显示 |
 | `phase` | `connecting`（路由、拨号中）/ `active` / `closed` |
 | `end`、`reason`、`error` | 关闭后才有：结束的墙钟、原因、错误文本（最长 256 字节） |
 
 原因：`done`（正常结束）、`error`（带 `error`）、`closed`（被宿主关闭）、`idle`（UDP flow 空闲删掉）、
-`network-changed`（换网）、`stopped`（内核停止）。
+`network-changed`（换网）、`stopped`（内核停止）、`rejected`（被规则拒绝，字节是 0/0，UDP 的下行也是已知的 0）。
 
 不做：嗅探（没有 SNI 嗅探就不填，不拿 hint 冒充）、进程归属（iOS 拿不到）、实际连上的对端地址。
 

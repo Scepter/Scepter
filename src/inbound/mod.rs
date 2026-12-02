@@ -17,6 +17,8 @@ use crate::config::InboundConfig;
 use crate::dial;
 #[cfg(desktop)]
 use crate::platform;
+use crate::route::RejectMethod;
+use crate::session::Metadata;
 use crate::tunnel::Tunnel;
 
 /// 接受连接出错后等多久再继续。
@@ -76,6 +78,24 @@ async fn bind_listener(config: InboundConfig, tunnel: Arc<Tunnel>) -> anyhow::Re
         }
         InboundConfig::Tun(config) => anyhow::bail!("入站 {} 不是监听端口的入站", config.tag),
     })
+}
+
+/// 裸 TCP 入站（direct、TUN）的一条连接：路由、连上对端、转发。被规则拒绝时，`default` 零 linger 关闭，
+/// 客户端收到 RST；`drop` 由 [`Tunnel::serve`] 挂到上限再关（docs/design/reject.md 第 4 节）。
+async fn relay_tcp(
+    tunnel: &Tunnel,
+    mut meta: Metadata,
+    stream: &mut TcpStream,
+) -> anyhow::Result<()> {
+    let connected = tunnel.connect(&mut meta).await?;
+    if connected.rejected() == Some(RejectMethod::Default)
+        && let Err(e) = stream.set_zero_linger()
+    {
+        // 设不上就是普通关闭，客户端看到 EOF
+        tracing::debug!("{} 设置零 linger 失败: {e}", meta.source);
+    }
+    tunnel.serve(&meta, connected, stream).await?;
+    Ok(())
 }
 
 /// 监听 TCP 端口。和 `serve_tcp` 分开，是为了让"端口被占用"这类错误在启动时就返回给调用方，

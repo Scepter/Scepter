@@ -118,7 +118,7 @@ pub struct Route {
     /// 路由时解析的地址和回答的服务器。
     pub resolved: Option<(Vec<IpAddr>, String)>,
     pub rule: Arc<str>,
-    /// 分组从外到内，最后是节点；劫持的 DNS 是 `hijack-dns`；路由失败是空的。
+    /// 分组从外到内，最后是节点；劫持的 DNS 是 `hijack-dns`，拒绝是 `reject` / `reject(drop)`；路由失败是空的。
     pub chain: Vec<String>,
 }
 
@@ -143,6 +143,8 @@ pub enum Reason {
     Idle,
     NetworkChanged,
     Stopped,
+    /// 被规则拒绝（docs/design/reject.md）。
+    Rejected,
 }
 
 fn now_ms() -> u64 {
@@ -208,14 +210,21 @@ impl Connections {
     }
 
     fn finish(&self, entry: &Arc<Entry>, reason: Reason, error: Option<String>) {
+        let mut state = self.lock();
+        // 宿主的关闭请求在表锁里受理（`close` 返回 true），这里也在锁里看：受理了的关闭优先，
+        // 不会因为和自然结束（EOF、drop 等到上限）同时发生而记成别的原因
+        let reason = if entry.close.load(Ordering::Relaxed) {
+            Reason::Closed
+        } else {
+            reason
+        };
         // 停止期间结束的连接都是被停止打断的（出错多半也是因为它），宿主关闭的除外
         let stopping = self.stopping.load(Ordering::Relaxed);
         let (reason, error) = match reason {
-            Reason::Closed => (reason, error),
+            Reason::Closed => (reason, None),
             _ if stopping => (Reason::Stopped, None),
             _ => (reason, error),
         };
-        let mut state = self.lock();
         let Some(row) = state.active.remove(&entry.id) else {
             return;
         };
@@ -436,6 +445,12 @@ impl Handle {
             info.active = true;
             info.download_known = download_known;
         });
+    }
+
+    /// 被规则拒绝了：不会有应用的数据，下行也是已知的 0（不是"没法算"）。不算连上，留在 `connecting`。
+    pub fn rejected(&self) {
+        self.table
+            .update(self.entry.id, |info| info.download_known = true);
     }
 
     pub fn upload(&self, bytes: usize) {

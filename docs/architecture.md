@@ -102,7 +102,7 @@ src/
 | `Instance` | 持有入站任务；启动时一次性检查配置和端口；`stop` 取消入站后等所有登记过的任务（连接、UDP 映射和它的子任务）结束；DNS 查询、连接尝试不另开任务 | 不初始化日志、不读文件、不建运行时 |
 | `config::build` | 把 tag 引用变成对象（路由规则直接拿着 `Outbound`），检查引用是否存在；分组按依赖顺序建，检查成环 | 运行时不再按字符串查找 |
 | `Metadata` | 一条连接的数据：入站、来源、目标、路由时的解析结果、real-ip 反查出的域名提示（只给域名规则用） | 不调 DNS、不做判断 |
-| `Router` | 按顺序匹配，返回 `Action`（`Forward(出站)` 或 `HijackDns`）和决定它的规则的名字（连接表、日志用）；途中执行修改类规则（`override`）；需要 IP 时惰性解析；出站模式是全局、直连时把"交给出站"换成模式的出站（[design/mode.md](design/mode.md)） | 不连接、不转发 |
+| `Router` | 按顺序匹配，返回 `Action`（`Forward(出站)`、`HijackDns` 或 `Reject`，[design/reject.md](design/reject.md)）和决定它的规则的名字（连接表、日志用）；途中执行修改类规则（`override`）；需要 IP 时惰性解析；出站模式是全局、直连时把"交给出站"和"拒绝"换成模式的出站（[design/mode.md](design/mode.md)） | 不连接、不转发 |
 | `Tunnel` | 执行 Action：是分组就先选到节点（每条连接、每个 UDP flow 只选一次）；限时；转发；连接表（[connections.md](design/connections.md)） | 不解析协议 |
 | `UdpSession` | 一个入站会话的映射表：每个来源一个映射任务，任务里管 flow、通道、空闲回收，收回包 | 不碰入站协议（socks5 包头由入站处理） |
 | `Outbound` | `Node`（真正拨号）或 `Group`（从成员里选），`pick` 选到节点。`Node::connect` 返回通用的 `Stream`，`connect_packet` 返回报文通道 `Packet` | 不自己建 socket，走 `dial`；分组不拨号 |

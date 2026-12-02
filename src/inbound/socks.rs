@@ -10,8 +10,9 @@ use tokio::time::Instant;
 
 use crate::dial;
 use crate::protocol::socks5;
+use crate::route::RejectMethod;
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::Tunnel;
+use crate::tunnel::{ReplyKind, Tunnel};
 
 /// 从连上来到读出目标地址，最多等多久。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,9 +67,16 @@ async fn handle(
             return Err(e.into());
         }
     };
-    reply(&mut stream, socks5::REPLY_SUCCEEDED, &unspecified()).await?;
+    match target.rejected() {
+        None => reply(&mut stream, socks5::REPLY_SUCCEEDED, &unspecified()).await?,
+        // 被规则拒绝：`default` 明确回复"规则不允许"后关闭；`drop` 不回复，由 serve 挂到上限
+        Some(RejectMethod::Default) => {
+            reply(&mut stream, socks5::REPLY_NOT_ALLOWED, &unspecified()).await?
+        }
+        Some(RejectMethod::Drop) => {}
+    }
 
-    // 4. 之后的转发由 Tunnel 负责
+    // 4. 之后的转发由 Tunnel 负责（拒绝的也交给它，记账、等待都在那里）
     tunnel.serve(&meta, target, &mut stream).await?;
     Ok(())
 }
@@ -144,6 +152,10 @@ async fn associate(
                 }
             }
             reply = session.recv() => {
+                // socks5 没有逐包的失败回复（也不会收到：这里交的包不带原包包头）
+                if reply.kind != ReplyKind::Data {
+                    continue;
+                }
                 socks5::encode_udp(&mut packet, &reply.from, reply.data())?;
                 // 不等 socket 可写：发送缓冲满了就丢，免得在这里卡住、处理不了控制连接和客户端的包
                 if let Err(e) = dial::udp_send_now(&socket, &packet, Some(reply.client)) {

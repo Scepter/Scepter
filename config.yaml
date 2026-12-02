@@ -128,6 +128,11 @@ route:
     # - match: { inbound: forward-in }
     #   override: example.com:80
 
+    # 拒绝（docs/design/reject.md）：default 尽快告诉客户端（socks 回 0x02、TCP 回 RST、TUN 的 UDP 回 ICMP 端口不可达），
+    # drop 不回应、让客户端自己超时（TCP 最多挂 30 秒）。全局、直连模式下不生效，和交给出站的规则一样换成模式的目标
+    # - match: { domain: ["+.ads.example"] }
+    #   action: reject
+    #   # reject: drop
     - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"] }
       outbound: direct
     # 目标是域名时，走到这条才会解析（purpose=route，前面的规则命中就不解析）
@@ -136,7 +141,7 @@ route:
   final: select                 # 都没命中时用这个（可以是分组）
 
   # 出站模式（docs/design/mode.md）：rule 按上面的规则；global、direct 时，命中的规则（或 final）
-  # 是交给出站的，一律换成下面的目标，劫持（hijack-dns）和 override 照常。App 里可以随时切换，保存的模式优先
+  # 是交给出站或拒绝（reject）的，一律换成下面的目标，劫持（hijack-dns）和 override 照常。App 里可以随时切换，保存的模式优先
   # default-mode: rule          # rule | global | direct
   # global: select              # 全局模式交给谁，默认 = final
   # direct: direct              # 直连模式交给谁（direct 节点），默认 = 第一个 direct 节点
