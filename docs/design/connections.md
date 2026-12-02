@@ -18,7 +18,7 @@ concord 的连接表（owner 持有登记、关闭项带最终计数）；没有
 
 | 网络 | 一条记录 | 什么时候登记 | 什么时候结束 |
 |---|---|---|---|
-| TCP | 一条连接（socks5 CONNECT、direct、TUN 接管的） | 进入 `Tunnel::connect`（有了目标之后；socks5 握手中的不算） | 转发结束、建立失败、被关闭 |
+| TCP | 一条连接（socks5 CONNECT、direct、TUN 接管的） | 进入 `Tunnel::connect`（有了目标之后；socks5 握手中的不算）；TUN 的从第一个 SYN 开始（SYN 上路由） | 转发结束、建立失败、被关闭；TUN 的还有：SYN 上被拒绝、握手没完成（5 秒）、客户端 RST |
 | TCP 劫持的 DNS | 一条连接（上面可以问多次） | 同上 | 客户端问完、空闲超时 |
 | UDP | 一个 **flow**（同一个来源发往同一个目标） | 映射拿到 flow 名额、开始路由时 | flow 被删掉（空闲、腾名额、通道坏了、路由失败、映射结束、被关闭） |
 
@@ -35,7 +35,8 @@ concord 的连接表（owner 持有登记、关闭项带最终计数）；没有
 |---|---|
 | `id` | 这次运行里不重复的编号（见第 4 节，就是它打开时的序号） |
 | `network`、`inbound`、`source` | 来自 `Metadata` |
-| `destination` | 客户端要去的地址（反查、改写之前） |
+| `destination` | 客户端要去的地址（反查、改写之前）；ICMP 没有端口，`source`、`destination` 都只是 IP |
+| `echoId` | ping 的 Echo ID（`network` 是 `icmp` 时才有） |
 | `domain` | 目标是 IP 时反查到的域名：`fake-ip` 换回的（会替换目标）或 real-ip 的提示（只给规则用）。`domainSource` 是 `fake-ip` / `hint` |
 | `override` | 规则把目标改写成了什么（没改写时没有） |
 | `resolved` | 路由时为了匹配 IP 规则解析到的地址（最多 8 个）和回答的 DNS 服务器。**不是实际连的 IP**：direct 拨号可能另外解析，代理节点在远端解析 |

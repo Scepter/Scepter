@@ -160,6 +160,9 @@ private struct ConnectionDetail: View {
                     LabeledContent("状态", value: c.status)
                     if let error = c.error { LabeledContent("错误", value: error) }
                     LabeledContent("网络", value: c.network.uppercased())
+                    if let echoId = c.echoId {
+                        LabeledContent("Echo ID", value: String(echoId))
+                    }
                     LabeledContent("入站", value: c.inbound)
                     LabeledContent("来源", value: c.source)
                     LabeledContent("开始", value: date(c.start).formatted(date: .omitted, time: .standard))
@@ -212,9 +215,10 @@ private struct ConnectionDetail: View {
 }
 
 private extension Connection {
-    /// 列表里的标题：有域名用域名（带端口），否则是目标地址。
+    /// 列表里的标题：有域名用域名（带端口；ICMP 没有端口），否则是目标地址。
     var title: String {
         guard let domain else { return destination }
+        if network == "icmp" { return domain }
         let port = destination.split(separator: ":").last.map(String.init) ?? ""
         return port.isEmpty ? domain : "\(domain):\(port)"
     }

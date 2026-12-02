@@ -100,6 +100,13 @@ impl Nat {
         Some(port)
     }
 
+    /// 只读：这个连接现在有没有转换（端口），监听是不是正接受着它。不新建、不续期。
+    pub fn lookup(&self, flow: Flow) -> Option<(u16, bool)> {
+        let inner = self.inner.lock().unwrap();
+        let port = *inner.ports.get(&flow)?;
+        Some((port, inner.entries.get(&port).is_some_and(|e| e.open)))
+    }
+
     /// 系统协议栈回给客户端的包：按端口找回原来的连接。
     pub fn back(&self, port: u16) -> Option<Flow> {
         let inner = self.inner.lock().unwrap();

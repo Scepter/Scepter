@@ -124,6 +124,30 @@ impl Server {
         }
     }
 
+    /// 解析出要发往的地址（WireGuard 这类走 UDP 的节点用：只发往一个地址，没有 TCP 那样的竞速）。
+    /// 域名用 `server-resolve`（或分流表选出的服务器）解析，取第一个地址。
+    pub async fn resolve(&self, dns: &Dns) -> io::Result<SocketAddr> {
+        match &self.addr {
+            ServerAddr::Ip(addr) => Ok(*addr),
+            ServerAddr::Domain {
+                name,
+                port,
+                resolve,
+                ..
+            } => {
+                let (resolved, late) = dns.lookup(resolve, name).await?;
+                let ip = match resolved.ips.first() {
+                    Some(ip) => *ip,
+                    None => match late {
+                        Some(late) => *late.await.first().ok_or_else(|| no_address(name))?,
+                        None => return Err(no_address(name)),
+                    },
+                };
+                Ok(SocketAddr::new(ip, *port))
+            }
+        }
+    }
+
     /// 重连一个之前连上过的地址（ECH 被拒后重试用：tls.md 3.3），不重新解析。
     pub async fn redial(&self, addr: SocketAddr) -> io::Result<TcpStream> {
         self.dialer.tcp(addr).await
@@ -133,4 +157,8 @@ impl Server {
     pub async fn udp(&self, addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
         self.dialer.udp(addr).await
     }
+}
+
+fn no_address(name: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("{name} 没有地址"))
 }

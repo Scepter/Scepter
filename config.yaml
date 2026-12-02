@@ -110,10 +110,35 @@ outbounds:
   #   server: proxy.example.com:1080
   #   server-resolve: local
 
+# 端点（docs/design/endpoint.md）：可收发内层 IP 流量的网络端点，出站侧和普通节点一样能被路由、分组、DNS detour 引用。
+# 现在只有 WireGuard：TUN 的 TCP 包级直通隧道，UDP、ping 由端点自己构造内层包；socks、direct 入站的 TCP 用用户态协议栈
+# endpoints:
+#   - tag: office-wg
+#     type: wireguard
+#     address: [10.77.0.2/32, "fd77::2/128"]   # 本端的内层地址，IPv4、IPv6 各最多一个
+#     private-key: "<本端私钥 base64>"
+#     # mtu: 1420                              # 内层包最大多大
+#     # server-resolve: local                  # 对端 server 是域名时用哪个 DNS 服务器解析
+#     peers:
+#       - server: wg.example.net:51820
+#         public-key: "<对端公钥 base64>"
+#         # pre-shared-key: "<base64>"
+#         allowed-ips: [10.77.0.0/24, "fd77::/64"]   # 这个对端承载哪些内层地址（最长前缀选对端）
+#         # keepalive: 25s
+#     # 对端主动访问（发给本端内层地址的新 flow）：listen-port 让对端能主动握手（对端可以不写 server），
+#     # accept 是准入（路由之前判断，出站模式不能扩大它），通过后以端点 tag 当入站进路由
+#     # listen-port: 51820
+#     # accept:
+#     #   - { network: tcp, port: 8443, source: 10.77.0.0/24 }
+#     #   - { network: icmp }            # 本端地址的 ping 本地回答
+# route 里：- { match: { inbound: office-wg, port: 8443 }, override: '127.0.0.1:8443', outbound: direct }
+
 route:
   # 从上往下匹配。写了 outbound 或 action 的规则命中就结束，两者只能写一个；
   # 只写 override 的规则改写目标后继续匹配
-  # 可以按 inbound、port、domain、ip-cidr 匹配
+  # 可以按 inbound、network（tcp、udp、icmp）、port、domain、ip-cidr 匹配
+  # TUN 收到的 ping（ICMP Echo）也走规则（docs/design/icmp.md）：交给 direct 真的 ping 出去，
+  # 交给不能 ping 的代理节点回"主机不可达"；写了 port、override、hijack-dns 的规则对 ping 跳过
   rules:
     # direct 入站没有规则接住时会按目标直连回自己，形成环路。交给代理的也一样：切到直连模式
     # （或者全局选中了直连）就会连回自己，所以端口转发要用 override 改写到实际的服务地址
@@ -133,6 +158,8 @@ route:
     # - match: { domain: ["+.ads.example"] }
     #   action: reject
     #   # reject: drop
+    # - match: { network: udp, port: 443 }    # 禁 QUIC，让浏览器回落到 TCP
+    #   action: reject
     - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"] }
       outbound: direct
     # 目标是域名时，走到这条才会解析（purpose=route，前面的规则命中就不解析）

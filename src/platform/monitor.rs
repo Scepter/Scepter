@@ -5,7 +5,7 @@
 //! 新的 socket 绑新的网卡；默认网卡换了时，已有的连接全部关掉（[`Tunnel::reset`](crate::tunnel::Tunnel::reset)）。
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -147,6 +147,19 @@ impl Protect for Network {
                 binds.push((v6, index));
             }
             sys::bind(&socket, &binds)
+        })
+    }
+
+    fn interface_for(&self, dst: IpAddr) -> io::Result<Option<u32>> {
+        self.with(|interfaces| interfaces.choose(dst))
+    }
+
+    /// 只发一种 IP（`dst` 那种）的 socket：选一次网卡，绑它，返回它。
+    fn protect_chosen(&self, socket: SockRef<'_>, dst: IpAddr) -> io::Result<Option<u32>> {
+        self.with(|interfaces| {
+            let index = interfaces.choose(dst)?;
+            sys::bind(&socket, &[(dst.is_ipv6(), index)])?;
+            Ok(index)
         })
     }
 }

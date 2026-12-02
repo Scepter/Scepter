@@ -201,7 +201,8 @@ impl<'a> Planner<'a, '_> {
             }
             OutboundConfig::Direct { .. }
             | OutboundConfig::Socks(_)
-            | OutboundConfig::Trojan(_) => unreachable!("不是分组"),
+            | OutboundConfig::Trojan(_)
+            | OutboundConfig::WireGuard(_) => unreachable!("不是分组"),
         };
         Ok(PlannedGroup {
             tag,

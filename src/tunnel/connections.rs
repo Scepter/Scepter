@@ -91,6 +91,7 @@ pub struct Entry {
     inbound: Arc<str>,
     source: SocketAddr,
     destination: Address,
+    echo_id: Option<u16>,
     start: u64,
     upload: AtomicU64,
     download: AtomicU64,
@@ -169,6 +170,7 @@ impl Connections {
             inbound: meta.inbound.clone(),
             source: meta.source,
             destination: meta.dst.clone(),
+            echo_id: meta.echo_id,
             start: now_ms(),
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
@@ -177,7 +179,8 @@ impl Connections {
         });
         // UDP 的下行要等路由完、知道用哪种通道才知道算不算得了（见 Handle::established）
         let info = Info {
-            download_known: matches!(meta.network, Network::Tcp),
+            // ping 的回复只属于这个 flow，算得了
+            download_known: matches!(meta.network, Network::Tcp | Network::Icmp),
             ..Default::default()
         };
         state.active.insert(
@@ -378,8 +381,16 @@ impl Entry {
             id: self.id,
             network: self.network,
             inbound: self.inbound.to_string(),
-            source: self.source.to_string(),
-            destination: self.destination.to_string(),
+            // ICMP 没有端口，只显示 IP（docs/design/icmp.md 第 4 节）
+            source: match self.network {
+                Network::Icmp => self.source.ip().to_string(),
+                _ => self.source.to_string(),
+            },
+            destination: match (self.network, &self.destination) {
+                (Network::Icmp, Address::Ip(addr)) => addr.ip().to_string(),
+                _ => self.destination.to_string(),
+            },
+            echo_id: self.echo_id,
             domain: route
                 .and_then(|r| r.domain.as_ref())
                 .map(|(d, _)| d.to_string()),
@@ -534,6 +545,9 @@ pub struct ConnectionInfo {
     pub inbound: String,
     pub source: String,
     pub destination: String,
+    /// ping 的 Echo ID。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub echo_id: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

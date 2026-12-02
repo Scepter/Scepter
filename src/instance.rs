@@ -48,7 +48,8 @@ impl Instance {
             (None, Dialer::default())
         };
         let tunnel = Arc::new(config::build::build(&config, &dialer)?);
-        if config.inbounds.is_empty() {
+        // 接受对端主动访问的 WireGuard 端点也是入站
+        if config.inbounds.is_empty() && !tunnel.endpoints().iter().any(|wg| wg.wants_inbound()) {
             anyhow::bail!("没有配置任何入站");
         }
 
@@ -167,11 +168,16 @@ fn start_scheduler(tunnel: &Arc<Tunnel>) -> JoinSet<()> {
     scheduler
 }
 
-/// 开始运行已经监听好的入站。
-fn spawn(tunnel: &Tunnel, servers: Vec<Server>) -> JoinSet<anyhow::Result<()>> {
+/// 开始运行已经监听好的入站，和要接受对端主动访问的 WireGuard 端点（docs/design/endpoint.md 第 6 节）。
+fn spawn(tunnel: &Arc<Tunnel>, servers: Vec<Server>) -> JoinSet<anyhow::Result<()>> {
     let mut tasks = JoinSet::new();
     for server in servers {
         tasks.spawn(tunnel.track(server));
+    }
+    for wg in tunnel.endpoints() {
+        if wg.wants_inbound() {
+            tasks.spawn(tunnel.track(crate::outbound::wgaccept::serve(wg, tunnel.clone())));
+        }
     }
     tasks
 }

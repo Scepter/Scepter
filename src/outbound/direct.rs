@@ -8,6 +8,9 @@ use tokio::net::{TcpStream, UdpSocket};
 use crate::config::{DirectResolveConfig, POLICY, Reuse};
 use crate::dial::{self, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend};
 use crate::dns::{self, Dns, Late, Purpose, Query, Server};
+use crate::outbound::EchoBackend;
+#[cfg(unix)]
+use crate::outbound::ping::Pinger;
 use crate::session::{Address, Dial};
 
 /// 直连：本机直接连目标。
@@ -16,6 +19,9 @@ pub struct Direct {
     server: Option<Arc<Server>>,
     reuse: Reuse,
     dialer: Dialer,
+    /// ping（docs/design/icmp.md 第 5 节），第一次用时才建 socket。Windows 上还没有。
+    #[cfg(unix)]
+    pinger: Arc<Pinger>,
 }
 
 impl Direct {
@@ -28,6 +34,8 @@ impl Direct {
             server,
             reuse: config.reuse,
             dialer: dialer.clone(),
+            #[cfg(unix)]
+            pinger: Arc::new(Pinger::new(dialer)),
         })
     }
 
@@ -82,6 +90,43 @@ impl Direct {
                     .collect())
             }
         }
+    }
+
+    /// ping 的后端。这个平台还不能 ping 时是原因。
+    pub fn pinger(&self) -> Result<Arc<dyn EchoBackend>, &'static str> {
+        #[cfg(unix)]
+        return Ok(self.pinger.clone());
+        #[cfg(not(unix))]
+        Err("这个平台上 direct 还不能 ping")
+    }
+
+    /// ping 一个域名（fake-ip 换回的）时实际 ping 哪个 IP：和客户端 ping 的假 IP **同一种**（`v6`）。
+    /// 解析设置和拨号一样（`resolve`）；需要的那种晚到时一直等它（受调用方的时限约束），
+    /// 不像 UDP 那样只再等一小会儿：另一种先到不能拿来用（docs/design/icmp.md 第 4 节）。
+    pub async fn echo_target(
+        &self,
+        tag: &str,
+        dial: Dial<'_>,
+        dns: &Dns,
+        v6: bool,
+    ) -> io::Result<IpAddr> {
+        let domain = match dial.dst {
+            Address::Ip(addr) => return Ok(addr.ip()),
+            Address::Domain(domain, _) => domain,
+        };
+        let (ips, late) = self.resolve(tag, dial, dns, domain).await?;
+        if let Some(ip) = ips.into_iter().find(|ip| ip.is_ipv6() == v6) {
+            return Ok(ip);
+        }
+        if let Some(late) = late
+            && let Some(ip) = late.await.into_iter().find(|ip| ip.is_ipv6() == v6)
+        {
+            return Ok(ip);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{domain} 没有 {} 地址", if v6 { "IPv6" } else { "IPv4" }),
+        ))
     }
 
     /// 拨号前拿到目标域名的 IP：能复用路由时的解析结果就复用，否则按 `resolve` 设置重新解析。

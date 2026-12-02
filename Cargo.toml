@@ -41,6 +41,10 @@ rustls-pki-types = { version = "1.16.0", default-features = false, features = ["
 brotli-decompressor = "6.4.1"
 # DoH 的 HTTP/1.1 应答头（docs/design/dns-transport.md 第 6 节）
 httparse = "1.10.1"
+# WireGuard 的 Noise 协议（只用 noise::Tunn：加解密、握手、计时器），socket 和包的转发自己管（docs/design/endpoint.md）
+boringtun = { version = "0.7.1", default-features = false }
+# WireGuard 上非 TUN 来源的 TCP（socks、direct 入站、经它的 DNS、健康检查）用的用户态协议栈，只要 TCP
+smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "async"] }
 
 [dev-dependencies]
 # 测试用的 trojan 服务端：现签证书（rcgen），rustls 的 TLS 服务端，独立实现的 ws（tungstenite）

@@ -11,12 +11,16 @@
 
 mod direct;
 mod group;
+pub mod ping;
 mod server;
 mod socks;
 mod trojan;
+pub mod wgaccept;
+mod wgstack;
+pub mod wireguard;
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
 
 use anyhow::Context;
@@ -28,8 +32,10 @@ use crate::session::{Address, Dial};
 
 pub use direct::Direct;
 pub use group::{Group, GroupInfo, GroupSpec, Kind as GroupKind, MemberInfo, Picked};
+pub use ping::EchoBackend;
 pub use socks::Socks;
 pub use trojan::Trojan;
+pub use wireguard::WireGuard;
 
 /// 路由的结果、分组的成员都是它。clone 只是复制一个 `Arc`。
 #[derive(Clone)]
@@ -53,6 +59,7 @@ impl Outbound {
                 Kind::Direct(_) => "direct",
                 Kind::Socks(_) => "socks",
                 Kind::Trojan(_) => "trojan",
+                Kind::WireGuard(_) => "wireguard",
             },
             Outbound::Group(group) => group.kind(),
         }
@@ -140,6 +147,7 @@ enum Kind {
     Direct(Direct),
     Socks(Socks),
     Trojan(Trojan),
+    WireGuard(Arc<WireGuard>),
 }
 
 impl Node {
@@ -157,6 +165,10 @@ impl Node {
             OutboundConfig::Trojan(config) => (
                 &config.tag,
                 Trojan::new(config, dns, dialer).map(Kind::Trojan),
+            ),
+            OutboundConfig::WireGuard(config) => (
+                &config.tag,
+                WireGuard::new(config, dns, dialer).map(|wg| Kind::WireGuard(Arc::new(wg))),
             ),
             OutboundConfig::Selector(_)
             | OutboundConfig::UrlTest(_)
@@ -176,6 +188,48 @@ impl Node {
             Kind::Direct(o) => Ok(Box::new(o.connect(&self.tag, dial, dns).await?)),
             Kind::Socks(o) => Ok(Box::new(o.connect(dial.dst, dns).await?)),
             Kind::Trojan(o) => o.connect(dial.dst, dns).await,
+            // 字节流来源（socks、direct 入站、DNS、健康检查）走用户态协议栈；TUN 的 TCP 走包级直通
+            Kind::WireGuard(o) => Ok(Box::new(o.connect_tcp(dial, dns).await?)),
+        }
+    }
+
+    /// 能 ping（承载 ICMP Echo）的话是它的后端，不能的话是原因。代理协议（socks、trojan）不能
+    /// （docs/design/icmp.md 第 3 节）。
+    pub fn echo(&self) -> Result<Arc<dyn EchoBackend>, &'static str> {
+        match &self.kind {
+            Kind::Direct(o) => o.pinger(),
+            Kind::WireGuard(o) => Ok(o.clone()),
+            Kind::Socks(_) | Kind::Trojan(_) => Err("代理协议不能承载 ICMP"),
+        }
+    }
+
+    /// 是 WireGuard 端点的话是它（TUN 的 TCP 对它走包级直通）。
+    pub fn wireguard(&self) -> Option<&Arc<WireGuard>> {
+        match &self.kind {
+            Kind::WireGuard(o) => Some(o),
+            _ => None,
+        }
+    }
+
+    /// 是不是 direct 节点。
+    #[cfg(test)]
+    pub fn is_direct(&self) -> bool {
+        matches!(self.kind, Kind::Direct(_))
+    }
+
+    /// ping 的目标是域名（fake-ip 换回的）时实际 ping 哪个 IP，和客户端 ping 的那个同一种（`v6`）。
+    /// 只对 [`echo`](Self::echo) 返回 Some 的节点调用。
+    pub async fn echo_target(&self, dial: Dial<'_>, dns: &Dns, v6: bool) -> io::Result<IpAddr> {
+        match &self.kind {
+            Kind::Direct(o) => o.echo_target(&self.tag, dial, dns, v6).await,
+            Kind::WireGuard(o) => {
+                o.prepare(dns).await?;
+                o.echo_target(dial, dns, v6).await
+            }
+            Kind::Socks(_) | Kind::Trojan(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("出站 {} 不支持 ICMP", self.tag),
+            )),
         }
     }
 
@@ -186,6 +240,7 @@ impl Node {
             Kind::Direct(_) => Vec::new(),
             Kind::Socks(o) => o.dns_deps(),
             Kind::Trojan(o) => o.dns_deps(),
+            Kind::WireGuard(o) => o.dns_deps(),
         }
     }
 
@@ -206,6 +261,7 @@ impl Node {
             // 关掉了 UDP 的节点：DNS 的 detour 直接建通道，不经过 packet_targets，这里也要拒绝
             Kind::Trojan(o) if !o.udp() => Err(udp_disabled(&self.tag)),
             Kind::Trojan(o) => o.connect_packet(dns, first, budget).await,
+            Kind::WireGuard(o) => o.connect_packet(dns).await,
         }
     }
 
@@ -218,6 +274,10 @@ impl Node {
             // 关掉了 UDP 的节点在这里就拒绝，不占通道名额、不握手
             Kind::Trojan(o) if !o.udp() => Err(udp_disabled(&self.tag)),
             Kind::Trojan(_) => Ok(vec![dial.dst.clone()]),
+            Kind::WireGuard(o) => {
+                let ip = o.resolve_target(dial, dns, None).await?;
+                Ok(vec![Address::from_ip(ip, dial.dst.port())])
+            }
         }
     }
 }

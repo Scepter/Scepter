@@ -62,13 +62,16 @@ impl fmt::Display for Address {
     }
 }
 
-/// 传输层协议。
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+/// 传输层协议。也是路由规则的 `network` 条件的取值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Network {
     Tcp,
     /// 一个 UDP flow：同一个来源发往同一个目标的一串包。
     Udp,
+    /// 一次 ping 会话：同一个来源用同一个 Echo ID 发往同一个目标的一串 Echo（docs/design/icmp.md 第 4 节）。
+    /// 没有端口：目标是 `Address::Ip`，端口写 0，显示时不带端口。
+    Icmp,
 }
 
 impl fmt::Display for Network {
@@ -76,6 +79,7 @@ impl fmt::Display for Network {
         f.write_str(match self {
             Network::Tcp => "tcp",
             Network::Udp => "udp",
+            Network::Icmp => "icmp",
         })
     }
 }
@@ -100,6 +104,8 @@ pub struct Metadata {
     /// 目标是假 IP、换回了域名时，反查到的映射。UDP flow 按假 IP 记，后面的包不再反查，
     /// 靠它发现映射被回收了（见 dns/fakeip.rs）。
     pub fake: Option<Lease>,
+    /// ping 的 Echo ID（同一对地址上并行的 ping 靠它区分），连接表显示用。别的网络是 None。
+    pub echo_id: Option<u16>,
 }
 
 /// 出站拨号要的信息。正常流量从 [`Metadata`] 来（[`Metadata::dial`]）；
@@ -131,6 +137,7 @@ impl Metadata {
             resolved: None,
             domain_hint: None,
             fake: None,
+            echo_id: None,
         }
     }
 }

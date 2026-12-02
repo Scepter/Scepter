@@ -205,6 +205,17 @@ DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能�
 | IPv4/IPv6 策略（README 待定第 10 条） | 这条连接解析时用哪种协议 | 改了以后，已有的解析结果是否作废（约定 3） |
 | 预先解析（`resolve`） | 立即解析目标，结果记到连接上 | 和惰性解析的关系：等于提前让 `Context` 解析一次，可以指定服务器 |
 
+### 5.6 ICMP 和 endpoint
+
+ping 走路由规则已经实现（[design/icmp.md](design/icmp.md)，`tunnel/echo.rs`）；TUN 的包级直通和 endpoint 的设计见 [design/icmp.md](design/icmp.md) 第 6 节和 [design/endpoint.md](design/endpoint.md)（WireGuard 等三层端点）。要守住的几条：
+
+| 问题 | 设计 |
+|---|---|
+| 首包判决 | TUN 的包级 flow（Echo、以后直通 endpoint 的 TCP/UDP）在首包上路由一次、`pick` 一次，结果归 flow 所有；缺 DNS 时扣住首包异步续判，不回落 |
+| endpoint 是什么 | 一个运行时，出站侧是普通节点（`Outbound::Node`），开放对端主动访问后同一个 tag 也是入站来源 |
+| TUN → endpoint | 包级直通，不经过用户态 TCP 栈（iOS 主路径）；用户态栈给 socks / direct 入站的 TCP 和 UDP、DNS detour、健康检查、必须先读字节流的 TUN TCP 用 |
+| 对端主动访问 | `accept` 在路由之前，出站模式不能扩大它 |
+
 ## 6. 已知的简化
 
 | 现状 | 以后 |
@@ -224,7 +235,7 @@ DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能�
 | 上游 socks5 回复的 UDP 中继地址是域名时不支持 | 用 `server-resolve` 解析 |
 | direct 入站监听 `0.0.0.0` 时，UDP 拿不到客户端实际发往的 IP（和 sing-box 一样），目标记成 `0.0.0.0:端口`，回包从系统选的地址发出 | 需要时用 IP_PKTINFO 拿目标地址、按它回包 |
 | TUN 写网卡在收包循环里就地等，没有单独的写任务：网卡写满时（Windows 的 tun-rs 会重试最多约 5 秒）两个方向一起停；写失败（包太大等）只记 debug 日志，丢掉这个包 | 真遇到写阻塞拖慢收包时再拆出写任务 |
-| TUN 不处理 ICMP，开了 `auto-route` 后 ping 不通 | 需要时转发 ICMP（比如 direct 出站用系统的 ICMP socket） |
+| Windows 上 direct 还不能 ping（回不可达） | 用 IP Helper 的 `IcmpSendEcho2Ex` / `Icmp6SendEcho2`，要能取消、限制在途数，见 [design/icmp.md](design/icmp.md) 第 5 节 |
 | 自动路由时默认网卡变了，已有的 TCP 连接和 UDP 映射全部关掉（同 sing-box），客户端重连时走新网卡；正在建立、还没开始转发的连接不关 | 不打算迁移连接 |
 | 内核自己的解析（路由、直连拨号）不过滤落在 fake-ip 地址池里的结果：上游本身是另一个 fake-ip 系统（路由器上的 Clash）时，这类地址经物理网卡出去是能用的。但桌面上不开 `auto-route`、手动把同一网段路由进本机 TUN 时，direct 拨这种地址会绕回本机，被当成映射表里别的域名。客户端查询的应答落在池里时回答 SERVFAIL | 两个 fake-ip 系统叠在一起时，地址池要错开 |
 | fake-ip 映射表不落盘，重启后靠随机起始代数让旧地址多半变成 miss（README 第 7 节第 8 条） | 需要时持久化（发号前先落盘预留一段代数） |

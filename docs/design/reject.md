@@ -34,7 +34,7 @@ route:
 - 和 `action: hijack-dns` 一样是终点，不能和 `outbound`、`override` 写在同一条（先改写再拒绝没有意义，要的话拆成两条）。
 - `final`、分组成员、DNS 的 detour 这些位置只能引用出站，不能写动作（出站本身叫 `reject` 是可以的）。
 
-**不做（以后再说）**：自动 reject→drop 和 `no-drop`（下面的等待上限、ICMP 限频已经管住了资源和发包量，不需要让一条规则因为别的客户端的命中次数临时改变语义）；ICMP Echo 的 `reply`（TUN 现在不处理 ICMP）；TUN 在 SYN 阶段就判（第 4 节）；DNS 分流表的本地拒绝应答（第 7 节）。
+**不做（以后再说）**：TUN 的 ICMP（ping）走规则和拒绝见 [icmp.md](icmp.md)；自动 reject→drop 和 `no-drop`（下面的等待上限、ICMP 限频已经管住了资源和发包量，不需要让一条规则因为别的客户端的命中次数临时改变语义）；ICMP Echo 的 `reply`（TUN 现在不处理 ICMP）；DNS 分流表的本地拒绝应答（第 7 节）。
 
 ## 3. 和别的规则、出站模式的关系
 
@@ -61,10 +61,18 @@ route:
 | socks5 UDP | 关联照常；被拒的目标没有回包，同一个关联里别的目标不受影响（协议没有逐包的失败回复） | 同左 |
 | direct TCP | RST（零 linger 关闭） | 等到上限后关闭 |
 | direct UDP | 没有回包（普通 socket 上没法回 ICMP） | 同左 |
-| TUN TCP | RST。系统协议栈已经完成了握手（[tun.md](tun.md)），客户端的 `connect()` 可能已经成功，随后读写报 reset | 握手已完成，系统照样 ACK 客户端的数据，应用收不到回应，直到自己超时或者到上限被关闭 |
+| TUN TCP | 在 SYN 上就回 RST，客户端的 `connect()` 直接失败（见下） | 吞掉 SYN，客户端重传到自己超时；不占 TCP 名额，不用等待上限 |
 | TUN UDP | ICMP 端口不可达（IPv4 type 3 code 3，IPv6 type 1 code 4），见第 5 节 | 丢包 |
 
-**TCP 为什么不在 SYN 阶段判。** TUN 收到 SYN 时已经知道原来的四元组，但 TCP 交给了系统协议栈，路由判决在监听接受连接之后才做；路由可能要等 DNS（`ip-cidr` 规则），不能堵在收包循环里。要让 `connect()` 本身失败、drop 从第一个 SYN 起就不回应，需要把判决挪到 SYN、合并重传的 SYN、再把结果交给接受的连接，以后真需要再做。
+**TUN 的 TCP 在 SYN 上判**（`inbound/tun/judge.rs`）。新连接的 SYN 先路由，再决定交给系统协议栈还是拒绝：
+- 路由的 future 先就地 poll 一次，不用等 DNS 的当场判完；要等的把 SYN 暂存（个数、字节都有上限），判完再处理，期间重传的 SYN 换掉暂存的，不重新路由。
+- `default` 回 RST|ACK（序号 0，确认 SYN 的序号 + 数据长度 + 1），`drop` 吞掉。被拒绝的连接记一段时间（`default` 3 秒，`drop` 75 秒：客户端重传 SYN 大约这么久），按 SYN 的初始序号认：一样的是重传，不重新路由、不重复计数（`default` 每秒最多再回一个 RST）；不一样的是新连接，重新判、重新计。模式变了、fake-ip 的映射回收了就不算数。
+- 交给出站的：改写 SYN 交给系统栈，路由结果放进交接表，accept 后直接拨号（不再路由、不再选节点）；最多等 5 秒，客户端 RST 了就提前清掉。accept 时结果已经过期的连接回 RST。
+- 路由失败也回 RST（以前是握手成功后马上断开）。
+- TCP 名额（`tcp-connections`）满了的时候 SYN 直接丢，不路由。
+- 统计口径：`route_rejects` 按握手尝试算（同一个 ISN 的重传不重复算）；连接表的记录从第一个 SYN 开始。
+
+socks5、direct 入站的连接还是 accept 之后才路由，拒绝时的行为见上表（握手之后）。
 
 **TCP drop 的等待。** 等待期间 socket、fd、系统缓冲都真实存在，所以：
 

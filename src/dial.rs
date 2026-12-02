@@ -261,6 +261,19 @@ pub trait Protect: Send + Sync {
     /// UDP socket 调用时已经绑定了本地地址。socket 能发的每种 IP 都要保护（双栈 socket 两种都要），
     /// 返回错误时这个 socket 不能用：不能退回不保护的 socket，那样流量会绕回 TUN。
     fn protect(&self, socket: SockRef<'_>, dst: Option<SocketAddr>) -> io::Result<()>;
+
+    /// 发往 `dst` 的 socket 会被保护到哪块网卡（只读，不碰 socket）。共用一个 socket 发往很多目标的调用方（ping）
+    /// 先按它找已有的 socket：同一个 socket 只能绑一块网卡。不按目标挑网卡的平台（Linux 打标记）返回 None。
+    fn interface_for(&self, _dst: IpAddr) -> io::Result<Option<u32>> {
+        Ok(None)
+    }
+
+    /// 同 [`protect`](Self::protect)（`dst` 是主要发往的地址），返回实际绑的网卡：只选一次，
+    /// 调用方按返回值记 socket，不会和 [`interface_for`](Self::interface_for) 两次读到的网卡不一样。
+    fn protect_chosen(&self, socket: SockRef<'_>, dst: IpAddr) -> io::Result<Option<u32>> {
+        self.protect(socket, Some(SocketAddr::new(dst, 0)))?;
+        Ok(None)
+    }
 }
 
 /// 建向外的 socket。由 [`Instance`](crate::Instance) 创建（决定要不要 [`Protect`]），
@@ -286,7 +299,28 @@ impl Dialer {
         }
     }
 
-    fn protect(&self, socket: SockRef<'_>, dst: Option<SocketAddr>) -> io::Result<()> {
+    /// 发往 `dst` 的 socket 会被保护到哪块网卡，见 [`Protect::interface_for`]。
+    pub(crate) fn interface_for(&self, dst: IpAddr) -> io::Result<Option<u32>> {
+        match &self.protect {
+            Some(p) => p.interface_for(dst),
+            None => Ok(None),
+        }
+    }
+
+    /// 保护一个共用的 socket，返回实际绑的网卡，见 [`Protect::protect_chosen`]。
+    pub(crate) fn protect_chosen(
+        &self,
+        socket: SockRef<'_>,
+        dst: IpAddr,
+    ) -> io::Result<Option<u32>> {
+        match &self.protect {
+            Some(p) => p.protect_chosen(socket, dst),
+            None => Ok(None),
+        }
+    }
+
+    /// 保护内核自己建的 socket（见 [`Protect`]）。ping 的 socket 不是 TCP/UDP，自己建好后调用它。
+    pub(crate) fn protect(&self, socket: SockRef<'_>, dst: Option<SocketAddr>) -> io::Result<()> {
         match &self.protect {
             Some(p) => p.protect(socket, dst),
             None => Ok(()),

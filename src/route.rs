@@ -18,7 +18,7 @@ use crate::dns::{Dns, Purpose, Query, RecordType};
 use crate::mode::{Mode, ModeCell, ModeInfo};
 use crate::outbound::Outbound;
 use crate::rule::{Common, any_of};
-use crate::session::{Address, Metadata};
+use crate::session::{Address, Metadata, Network};
 
 /// 一条规则命中后做什么。
 pub enum Action {
@@ -69,7 +69,8 @@ pub struct Router {
     global: Decision,
     direct: Decision,
     /// 强制模式只匹配前这么多条：之后的规则都只是交给出站或拒绝，不管哪条命中，结果都是模式的出站。
-    forced_scan: usize,
+    /// TCP、UDP 各算各的：只对 UDP 的劫持、改写不让 TCP 多看前面的规则（多看可能要为 ip-cidr 解析）。
+    forced_scan: [usize; 2],
 }
 
 /// 路由的结果：动作，和决定它的规则的名字（给连接表和路由日志看）。
@@ -101,6 +102,7 @@ pub struct Modes {
 
 pub struct Rule {
     common: Common,
+    network: Vec<Network>,
     port: Vec<u16>,
     ip_cidr: Vec<IpNet>,
     /// 命中时先把目标改成这个地址（配置里的 `override`）。
@@ -114,12 +116,17 @@ pub struct Rule {
 impl Router {
     /// 规则里的引用已经由 config::build 解析好，这里不再查 tag。
     pub fn new(rules: Vec<Rule>, final_outbound: Outbound, modes: Modes) -> Self {
-        let forced_scan = rules
-            .iter()
-            .rposition(|r| {
-                r.override_dst.is_some() || !r.action.as_ref().is_some_and(Action::yields_to_mode)
-            })
-            .map_or(0, |i| i + 1);
+        let scan = |network: Network| {
+            rules
+                .iter()
+                .rposition(|r| {
+                    any_of(&r.network, |&n| n == network)
+                        && (r.override_dst.is_some()
+                            || !r.action.as_ref().is_some_and(Action::yields_to_mode))
+                })
+                .map_or(0, |i| i + 1)
+        };
+        let forced_scan = [scan(Network::Tcp), scan(Network::Udp)];
         Router {
             rules,
             fallback: Decision::forward(final_outbound, "final"),
@@ -153,16 +160,35 @@ impl Router {
     ///
     /// 模式只在开始时读一次。强制模式下规则照样从上往下匹配（劫持、改写照常），
     /// 只是终点规则交给出站（或拒绝）时换成模式的出站（docs/design/mode.md 第 2 节）。
+    #[cfg(test)]
     pub async fn route(&self, meta: &mut Metadata, dns: &Dns) -> (&Action, &Arc<str>) {
-        let forced = match self.mode.get() {
+        self.route_in(meta, dns, self.mode.get()).await
+    }
+
+    /// 同 [`route`](Self::route)，按调用方取好的模式 `mode`：调用方要用同一个模式标记判决结果时
+    /// （ping 记着的拒绝，tunnel/echo.rs），模式只读一次。
+    pub async fn route_in(
+        &self,
+        meta: &mut Metadata,
+        dns: &Dns,
+        mode: Mode,
+    ) -> (&Action, &Arc<str>) {
+        let forced = match mode {
             Mode::Rule => None,
             Mode::Global => Some(&self.global),
             Mode::Direct => Some(&self.direct),
         };
         let rules = match forced {
-            Some(_) => &self.rules[..self.forced_scan],
+            Some(_) => &self.rules[..self.forced_scan[usize::from(meta.network == Network::Udp)]],
             None => &self.rules[..],
         };
+        // ICMP 只会命中交给出站和拒绝（改写、劫持、写了端口的规则都跳过），强制模式下这两种都换成模式的出站：
+        // 不用看规则，也就不会为了前缀里的 ip-cidr 在本地解析（docs/design/icmp.md 第 3 节）
+        if meta.network == Network::Icmp
+            && let Some(forced) = forced
+        {
+            return forced.parts();
+        }
         let mut ctx = Context {
             meta,
             dns,
@@ -260,6 +286,7 @@ impl Rule {
     ) -> Self {
         Rule {
             common: Common::new(&m.inbound, &m.domain),
+            network: m.network.clone(),
             port: m.port.clone(),
             ip_cidr: m.ip_cidr.clone(),
             override_dst,
@@ -268,8 +295,22 @@ impl Rule {
         }
     }
 
+    /// 这条规则对 ICMP 没有意义：写了端口（ICMP 没有端口），或者要改写目标（`override` 是 `host:port`）、
+    /// 劫持成 DNS。ICMP 遇到它整条跳过，不改写也不结束（docs/design/icmp.md 第 2 节）。
+    fn skips_icmp(&self) -> bool {
+        !self.port.is_empty()
+            || self.override_dst.is_some()
+            || matches!(self.action, Some(Action::HijackDns))
+    }
+
     async fn matches(&self, ctx: &mut Context<'_>) -> bool {
         let meta = &*ctx.meta;
+        // 先判不用解析的：网络类型，ICMP 跳过的规则
+        if !any_of(&self.network, |&n| n == meta.network)
+            || (meta.network == Network::Icmp && self.skips_icmp())
+        {
+            return false;
+        }
         // 先判断不需要解析的条件；任何一个不满足就提前返回，不会触发解析。
         // 目标是 IP 时，域名规则看 real-ip 反查出的提示
         let domain = match &meta.dst {
@@ -302,6 +343,7 @@ pub fn label(number: usize, m: &MatchConfig) -> String {
         }
     }
     let mut label = format!("#{number}");
+    add(&mut label, "network", &m.network);
     add(&mut label, "inbound", &m.inbound);
     add(&mut label, "domain", &m.domain);
     add(&mut label, "ip-cidr", &m.ip_cidr);

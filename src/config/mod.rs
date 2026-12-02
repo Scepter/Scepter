@@ -18,6 +18,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::mode::{Mode, ModeInfo};
 use crate::route::RejectMethod;
+use crate::session::Network;
 
 /// 解析好的配置，没写的项已经按 [`Defaults`] 补齐。直接反序列化（不经过 [`Config::parse_with`]）时按桌面默认值补。
 #[derive(Debug, Deserialize)]
@@ -25,6 +26,8 @@ use crate::route::RejectMethod;
 pub struct Config {
     pub dns: DnsConfig,
     pub inbounds: Vec<InboundConfig>,
+    /// 出站。`endpoints` 里的端点也在这里（[`OutboundConfig::WireGuard`]，排在配置写的出站后面）：
+    /// 它们的出站侧就是普通节点，分组、路由、DNS detour 都能引用（docs/design/endpoint.md 第 4 节）。
     pub outbounds: Vec<OutboundConfig>,
     pub route: RouteConfig,
     pub limits: LimitsConfig,
@@ -37,6 +40,8 @@ struct ConfigInput {
     dns: DnsConfig,
     inbounds: Vec<InboundConfig>,
     outbounds: Vec<OutboundConfig>,
+    #[serde(default)]
+    endpoints: Vec<EndpointConfig>,
     route: RouteConfig,
     #[serde(default)]
     limits: LimitsInput,
@@ -44,6 +49,11 @@ struct ConfigInput {
 
 impl ConfigInput {
     fn resolve(mut self, defaults: &Defaults) -> Config {
+        for endpoint in self.endpoints.drain(..) {
+            match endpoint {
+                EndpointConfig::Wireguard(c) => self.outbounds.push(OutboundConfig::WireGuard(c)),
+            }
+        }
         for inbound in &mut self.inbounds {
             if let InboundConfig::Tun(tun) = inbound {
                 tun.mtu.get_or_insert(defaults.tun_mtu);
@@ -329,6 +339,71 @@ pub enum OutboundConfig {
     Fallback(AutoGroupConfig),
     /// 每条新连接、每个新 UDP flow 轮流用可用的成员。
     LoadBalance(AutoGroupConfig),
+    /// `endpoints` 里的 WireGuard（不能写在 `outbounds` 里），见 [`Config::outbounds`]。
+    #[serde(skip)]
+    WireGuard(Box<WireGuardConfig>),
+}
+
+/// 端点（docs/design/endpoint.md）：可收发内层 IP 流量的网络端点。
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum EndpointConfig {
+    Wireguard(Box<WireGuardConfig>),
+}
+
+/// WireGuard 端点，docs/design/endpoint.md 第 3 节。
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WireGuardConfig {
+    pub tag: String,
+    /// 本端的内层地址，IPv4、IPv6 各最多一个（前缀长度不用，内层源地址就是这个 IP）。
+    #[serde(deserialize_with = "one_or_many")]
+    pub address: Vec<IpNet>,
+    /// 本端私钥（base64）。
+    #[serde(deserialize_with = "secret")]
+    pub private_key: String,
+    /// 内层 IP 包最大多大，不写是 1420（WireGuard 的常用值）。
+    pub mtu: Option<u16>,
+    /// 对端的 `server` 是域名时用哪个 DNS 服务器解析，不写时按分流表选（purpose=node）。
+    pub server_resolve: Option<String>,
+    pub peers: Vec<WireGuardPeerConfig>,
+    /// 外层 UDP 监听的端口：写了才能让对端主动握手（对端可以不写 `server`，从它发来的包认地址）。
+    pub listen_port: Option<u16>,
+    /// 允许对端主动新建哪些内层 flow（docs/design/endpoint.md 第 6 节），默认空：都不允许。
+    /// 在路由之前判断，出站模式不能扩大它。这一版只接受发往端点自己内层地址的 flow。
+    #[serde(default)]
+    pub accept: Vec<AcceptConfig>,
+}
+
+/// 一条准入：不同字段之间是"且"，同一字段的列表内是"或"，没写的字段不限制。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AcceptConfig {
+    #[serde(default, deserialize_with = "one_or_more")]
+    pub network: Vec<Network>,
+    /// 内层的目标端口。
+    #[serde(default, deserialize_with = "one_or_more")]
+    pub port: Vec<u16>,
+    /// 内层的源地址（对端那边的哪些地址）。写成空列表报错：空列表等于没写、不限制，和字面意思相反。
+    #[serde(default, deserialize_with = "one_or_more")]
+    pub source: Vec<IpNet>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WireGuardPeerConfig {
+    /// 握手的外层 UDP 地址 `host:port`。只等对端连过来（端点写了 `listen-port`）时可以不写。
+    pub server: Option<String>,
+    /// 对端公钥（base64）。
+    pub public_key: String,
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub pre_shared_key: Option<String>,
+    /// 这个对端承载哪些内层地址（也是从它收到的包允许的内层源地址），至少一个。
+    #[serde(deserialize_with = "one_or_many")]
+    pub allowed_ips: Vec<IpNet>,
+    /// 多久发一次保活包（`25s`），不写不发。
+    #[serde(default, deserialize_with = "optional_duration")]
+    pub keepalive: Option<Duration>,
 }
 
 impl OutboundConfig {
@@ -341,6 +416,7 @@ impl OutboundConfig {
             OutboundConfig::UrlTest(c)
             | OutboundConfig::Fallback(c)
             | OutboundConfig::LoadBalance(c) => &c.tag,
+            OutboundConfig::WireGuard(c) => &c.tag,
         }
     }
 
@@ -354,6 +430,7 @@ impl OutboundConfig {
             OutboundConfig::UrlTest(_) => "url-test",
             OutboundConfig::Fallback(_) => "fallback",
             OutboundConfig::LoadBalance(_) => "load-balance",
+            OutboundConfig::WireGuard(_) => "wireguard",
         }
     }
 
@@ -366,7 +443,8 @@ impl OutboundConfig {
             | OutboundConfig::LoadBalance(c) => Some(&c.members),
             OutboundConfig::Direct { .. }
             | OutboundConfig::Socks(_)
-            | OutboundConfig::Trojan(_) => None,
+            | OutboundConfig::Trojan(_)
+            | OutboundConfig::WireGuard(_) => None,
         }
     }
 }
@@ -461,6 +539,17 @@ pub struct TrojanOutboundConfig {
 }
 
 /// 不打印密码。
+impl fmt::Debug for WireGuardConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireGuardConfig")
+            .field("tag", &self.tag)
+            .field("address", &self.address)
+            .field("mtu", &self.mtu)
+            .field("peers", &self.peers.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl fmt::Debug for TrojanOutboundConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrojanOutboundConfig")
@@ -826,7 +915,10 @@ pub struct MatchConfig {
     /// 入站 tag。
     #[serde(default, deserialize_with = "one_or_many")]
     pub inbound: Vec<String>,
-    /// 目标端口。
+    /// `tcp`、`udp`、`icmp`（docs/design/icmp.md 第 2 节）。
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub network: Vec<Network>,
+    /// 目标端口。写了它的规则不会命中 ICMP（没有端口）。
     #[serde(default, deserialize_with = "one_or_many")]
     pub port: Vec<u16>,
     /// `example.com` 只匹配它本身；`+.example.com` 匹配它本身和所有子域名。
@@ -1005,6 +1097,14 @@ fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::E
         .ok_or_else(|| D::Error::custom(format!("时长 `{text}` 要写成 30s、5m、1h 这样")))
 }
 
+fn optional_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+    duration(d).map(Some)
+}
+
+fn optional_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    secret(d).map(Some)
+}
+
 /// 大小写成 `512KiB`、`8MiB`、`1GiB`。
 fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
     let text = String::deserialize(deserializer)?;
@@ -1065,6 +1165,19 @@ where
     }
 }
 
+/// 同 [`one_or_many`]，但写出来的列表不能是空的：准入里"没写"是不限制，`[]` 容易被当成"谁都不行"。
+fn one_or_more<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let list = one_or_many(deserializer)?;
+    if list.is_empty() {
+        return Err(D::Error::custom("不能是空列表（不限制就不写这个字段）"));
+    }
+    Ok(list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1104,6 +1217,14 @@ route: {{ final: x }}
         assert_eq!(m.purpose, vec![PurposeConfig::Dial]);
         assert_eq!(m.outbound, vec!["a", "b"]);
         assert!(serde_yaml_ng::from_str::<DnsMatchConfig>("{ purpose: dail }").is_err());
+    }
+
+    /// 准入写空列表报错，不写是不限制。
+    #[test]
+    fn accept_rejects_empty_list() {
+        assert!(serde_yaml_ng::from_str::<AcceptConfig>("{ network: udp, source: [] }").is_err());
+        let a: AcceptConfig = serde_yaml_ng::from_str("{ network: udp, port: 53 }").unwrap();
+        assert!(a.source.is_empty());
     }
 
     #[test]

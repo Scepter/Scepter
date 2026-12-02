@@ -1,0 +1,135 @@
+# Endpoint（WireGuard 等三层端点）
+
+状态：B1a、B1b、B2 已实现（`outbound/wireguard.rs` 端点运行时、`inbound/tun/through.rs` TUN 的 TCP 包级直通、`outbound/wgstack.rs` 非 TUN 来源 TCP 的用户态栈（smoltcp）、`outbound/wgaccept.rs` 对端主动访问）。已和 sing-box 的 WireGuard 端点互通：出站 UDP、出站 TCP（1 MB 往返校验）、对端主动访问的 TCP / UDP。B2 这一版只接受发给端点自己内层地址的 flow（再用 `override` 转到本机、局域网服务）；拿端点当出口转发到别的地址还没做。内层 UDP 不分片（超过 MTU 丢）。隧道里回来的路径 MTU 错误（Fragmentation Needed、Packet Too Big）按引用的原包找到 TUN 直通的 TCP 连接，换回客户端的样子写回网卡；用户态栈（smoltcp）不做路径 MTU 发现，UDP 通道也不回传 ICMP 错误。
+
+实现上和 boringtun device 一致的两点：所有握手包先过一个整个运行共用的限速器（每秒 100 个后要求 cookie），对端主动的握手按公钥认出对端（不挨个对端试）；发出的明文补零到 16 字节的倍数（不超过 MTU）。
+
+普通出站（socks、trojan）是**连接级**的：客户端发起一条连接或一个 UDP flow，出站替它连到目标，只有客户端能发起。WireGuard 这类是**三层的**：它收发的是任意 IP 包，自己有内层地址，对端也可以主动发流量过来。这篇定下这类东西在 spectra 里叫什么、怎么配、流量怎么走。
+
+术语：**endpoint**，可收发内层 IP 流量的网络端点。第一个是 WireGuard，以后可能有 Tailscale。
+
+---
+
+## 1. 别人怎么做
+
+| | 做法 |
+|---|---|
+| sing-box | 顶层 `endpoints`，独立注册和生命周期。`Endpoint` 接口包含 `Outbound`：路由、分组都能用它的 tag 当出站；对端发来的连接打上它的 tag 当入站交给路由。WireGuard 的用户态栈是 `tun.Go`（`system: true` 时另建系统网卡）。新版加了包级路径：TUN 的首包判给 endpoint 后，IP 包经过地址转换直接交给 WireGuard（`JudgeFlow`、`WritePackets`，sing-tun 的 `Port` / `Return`），不经过用户态 TCP 栈 |
+| mihomo | WireGuard 只当出站：`DialContext` / `ListenPacketContext` 下面接用户态 IP 栈（gVisor 或 mips）。说明"只能出站"是一个完整可用的阶段 |
+| Rust 参考 | meow-rs：vendored BoringTun 的 Noise + smoltcp 栈（`meow-wgstack`），双向缓冲各 64 KiB（经代理时）到 4 MiB；concord：gotatun（Mullvad 维护的 Cloudflare BoringTun 分支）接自己的 netstack |
+
+## 2. "双向"拆成三件事
+
+用户最初的理解（"双向的、子网式的，能当入站也能当出站"）是对的，但要拆开：
+
+1. **对端的回包**：属于本机已经发起的 TCP、UDP、Echo。即使只当出站，也必须收。
+2. **对端主动新发起的业务流量**：这才是路由里的 `inbound: office-wg`。要不要接受单独配置（`accept`，第 6 节），默认不接受。外层的 `listen-port` 只决定在哪里收密文。
+3. **子网**：WireGuard 的 `allowed-ips` 决定一个对端承载哪些内层**目标**地址，以及从它收到的包允许用哪些内层**源**地址（双向校验）。它不等于开放本机服务、改系统路由、允许对端借本机上网。
+
+## 3. 配置
+
+```yaml
+endpoints:
+  - tag: office-wg
+    type: wireguard
+    address: [10.77.0.2/32, "fd77::2/128"]   # 本端的内层地址
+    private-key: "<本端私钥>"
+    server-resolve: bootstrap                  # 解析对端外层域名用（purpose=node）
+    mtu: 1420
+    peers:
+      - server: "wg.example.net:51820"         # 握手的外层 UDP 地址
+        public-key: "<对端公钥>"
+        allowed-ips: [10.77.0.0/24, "fd77::/64"]
+        # pre-shared-key、keepalive 可选
+
+outbounds:
+  - { tag: direct, type: direct }
+  - { tag: office, type: selector, members: [office-wg, direct] }
+
+dns:
+  servers:
+    - { tag: bootstrap, address: "udp://223.5.5.5" }
+    - { tag: office-dns, address: "udp://10.77.0.53", detour: office-wg }
+  rules:
+    - { match: { domain: "+.corp.example" }, server: office-dns }
+  final: bootstrap
+
+route:
+  rules:
+    - { match: { domain: "+.corp.example" }, outbound: office }
+    - { match: { ip-cidr: [10.77.0.0/24, "fd77::/64"] }, outbound: office-wg }
+  final: direct
+```
+
+**命名。** `endpoints:` 和 sing-box 一致；`interfaces:` 会让人以为一定建系统网卡，`tunnels:` 和内核的 `Tunnel` 重名，`subnets:` 表达不了单主机对端。准入字段叫 `accept:`（第 6 节）：只约束对端**主动新建**的 flow，`ingress` 容易被理解成回包也要准入。
+
+**三层决定互相独立：** spectra 的路由规则决定走不走 `office-wg`；endpoint 按**真实内层目标 IP** 最长前缀选对端（没有匹配的对端就报"没有路由"，不退到 direct；`allowed-ips: 0.0.0.0/0` 也只影响这一层）；系统决定加密后的 UDP 怎么到 `wg.example.net`。反方向：内层源地址按全部对端的 `allowed-ips` 做最长前缀匹配，**匹配到的对端必须就是认证的这个对端**（A 配 `/8`、B 配其中的 `/24` 时，A 发来的源地址落在那个 `/24` 里的包要丢掉，只查"属于 A 的某个前缀"会放过它）。这个检查在查回包、`accept` 之前。第一版只支持主配置里的静态对端，不同对端声明完全相同的前缀时报错。
+
+## 4. 在 spectra 里是什么
+
+**独立配置，一个运行时，两边复用。** `Instance` 持有每个 endpoint 的一个运行时（密钥、对端表、外层 socket、握手、重连、停止）。它对路由暴露一个普通的出站节点（`Outbound::Node`），所以 `pick()`、连接表的链、分组都照旧；开放对端主动访问后，再以同一个 tag 注册成入站来源。不为两个方向各建一个设备、各绑一次端口。
+
+- endpoint 的 tag 同时占入站和出站两个名字空间，加载时检查和已有的入站、节点、分组重名。
+- 可以引用它的地方：`outbound`、`final`、`route.global`、分组的 `members`、DNS 的 `detour`。`route.direct` 仍只接受 `type: direct` 的节点。
+- 健康检查照旧经过节点实际拨 TCP：握手成功不代表目标服务可达。
+- 解析**对端外层域名**是 `purpose=node`，用 `server-resolve` 或分流表；"DNS 经过它 → 它又靠这个 DNS 解析对端"加入现有的依赖图判环（[dns-detour.md](dns-detour.md) 第 3 节）。
+- 第一版外层 UDP 只从受保护的物理网卡直接发出（像 direct 一样经 `Protect`）；"外层再经过别的出站"（detour）以后再做。
+
+## 5. 流量怎么走
+
+一个 endpoint 节点有三种能力，按来源分别用：
+
+| 来源 | 走法 | 需要用户态 TCP 栈吗 |
+|---|---|---|
+| **TUN 的 TCP、UDP、Echo**（iOS 上被 TUN 接管、适合包级转发的流量） | **包级直通**：首包判给它后，内层源地址（和源端口 / Echo ID）改写成 endpoint 的地址，直接加密发出；回包反向改写写回 TUN（[icmp.md](icmp.md) 第 6 节的首包判决） | 不需要 |
+| socks、direct 入站的 TCP，必须先读字节流的 TUN TCP | 用户态栈建内层 TCP 连接，返回现有的 `Stream` | 需要 |
+| socks、direct 入站的 UDP | 用户态栈的 UDP socket 适配成现有的报文通道（`PacketSend` / `PacketRecv`），载荷仍是 UDP 载荷 | 需要（UDP 部分） |
+| DNS detour | 按上游的传输用用户态栈的 UDP 或 TCP | 需要 |
+| 健康检查 | 现在经过节点拨 TCP，用用户态栈的 TCP | 需要 |
+
+**为什么包级直通是主路径。** 走用户态栈的话，TUN 的一条 TCP 被拆成两段：客户端到本机系统栈 accept 的一段，WireGuard 内用户态栈到目标的一段，spectra 中转字节，多一份窗口、缓冲和任务。直通时客户端和远端还是同一条 TCP，spectra 只维护转发状态。量级：现在每条 TCP 的转发基线约 20 KiB（apple/bench）；smoltcp 的缓冲由调用方给，双向各 64 KiB 就是每条 128 KiB，iOS 受限档 192 条连接就是 24 MiB 配置容量，而项目给 iOS 受限档定的内存预算约 50 MB。具体省多少要真机测（footprint、CPU、吞吐、直通命中率），不在设计里承诺"翻倍"。
+
+**直通要处理的：**
+
+- **fake-ip**：iOS 范本给普通域名发假 IP。即使没有 `ip-cidr` 规则，"假 IP → 域名 → 规则命中 WireGuard"也缺一个能写进 IP 头的真实目标地址：扣住首包，按出站的解析设置异步取**同族**地址，检查 lease，再装转换表（目标地址也要双向改写）。不能回落到 accept，否则主路径绕开了最常见的流量。
+- **转换表**：多个来源可能同源端口，两个假 IP / override 目标可能落到同一真实地址；保留源端口、Echo ID，冲突时重新分配，正反向索引一起装。直通和用户态栈共用同一个 WireGuard 地址时，共用或划分本地端口 / ID 空间。对端发来的包按这个顺序分派：先查精确的反向 flow；再查允许 EIF 的 UDP 映射（已认证对端从没联系过的地址、端口发往已有映射的包，照现有的 EIF 语义交给原客户端）；最后剩下的才是真正的新流，交给 `accept`。没匹配上的 TCP ACK / RST、Echo Reply、ICMP 错误都不建新流。UDP 保持现有的 EIM / EIF 和 fake-ip、override 独占映射的语义。
+- **MTU**：TUN 的 MTU（桌面默认 9000，Apple NE 默认 4064）可能远大于 WireGuard 内层能承载的（示例里的 1420）。要处理 IPv4 DF / 需要分片、IPv6 Packet Too Big。远端或路径上发回的 ICMP 错误（Fragmentation Needed、Packet Too Big 等）先按它**引用的原包**查 flow，匹配上就把引用里的地址、端口 / Echo ID 换回客户端看到的样子、更新校验和再写回 TUN，否则客户端收到了 PTB 也归属不到连接，大包照样卡住。只测小 ping 和短请求会得到"能连上、大响应卡死"的实现。
+- **连接表和统计**：一个 flow 一条。TCP 看到 SYN 不算建立，确认握手后才 `active`。FIN 按方向记：一方半关闭后另一方向还要继续转发，双向都关了（或关闭超时）才释放映射；RST、过期、宿主关闭立即终止。释放后旧元组还要防迟到包命中新的一代。裸包上的 TCP 重传会重复带载荷，转发字节的口径要单独写清（含重传的单列）。包级 flow 也受 `tcp-connections` 等上限约束，半开的另设上限，不能绕开 listener 就绕开了 `limits`。
+
+## 6. 对端主动访问（双向）
+
+```yaml
+endpoints:
+  - tag: office-wg
+    # ……同上
+    listen-port: 51820                  # 外层 UDP 监听（让对端能主动握手）
+    accept:                             # 允许对端主动新建哪些内层 flow，默认空（都不允许）
+      - { network: tcp, port: 8443, source: 10.77.0.0/24 }   # source 是对端那边的内层源地址
+
+route:
+  rules:
+    - match: { inbound: office-wg, network: tcp, port: 8443 }
+      override: "127.0.0.1:8443"
+      outbound: direct
+```
+
+- 解密、校验内层源地址后，先分出属于已有 flow 的回包；剩下的才是新 flow，先过 `accept`，再以 endpoint 的 tag 和对端身份进入 `Tunnel` 路由。
+- 一条准入里字段之间是"且"、列表内是"或"，没写的字段不限制；写成空列表（`source: []`）是配置错误，免得被误读成"谁都不行"。
+- **`accept` 在路由之前，三个模式都不能扩大它。** 如果只靠路由规则 `action: reject` 拒绝对端拿本机当出口，用户一切到全局 / 直连（reject 不生效，[reject.md](reject.md) 第 3 节）边界就没了。
+- 通过准入后，普通路由照常遵循模式。选回同一个 endpoint 的流量要拦住（回环）。访问本机环回、转发到局域网、当出口节点，都要明确配置。
+- 现在 TUN 的"改写 SYN → 写回网卡 → 系统 listener accept"依赖系统网卡和反向转换；内存里解密出的包没有这条返回路径，直接用 `Stack::tcp` 会丢掉入站和对端归属。所以对端主动的 TCP 要用户态栈 accept（依赖 B1b）。
+
+## 7. 和其他设计的关系
+
+- **provider**：第一版 provider 只提供普通节点，不提供 endpoint（[providers.md](providers.md)）。endpoint 持有私钥、监听端口和长期的对端状态，不能随一次订阅刷新再建一份同端口的设备。热更新时配置相同的复用同一个运行时；撤销对端、换密钥要明确终止旧授权。端口交接、失败回滚、撤销都定义好之前，不开放 endpoint 热更新（[architecture.md](../architecture.md) 5.4）。
+- **模式**：endpoint 的出站侧就是普通节点，按 [mode.md](mode.md) 替换；`accept` 不受模式影响（上一节）。
+- **ICMP**：Echo 经 WireGuard 时内层源是 endpoint 的地址，回复按转换表换回（[icmp.md](icmp.md)）。
+
+## 8. 分期
+
+| 阶段 | 范围 | 依赖 | 主要风险 / 验收 |
+|---|---|---|---|
+| **B1a：TUN → WireGuard 直通**（iOS 主路径） | 顶层 `endpoints:`、单运行时、受保护的外层 UDP；TUN 的 TCP SYN、UDP 首包、Echo 判给它时走包级直通，含有界的 DNS 等待、双向转换、MTU、连接表；已有 flow 的回包可用，对端主动的新 flow 默认不收 | A1 的首包判决骨架（[icmp.md](icmp.md)）；WireGuard 设备本身可以并行开发。**不依赖用户态 TCP 栈** | 真机对比 footprint、CPU、吞吐、直通命中率，用现有的 fake-ip 范本；重传、半关闭（客户端发 FIN 后仍能收到完整响应）、端口冲突、PMTU（大响应、ICMP 错误归属）、关闭后迟到的包、`allowed-ips` 重叠时的源地址校验。**发布前必须有 fake-ip 的异步目标解析和 MTU 处理**。示例里 DNS 的 `detour: office-wg` 要到 B1b 才能用 |
+| **B1b：用户态栈** | 按需启动、小缓冲的用户态栈：socks / direct 入站、必须先读字节流的 TUN TCP、DNS detour、健康检查；和 B1a 共用设备、身份、端口分配 | B1a 的运行时 | 总缓冲有上限；DNS 引导不成环；包 / socket 回包分派正确。**对外宣称"WireGuard 可以当通用出站"要等 B1b**；只有 B1a 时，字节流来源选到它明确报错 |
+| **B2：受控双向** | `listen-port`、`accept`（路由前、不受模式影响）、以 tag / 对端身份进入路由、用户态 accept、回包原路返回 | B1a 的反向分派、B1b | 回包和主动新建分清；切模式不扩大准入；同 endpoint 回环；同地址不同对端不串；对端撤销、换网、停止都收干净 |
+| 以后 | Tailscale（控制面、ACL、子网发布 / exit node）、系统网卡模式、外层 detour、provider 热替换 | | 各自的生命周期和权限 |

@@ -11,11 +11,14 @@
 //! 内核起的任务都经过 [`Tunnel::track`] 登记，[`Instance::stop`](crate::Instance::stop) 靠它等所有任务真正结束。
 
 mod connections;
+mod echo;
 mod rejects;
 mod udp;
 
 pub use self::connections::{ConnectionInfo, ConnectionPage, Reason};
+pub(crate) use self::connections::{Handle, Registration};
 
+pub use self::echo::{EchoEvent, EchoRequest, EchoSession};
 pub use self::udp::{ReplyKind, UdpSession, unreachable_allowed};
 
 use std::io;
@@ -29,7 +32,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TrackedFuture;
 
-use self::connections::{Connections, Counted, DomainSource, Handle, Registration, Route};
+use self::connections::{Connections, Counted, DomainSource, Route};
 pub use self::rejects::Reject;
 use self::rejects::Rejects;
 use crate::config::LimitsConfig;
@@ -41,7 +44,7 @@ use crate::route::{Action, RejectMethod, Router};
 use crate::session::{Address, Metadata};
 
 /// 从开始路由到连接建立，最多花多久。
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `reject: drop` 的 TCP 连接最多挂多久（从判决起，收到数据不续期），docs/design/reject.md 第 4 节。
 pub const DROP_WAIT: Duration = Duration::from_secs(30);
 /// 劫持的 DNS 连接上，多久没有收到一个完整的新查询就关闭（RFC 7766 建议几秒到几十秒）。
@@ -92,6 +95,14 @@ pub struct Tunnel {
     /// [`reset`](Self::reset) 时发一次，正在转发的连接、UDP 映射收到后结束。
     resets: watch::Sender<()>,
     connections: Arc<Connections>,
+    /// 用过的 ping 出口（tunnel/echo.rs）：换网时统一 reset 一次（多块 TUN 共用一个出口，不能各 reset 各的），
+    /// 停止时取消它们的收包任务并等退出。
+    echo_backends: std::sync::Mutex<Vec<Arc<dyn crate::outbound::EchoBackend>>>,
+    /// 所有 WireGuard 端点（要接受对端主动访问的，实例启动时起它们的接受任务）。
+    endpoints: std::sync::Mutex<Vec<Arc<crate::outbound::WireGuard>>>,
+    /// 测试用：能 ping 的节点都换成这个后端（tunnel/echo.rs）。
+    #[cfg(test)]
+    echo_override: std::sync::Mutex<Option<Arc<dyn crate::outbound::EchoBackend>>>,
 }
 
 struct Limits {
@@ -103,7 +114,7 @@ struct Limits {
 }
 
 /// 路由并选到节点的结果。
-enum Target {
+pub(crate) enum Target {
     /// 交给这个节点（已经从分组里选出来了，`Picked` 里还有经过的分组）。
     Forward(Picked),
     /// 被劫持的 DNS 查询，由 DNS 模块回答。
@@ -194,6 +205,10 @@ impl Tunnel {
             },
             resets: watch::Sender::new(()),
             connections: Arc::default(),
+            echo_backends: Default::default(),
+            endpoints: Default::default(),
+            #[cfg(test)]
+            echo_override: Default::default(),
         }
     }
 
@@ -203,7 +218,34 @@ impl Tunnel {
     /// 桌面上由 `Network::watch` 调用，托管模式下由宿主通过 [`Control::network_changed`](crate::Control::network_changed) 调用。
     pub fn reset(&self) {
         self.dns.network_changed();
+        for backend in self.echo_backends.lock().unwrap().iter() {
+            backend.reset();
+        }
         self.resets.send_replace(());
+    }
+
+    /// 登记一个 WireGuard 端点：随换网 reset、随停止回收；要接受对端主动访问的，实例启动时起接受任务。
+    pub(crate) fn register_endpoint(&self, wg: Arc<crate::outbound::WireGuard>) {
+        self.register_runtime(wg.clone());
+        self.endpoints.lock().unwrap().push(wg);
+    }
+
+    /// 所有 WireGuard 端点。
+    pub(crate) fn endpoints(&self) -> Vec<Arc<crate::outbound::WireGuard>> {
+        self.endpoints.lock().unwrap().clone()
+    }
+
+    /// 登记一个有运行状态的出口（WireGuard 端点）：换网时 reset，停止时回收（见 [`shutdown`](Self::shutdown)）。
+    pub(crate) fn register_runtime(&self, runtime: Arc<dyn crate::outbound::EchoBackend>) {
+        let mut runtimes = self.echo_backends.lock().unwrap();
+        if !runtimes.iter().any(|r| Arc::ptr_eq(r, &runtime)) {
+            runtimes.push(runtime);
+        }
+    }
+
+    /// 订阅 [`reset`](Self::reset)：收包循环里的会话用它同步检查是不是换了网。
+    pub(crate) fn reset_receiver(&self) -> watch::Receiver<()> {
+        self.resets.subscribe()
     }
 
     /// 等下一次 [`reset`](Self::reset)。之前的不算。
@@ -225,6 +267,15 @@ impl Tunnel {
     pub async fn shutdown(&self) {
         self.tasks.close();
         self.tasks.wait().await;
+        let backends = std::mem::take(&mut *self.echo_backends.lock().unwrap());
+        // 先全部停掉、收齐句柄再等：等的途中被取消时，后面的后端也已经停了（端口还回去了）
+        let readers: Vec<_> = backends
+            .iter()
+            .flat_map(|backend| backend.shutdown())
+            .collect();
+        for reader in readers {
+            let _ = reader.await;
+        }
         self.dns.close();
     }
 
@@ -280,7 +331,7 @@ impl Tunnel {
     }
 
     #[cfg(test)]
-    pub fn dns_arc(&self) -> &Arc<Dns> {
+    pub(crate) fn dns_arc(&self) -> &Arc<Dns> {
         &self.dns
     }
 
@@ -310,6 +361,16 @@ impl Tunnel {
         }
     }
 
+    /// 在连接表里登记一条连接（TUN 在 SYN 上路由前登记，inbound/tun/judge.rs）。
+    pub(crate) fn open_record(&self, meta: &Metadata) -> Registration {
+        self.connections.open(meta, Arc::new(Notify::new()))
+    }
+
+    /// TCP 连接还剩几个名额（新连接 accept 时各拿一个，没有了会被马上关掉）。TUN 在 SYN 上就按它决定还交不交。
+    pub(crate) fn tcp_available(&self) -> usize {
+        self.tcp_connections.available_permits()
+    }
+
     /// 名额满了，拒绝了一次（计数，限频告警）。
     pub fn reject(&self, kind: Reject) {
         self.rejects.note(kind);
@@ -319,9 +380,34 @@ impl Tunnel {
     /// 期间被请求关闭（[`Control::close_connection`](crate::Control::close_connection)）就停下。
     pub async fn connect(&self, meta: &mut Metadata) -> io::Result<Connected> {
         let mut conn = self.connections.open(meta, Arc::new(Notify::new()));
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let handle = conn.handle().clone();
+        let mode = self.router.current_mode();
+        let target = tokio::select! {
+            target = self.route_until(meta, &handle, mode, deadline) => target,
+            () = handle.closed() => Err(closed()),
+        };
+        match target {
+            Ok(target) => self.connect_routed(meta, conn, target, deadline).await,
+            Err(e) => {
+                conn.fail(&e);
+                Err(e)
+            }
+        }
+    }
+
+    /// 路由已经做完（TUN 在 SYN 上做的，inbound/tun/judge.rs）：按结果连上对端。`conn` 是路由时登记的记录，
+    /// `deadline` 是路由开始时定下的期限（路由和拨号共用一个时限）。
+    pub(crate) async fn connect_routed(
+        &self,
+        meta: &Metadata,
+        mut conn: Registration,
+        target: Target,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<Connected> {
         let handle = conn.handle().clone();
         let result = tokio::select! {
-            result = self.establish(meta, &handle) => result,
+            result = self.dial(meta, target, deadline) => result,
             () = handle.closed() => Err(closed()),
         };
         match result {
@@ -344,15 +430,30 @@ impl Tunnel {
         }
     }
 
-    async fn establish(&self, meta: &mut Metadata, conn: &Handle) -> io::Result<Peer> {
-        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
-        let timed_out = |meta: &Metadata| {
-            io::Error::new(io::ErrorKind::TimedOut, format!("连接 {} 超时", meta.dst))
-        };
-        let target = match tokio::time::timeout_at(deadline, self.route(meta, conn)).await {
-            Ok(target) => target?,
-            Err(_) => return Err(timed_out(meta)),
-        };
+    /// 在 `deadline` 之前路由完（按模式 `mode`），超时算出错。
+    pub(crate) async fn route_until(
+        &self,
+        meta: &mut Metadata,
+        conn: &Handle,
+        mode: crate::mode::Mode,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<Target> {
+        match tokio::time::timeout_at(deadline, self.route_in(meta, conn, mode)).await {
+            Ok(target) => target,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("连接 {} 超时", meta.dst),
+            )),
+        }
+    }
+
+    /// 按路由结果准备对端：拨号，或者劫持、拒绝。
+    async fn dial(
+        &self,
+        meta: &Metadata,
+        target: Target,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<Peer> {
         let picked = match target {
             Target::Forward(picked) => picked,
             Target::Dns => return Ok(Peer::Dns),
@@ -378,13 +479,16 @@ impl Tunnel {
                 });
             }
         };
-        // 拨号和路由分开限时：拨号超时也要知道是哪个节点，见下面
+        // 拨号超时也要知道是哪个节点，见下面
         let result =
             match tokio::time::timeout_at(deadline, picked.node.connect(meta.dial(), &self.dns))
                 .await
             {
                 Ok(result) => result,
-                Err(_) => Err(timed_out(meta)),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("连接 {} 超时", meta.dst),
+                )),
             };
         if result.is_err() {
             // 节点可能坏了：经过的自动分组按自己的条件测它一次（有频率限制）。
@@ -407,6 +511,16 @@ impl Tunnel {
     /// （UDP 的 flow 仍按假 IP 记，回包换回假 IP，见 udp/mapping.rs）；查不到映射的假 IP 不能猜，拒绝。
     /// 真实 IP 的反查结果只记成提示。
     async fn route(&self, meta: &mut Metadata, conn: &Handle) -> io::Result<Target> {
+        self.route_in(meta, conn, self.router.current_mode()).await
+    }
+
+    /// 同 [`route`](Self::route)，按调用方取好的模式。
+    async fn route_in(
+        &self,
+        meta: &mut Metadata,
+        conn: &Handle,
+        mode: crate::mode::Mode,
+    ) -> io::Result<Target> {
         // 反查、规则（override）都可能改写目标，连接表和日志都要原来的
         let original = meta.dst.clone();
         let mut domain = None;
@@ -438,9 +552,19 @@ impl Tunnel {
         }
         // 规则 override 时会换掉目标，记下换之前的
         let restored = meta.dst.clone();
-        let (action, rule) = self.router.route(meta, &self.dns).await;
+        let (action, rule) = self.router.route_in(meta, &self.dns, mode).await;
         let target = match action {
-            Action::Forward(outbound) => outbound.pick().map(Target::Forward),
+            Action::Forward(outbound) => outbound.pick().and_then(|picked| {
+                // 从端点进来的又交回同一个端点：对端发给本端的包又发回隧道，绕圈。
+                // 只看端点：普通入站和出站是两个名字空间，同名（入站 direct、出站 direct）是正常的
+                if picked.node.wireguard().is_some() && *picked.node.tag == *meta.inbound {
+                    return Err(io::Error::other(format!(
+                        "从 {} 进来的连接又交回 {}（回环）",
+                        meta.inbound, picked.node.tag
+                    )));
+                }
+                Ok(Target::Forward(picked))
+            }),
             Action::HijackDns => Ok(Target::Dns),
             // 拒绝真正执行时才计数（`count_reject`）：UDP 的判决回到映射时，flow 可能已经被关掉、重建了
             Action::Reject(method) => Ok(Target::Reject(*method)),
@@ -907,6 +1031,107 @@ route:
         let (action, rule, dst) = decide(&tunnel, Mode::Global, "x.test:80").await;
         assert_eq!((action.as_str(), rule.as_str()), ("c", "mode=global"));
         assert_eq!(dst, Address::parse("z.test:81").unwrap());
+    }
+
+    /// ICMP：写了 port、override、hijack-dns 的规则整条跳过（不改写、不结束）；network 条件区分 TCP、UDP、ICMP；
+    /// 强制模式下直接是模式的出站，不为前缀里的 ip-cidr 解析。
+    #[tokio::test]
+    async fn icmp_routing() {
+        let (dns, asked) = recording_dns(Some([10, 1, 2, 3]), None).await;
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { domain: p.test }, override: 'q.test:80' },
+              { match: { domain: [p.test, q.test] }, action: hijack-dns },
+              { match: { port: 0 }, outbound: a },
+              { match: { network: tcp, domain: p.test }, outbound: a },
+              { match: { ip-cidr: 10.0.0.0/8, network: [udp, icmp] }, outbound: b }]",
+        );
+        let route = |mode, network, dst: &str| {
+            let tunnel = &tunnel;
+            let dst = Address::parse(dst).unwrap();
+            async move {
+                let addr = "127.0.0.1:1".parse().unwrap();
+                let mut meta = Metadata::new("in".into(), network, addr, dst);
+                tunnel.router.set_mode(mode);
+                let (action, rule) = tunnel.router.route(&mut meta, &tunnel.dns).await;
+                (action.to_string(), rule.to_string(), meta.dst)
+            }
+        };
+        let (action, rule, dst) = route(Mode::Rule, Network::Icmp, "p.test:0").await;
+        assert_eq!(
+            (action.as_str(), rule.as_str()),
+            ("b", "#5 network=udp,icmp ip-cidr=10.0.0.0/8")
+        );
+        assert_eq!(dst, Address::parse("p.test:0").unwrap(), "ICMP 不改写");
+        // TCP 照常改写、劫持
+        let (action, _, dst) = route(Mode::Rule, Network::Tcp, "p.test:80").await;
+        assert_eq!(action, "hijack-dns");
+        assert_eq!(dst, Address::parse("q.test:80").unwrap());
+        assert_eq!(*asked.lock().unwrap(), vec![1]);
+        // 强制模式：不看规则，不解析
+        let (action, rule, _) = route(Mode::Global, Network::Icmp, "r.test:0").await;
+        assert_eq!((action.as_str(), rule.as_str()), ("c", "mode=global"));
+        assert_eq!(*asked.lock().unwrap(), vec![1]);
+    }
+
+    /// ping 域名（fake-ip 换回的）时取同一种 IP：另一种先到也要等需要的那种，不能当成没有地址。
+    #[tokio::test]
+    async fn echo_target_waits_for_family() {
+        let (dns, _) = recording_dns_with(
+            Some([10, 9, 8, 7]),
+            Some("2001:db8::7".parse().unwrap()),
+            Duration::from_millis(300),
+            false,
+        )
+        .await;
+        let tunnel = tunnel_with(dns, "[{ match: { domain: v.test }, outbound: a }]");
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new(
+            "in".into(),
+            Network::Icmp,
+            addr,
+            Address::parse("v.test:0").unwrap(),
+        );
+        let conn = tunnel.connections.open(&meta, Arc::new(Notify::new()));
+        let Ok(Target::Forward(picked)) = tunnel.route(&mut meta, conn.handle()).await else {
+            panic!("应该交给 a");
+        };
+        assert_eq!(
+            picked.node.echo().is_ok(),
+            cfg!(unix),
+            "Unix 上 direct 能 ping"
+        );
+        let v4 = picked
+            .node
+            .echo_target(meta.dial(), &tunnel.dns, false)
+            .await
+            .unwrap();
+        assert_eq!(v4, "10.9.8.7".parse::<std::net::IpAddr>().unwrap());
+        let v6 = picked
+            .node
+            .echo_target(meta.dial(), &tunnel.dns, true)
+            .await
+            .unwrap();
+        assert_eq!(v6, "2001:db8::7".parse::<std::net::IpAddr>().unwrap());
+    }
+
+    /// 回环保护只对端点：普通入站和出站同名（入站叫 a、出站也叫 a）照常能连。
+    #[tokio::test]
+    async fn same_name_inbound_outbound_is_not_a_loop() {
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(dns, "[]");
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new(
+            "c".into(),
+            Network::Tcp,
+            addr,
+            Address::parse("192.0.2.1:80").unwrap(),
+        );
+        let conn = tunnel.connections.open(&meta, Arc::new(Notify::new()));
+        assert!(matches!(
+            tunnel.route(&mut meta, conn.handle()).await,
+            Ok(Target::Forward(_))
+        ));
     }
 
     /// reject 在规则模式下拒绝；全局、直连模式下和交给出站一样换成模式的出站，不会掉进后面被它遮住的劫持

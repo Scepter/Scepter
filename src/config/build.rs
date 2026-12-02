@@ -24,6 +24,7 @@ use crate::health::{Checker, Condition};
 use crate::outbound::{Group, GroupSpec, Node, Outbound};
 use crate::route::{Action, Modes, Router, Rule};
 use crate::session::Address;
+use crate::session::Network;
 use crate::tunnel::Tunnel;
 
 /// `dialer` 是内核建向外 socket 的地方，交给 DNS 和出站。
@@ -58,6 +59,14 @@ fn build_with(
             bail!("入站 tag `{tag}` 重复");
         }
     }
+    // 端点也是入站来源（对端主动新建的 flow 以它的 tag 进来，docs/design/endpoint.md 第 4 节）
+    for c in &config.outbounds {
+        if let crate::config::OutboundConfig::WireGuard(wg) = c
+            && !inbounds.insert(&wg.tag)
+        {
+            bail!("端点 `{}` 和入站重名", wg.tag);
+        }
+    }
     let check_inbound = |tag: &str| {
         if !inbounds.contains(tag) {
             bail!("规则引用了不存在的入站 `{tag}`");
@@ -70,6 +79,13 @@ fn build_with(
     let checker = Arc::new(Checker::default());
     let (outbounds, groups) =
         build_outbounds(&config.outbounds, &dns, dialer, selections, &checker)?;
+    let endpoints: Vec<Arc<crate::outbound::WireGuard>> = outbounds
+        .values()
+        .filter_map(|o| match o {
+            Outbound::Node(node) => node.wireguard().cloned(),
+            Outbound::Group(_) => None,
+        })
+        .collect();
     let outbound = |tag: &str| {
         outbounds
             .get(tag)
@@ -144,14 +160,12 @@ fn build_with(
     };
     let router = Router::new(rules, final_outbound, modes);
 
-    Ok(Tunnel::new(
-        router,
-        dns,
-        detours,
-        groups,
-        checker,
-        &config.limits,
-    ))
+    let tunnel = Tunnel::new(router, dns, detours, groups, checker, &config.limits);
+    // 端点的运行时（socket、会话、任务）随换网 reset、随停止回收，不管有没有被 ping 过
+    for endpoint in endpoints {
+        tunnel.register_endpoint(endpoint);
+    }
+    Ok(tunnel)
 }
 
 /// DNS 和出站之间的拨号依赖图里的一个顶点（tag 可以同名，所以分两种）。
@@ -536,6 +550,19 @@ fn build_rule(
         // 只修改连接，继续往下匹配
         (None, None) => None,
     };
+    // 只写了 icmp 的规则配上这些就永远不会命中（ICMP 跳过它们，docs/design/icmp.md 第 2 节），多半是写错了
+    let network = &c.matcher.network;
+    if !network.is_empty() && network.iter().all(|&n| n == Network::Icmp) {
+        if !c.matcher.port.is_empty() {
+            bail!("network: icmp 不能和 port 一起写：ICMP 没有端口");
+        }
+        if override_dst.is_some() {
+            bail!("network: icmp 不能和 override 一起写：改写的是 host:port，ICMP 没有端口");
+        }
+        if matches!(action, Some(Action::HijackDns)) {
+            bail!("network: icmp 不能和 action: hijack-dns 一起写");
+        }
+    }
     let label = crate::route::label(number, &c.matcher);
     Ok(Rule::new(&c.matcher, override_dst, action, label))
 }
@@ -694,6 +721,22 @@ route: {route}"
         assert!(rule("{ match: { port: 80 }, action: reject, override: '10.0.0.5:80' }").is_err());
         // final 只能是出站
         assert!(build_yaml("{ final: reject }").is_err());
+    }
+
+    /// network 条件：只写 icmp 时不能配端口、改写、劫持（永远不会命中）；和 tcp、udp 一起写时可以。
+    #[test]
+    fn network_rules() {
+        let rule = |r: &str| build_yaml(&format!("{{ rules: [{r}], final: direct }}"));
+        assert!(rule("{ match: { network: icmp }, action: reject }").is_ok());
+        assert!(rule("{ match: { network: [tcp, udp, icmp] }, outbound: direct }").is_ok());
+        assert!(rule("{ match: { network: quic }, outbound: direct }").is_err());
+        assert!(rule("{ match: { network: icmp, port: 80 }, outbound: direct }").is_err());
+        assert!(rule("{ match: { network: icmp }, action: hijack-dns }").is_err());
+        assert!(
+            rule("{ match: { network: icmp }, outbound: direct, override: '10.0.0.5:80' }")
+                .is_err()
+        );
+        assert!(rule("{ match: { network: [udp, icmp], port: 53 }, action: hijack-dns }").is_ok());
     }
 
     fn build_groups(outbounds: &str, selections: &[(&str, &str)]) -> anyhow::Result<Tunnel> {

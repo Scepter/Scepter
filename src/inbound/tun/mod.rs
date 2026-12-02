@@ -19,8 +19,10 @@
 //! 退出时改回来（[`platform::Takeover`]，docs/design/tun.md 第 4 节）。
 
 mod frag;
+mod judge;
 mod nat;
-mod packet;
+pub(crate) mod packet;
+mod through;
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -34,12 +36,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
 use self::frag::{Push, Reassembler};
+use self::judge::{Handoff, Judge};
 use self::nat::{Flow, Nat};
 use self::packet::Proto;
 use crate::config::{TunConfig, tun_peer};
 use crate::platform::{self, TunDevice};
-use crate::session::{Address, Metadata, Network};
-use crate::tunnel::{ReplyKind, Tunnel, UdpSession};
+use crate::session::Address;
+use crate::tunnel::{EchoEvent, EchoRequest, EchoSession, ReplyKind, Tunnel, UdpSession};
 
 /// 网卡刚建好时地址可能还没生效（比如还在做重复地址检测），监听会报"地址不可用"，最多再试几次。
 const LISTEN_RETRIES: u32 = 3;
@@ -203,14 +206,23 @@ pub async fn serve<D: TunDevice>(
     // 这几件事都一直运行，任何一个结束都说明出错了，整个入站随之结束。
     // 任务归 JoinSet 所有，入站被取消时一起中止
     let mut tasks = JoinSet::new();
+    // SYN 上路由完的连接，监听 accept 后从这里取路由结果（judge.rs）
+    let handoff = Arc::new(Handoff::default());
     for Iface { side, listener } in ifaces {
-        let (peer, nat) = (side.peer, side.nat.clone());
+        let (peer, nat, v6) = (side.peer, side.nat.clone(), side.is_v6());
         sides.push(side);
-        let (tag, tunnel) = (tag.clone(), tunnel.clone());
+        let (tunnel, handoff) = (tunnel.clone(), handoff.clone());
+        let name = tag.clone();
         tasks.spawn(tunnel.clone().track(async move {
-            let (name, limits) = (tag.clone(), tunnel.clone());
+            let limits = tunnel.clone();
             super::serve_tcp(&name, listener, &limits, move |stream, from| {
-                handle_tcp(stream, from, peer, nat.clone(), tag.clone(), tunnel.clone())
+                let accepted = Accepted {
+                    peer_ip: peer,
+                    nat: nat.clone(),
+                    v6,
+                    handoff: handoff.clone(),
+                };
+                handle_tcp(stream, from, accepted, tunnel.clone())
             })
             .await
         }));
@@ -220,7 +232,7 @@ pub async fn serve<D: TunDevice>(
         system_dns: config.system_dns,
         mtu: config.mtu().into(),
     };
-    tasks.spawn(tunnel.track(forward(tag, device, stack, tunnel.clone())));
+    tasks.spawn(tunnel.track(forward(tag, device, stack, tunnel.clone(), handoff)));
     tasks.join_next().await.expect("有任务")??;
     bail!("TUN 入站意外结束")
 }
@@ -245,7 +257,27 @@ struct Stack {
     mtu: usize,
 }
 
+impl Side {
+    fn is_v6(&self) -> bool {
+        self.net.addr().is_ipv6()
+    }
+}
+
 impl Stack {
+    /// 发往 `dst` 的包属于哪种 IP 的设置。
+    fn side_for(&self, dst: SocketAddr) -> Option<&Side> {
+        self.sides
+            .iter()
+            .find(|s| s.net.addr().is_ipv4() == dst.is_ipv4())
+    }
+
+    /// 系统协议栈回给客户端的包（从监听发往网卡地址的下一个地址）。
+    fn is_stack_reply(&self, p: &packet::Packet) -> bool {
+        self.side_for(p.dst).is_some_and(|side| {
+            p.src == SocketAddr::new(side.net.addr(), side.port) && p.dst.ip() == side.peer
+        })
+    }
+
     /// `ip` 是不是网卡某个网段的定向广播地址。
     fn is_broadcast(&self, ip: IpAddr) -> bool {
         self.sides.iter().any(|side| match side.net {
@@ -292,7 +324,7 @@ impl Stack {
         self.system_dns && dst.port() == 53 && self.sides.iter().any(|s| s.peer == dst.ip())
     }
 
-    /// 发往 `dst` 的包能不能转发。
+    /// 发往 `dst` 的包能不能转发。规则同 [`forwardable`]，另外放行发往 `system-dns` 地址 53 端口的包。
     ///
     /// 广播、组播、环回、链路本地地址不转发。IPv4 映射的 IPv6 地址（`::ffff:a.b.c.d`）也不转发：
     /// 系统不会这样发 IPv6 包，它出现在网卡上多半是想绕过上面这些对 IPv4 地址的检查。网卡自己的网段里也没有别的主机：发往那里的包要么是给
@@ -300,37 +332,49 @@ impl Stack {
     /// 后者转出去只会被路由回网卡，形成环路。
     fn allowed(&self, dst: SocketAddr) -> bool {
         let ip = dst.ip();
-        let special = match ip {
-            IpAddr::V4(a) => {
-                a.is_broadcast()
-                    || a.is_multicast()
-                    || a.is_unspecified()
-                    || a.is_loopback()
-                    || a.is_link_local()
-            }
-            IpAddr::V6(a) => {
-                a.to_ipv4_mapped().is_some()
-                    || a.is_multicast()
-                    || a.is_unspecified()
-                    || a.is_loopback()
-                    || a.is_unicast_link_local()
-            }
-        };
-        !special
-            && self.sides.iter().all(|s| {
-                !s.net.contains(&ip) || (self.system_dns && ip == s.peer && dst.port() == 53)
-            })
+        if self.is_system_dns(dst) {
+            return true;
+        }
+        forwardable(self.sides.iter().map(|s| &s.net), ip)
     }
 }
 
-/// 收发网卡上的包：TCP 包改写后写回，UDP 包交给 UdpSession，UdpSession 的回包构造好写回。
+/// 发往 `ip` 的包能不能转发（不看端口）：广播、组播、环回、链路本地、IPv4 映射的 IPv6 地址、
+/// 网卡自己的网段都不转发，见 [`Stack::allowed`]。ping 的实际目标（fake-ip 解析出的地址）也用它检查。
+fn forwardable<'a>(mut nets: impl Iterator<Item = &'a IpNet>, ip: IpAddr) -> bool {
+    let special = match ip {
+        IpAddr::V4(a) => {
+            a.is_broadcast()
+                || a.is_multicast()
+                || a.is_unspecified()
+                || a.is_loopback()
+                || a.is_link_local()
+        }
+        IpAddr::V6(a) => {
+            a.to_ipv4_mapped().is_some()
+                || a.is_multicast()
+                || a.is_unspecified()
+                || a.is_loopback()
+                || a.is_unicast_link_local()
+        }
+    };
+    !special && nets.all(|net| !net.contains(&ip))
+}
+
+/// 收发网卡上的包：TCP 包改写后写回，UDP 包交给 UdpSession，ping 交给 EchoSession，它们的回包构造好写回。
 async fn forward<D: TunDevice>(
     tag: Arc<str>,
     device: D,
     stack: Stack,
     tunnel: Arc<Tunnel>,
+    handoff: Arc<Handoff>,
 ) -> anyhow::Result<()> {
-    let mut session = tunnel.udp_session(tag);
+    let mut session = tunnel.udp_session(tag.clone());
+    let mut judge = Judge::new(tunnel.clone(), tag.clone(), handoff);
+    // UDP 的拒绝和 ping 的不可达共用一个总限频；实际 ping 的地址（fake-ip 解析出的）也要过网卡的转发检查
+    let nets: Vec<IpNet> = stack.sides.iter().map(|s| s.net).collect();
+    let forwardable = Arc::new(move |ip: IpAddr| forwardable(nets.iter(), ip));
+    let mut echo = tunnel.echo_session(tag, session.unreachable_limit(), forwardable);
     let mut fragments = Reassembler::default();
     // 回包分片用的标识，依次加一
     let mut fragment_id = 0u32;
@@ -340,7 +384,7 @@ async fn forward<D: TunDevice>(
         tokio::select! {
             (received, mut buf) = &mut receiving => {
                 let n = received.context("从 TUN 网卡收包失败")?;
-                inbound(&device, &stack, &mut session, &mut fragments, &mut buf[..n]).await;
+                inbound(&device, &stack, &mut session, &mut echo, &mut judge, &mut fragments, &mut buf[..n]).await;
                 receiving.set(receive(&device, buf));
             }
             reply = session.recv() => {
@@ -349,7 +393,7 @@ async fn forward<D: TunDevice>(
                     if let (Address::Ip(from), Some(quote)) = (&reply.from, reply.quote())
                         && !stack.is_broadcast(reply.client.ip())
                         && let Some(packet) =
-                            packet::unreachable(from.ip(), reply.client.ip(), quote, reply.data())
+                            packet::unreachable(packet::Unreachable::Port, from.ip(), reply.client.ip(), quote, reply.data())
                     {
                         write(&device, &packet).await;
                     }
@@ -365,16 +409,41 @@ async fn forward<D: TunDevice>(
                     tracing::debug!("回包的发送方 {} 没法写回 {}，丢掉", reply.from, reply.client);
                     continue;
                 };
-                if packet.len() <= stack.mtu {
-                    write(&device, &packet).await;
-                    continue;
-                }
-                fragment_id = fragment_id.wrapping_add(1);
-                for fragment in frag::split(&packet, stack.mtu, fragment_id) {
-                    write(&device, &fragment).await;
+                write_split(&device, &packet, stack.mtu, &mut fragment_id).await;
+            }
+            packet = judge.recv(&stack) => write(&device, &packet).await,
+            event = echo.recv() => {
+                let packet = match &event {
+                    EchoEvent::Reply { client, from, id, seq, data } => {
+                        packet::echo_reply(*from, *client, *id, *seq, data.data())
+                    }
+                    EchoEvent::Unreachable { client, from, data } => match data.quote() {
+                        Some(quote) if !stack.is_broadcast(*client) => packet::unreachable(
+                            packet::Unreachable::Host,
+                            *from,
+                            *client,
+                            quote,
+                            data.data(),
+                        ),
+                        _ => None,
+                    },
+                };
+                if let Some(packet) = packet {
+                    write_split(&device, &packet, stack.mtu, &mut fragment_id).await;
                 }
             }
         }
+    }
+}
+
+/// 写回一个构造好的包，超过 MTU 就分片写（回包的大小跟着客户端发的包，可能超过）。
+async fn write_split<D: TunDevice>(device: &D, packet: &[u8], mtu: usize, fragment_id: &mut u32) {
+    if packet.len() <= mtu {
+        return write(device, packet).await;
+    }
+    *fragment_id = fragment_id.wrapping_add(1);
+    for fragment in frag::split(packet, mtu, *fragment_id) {
+        write(device, &fragment).await;
     }
 }
 
@@ -389,6 +458,8 @@ async fn inbound<D: TunDevice>(
     device: &D,
     stack: &Stack,
     session: &mut UdpSession,
+    echo: &mut EchoSession,
+    judge: &mut Judge,
     fragments: &mut Reassembler,
     buf: &mut [u8],
 ) {
@@ -408,10 +479,34 @@ async fn inbound<D: TunDevice>(
     };
     match p.proto {
         // 重组出来的 TCP 包可能超过 MTU，系统协议栈照样收
-        Proto::Tcp => {
+        // 系统栈的回包照旧改写；客户端发的交给 judge：新连接的 SYN 先路由（judge.rs）
+        Proto::Tcp if stack.is_stack_reply(&p) => {
             if stack.tcp(&mut buf[..p.len], &p) {
                 write(device, &buf[..p.len]).await;
             }
+        }
+        Proto::Tcp => match judge.client_packet(stack, &mut buf[..p.len], &p) {
+            judge::Out::Drop => {}
+            judge::Out::Write => write(device, &buf[..p.len]).await,
+            judge::Out::Packet(packet) => write(device, &packet).await,
+        },
+        // ping 按路由规则处理（docs/design/icmp.md）；不转发的目标（环回、组播、网卡网段）直接丢
+        Proto::Echo { id, seq } => {
+            // 源地址也要能回应（不是组播、广播、环回……），否则会替一个回不去的地址发真实的探测
+            if !stack.allowed(p.dst)
+                || !crate::tunnel::unreachable_allowed(p.src.ip(), p.src.ip())
+                || stack.is_broadcast(p.src.ip())
+            {
+                return;
+            }
+            echo.submit(EchoRequest {
+                client: p.src.ip(),
+                dst: p.dst.ip(),
+                id,
+                seq,
+                header: if reassembled { &[] } else { p.echo_header(buf) },
+                data: p.payload(buf),
+            });
         }
         Proto::Udp => {
             if !stack.allowed(p.dst) {
@@ -439,26 +534,38 @@ async fn write<D: TunDevice>(device: &D, packet: &[u8]) {
     }
 }
 
-/// 监听接受的连接都是改写过的：来自网卡地址的下一个地址 `peer_ip`，端口是转换端口。
+/// 监听接受连接时要的：网卡地址的下一个地址（改写后的源地址）、这种 IP 的转换表、交接表。
+struct Accepted {
+    peer_ip: IpAddr,
+    nat: Arc<Nat>,
+    v6: bool,
+    handoff: Arc<Handoff>,
+}
+
+/// 监听接受的连接都是改写过的：来自网卡地址的下一个地址，端口是转换端口。路由在 SYN 上已经做完了
+/// （judge.rs），这里按交接表里的结果拨号；没有结果（等太久过期了）就 RST，客户端重连时重新判。
 async fn handle_tcp(
     mut stream: TcpStream,
     peer: SocketAddr,
-    peer_ip: IpAddr,
-    nat: Arc<Nat>,
-    tag: Arc<str>,
+    accepted: Accepted,
     tunnel: Arc<Tunnel>,
 ) -> anyhow::Result<()> {
-    if peer.ip() != peer_ip {
+    if peer.ip() != accepted.peer_ip {
         bail!("不是从网卡转发来的连接");
     }
     // `_open` 活到连接结束，这期间转换端口不会换给别的连接
-    let Some((flow, _open)) = nat.open(peer.port()) else {
+    let Some((flow, _open)) = accepted.nat.open(peer.port()) else {
         bail!("找不到转换端口 {} 对应的连接", peer.port());
     };
-    let dst = Address::from_ip(flow.dst.ip(), flow.dst.port());
-    let meta = Metadata::new(tag, Network::Tcp, flow.client, dst);
-    // 拒绝时零 linger 关闭：系统发出的 RST 经转换表改回原来的地址、端口写回网卡
-    super::relay_tcp(&tunnel, meta, &mut stream).await
+    let Some(routed) = accepted.handoff.take(accepted.v6, peer.port()) else {
+        let _ = stream.set_zero_linger();
+        bail!("{} → {} 握手完成时路由结果已经过期", flow.client, flow.dst);
+    };
+    let connected = tunnel
+        .connect_routed(&routed.meta, routed.conn, routed.target, routed.deadline)
+        .await?;
+    tunnel.serve(&routed.meta, connected, &mut stream).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -468,6 +575,7 @@ mod tests {
 
     use super::*;
     use crate::config::{self, Config, InboundConfig};
+    use crate::session::Network;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
     /// 比默认的小，测试里几 KB 的包就要分片。
@@ -524,13 +632,18 @@ mod tests {
             let text = format!(
                 "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
 inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
-outbounds: [{{ tag: direct, type: direct }}]
+outbounds: [{{ tag: direct, type: direct }}, {{ tag: socks, type: socks, server: '127.0.0.1:1' }}]
 route:
   rules: [{rules} {{ match: {{ ip-cidr: 192.0.2.1/32 }}, override: '{echo}' }}]
   final: direct
 limits: {limits}"
             );
-            let mut config = Config::parse(&text).unwrap();
+            Self::from_text(&text).await
+        }
+
+        /// 用完整的配置起（只能有一个 tun 入站，放在最后）。
+        async fn from_text(text: &str) -> Self {
+            let mut config = Config::parse(text).unwrap();
             // 假网卡由测试交给入站，和托管模式一样（桌面模式在 macOS 上不支持 system-dns）
             let tunnel = Arc::new(
                 config::build::build_hosted(&config, &Default::default(), &Default::default())
@@ -828,6 +941,746 @@ limits: {limits}"
         settle().await;
         assert_eq!(rejects(&host), 35);
         host.quiet(Duration::from_millis(100)).await;
+    }
+
+    /// 假的 ping 出口：记下发出的请求；`answer` 时马上回复两次（数据原样，重复的不能交两次），
+    /// 否则把回复的去处留着（`held`），测试自己决定什么时候、交什么。
+    struct FakeEcho {
+        answer: bool,
+        sent: std::sync::Mutex<Vec<IpAddr>>,
+        held: std::sync::Mutex<Vec<(Vec<u8>, crate::outbound::ping::EchoReplyTo)>>,
+        resets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeEcho {
+        fn new(answer: bool) -> Arc<Self> {
+            Arc::new(FakeEcho {
+                answer,
+                sent: Default::default(),
+                held: Default::default(),
+                resets: Default::default(),
+            })
+        }
+    }
+
+    impl crate::outbound::EchoBackend for FakeEcho {
+        fn send(
+            &self,
+            dst: IpAddr,
+            data: &[u8],
+            reply: crate::outbound::ping::EchoReplyTo,
+        ) -> io::Result<()> {
+            self.sent.lock().unwrap().push(dst);
+            if self.answer {
+                let again = crate::outbound::ping::EchoReplyTo {
+                    tx: reply.tx.clone(),
+                    flow: reply.flow,
+                    request: reply.request,
+                    deadline: reply.deadline,
+                    budget: reply.budget.clone(),
+                };
+                reply.deliver(data);
+                again.deliver(data);
+            } else {
+                self.held.lock().unwrap().push((data.to_vec(), reply));
+            }
+            Ok(())
+        }
+
+        fn reset(&self) {
+            self.resets
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn shutdown(&self) -> Vec<tokio::task::JoinHandle<()>> {
+            Vec::new()
+        }
+    }
+
+    fn echo_request(src: [u8; 4], dst: [u8; 4], id: u16, seq: u16, data: &[u8]) -> Vec<u8> {
+        let mut packet = Vec::new();
+        PacketBuilder::ipv4(src, dst, 64)
+            .icmpv4_echo_request(id, seq)
+            .write(&mut packet, data)
+            .unwrap();
+        packet
+    }
+
+    /// ping 走规则：direct 交给出口、真实回复换回客户端的地址和 ID；重复的回复只交一次；
+    /// reject 回主机不可达（引用原包）、drop 不回应、socks 节点不能 ping 回不可达（记成错误）；
+    /// 拒绝的结果记着，10 秒内同一个 ping 不再路由；全局模式下马上重新路由；换网时出口 reset。
+    #[tokio::test]
+    async fn echo_routes() {
+        let dns = udp_server(fake_dns).await;
+        let echo = udp_server(|data| data.to_vec()).await;
+        let mut host = Host::with_config(
+            dns,
+            echo,
+            "{ match: { network: icmp, ip-cidr: 198.51.100.1/32 }, action: reject },
+             { match: { network: icmp, ip-cidr: 198.51.100.2/32 }, action: reject, reject: drop },
+             { match: { network: icmp, ip-cidr: 198.51.100.3/32 }, outbound: socks },
+             { match: { port: 7 }, action: reject },",
+            "{}",
+        )
+        .await;
+        let backend = FakeEcho::new(true);
+        host.tunnel.set_echo_backend(backend.clone());
+
+        // 交给 direct：回复的源是 ping 的地址，ID、序号、数据都是客户端的；写了 port 的规则不命中 ICMP
+        let target = [192, 0, 2, 9];
+        host.send(echo_request(CLIENT, target, 0x77, 1, b"hello"))
+            .await;
+        let reply = host.next_raw().await;
+        let sliced = etherparse::SlicedPacket::from_ip(&reply).unwrap();
+        let Some(etherparse::NetSlice::Ipv4(ip)) = &sliced.net else {
+            panic!("不是 IPv4")
+        };
+        assert_eq!(ip.header().source(), target);
+        assert_eq!(ip.header().destination(), CLIENT);
+        let Some(etherparse::TransportSlice::Icmpv4(icmp)) = &sliced.transport else {
+            panic!("不是 ICMP")
+        };
+        assert_eq!(
+            icmp.icmp_type(),
+            etherparse::Icmpv4Type::EchoReply(etherparse::IcmpEchoHeader { id: 0x77, seq: 1 })
+        );
+        assert_eq!(icmp.payload(), b"hello");
+        host.quiet(Duration::from_millis(200)).await;
+        assert_eq!(*backend.sent.lock().unwrap(), [IpAddr::from(target)]);
+
+        // reject：主机不可达，引用原包
+        let sent = echo_request(CLIENT, [198, 51, 100, 1], 1, 1, b"x");
+        host.send(sent.clone()).await;
+        let icmp = host.next_raw().await;
+        assert_eq!((icmp[20], icmp[21]), (3, 1), "主机不可达");
+        assert_eq!(&icmp[28..], &sent[..]);
+        // drop：不回应；再 ping 一次被拒绝的：记着，不重新路由（一秒内也不再回不可达）
+        host.send(echo_request(CLIENT, [198, 51, 100, 2], 1, 1, b"x"))
+            .await;
+        host.send(sent.clone()).await;
+        host.quiet(Duration::from_millis(300)).await;
+        // socks 不能 ping：不可达，记成错误、不算策略拒绝
+        host.send(echo_request(CLIENT, [198, 51, 100, 3], 1, 1, b"x"))
+            .await;
+        assert_eq!(host.next_raw().await[20..22], [3, 1]);
+        let stats = host.tunnel.stats();
+        assert_eq!((stats.route_rejects, stats.route_drops), (2, 1));
+
+        let page = host.tunnel.connections().read(0, 64, false);
+        let find = |dst: &str| {
+            page.connections
+                .iter()
+                .filter(|c| c.destination == dst)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(find("198.51.100.1").len(), 1, "记着的不再记一条");
+        assert_eq!(
+            find("198.51.100.1")[0].reason,
+            Some(crate::tunnel::Reason::Rejected)
+        );
+        assert_eq!(
+            find("198.51.100.3")[0].reason,
+            Some(crate::tunnel::Reason::Error)
+        );
+        let ok = find("192.0.2.9");
+        assert_eq!(ok[0].network, Network::Icmp);
+        assert_eq!(ok[0].source, "172.19.0.1", "ICMP 不带端口");
+        assert_eq!((ok[0].upload, ok[0].download), (5, Some(5)));
+
+        // 全局模式：规则里的拒绝不生效，记着的结果也不算数，交给模式的出站（direct）
+        host.tunnel.router().set_mode(crate::mode::Mode::Global);
+        host.send(echo_request(CLIENT, [198, 51, 100, 1], 1, 2, b"y"))
+            .await;
+        let icmp = host.next_raw().await;
+        assert_eq!(icmp[20], 0, "Echo Reply");
+        assert_eq!(host.tunnel.stats().route_rejects, 2);
+
+        // 换网：出口丢掉旧 socket（由 Tunnel 统一 reset 一次）
+        host.tunnel.reset();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(backend.resets.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let page = host.tunnel.connections().read(0, 64, false);
+        let ok = page
+            .connections
+            .iter()
+            .find(|c| c.destination == "192.0.2.9")
+            .unwrap();
+        assert_eq!(ok.echo_id, Some(0x77));
+    }
+
+    /// 出口没有回复：不编造不可达，客户端只是等不到。回复按发送认：客户端重复用同一个序号时，
+    /// 两次发送各自的回复都交（换回同一个序号），乱序也行；过了期限的、flow 删掉后才到的、被关闭的都不交。
+    #[tokio::test(start_paused = true)]
+    async fn echo_replies_matched_by_request() {
+        let dns = udp_server(fake_dns).await;
+        let echo = udp_server(|data| data.to_vec()).await;
+        let mut host = Host::with_config(dns, echo, "", "{}").await;
+        let backend = FakeEcho::new(false);
+        host.tunnel.set_echo_backend(backend.clone());
+        let target = [192, 0, 2, 9];
+        let take = |backend: &FakeEcho| std::mem::take(&mut *backend.held.lock().unwrap());
+        let settle = || tokio::time::sleep(Duration::from_millis(50));
+
+        // 同一个序号发两次，数据不同；先回第二次的
+        host.send(echo_request(CLIENT, target, 5, 1, b"first"))
+            .await;
+        settle().await;
+        host.send(echo_request(CLIENT, target, 5, 1, b"second"))
+            .await;
+        settle().await;
+        host.quiet(Duration::from_millis(100)).await;
+        let mut held = take(&backend);
+        assert_eq!(held.len(), 2);
+        let (data, reply) = held.pop().unwrap();
+        reply.deliver(&data);
+        let (data, reply) = held.pop().unwrap();
+        reply.deliver(&data);
+        for expected in [&b"second"[..], b"first"] {
+            let packet = host.next_raw().await;
+            assert_eq!(packet[20], 0, "Echo Reply");
+            assert_eq!(&packet[26..28], &1u16.to_be_bytes(), "换回客户端的序号");
+            assert_eq!(&packet[28..], expected);
+        }
+
+        // 过了期限才到的不交
+        host.send(echo_request(CLIENT, target, 5, 2, b"late")).await;
+        settle().await;
+        let (data, reply) = take(&backend).pop().unwrap();
+        tokio::time::sleep(crate::outbound::ping::ECHO_TIMEOUT).await;
+        reply.deliver(&data);
+        host.quiet(Duration::from_millis(100)).await;
+
+        // flow 空闲删掉、同一个 ping 又建了新 flow 之后，旧 flow 的回复不交
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        host.send(echo_request(CLIENT, target, 5, 3, b"old")).await;
+        settle().await;
+        let (old_data, old_reply) = take(&backend).pop().unwrap();
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        host.send(echo_request(CLIENT, target, 5, 4, b"new")).await;
+        settle().await;
+        old_reply.deliver(&old_data);
+        host.quiet(Duration::from_millis(100)).await;
+
+        // 被宿主关闭后到的回复不交
+        let (data, reply) = take(&backend).pop().unwrap();
+        let page = host.tunnel.connections().read(0, 64, false);
+        let id = page
+            .connections
+            .iter()
+            .rev()
+            .find(|c| c.network == Network::Icmp && c.phase != "closed")
+            .unwrap()
+            .id;
+        assert!(host.tunnel.connections().close(id));
+        reply.deliver(&data);
+        host.quiet(Duration::from_millis(100)).await;
+        assert_eq!(host.tunnel.stats().udp_buffer, 0, "丢掉的回复不占预算");
+    }
+
+    /// 一个 TCP SYN（可以带数据，TFO），IPv4 或 IPv6。
+    fn syn_packet(src: SocketAddr, dst: SocketAddr, seq: u32, payload: &[u8]) -> Vec<u8> {
+        let builder = match (src, dst) {
+            (SocketAddr::V4(s), SocketAddr::V4(d)) => {
+                PacketBuilder::ipv4(s.ip().octets(), d.ip().octets(), 64)
+            }
+            (SocketAddr::V6(s), SocketAddr::V6(d)) => {
+                PacketBuilder::ipv6(s.ip().octets(), d.ip().octets(), 64)
+            }
+            _ => unreachable!(),
+        }
+        .tcp(src.port(), dst.port(), seq, 65535)
+        .syn();
+        let mut packet = Vec::new();
+        builder.write(&mut packet, payload).unwrap();
+        packet
+    }
+
+    /// 解析一个 TCP 包：（源，目标，序号，确认号，标志位）。
+    fn tcp_fields(packet: &[u8]) -> (SocketAddr, SocketAddr, u32, u32, u8) {
+        let p = packet::parse(packet).expect("TCP 包");
+        assert!(packet::checksums_ok(packet), "校验和");
+        let tcp = &packet[packet.len() - 20..];
+        let seq = u32::from_be_bytes(tcp[4..8].try_into().unwrap());
+        let ack = u32::from_be_bytes(tcp[8..12].try_into().unwrap());
+        (p.src, p.dst, seq, ack, tcp[13])
+    }
+
+    /// SYN 上就拒绝：default 回 RST（四元组、确认号含 TFO 数据，IPv4、IPv6），一秒内重传不再回、不再计；
+    /// drop 吞掉，重传不重新路由；ISN 不同是新连接，重新计；切到全局模式后不再拒绝，SYN 改写给系统栈。
+    /// SYN|ACK、校验和错的 SYN 不路由。
+    #[tokio::test]
+    async fn syn_reject() {
+        let dns = udp_server(fake_dns).await;
+        let echo = udp_server(|data| data.to_vec()).await;
+        let mut host = Host::with_config(
+            dns,
+            echo,
+            "{ match: { port: 9 }, action: reject }, { match: { port: 10 }, action: reject, reject: drop },",
+            "{}",
+        )
+        .await;
+        let client = v4(CLIENT, 5000);
+        let rejected = v4(REMOTE, 9);
+        let first = syn_packet(client, rejected, 1000, b"hi");
+        host.send(first.clone()).await;
+        let (src, dst, seq, ack, flags) = tcp_fields(&host.next_raw().await);
+        assert_eq!((src, dst), (rejected, client), "从原来的目标回给客户端");
+        assert_eq!((seq, ack), (0, 1000 + 2 + 1), "确认 SYN 和 TFO 数据");
+        assert_eq!(flags, 0x14, "RST|ACK");
+        // 一秒内重传：不再回、不再计
+        host.send(first).await;
+        host.quiet(Duration::from_millis(200)).await;
+        assert_eq!(host.tunnel.stats().route_rejects, 1);
+
+        // drop：没有回应，重传不重新路由；ISN 不同的新连接重新计
+        let dropped = v4(REMOTE, 10);
+        host.send(syn_packet(client, dropped, 1, b"")).await;
+        host.send(syn_packet(client, dropped, 1, b"")).await;
+        host.quiet(Duration::from_millis(200)).await;
+        assert_eq!(host.tunnel.stats().route_drops, 1);
+        host.send(syn_packet(client, dropped, 99, b"")).await;
+        host.quiet(Duration::from_millis(200)).await;
+        assert_eq!(host.tunnel.stats().route_drops, 2);
+
+        // SYN|ACK、校验和错的 SYN 不路由
+        let mut bad = syn_packet(v4(CLIENT, 5001), rejected, 1, b"");
+        let last = bad.len() - 1;
+        bad[last - 3] ^= 0xff;
+        host.send(bad).await;
+        host.send(syn(v4(CLIENT, 5002), rejected, true)).await;
+        host.quiet(Duration::from_millis(200)).await;
+        assert_eq!(host.tunnel.stats().route_rejects, 3);
+
+        // IPv6
+        let client6: SocketAddr = "[fdfe::1]:5000".parse().unwrap();
+        let rejected6: SocketAddr = "[2001:db8::1]:9".parse().unwrap();
+        host.send(syn_packet(client6, rejected6, 7, b"")).await;
+        let (src, dst, _, ack, flags) = tcp_fields(&host.next_raw().await);
+        assert_eq!((src, dst, ack, flags), (rejected6, client6, 8, 0x14));
+
+        // 全局模式：记着的拒绝不算数，SYN 改写给系统栈
+        host.tunnel.router().set_mode(crate::mode::Mode::Global);
+        host.send(syn_packet(client, dropped, 1, b"")).await;
+        let (src, dst, seq, _, flags) = tcp_fields(&host.next_raw().await);
+        assert_eq!(
+            dst,
+            SocketAddr::from(([172, 19, 0, 1], host.port)),
+            "交给监听"
+        );
+        assert_eq!((src.ip(), seq, flags), (IpAddr::from(PEER), 1, 0x02));
+
+        let page = host.tunnel.connections().read(0, 64, false);
+        let record = page
+            .connections
+            .iter()
+            .find(|c| c.destination == rejected.to_string())
+            .unwrap();
+        assert_eq!(record.reason, Some(crate::tunnel::Reason::Rejected));
+        assert_eq!(record.chain, ["reject"]);
+    }
+
+    /// 交给出站：SYN 改写给系统栈，路由结果等 accept（这里没有真的 accept）；重传的 SYN 用同一个转换、
+    /// 不再记一条；客户端 RST 了就关账；没 accept 的过期后记"握手没完成"；同一个四元组的新 SYN 落在旧转换上
+    /// 也重新判（切回规则模式后被拒绝）。
+    #[tokio::test(start_paused = true)]
+    async fn syn_handoff() {
+        let dns = udp_server(fake_dns).await;
+        let echo = udp_server(|data| data.to_vec()).await;
+        let mut host =
+            Host::with_config(dns, echo, "{ match: { port: 9 }, action: reject },", "{}").await;
+        let client = v4(CLIENT, 6000);
+        let remote = v4(REMOTE, 7);
+        host.send(syn_packet(client, remote, 1, b"")).await;
+        let (src, ..) = tcp_fields(&host.next_raw().await);
+        host.send(syn_packet(client, remote, 1, b"")).await;
+        let (again, ..) = tcp_fields(&host.next_raw().await);
+        assert_eq!(src, again, "重传的 SYN 用同一个转换端口");
+        let records = |host: &Host| host.tunnel.connections().read(0, 64, false).connections;
+        assert_eq!(records(&host).len(), 1);
+        assert_eq!(records(&host)[0].phase, "connecting");
+
+        // 客户端放弃
+        let rst = {
+            let mut packet = Vec::new();
+            PacketBuilder::ipv4(CLIENT, REMOTE, 64)
+                .tcp(6000, 7, 2, 0)
+                .rst()
+                .write(&mut packet, &[])
+                .unwrap();
+            packet
+        };
+        host.send(rst).await;
+        // RST 照常交给系统栈
+        let (.., flags) = tcp_fields(&host.next_raw().await);
+        assert_eq!(flags & 0x04, 0x04);
+        assert!(records(&host)[0].error.as_deref().unwrap().contains("放弃"));
+
+        // 新的握手：重新判（新记录）；没 accept，过期后关账
+        host.send(syn_packet(client, remote, 5, b"")).await;
+        host.next_raw().await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let last = records(&host).into_iter().last().unwrap();
+        assert_eq!(last.error.as_deref(), Some("握手没完成"));
+
+        // 旧转换上的新 SYN 也要判：规则拒绝的端口
+        let blocked = v4(REMOTE, 9);
+        host.tunnel.router().set_mode(crate::mode::Mode::Global);
+        host.send(syn_packet(client, blocked, 1, b"")).await;
+        host.next_raw().await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        host.tunnel.router().set_mode(crate::mode::Mode::Rule);
+        host.send(syn_packet(client, blocked, 50, b"")).await;
+        let (.., flags) = tcp_fields(&host.next_raw().await);
+        assert_eq!(flags, 0x14, "旧转换上的新连接照样被拒绝");
+    }
+
+    /// 要等 DNS 的判决（fake-ip 换回域名、遇到 ip-cidr 规则）：SYN 先暂存，异步判完再回 RST，
+    /// RST 的源地址是客户端连的假 IP。
+    #[tokio::test]
+    async fn syn_judged_async() {
+        let dns = udp_server(fake_dns).await;
+        let text = format!(
+            "dns:
+  servers: [{{ tag: d, address: 'udp://{dns}' }}, {{ tag: fake, type: fake-ip, inet4-range: 198.18.0.0/15 }}]
+  rules: [{{ match: {{ purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }}, server: fake }}]
+  final: d
+inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route:
+  rules: [{{ match: {{ ip-cidr: 127.0.0.0/8 }}, action: reject }}]
+  final: direct"
+        );
+        let mut host = Host::from_text(&text).await;
+        // 先问 system-dns 拿到假 IP
+        let mut query = vec![0, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4];
+        query.extend_from_slice(b"slow\x04test\x00\x00\x01\x00\x01");
+        let client = v4(CLIENT, 7000);
+        host.send(udp(client, v4(PEER, 53), &query)).await;
+        let (p, packet) = host.next().await;
+        let answer = p.payload(&packet);
+        let fake: [u8; 4] = answer[answer.len() - 4..].try_into().unwrap();
+        assert_eq!(fake[0], 198);
+        // 连假 IP：反查出 slow.test，ip-cidr 规则要解析它（127.0.0.1），拒绝
+        let target = v4(fake, 443);
+        host.send(syn_packet(client, target, 1, b"")).await;
+        let (src, dst, _, ack, flags) = tcp_fields(&host.next_raw().await);
+        assert_eq!((src, dst, ack, flags), (target, client, 2, 0x14));
+        let page = host.tunnel.connections().read(0, 64, false);
+        let record = page
+            .connections
+            .iter()
+            .find(|c| c.network == Network::Tcp)
+            .unwrap();
+        assert_eq!(record.domain.as_deref(), Some("slow.test"));
+        assert_eq!(record.reason, Some(crate::tunnel::Reason::Rejected));
+    }
+
+    /// 等判决期间：客户端 RST 了就关账（"放弃"）；换网时暂存的和等 accept 的都记成换网；
+    /// 校验和错的 RST 不能清掉等 accept 的连接。上游 DNS 不回答，判决一直等着。
+    #[tokio::test]
+    async fn syn_pending_lifecycle() {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns = silent.local_addr().unwrap();
+        let echo = udp_server(|data| data.to_vec()).await;
+        let text = format!(
+            "dns:
+  servers: [{{ tag: d, address: 'udp://{dns}' }}, {{ tag: fake, type: fake-ip, inet4-range: 198.18.0.0/15 }}]
+  rules: [{{ match: {{ purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }}, server: fake }}]
+  final: d
+inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route:
+  rules: [{{ match: {{ ip-cidr: 127.0.0.0/8 }}, action: reject }}, {{ match: {{ ip-cidr: 192.0.2.1/32 }}, override: '{echo}' }}]
+  final: direct"
+        );
+        let mut host = Host::from_text(&text).await;
+        let mut query = vec![0, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4];
+        query.extend_from_slice(b"slow\x04test\x00\x00\x01\x00\x01");
+        let client = v4(CLIENT, 7100);
+        host.send(udp(client, v4(PEER, 53), &query)).await;
+        let (p, packet) = host.next().await;
+        let answer = p.payload(&packet);
+        let fake: [u8; 4] = answer[answer.len() - 4..].try_into().unwrap();
+        let target = v4(fake, 443);
+        let tcp_records = |host: &Host| {
+            host.tunnel
+                .connections()
+                .read(0, 64, false)
+                .connections
+                .into_iter()
+                .filter(|c| c.network == Network::Tcp)
+                .collect::<Vec<_>>()
+        };
+        let rst_packet = |seq: u32| {
+            let mut packet = Vec::new();
+            PacketBuilder::ipv4(CLIENT, fake, 64)
+                .tcp(7100, 443, seq, 0)
+                .rst()
+                .write(&mut packet, &[])
+                .unwrap();
+            packet
+        };
+
+        // 判决等着 DNS：客户端放弃
+        host.send(syn_packet(client, target, 1, b"")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(tcp_records(&host)[0].phase, "connecting");
+        host.send(rst_packet(2)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            tcp_records(&host)[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("放弃")
+        );
+
+        // 又一个等着的，加一个等 accept 的（直连的 192.0.2.1:7）；校验和错的 RST 清不掉等 accept 的
+        host.send(syn_packet(client, target, 10, b"")).await;
+        let other = v4(CLIENT, 7101);
+        host.send(syn_packet(other, v4(REMOTE, 7), 1, b"")).await;
+        host.next_raw().await;
+        let mut bad = {
+            let mut packet = Vec::new();
+            PacketBuilder::ipv4(CLIENT, REMOTE, 64)
+                .tcp(7101, 7, 2, 0)
+                .rst()
+                .write(&mut packet, &[])
+                .unwrap();
+            packet
+        };
+        let last = bad.len() - 1;
+        bad[last - 2] ^= 0xff;
+        host.send(bad).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            tcp_records(&host)
+                .iter()
+                .all(|c| c.phase != "closed" || c.error.as_deref().unwrap_or("").contains("放弃"))
+        );
+
+        // 换网：两个都记成换网
+        host.tunnel.reset();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let records = tcp_records(&host);
+        assert_eq!(records.len(), 3);
+        for record in &records[1..] {
+            assert_eq!(
+                record.reason,
+                Some(crate::tunnel::Reason::NetworkChanged),
+                "{record:?}"
+            );
+        }
+        drop(silent);
+    }
+
+    /// TUN 经 WireGuard（假的对端）：TCP 直通（地址改写、MSS 压到隧道放得下、回包改回来、宿主关闭时两边 RST）、
+    /// UDP、ping 都走隧道。
+    #[tokio::test]
+    async fn wireguard_passthrough() {
+        use crate::outbound::wireguard::fake;
+        let mut peer = fake::Peer::new().await;
+        let dns = udp_server(fake_dns).await;
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
+inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
+outbounds: [{{ tag: direct, type: direct }}]
+{}route:
+  rules: [{{ match: {{ ip-cidr: ['10.77.0.0/24', 'fd77::/64'] }}, outbound: wg }}]
+  final: direct",
+            fake::endpoint(peer.addr())
+        );
+        let mut host = Host::from_text(&text).await;
+        let client = v4(CLIENT, 8000);
+        let target = v4([10, 77, 0, 9], 80);
+        let tcp = |seq: u32, ack: Option<u32>, syn: bool, payload: &[u8]| {
+            let mut builder =
+                PacketBuilder::ipv4(CLIENT, [10, 77, 0, 9], 64).tcp(8000, 80, seq, 65535);
+            if syn {
+                builder = builder.syn();
+            }
+            if let Some(ack) = ack {
+                builder = builder.ack(ack);
+            }
+            let builder = builder
+                .options(&[etherparse::TcpOptionElement::MaximumSegmentSize(1460)])
+                .unwrap();
+            let mut packet = Vec::new();
+            builder.write(&mut packet, payload).unwrap();
+            packet
+        };
+        let mss_of = |packet: &[u8]| {
+            let headers = etherparse::PacketHeaders::from_ip_slice(packet).unwrap();
+            let Some(etherparse::TransportHeader::Tcp(tcp)) = headers.transport else {
+                panic!()
+            };
+            tcp.options_iterator()
+                .find_map(|o| match o {
+                    Ok(etherparse::TcpOptionElement::MaximumSegmentSize(mss)) => Some(mss),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        host.send(tcp(100, None, true, b"")).await;
+        let inner = tokio::time::timeout(TIMEOUT, peer.recv()).await.unwrap();
+        let p = packet::parse(&inner).unwrap();
+        assert_eq!(p.src.ip(), IpAddr::from([10, 77, 0, 2]), "源换成端点的地址");
+        assert_eq!(p.dst, target);
+        assert!(packet::checksums_ok(&inner));
+        assert_eq!(mss_of(&inner), 1420 - 40, "MSS 压到隧道放得下");
+        let local = p.src;
+
+        // 远端回 SYN-ACK
+        let mut syn_ack = Vec::new();
+        PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+            .tcp(80, local.port(), 5000, 65535)
+            .syn()
+            .ack(101)
+            .options(&[etherparse::TcpOptionElement::MaximumSegmentSize(1460)])
+            .unwrap()
+            .write(&mut syn_ack, &[])
+            .unwrap();
+        peer.send(&syn_ack).await;
+        let back = host.next_raw().await;
+        let (src, dst, seq, ack, flags) = tcp_fields_with_options(&back);
+        assert_eq!(
+            (src, dst, seq, ack, flags),
+            (target, client, 5000, 101, 0x12)
+        );
+        assert_eq!(mss_of(&back), 1420 - 40);
+        let records = host.tunnel.connections().read(0, 64, false).connections;
+        let record = records.iter().find(|c| c.network == Network::Tcp).unwrap();
+        assert_eq!(record.phase, "connecting", "客户端还没确认 SYN-ACK");
+
+        // 数据（确认了远端的 SYN-ACK：建立）
+        host.send(tcp(101, Some(5001), false, b"GET")).await;
+        let inner = tokio::time::timeout(TIMEOUT, peer.recv()).await.unwrap();
+        assert!(inner.ends_with(b"GET"));
+        let records = host.tunnel.connections().read(0, 64, false).connections;
+        let record = records.iter().find(|c| c.network == Network::Tcp).unwrap();
+        assert_eq!(record.phase, "active");
+        assert_eq!(record.chain, ["wg"]);
+
+        // 隧道后面的路由器报路径 MTU：换回客户端的样子交给它（引用的是客户端发出的那个包，由客户端连的地址发来）
+        host.send(tcp(104, Some(5001), false, &[7u8; 1300])).await;
+        let big = tokio::time::timeout(TIMEOUT, peer.recv()).await.unwrap();
+        let mut ptb = Vec::new();
+        PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+            .icmpv4(etherparse::Icmpv4Type::DestinationUnreachable(
+                etherparse::icmpv4::DestUnreachableHeader::FragmentationNeeded {
+                    next_hop_mtu: 1280,
+                },
+            ))
+            .write(&mut ptb, &big[..548])
+            .unwrap();
+        peer.send(&ptb).await;
+        let back = host.next_raw().await;
+        assert_eq!(
+            IpAddr::from(<[u8; 4]>::try_from(&back[12..16]).unwrap()),
+            target.ip(),
+            "由客户端连的地址发来"
+        );
+        assert_eq!((back[20], back[21]), (3, 4));
+        assert_eq!(u16::from_be_bytes([back[26], back[27]]), 1280);
+        let quoted = packet::quoted_tcp(&back[28..]).unwrap();
+        assert_eq!(
+            (quoted.src, quoted.dst),
+            (client, target),
+            "引用换回客户端视角"
+        );
+        // 不合理的 MTU（不小于原包长）不转
+        let mut bogus = Vec::new();
+        PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+            .icmpv4(etherparse::Icmpv4Type::DestinationUnreachable(
+                etherparse::icmpv4::DestUnreachableHeader::FragmentationNeeded {
+                    next_hop_mtu: 1400,
+                },
+            ))
+            .write(&mut bogus, &big[..548])
+            .unwrap();
+        peer.send(&bogus).await;
+
+        // UDP、ping 也走隧道
+        host.send(udp(client, v4([10, 77, 0, 9], 53), b"q")).await;
+        let inner = tokio::time::timeout(TIMEOUT, peer.recv()).await.unwrap();
+        let p = packet::parse(&inner).unwrap();
+        assert_eq!(
+            (p.src.ip(), p.dst.port()),
+            (IpAddr::from([10, 77, 0, 2]), 53)
+        );
+        let mut reply = Vec::new();
+        PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+            .udp(53, p.src.port())
+            .write(&mut reply, b"a")
+            .unwrap();
+        peer.send(&reply).await;
+        let (p, packet) = host.next().await;
+        assert_eq!(
+            (p.src, p.dst, p.payload(&packet)),
+            (v4([10, 77, 0, 9], 53), client, &b"a"[..])
+        );
+
+        host.send(echo_request(CLIENT, [10, 77, 0, 9], 3, 1, b"ping"))
+            .await;
+        let inner = tokio::time::timeout(TIMEOUT, peer.recv()).await.unwrap();
+        let sliced = etherparse::SlicedPacket::from_ip(&inner).unwrap();
+        let Some(etherparse::TransportSlice::Icmpv4(icmp)) = sliced.transport else {
+            panic!()
+        };
+        let etherparse::Icmpv4Type::EchoRequest(echo) = icmp.icmp_type() else {
+            panic!()
+        };
+        let mut answer = Vec::new();
+        PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+            .icmpv4(etherparse::Icmpv4Type::EchoReply(echo))
+            .write(&mut answer, icmp.payload())
+            .unwrap();
+        peer.send(&answer).await;
+        let reply = host.next_raw().await;
+        assert_eq!(reply[20], 0, "Echo Reply 回到客户端");
+        assert_eq!(&reply[24..26], &3u16.to_be_bytes(), "客户端的 ID");
+
+        // 宿主关闭直通的连接：客户端收到 RST（序号是远端的下一个），对端也收到 RST
+        let id = records
+            .iter()
+            .find(|c| c.network == Network::Tcp)
+            .unwrap()
+            .id;
+        assert!(host.tunnel.connections().close(id));
+        let rst = tokio::time::timeout(Duration::from_secs(3), host.next_raw())
+            .await
+            .unwrap();
+        let (src, dst, seq, _, flags) = tcp_fields_with_options(&rst);
+        assert_eq!((src, dst, seq, flags), (target, client, 5001, 0x04));
+        let inner = tokio::time::timeout(TIMEOUT, peer.recv()).await.unwrap();
+        let (_, _, seq, _, flags) = tcp_fields_with_options(&inner);
+        assert_eq!(
+            (seq, flags),
+            (101, 0x04),
+            "对端的 RST 序号是它自己确认到的位置"
+        );
+    }
+
+    /// 同 [`tcp_fields`]，TCP 头可以带选项。
+    fn tcp_fields_with_options(packet: &[u8]) -> (SocketAddr, SocketAddr, u32, u32, u8) {
+        let p = packet::parse(packet).expect("TCP 包");
+        assert!(packet::checksums_ok(packet), "校验和");
+        let headers = etherparse::PacketHeaders::from_ip_slice(packet).unwrap();
+        let Some(etherparse::TransportHeader::Tcp(tcp)) = headers.transport else {
+            panic!()
+        };
+        let flags = (u8::from(tcp.fin))
+            | (u8::from(tcp.syn) << 1)
+            | (u8::from(tcp.rst) << 2)
+            | (u8::from(tcp.ack) << 4);
+        (
+            p.src,
+            p.dst,
+            tcp.sequence_number,
+            tcp.acknowledgment_number,
+            flags,
+        )
     }
 
     /// 系统 DNS 的查询不占 UDP 映射：映射名额满了也照样回答，每个查询换源端口也不会占满名额。

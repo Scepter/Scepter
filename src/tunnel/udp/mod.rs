@@ -102,6 +102,11 @@ impl Tunnel {
 }
 
 impl UdpSession {
+    /// 这个会话的 ICMP 不可达总限频，同一块网卡的 ping 会话共用（[`Tunnel::echo_session`](super::Tunnel::echo_session)）。
+    pub(crate) fn unreachable_limit(&self) -> Arc<UnreachableLimit> {
+        self.replies.unreachable.clone()
+    }
+
     /// 交给 Tunnel 一个包：`source` 发往 `dst`。不会等待，队列满了、预算不够或者映射太多时丢包。
     /// 先确定有地方放，再拿预算、复制。
     pub fn submit(&mut self, source: SocketAddr, dst: Address, payload: &[u8]) {
@@ -249,11 +254,12 @@ const UNREACHABLE_PER_SECOND: u32 = 64;
 /// ICMP 端口不可达的总限频，会话里所有映射共用：每一秒的窗口里最多 [`UNREACHABLE_PER_SECOND`] 个。
 /// 在占用回包队列之前检查，超出的不回（被拒绝的包照样丢），也不占那个目标每秒一次的额度。
 /// 每个映射里同一个目标每秒一个的限频在映射里，这里管轮换源端口、目标的客户端。
+/// UDP 拒绝和 ping 的不可达共用一个（同一块网卡，docs/design/icmp.md 第 3 节）。
 #[derive(Default)]
-struct UnreachableLimit(Mutex<(Option<Instant>, u32)>);
+pub(crate) struct UnreachableLimit(Mutex<(Option<Instant>, u32)>);
 
 impl UnreachableLimit {
-    fn allow(&self) -> bool {
+    pub(crate) fn allow(&self) -> bool {
         let now = Instant::now();
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let (window, sent) = &mut *state;
