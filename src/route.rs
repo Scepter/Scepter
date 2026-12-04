@@ -283,16 +283,16 @@ impl Rule {
         override_dst: Option<Address>,
         action: Option<Action>,
         label: String,
-    ) -> Self {
-        Rule {
-            common: Common::new(&m.inbound, &m.domain),
+    ) -> anyhow::Result<Self> {
+        Ok(Rule {
+            common: Common::new(&m.inbound, m.domains())?,
             network: m.network.clone(),
             port: m.port.clone(),
             ip_cidr: m.ip_cidr.clone(),
             override_dst,
             action,
             label: label.into(),
-        }
+        })
     }
 
     /// 这条规则对 ICMP 没有意义：写了端口（ICMP 没有端口），或者要改写目标（`override` 是 `host:port`）、
@@ -346,6 +346,9 @@ pub fn label(number: usize, m: &MatchConfig) -> String {
     add(&mut label, "network", &m.network);
     add(&mut label, "inbound", &m.inbound);
     add(&mut label, "domain", &m.domain);
+    add(&mut label, "domain-keyword", &m.domain_keyword);
+    add(&mut label, "domain-wildcard", &m.domain_wildcard);
+    add(&mut label, "domain-regex", &m.domain_regex);
     add(&mut label, "ip-cidr", &m.ip_cidr);
     add(&mut label, "port", &m.port);
     if label.len() > LABEL_LIMIT {
@@ -380,6 +383,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(label(3, &m), "#3 domain=a.test,b.test,c.test,… port=443");
+        let fields = MatchConfig {
+            domain_keyword: vec!["cdn".into()],
+            domain_wildcard: vec!["*.a.test".into()],
+            domain_regex: vec![r"^r\d+$".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            label(1, &fields),
+            r"#1 domain-keyword=cdn domain-wildcard=*.a.test domain-regex=^r\d+$"
+        );
         let long = MatchConfig {
             domain: vec!["字".repeat(100)],
             ..Default::default()

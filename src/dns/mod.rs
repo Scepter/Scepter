@@ -355,7 +355,7 @@ impl Rule {
             }
         }
         Ok(Rule {
-            common: Common::new(&m.inbound, &m.domain),
+            common: Common::new(&m.inbound, m.domains())?,
             purpose: m.purpose.clone(),
             outbound: m.outbound.clone(),
             qtype: m.qtype.iter().map(|t| t.code()).collect(),
@@ -1500,6 +1500,56 @@ dns:
         assert_eq!(pick("probe.test", Purpose::Dial("proxy")), "local");
         assert_eq!(query("probe.test", None, Purpose::Dial("proxy")), "remote");
         assert_eq!(query("x.com", None, Purpose::Dial("direct")), "local");
+    }
+
+    /// 分流表也认四个域名字段，和其他条件"且"；写错时报出是第几条规则、哪个字段的第几项。
+    #[test]
+    fn pick_domain_fields() {
+        let dns = dns(r#"
+dns:
+  servers:
+    - { tag: local, address: "udp://223.5.5.5" }
+    - { tag: remote, address: "udp://1.1.1.1" }
+  rules:
+    - match: { purpose: route, domain-keyword: [taobao, alicdn] }
+      server: local
+    - match: { domain-wildcard: "*.lan", domain-regex: '^printer-\d+$' }
+      server: local
+    - match: { domain: ".", purpose: client }
+      server: local
+  final: remote
+"#);
+        let pick = |domain, purpose| {
+            let q = Query {
+                domain,
+                inbound: None,
+                purpose,
+                qtype: None,
+            };
+            dns.pick(&q).tag.clone()
+        };
+        assert_eq!(pick("g.alicdn.com", Purpose::Route), "local");
+        assert_eq!(
+            pick("g.alicdn.com", Purpose::Client),
+            "remote",
+            "purpose 不符"
+        );
+        assert_eq!(pick("nas.home.lan", Purpose::Client), "local");
+        assert_eq!(pick("lan", Purpose::Client), "remote");
+        assert_eq!(pick("printer-12", Purpose::Client), "local");
+        assert_eq!(pick("x.com", Purpose::Route), "remote");
+        assert_eq!(pick("", Purpose::Client), "local", "根查询");
+
+        let e = try_dns(
+            "dns:\n  servers: [{ tag: up, address: 'udp://1.1.1.1' }]\n  rules:\n    - { match: { domain: a.com }, server: up }\n    - { match: { domain-wildcard: [ok.com, 'a/b'] }, server: up }\n  final: up",
+        )
+        .err()
+        .expect("通配符写错要报错");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("第 2 条 DNS 规则") && e.contains("match.domain-wildcard 第 2 项"),
+            "{e}"
+        );
     }
 
     fn try_dns(yaml: &str) -> anyhow::Result<Dns> {

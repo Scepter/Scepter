@@ -1793,6 +1793,7 @@ dependencies = [
  "netlink-packet-route 0.33.0",
  "netlink-sys",
  "rcgen",
+ "regex",
  "route_manager",
  "rustls",
  "rustls-pki-types",

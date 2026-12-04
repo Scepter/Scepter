@@ -72,7 +72,7 @@ src/
 │   ├── mod.rs        YAML → 结构体，不做业务逻辑
 │   └── build.rs      结构体 → 运行时对象：解析引用、交叉检查，得到 Tunnel
 ├── session.rs        Address、Metadata（只放数据）、Dial（出站拨号要的信息）
-├── domain.rs         域名匹配，路由和 DNS 分流表共用
+├── domain.rs         域名匹配（精确、后缀、关键字、通配符、正则），路由和 DNS 分流表共用
 ├── rule.rs           路由规则和 DNS 分流表共有的条件（入站、域名）
 ├── route.rs          匹配规则 → Action（只判断，不执行）
 ├── tunnel/

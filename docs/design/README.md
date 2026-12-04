@@ -166,6 +166,8 @@ final: remote                                  # 兜底
 
 从上往下匹配，**命中第一条就停止**。规则的顺序就是优先级（第 6 节会用到这一点）。
 
+域名条件和路由规则一样有 `domain`、`domain-keyword`、`domain-wildcard`、`domain-regex` 四个字段，之间是"或"，见 [domain-match.md](domain-match.md)。
+
 - 第 1 条放在 fake 前面，局域网域名就不会拿到假 IP。这就是 mihomo `fake-ip-filter` 的作用，在这里只是规则顺序。
 - 第 2 条决定**哪些查询用假 IP**。上面的写法只对 `tun-in` 生效，从 `lan-dns` 进来的查询不命中，往下拿真实 IP。想对所有入站都用假 IP，去掉 `inbound` 即可。
 - 第 2 条必须写 `purpose: client`（见 4.1），所以 `route` / `dial` 时不会命中它。

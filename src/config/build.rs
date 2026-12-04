@@ -125,7 +125,7 @@ fn build_with(
     for tun in &tuns {
         check_tun(tun, hosted).with_context(|| format!("入站 {}", tun.tag))?;
         if tun.system_dns {
-            rules.push(system_dns_rule(&tun.tag, &tun.address));
+            rules.push(system_dns_rule(&tun.tag, &tun.address)?);
         }
     }
     // 默认路由、系统 DNS 都只有一份，两块网卡抢着改只会互相覆盖
@@ -403,7 +403,7 @@ pub(super) fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
 
 /// TUN 的 `system-dns`：系统按设置把查询发给网卡的下一个地址，这些一定是 DNS 查询，
 /// 所以在所有路由规则前面隐含一条 hijack-dns 规则。`address` 已经过 [`check_tun_address`] 检查。
-fn system_dns_rule(tag: &str, address: &[IpNet]) -> Rule {
+fn system_dns_rule(tag: &str, address: &[IpNet]) -> anyhow::Result<Rule> {
     let ip_cidr = address
         .iter()
         .map(|net| IpNet::from(tun_peer(net).expect("检查过")))
@@ -564,7 +564,7 @@ fn build_rule(
         }
     }
     let label = crate::route::label(number, &c.matcher);
-    Ok(Rule::new(&c.matcher, override_dst, action, label))
+    Rule::new(&c.matcher, override_dst, action, label)
 }
 
 #[cfg(test)]
@@ -737,6 +737,33 @@ route: {route}"
                 .is_err()
         );
         assert!(rule("{ match: { network: [udp, icmp], port: 53 }, action: hijack-dns }").is_ok());
+    }
+
+    /// 域名字段写错时，报出是第几条路由规则、哪个字段的第几项。
+    #[test]
+    fn domain_rules() {
+        let rule = |r: &str| {
+            build_yaml(&format!(
+                "{{ rules: [{{ match: {{ port: 1 }}, outbound: direct }}, {r}], final: direct }}"
+            ))
+        };
+        assert!(
+            rule("{ match: { domain-keyword: a, domain-wildcard: '*.b', domain-regex: '^c$' }, outbound: direct }")
+                .is_ok()
+        );
+        let error = |r: &str| format!("{:#}", rule(r).err().expect("应该报错"));
+        let e = error("{ match: { domain-regex: ['^a$', '('] }, outbound: direct }");
+        assert!(
+            e.contains("第 2 条路由规则") && e.contains("match.domain-regex 第 2 项"),
+            "{e}"
+        );
+        let e = error("{ match: { domain: '*.a.com' }, outbound: direct }");
+        assert!(e.contains("domain-wildcard"), "{e}");
+        assert!(rule("{ match: { domain-keyword: '' }, outbound: direct }").is_err());
+        assert!(
+            rule("{ match: { domain-glob: a }, outbound: direct }").is_err(),
+            "不认识的字段"
+        );
     }
 
     fn build_groups(outbounds: &str, selections: &[(&str, &str)]) -> anyhow::Result<Tunnel> {

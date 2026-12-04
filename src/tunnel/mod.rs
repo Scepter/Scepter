@@ -858,19 +858,57 @@ route:
         Arc::new(crate::config::build::build(&config, &Default::default()).unwrap())
     }
 
-    async fn route_to(tunnel: &Tunnel, domain: &str) -> (String, Metadata) {
+    /// `host` 和入站收到的一样经过 [`Address::from_host`]（规范化大小写、末尾的点）。
+    async fn route_to(tunnel: &Tunnel, host: &str) -> (String, Metadata) {
         let addr = "127.0.0.1:1".parse().unwrap();
         let mut meta = Metadata::new(
             "in".into(),
             Network::Tcp,
             addr,
-            Address::Domain(domain.into(), 443),
+            Address::from_host(host, 443),
         );
         let conn = tunnel.connections.open(&meta, Arc::new(Notify::new()));
         let Ok(Target::Forward(picked)) = tunnel.route(&mut meta, conn.handle()).await else {
             panic!("应该转发")
         };
         (picked.node.tag.to_string(), meta)
+    }
+
+    /// 四个域名字段：之间是"或"；只看域名的规则不解析；域名条件没过时，同一条规则的 ip-cidr 也不会去解析。
+    #[tokio::test]
+    async fn route_domain_fields() {
+        let (dns, asked) = recording_dns(Some([10, 1, 2, 3]), None).await;
+        let tunnel = tunnel_with(
+            dns,
+            r"[{ match: { domain-keyword: cdn, ip-cidr: 10.0.0.0/8 }, outbound: a },
+               { match: { domain: [], domain-wildcard: '*.w.test' }, outbound: b },
+               { match: { domain: exact.test, domain-regex: '^r[0-9]+\.test$' }, outbound: a },
+               { match: { domain-keyword: kw }, outbound: b }]",
+        );
+        for (domain, outbound) in [
+            ("x.y.w.test", "b"),
+            ("X.Y.W.Test.", "b"),
+            ("KW.example.", "b"),
+            ("Exact.Test.", "a"),
+            ("10.9.9.9", "c"),
+            ("w.test", "c"),
+            ("R12.test", "a"),
+            ("r12.test.cn", "c"),
+            ("exact.test", "a"),
+            ("other.test", "c"),
+        ] {
+            assert_eq!(route_to(&tunnel, domain).await.0, outbound, "{domain}");
+        }
+        assert!(asked.lock().unwrap().is_empty(), "只看域名，没有解析");
+        let (outbound, meta) = route_to(&tunnel, "mycdn.test").await;
+        assert_eq!(outbound, "a", "关键字命中后才为 ip-cidr 解析");
+        assert_eq!(*asked.lock().unwrap(), vec![1]);
+        assert!(meta.resolved.is_some());
+
+        // 目标是 IP、没有反查到的域名时，域名条件不命中：连 `*` 也不命中（不能把 IP 的文字交给域名匹配）
+        let any = tunnel_with(dns, "[{ match: { domain-wildcard: '*' }, outbound: b }]");
+        assert_eq!(route_to(&any, "10.9.9.9").await.0, "c");
+        assert_eq!(route_to(&any, "a.test").await.0, "b");
     }
 
     /// 规则里只有 IPv4 网段：路由只查 A，AAAA 留给拨号补查（Resolved::missing）。

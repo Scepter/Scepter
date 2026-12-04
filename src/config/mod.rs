@@ -16,6 +16,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 
+use crate::domain::DomainFields;
 use crate::mode::{Mode, ModeInfo};
 use crate::route::RejectMethod;
 use crate::session::Network;
@@ -807,8 +808,19 @@ pub struct DnsRuleConfig {
 pub struct DnsMatchConfig {
     #[serde(default, deserialize_with = "one_or_many")]
     pub inbound: Vec<String>,
+    /// 写法同路由规则的 `domain`；四个域名字段之间是"或"，见 [`MatchConfig::domain`]。
     #[serde(default, deserialize_with = "one_or_many")]
     pub domain: Vec<String>,
+    /// 域名里含有这段文字（不分大小写，点也照样算，可以跨标签）。
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub domain_keyword: Vec<String>,
+    /// 通配符，要匹配整个域名：`*` 是任意多个字符、`?` 是一个字符，都可以是点。
+    /// `*.example.com` 命中所有子域名，不命中 `example.com` 本身。
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub domain_wildcard: Vec<String>,
+    /// 正则（regex crate 的语法，关了 Unicode），不分大小写，不自动加 `^…$`。
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub domain_regex: Vec<String>,
     /// 是谁在问。
     #[serde(default, deserialize_with = "one_or_many")]
     pub purpose: Vec<PurposeConfig>,
@@ -835,6 +847,17 @@ pub enum QtypeConfig {
     Txt,
     Svcb,
     Https,
+}
+
+impl DnsMatchConfig {
+    pub fn domains(&self) -> DomainFields<'_> {
+        DomainFields {
+            domain: &self.domain,
+            keyword: &self.domain_keyword,
+            wildcard: &self.domain_wildcard,
+            regex: &self.domain_regex,
+        }
+    }
 }
 
 impl QtypeConfig {
@@ -908,6 +931,7 @@ pub enum ActionConfig {
 }
 
 /// 同一条规则里，不同字段之间是"且"，同一字段的列表内是"或"。不写的字段不参与判断。
+/// 例外是四个域名字段：它们之间也是"或"（见 [`domain`](Self::domain)）。
 /// 只有一个值时可以不写成列表：`port: 53` 和 `port: [53]` 一样。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -922,11 +946,34 @@ pub struct MatchConfig {
     #[serde(default, deserialize_with = "one_or_many")]
     pub port: Vec<u16>,
     /// `example.com` 只匹配它本身；`+.example.com` 匹配它本身和所有子域名。
+    /// `domain`、`domain-keyword`、`domain-wildcard`、`domain-regex` 合起来是一个条件：
+    /// 有一项命中就算（不是"且"），都没写才不参与判断。写法见 docs/design/domain-match.md。
     #[serde(default, deserialize_with = "one_or_many")]
     pub domain: Vec<String>,
+    /// 域名里含有这段文字（不分大小写，点也照样算，可以跨标签）。
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub domain_keyword: Vec<String>,
+    /// 通配符，要匹配整个域名：`*` 是任意多个字符、`?` 是一个字符，都可以是点。
+    /// `*.example.com` 命中所有子域名，不命中 `example.com` 本身。
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub domain_wildcard: Vec<String>,
+    /// 正则（regex crate 的语法，关了 Unicode），不分大小写，不自动加 `^…$`。
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub domain_regex: Vec<String>,
     /// 需要 IP 才能判断：目标是域名时，走到这里才解析（惰性解析）。
     #[serde(default, deserialize_with = "one_or_many")]
     pub ip_cidr: Vec<IpNet>,
+}
+
+impl MatchConfig {
+    pub fn domains(&self) -> DomainFields<'_> {
+        DomainFields {
+            domain: &self.domain,
+            keyword: &self.domain_keyword,
+            wildcard: &self.domain_wildcard,
+            regex: &self.domain_regex,
+        }
+    }
 }
 
 /// 资源上限，整个内核共用（不分入站）。都可以不写：桌面上的默认值是 [`Default`]，

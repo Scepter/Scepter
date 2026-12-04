@@ -5,6 +5,8 @@
 # 注释掉的是可选写法，去掉 # 就能用。通用约定：
 #   match 里不同字段之间是"且"，同一字段的列表内是"或"；只有一个值时可以不写成列表（port: 53 和 port: [53] 一样）
 #   domain：example.com 只匹配它本身；+.example.com 匹配它本身和所有子域名
+#   domain-keyword：域名里含有这段文字；domain-wildcard：通配符，* 任意多个字符、? 一个字符（都可以是点），要匹配整个域名；
+#   domain-regex：正则，不分大小写，不自动加 ^…$。这四个域名字段之间是"或"，再和其他字段"且"（docs/design/domain-match.md）
 
 dns:
   servers:
@@ -29,7 +31,7 @@ dns:
     # HTTPS、SVCB 也交给 fake（回答空），否则里面的真实 IP 提示会让应用绕过假 IP
     # - match: { inbound: tun-in, purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
     #   server: fake
-    - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"] }
+    - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"], domain-keyword: alicdn }
       server: local
     - match: { inbound: dns-in, purpose: client }
       server: local             # 从 dns-in 进来的查询都问 local
@@ -136,7 +138,7 @@ outbounds:
 route:
   # 从上往下匹配。写了 outbound 或 action 的规则命中就结束，两者只能写一个；
   # 只写 override 的规则改写目标后继续匹配
-  # 可以按 inbound、network（tcp、udp、icmp）、port、domain、ip-cidr 匹配
+  # 可以按 inbound、network（tcp、udp、icmp）、port、domain（还有 domain-keyword、domain-wildcard、domain-regex）、ip-cidr 匹配
   # TUN 收到的 ping（ICMP Echo）也走规则（docs/design/icmp.md）：交给 direct 真的 ping 出去，
   # 交给不能 ping 的代理节点回"主机不可达"；写了 port、override、hijack-dns 的规则对 ping 跳过
   rules:
@@ -162,6 +164,8 @@ route:
     #   action: reject
     - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"] }
       outbound: direct
+    # - match: { domain-wildcard: "*.googlevideo.com", domain-regex: '^img\d+\.example\.net$' }
+    #   outbound: select
     # 目标是域名时，走到这条才会解析（purpose=route，前面的规则命中就不解析）
     - match: { ip-cidr: [127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, "fc00::/7"] }
       outbound: direct
