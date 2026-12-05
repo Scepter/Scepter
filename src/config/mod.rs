@@ -9,6 +9,7 @@ pub use plan::{GroupPreview, MemberPreview};
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -31,7 +32,11 @@ pub struct Config {
     /// 它们的出站侧就是普通节点，分组、路由、DNS detour 都能引用（docs/design/endpoint.md 第 4 节）。
     pub outbounds: Vec<OutboundConfig>,
     pub route: RouteConfig,
+    /// 规则集（docs/design/rule-set.md），路由规则和 DNS 分流表用 `rule-set` 引用。
+    pub rule_sets: Vec<RuleSetConfig>,
     pub limits: LimitsConfig,
+    /// 资源目录：规则集的 `path` 相对它。只能由宿主给（[`Defaults::resource_dir`]），配置里不能写。
+    pub resource_dir: Option<PathBuf>,
 }
 
 /// 配置文件里写的样子：没写的 `limits` 项、tun 的 `mtu` 还是 `None`，[`resolve`](Self::resolve) 时补齐。
@@ -44,6 +49,8 @@ struct ConfigInput {
     #[serde(default)]
     endpoints: Vec<EndpointConfig>,
     route: RouteConfig,
+    #[serde(default)]
+    rule_sets: Vec<RuleSetConfig>,
     #[serde(default)]
     limits: LimitsInput,
 }
@@ -65,7 +72,9 @@ impl ConfigInput {
             inbounds: self.inbounds,
             outbounds: self.outbounds,
             route: self.route,
+            rule_sets: self.rule_sets,
             limits: self.limits.resolve(&defaults.limits),
+            resource_dir: defaults.resource_dir.clone(),
         }
     }
 }
@@ -97,6 +106,9 @@ pub struct Defaults {
     pub limits: LimitsConfig,
     /// tun 入站没写 `mtu` 时用它。
     pub tun_mtu: u16,
+    /// 资源目录：规则集的 `path` 相对它（CLI 是主配置所在的目录，iOS 是 App Group 里的 `Library/Spectra/`）。
+    /// 没有时只能用 `inline`。
+    pub resource_dir: Option<PathBuf>,
 }
 
 impl Default for Defaults {
@@ -105,6 +117,7 @@ impl Default for Defaults {
         Defaults {
             limits: LimitsConfig::default(),
             tun_mtu: DESKTOP_TUN_MTU,
+            resource_dir: None,
         }
     }
 }
@@ -118,6 +131,11 @@ impl Defaults {
 
     pub fn with_tun_mtu(mut self, mtu: u16) -> Self {
         self.tun_mtu = mtu;
+        self
+    }
+
+    pub fn with_resource_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.resource_dir = Some(dir.into());
         self
     }
 }
@@ -821,6 +839,10 @@ pub struct DnsMatchConfig {
     /// 正则（regex crate 的语法，关了 Unicode），不分大小写，不自动加 `^…$`。
     #[serde(default, deserialize_with = "one_or_many")]
     pub domain_regex: Vec<String>,
+    /// 规则集的 tag：查询名在所列集合的域名部分里（网段不参与，DNS 选上游时还没有 IP）。
+    /// 和其他字段（包括四个域名字段）是"且"，见 docs/design/rule-set.md 4.2。
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub rule_set: Vec<String>,
     /// 是谁在问。
     #[serde(default, deserialize_with = "one_or_many")]
     pub purpose: Vec<PurposeConfig>,
@@ -963,6 +985,21 @@ pub struct MatchConfig {
     /// 需要 IP 才能判断：目标是域名时，走到这里才解析（惰性解析）。
     #[serde(default, deserialize_with = "one_or_many")]
     pub ip_cidr: Vec<IpNet>,
+    /// 规则集的 tag：目标在所列任何一个集合里（域名条目先判，都没命中且集合有网段时才解析）。
+    /// 是一个独立的条件，和其他字段（包括域名组、`ip-cidr`）是"且"，见 docs/design/rule-set.md 4.1。
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub rule_set: Vec<String>,
+}
+
+/// 一个规则集的声明。来源恰好写一个（docs/design/rule-set.md 第 2 节）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RuleSetConfig {
+    pub tag: String,
+    /// 名单原文，格式同文件。
+    pub inline: Option<String>,
+    /// 资源目录下的相对路径。
+    pub path: Option<String>,
 }
 
 impl MatchConfig {

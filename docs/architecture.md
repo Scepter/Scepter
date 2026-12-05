@@ -74,6 +74,8 @@ src/
 ├── session.rs        Address、Metadata（只放数据）、Dial（出站拨号要的信息）
 ├── domain.rs         域名匹配（精确、后缀、关键字、通配符、正则），路由和 DNS 分流表共用
 ├── rule.rs           路由规则和 DNS 分流表共有的条件（入站、域名）
+├── ruleset.rs        规则集：具名的域名、网段名单，解析、索引（docs/design/rule-set.md）
+├── resource.rs       外部资源的来源（内联、资源目录下的文件），规则集用，以后订阅也用
 ├── route.rs          匹配规则 → Action（只判断，不执行）
 ├── tunnel/
 │   ├── mod.rs        执行 Action：连出站、转发、劫持 DNS；登记内核起的任务，停止时等它们结束
@@ -170,6 +172,7 @@ DNS 和出站互相依赖（解析节点要 DNS，DNS 走 detour 要出站），
 | 跨版本的状态 | 放在 `Tunnel` 外面，不随替换丢失：fake-ip 映射表、DNS 缓存、分组的选中项（按 id）、出站模式（[design/mode.md](design/mode.md)，现在在 `Router` 里）、全局额度（`limits` 的连接、映射名额和 UDP 缓冲预算，现在在 `Tunnel` 里）。地址或密码变了的节点，健康状态要重新测 |
 | 长寿命的 UDP 会话 | 一个 `UdpSession`（整个 TUN、一次 socks5 关联）可能比一次配置活得长，不能只在开始时取一次：新映射按当时的 `Tunnel` 建，已有的映射用到结束 |
 | 入站 | 第一版不随 provider 变化（[providers.md](design/providers.md) 第 3 节） |
+| 远程规则集 | 和 provider 共用资源层（下载、缓存、刷新），更新同样是换一整代（[rule-set.md](design/rule-set.md) 第 7 节） |
 
 DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能换了地址，所以那时要改成用服务器的实际身份（地址 + detour）做 key。
 

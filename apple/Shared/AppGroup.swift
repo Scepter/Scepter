@@ -8,13 +8,18 @@ enum AppGroup {
     static let importedNameKey = "importedConfigName"
 
     static func file(_ name: String) throws -> URL {
+        try directory().appendingPathComponent(name)
+    }
+
+    /// 配置、日志所在的目录，也是内核的资源目录：规则集的 `path` 相对它（docs/design/rule-set.md 第 6 节）。
+    static func directory() throws -> URL {
         guard let directory = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: id) else {
             throw spectraError("无法打开共享容器 \(id)")
         }
         // 放在 Library 下：devicectl 只能读写共享容器的 Library，调试时可以直接拉日志、推配置
         let folder = directory.appendingPathComponent("Library/Spectra", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        return folder.appendingPathComponent(name)
+        return folder
     }
 
     static func configText(_ data: Data) throws -> String {

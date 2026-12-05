@@ -966,6 +966,176 @@ route:
         assert_eq!(resolved.ips, ips, "合在一起，A 的在前");
     }
 
+    /// 规则集：`ips` 只有 IPv4 网段，`names` 只有域名，`both` 两种 IPv6 网段加域名。
+    const SETS: &str = r#"rule-sets:
+  - { tag: ips, inline: "spectra-rule-set 1\nip-cidr 10.0.0.0/8" }
+  - { tag: names, inline: "spectra-rule-set 1\ndomain +.n.test\ndomain-wildcard w?.test" }
+  - { tag: v6, inline: "spectra-rule-set 1\nip-cidr fd00::/8\ndomain v6.test" }
+  - { tag: dual, inline: "spectra-rule-set 1\nip-cidr 10.0.0.0/8\nip-cidr fd00::/8" }
+  - { tag: eleven, inline: "spectra-rule-set 1\nip-cidr 11.0.0.0/8" }
+"#;
+
+    fn tunnel_with_sets(dns: std::net::SocketAddr, rules: &str) -> Arc<Tunnel> {
+        let text = format!(
+            "{SETS}dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: a, type: direct }}, {{ tag: b, type: direct }}, {{ tag: c, type: direct }}]
+route:
+  rules: {rules}
+  final: c"
+        );
+        let config = crate::config::Config::parse(&text).unwrap();
+        Arc::new(crate::config::build::build(&config, &Default::default()).unwrap())
+    }
+
+    /// 集合的域名条目先判：有一个集合命中就不解析（不管集合的顺序）；都没命中时才只为集合里有的地址族解析。
+    #[tokio::test]
+    async fn rule_set_domains_before_ips() {
+        let (dns, asked) =
+            recording_dns(Some([10, 1, 2, 3]), Some("fd00::1".parse().unwrap())).await;
+        for rules in [
+            "[{ match: { rule-set: [ips, names] }, outbound: a }]",
+            "[{ match: { rule-set: [names, ips] }, outbound: a }]",
+        ] {
+            let tunnel = tunnel_with_sets(dns, rules);
+            assert_eq!(route_to(&tunnel, "x.N.test.").await.0, "a");
+            assert_eq!(route_to(&tunnel, "w7.test").await.0, "a");
+            assert!(asked.lock().unwrap().is_empty(), "域名命中，没有解析");
+        }
+        let tunnel = tunnel_with_sets(dns, "[{ match: { rule-set: [ips, names] }, outbound: a }]");
+        let (outbound, meta) = route_to(&tunnel, "other.test").await;
+        assert_eq!(outbound, "a", "A 记录落在 ips 里");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![1],
+            "集合只有 IPv4 网段，只查 A"
+        );
+        assert_eq!(
+            meta.resolved.unwrap().missing,
+            Some(crate::dns::RecordType::Aaaa)
+        );
+        assert_eq!(
+            route_to(&tunnel, "10.9.9.9").await.0,
+            "a",
+            "目标本来就是 IP"
+        );
+        assert_eq!(route_to(&tunnel, "11.0.0.1").await.0, "c");
+
+        // 只有域名的集合没命中：不解析，不命中
+        asked.lock().unwrap().clear();
+        let tunnel = tunnel_with_sets(dns, "[{ match: { rule-set: names }, outbound: a }]");
+        assert_eq!(route_to(&tunnel, "other.test").await.0, "c");
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    /// rule-set 是独立的条件，和其他字段"且"；和 ip-cidr 各自判断，可以由不同的 IP 满足。
+    #[tokio::test]
+    async fn rule_set_and_other_fields() {
+        let (dns, asked) =
+            recording_dns(Some([10, 1, 2, 3]), Some("fd00::1".parse().unwrap())).await;
+        let tunnel = tunnel_with_sets(
+            dns,
+            "[{ match: { domain: a.n.test, rule-set: v6 }, outbound: a },
+              { match: { port: 80, rule-set: names }, outbound: a },
+              { match: { ip-cidr: 10.0.0.0/8, rule-set: v6 }, outbound: b }]",
+        );
+        // 第一条：domain 命中但 v6 集合的域名没命中，要看网段；第三条：A 命中 ip-cidr、AAAA 命中集合
+        let (outbound, meta) = route_to(&tunnel, "a.n.test").await;
+        assert_eq!(outbound, "a", "domain 命中，AAAA 落在 v6 里");
+        assert_eq!(*asked.lock().unwrap(), vec![28]);
+        assert_eq!(
+            meta.resolved.unwrap().missing,
+            Some(crate::dns::RecordType::A)
+        );
+        asked.lock().unwrap().clear();
+        let (outbound, _) = route_to(&tunnel, "x.test").await;
+        assert_eq!(outbound, "b", "ip-cidr 和集合由不同的 IP 满足");
+        let sorted = |asked: &std::sync::Mutex<Vec<u16>>| {
+            let mut v = asked.lock().unwrap().clone();
+            v.sort();
+            v
+        };
+        assert_eq!(sorted(&asked), vec![1, 28], "两个条件要的地址族一次查");
+    }
+
+    /// ip-cidr 要 IPv6、集合要 IPv4：A、AAAA 同时发（A 的应答还没回来时两个都已经问了）。
+    #[tokio::test]
+    async fn rule_set_queries_families_concurrently() {
+        let (dns, asked) = recording_dns_with(
+            Some([10, 1, 2, 3]),
+            Some("fd00::1".parse().unwrap()),
+            Duration::from_millis(500),
+            false,
+        )
+        .await;
+        let tunnel = tunnel_with_sets(
+            dns,
+            "[{ match: { ip-cidr: 'fd00::/8', rule-set: ips }, outbound: a }]",
+        );
+        let route = tokio::spawn({
+            let tunnel = tunnel.clone();
+            async move { route_to(&tunnel, "x.test").await.0 }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut early = asked.lock().unwrap().clone();
+        early.sort();
+        assert_eq!(early, vec![1, 28], "A 还没回答时 AAAA 已经发出");
+        assert_eq!(route.await.unwrap(), "a");
+    }
+
+    /// 集合的 IPv4 已经查过、确定不命中：整条不命中，不为 ip-cidr 再补查 AAAA。
+    #[tokio::test]
+    async fn rule_set_known_miss_skips_query() {
+        let (dns, asked) =
+            recording_dns(Some([10, 1, 2, 3]), Some("fd00::1".parse().unwrap())).await;
+        let tunnel = tunnel_with_sets(
+            dns,
+            "[{ match: { ip-cidr: 12.0.0.0/8 }, outbound: a },
+              { match: { ip-cidr: 'fd00::/8', rule-set: eleven }, outbound: b }]",
+        );
+        assert_eq!(route_to(&tunnel, "x.test").await.0, "c");
+        assert_eq!(*asked.lock().unwrap(), vec![1], "没有为第二条补查 AAAA");
+    }
+
+    /// 端口不符时含网段的集合不触发解析；已有的地址够判断时不再补查另一种。
+    #[tokio::test]
+    async fn rule_set_resolves_only_when_needed() {
+        let (dns, asked) =
+            recording_dns(Some([10, 1, 2, 3]), Some("fd00::1".parse().unwrap())).await;
+        let tunnel = tunnel_with_sets(
+            dns,
+            "[{ match: { port: 80, rule-set: ips }, outbound: a },
+              { match: { ip-cidr: 11.0.0.0/8 }, outbound: a },
+              { match: { rule-set: dual }, outbound: b }]",
+        );
+        let (outbound, meta) = route_to(&tunnel, "x.test").await;
+        assert_eq!(outbound, "b");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![1],
+            "第一条端口不符不解析；第二条查了 A，第三条用已有的 A 命中，不补查 AAAA"
+        );
+        assert_eq!(
+            meta.resolved.unwrap().missing,
+            Some(crate::dns::RecordType::Aaaa)
+        );
+
+        // 端口不符、没有别的规则要 IP：一次都不查
+        asked.lock().unwrap().clear();
+        let tunnel = tunnel_with_sets(
+            dns,
+            "[{ match: { port: 80, rule-set: [ips, dual] }, outbound: a }]",
+        );
+        assert_eq!(route_to(&tunnel, "x.test").await.0, "c");
+        assert!(asked.lock().unwrap().is_empty());
+
+        // 强制模式下只是交给出站的集合规则不看，不解析（forced_scan）
+        let tunnel = tunnel_with_sets(dns, "[{ match: { rule-set: dual }, outbound: a }]");
+        let (_, rule, _) = decide(&tunnel, Mode::Global, "x.test:443").await;
+        assert_eq!(rule, "mode=global");
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
     /// AAAA 里的 IPv4 映射地址不算：不能拿它命中 IPv4 网段（也不会拿它去连）。
     #[tokio::test]
     async fn mapped_aaaa_is_ignored() {

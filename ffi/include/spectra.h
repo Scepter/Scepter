@@ -68,7 +68,9 @@ char *spectra_logs(uint64_t since, uint32_t limit, char **err);
 // exclude 是不进网卡的网段（excludedRoutes）：开了 auto-route 时 routes 是这种 IP 的默认路由、
 // exclude 来自 route-exclude；没开时都是空数组，只有网卡自己的网段进来，和桌面上一样。
 // dns 只有开了 system-dns 时才有（网卡地址的下一个），否则是空数组。
-char *spectra_tun_settings(const char *config, char **err);
+// `resource_dir` 是资源目录（规则集的 path 相对它，docs/design/rule-set.md 第 6 节），可以是 NULL（只能用 inline）。
+// 要和 spectra_start 传同一个。调用期间调用方要保证没有别人改这个目录（内核检查路径不越界和打开文件之间不加锁）。
+char *spectra_tun_settings(const char *config, const char *resource_dir, char **err);
 
 // 不需要实例：从配置和保存的分组选择算出各分组启动时的状态，给 App 在隧道没运行时显示、预选（不测速）。
 // 规则和 spectra_start 完全相同（default、保存的成员不在了回到 default、嵌套……），但只检查分组：
@@ -106,8 +108,10 @@ typedef struct spectra_instance spectra_instance;
 // 格式不对时整个忽略，都只记一条警告，不会让启动失败。只应当保存用户自己切换过的分组，见 spectra_select。
 // `mode` 是上次保存的出站模式（rule、global、direct），可以是 NULL（用配置的 route.default-mode）；
 // 认不出来时记一条警告，用配置的。只应当保存用户自己切换过的模式，见 spectra_set_mode。
-spectra_instance *spectra_start(const char *config, const char *selections, const char *mode, int32_t tun_fd,
-                                spectra_exit_fn on_exit, void *exit_ctx, char **err);
+// `resource_dir` 同 spectra_tun_settings。
+spectra_instance *spectra_start(const char *config, const char *resource_dir, const char *selections,
+                                const char *mode, int32_t tun_fd, spectra_exit_fn on_exit, void *exit_ctx,
+                                char **err);
 
 // 同一个 instance 上的 spectra_groups、spectra_select、spectra_mode、spectra_set_mode、spectra_probe、spectra_network_changed、spectra_stats、
 // spectra_connections、spectra_close_connection、spectra_close_all_connections、spectra_stop 必须由调用方串行

@@ -92,7 +92,7 @@ fn parse_all<T>(
 }
 
 /// 报错时显示的原文：太长的只显示开头和总长度。
-fn preview(s: &str) -> String {
+pub(crate) fn preview(s: &str) -> String {
     match s.char_indices().nth(ERROR_PREVIEW) {
         Some((end, _)) => format!("{:?}…（共 {} 字节）", &s[..end], s.len()),
         None => format!("{s:?}"),
@@ -100,7 +100,7 @@ fn preview(s: &str) -> String {
 }
 
 /// 四个字段共同的要求：不能是空的，不能有空白、控制字符（多半是复制时带进来的）。
-fn check_text(s: &str) -> anyhow::Result<()> {
+pub(crate) fn check_text(s: &str) -> anyhow::Result<()> {
     if s.is_empty() {
         bail!("不能是空的");
     }
@@ -110,7 +110,7 @@ fn check_text(s: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-enum DomainPattern {
+pub(crate) enum DomainPattern {
     /// `example.com`。单独一个 `.` 是 DNS 的根（空名字），分流表里能用。
     Exact(String),
     /// `+.example.com`：本身和所有子域名
@@ -118,7 +118,7 @@ enum DomainPattern {
 }
 
 impl DomainPattern {
-    fn parse(s: &str) -> anyhow::Result<Self> {
+    pub(crate) fn parse(s: &str) -> anyhow::Result<Self> {
         // 正常的域名里没有这两个字符，多半是想写通配符；真要匹配字面的 `*`（DNS 查询名可以有）用正则
         if s.contains(['*', '?']) {
             bail!(
@@ -167,16 +167,16 @@ impl DomainPattern {
 }
 
 /// 关键字是一段字面文字，点也照样算（`cdn.` 不会命中 `cdn2.example`），不去掉末尾的点。
-fn parse_keyword(s: &str) -> anyhow::Result<String> {
+pub(crate) fn parse_keyword(s: &str) -> anyhow::Result<String> {
     Ok(s.to_ascii_lowercase())
 }
 
 /// 通配符：`*` 匹配任意多个（包括零个）字符，`?` 匹配一个字符，都可以跨过点；要匹配整个域名（同 mihomo）。
 /// 所以 `*.example.com` 命中 `a.example.com`、`a.b.example.com`，不命中 `example.com`（模式里还有一个点）。
-struct Wildcard(Vec<u8>);
+pub(crate) struct Wildcard(Vec<u8>);
 
 impl Wildcard {
-    fn parse(s: &str) -> anyhow::Result<Self> {
+    pub(crate) fn parse(s: &str) -> anyhow::Result<Self> {
         if s.starts_with("+.") {
             bail!("+. 是 domain 的写法，通配符里用 *");
         }
@@ -203,9 +203,14 @@ impl Wildcard {
         Ok(Wildcard(pattern))
     }
 
+    /// 规范化后的模式（去重用）。
+    pub(crate) fn pattern(&self) -> &[u8] {
+        &self.0
+    }
+
     /// 按字节匹配（模式只有 ASCII；目标里的非 ASCII 字符，`?` 只吞掉它的一个字节）。
     /// 遇到不匹配时退回到最近一个 `*` 多吞一个字节，不递归：时间不超过模式长度 × 域名长度，额外空间是常数。
-    fn matches(&self, domain: &str) -> bool {
+    pub(crate) fn matches(&self, domain: &str) -> bool {
         let (p, s) = (self.0.as_slice(), domain.as_bytes());
         let (mut pi, mut si) = (0, 0);
         // 最近一个 * 后面的模式位置，和这个 * 目前吞到的域名位置
@@ -244,12 +249,7 @@ impl Wildcard {
 fn build_regexes(items: &[String]) -> anyhow::Result<Option<RegexSet>> {
     let check = |i: usize, s: &str| {
         check_text(s)
-            .and_then(|()| {
-                if s.len() > REGEX_SOURCE_LIMIT {
-                    bail!("正则太长：最多 {REGEX_SOURCE_LIMIT} 字节");
-                }
-                regex_set(&[s]).map_err(|e| regex_error(s, e))
-            })
+            .and_then(|()| check_regex(s))
             .with_context(|| format!("match.domain-regex 第 {} 项 {}", i + 1, preview(s)))
     };
     match items {
@@ -266,6 +266,14 @@ fn build_regexes(items: &[String]) -> anyhow::Result<Option<RegexSet>> {
             Ok(Some(set))
         }
     }
+}
+
+/// 检查一个正则（长度、语法、编译上限），返回只有它一项的一组。规则集也用它逐行检查。
+pub(crate) fn check_regex(s: &str) -> anyhow::Result<RegexSet> {
+    if s.len() > REGEX_SOURCE_LIMIT {
+        bail!("正则太长：最多 {REGEX_SOURCE_LIMIT} 字节");
+    }
+    regex_set(&[s]).map_err(|e| regex_error(s, e))
 }
 
 /// 语法错误的说明里带着整个模式和指向出错位置的 `^`。模式太长时只留最后的原因（`error: …` 那一行），
@@ -285,7 +293,7 @@ fn regex_error(pattern: &str, e: regex::Error) -> anyhow::Error {
 }
 
 /// 编译上限都按个数放大。
-fn regex_set<S: AsRef<str>>(items: &[S]) -> Result<RegexSet, regex::Error> {
+pub(crate) fn regex_set<S: AsRef<str>>(items: &[S]) -> Result<RegexSet, regex::Error> {
     let n = items.len();
     RegexSetBuilder::new(items)
         .case_insensitive(true)

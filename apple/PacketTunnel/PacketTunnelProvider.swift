@@ -110,10 +110,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let fd = spectra_find_utun(&detail)
             guard fd >= 0 else { throw rustFailure("查找 utun", detail) }
 
+            let resources = try AppGroup.directory().path
             let context = Unmanaged.passRetained(run)
             // NE 持有原 fd。Rust 用 F_DUPFD_CLOEXEC 复制，并在停止时关闭自己的副本。
             guard let instance = spectra_start(
-                config, saved.selectionsJSON, saved.mode?.rawValue, fd, rustExit, context.toOpaque(), &detail
+                config, resources, saved.selectionsJSON, saved.mode?.rawValue, fd, rustExit, context.toOpaque(),
+                &detail
             ) else {
                 context.release()
                 throw rustFailure("启动内核", detail)

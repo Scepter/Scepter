@@ -1,6 +1,6 @@
 # DNS 配置模型说明
 
-配置文件：[config.yaml](config.yaml)　流程图：[diagrams.md](diagrams.md)　provider 与 id：[providers.md](providers.md)　TUN 接管方式：[tun.md](tun.md)　出站模式：[mode.md](mode.md)
+配置文件：[config.yaml](config.yaml)　流程图：[diagrams.md](diagrams.md)　provider 与 id：[providers.md](providers.md)　规则集：[rule-set.md](rule-set.md)　TUN 接管方式：[tun.md](tun.md)　出站模式：[mode.md](mode.md)
 
 这份文档从零开始解释：一个连接在什么时候需要 DNS、mihomo 在这方面有什么问题、新配置是怎么解决的。先读第 1、2 节就能抓住要点，后面的内容是细节。
 
@@ -151,13 +151,13 @@ resolved_by = remote      ← 这个 IP 是问 remote 得到的
 
 ```yaml
 rules:
-  - match: { domain-set: [geosite:private, "+.lan", "+.local"] }  # 局域网域名 → local
+  - match: { rule-set: geosite:private }  # 局域网域名 → local
     server: local
   - match: { inbound: tun-in, purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }   # tun-in 的客户端查询 → 假 IP
     server: fake
-  - match: { domain-set: geosite:cn }          # 国内域名 → local
+  - match: { rule-set: geosite:cn }          # 国内域名 → local
     server: local
-  - match: { domain-set: geosite:geolocation-!cn }  # 国外域名 → remote
+  - match: { rule-set: geosite:geolocation-!cn }  # 国外域名 → remote
     server: remote
   - match: { purpose: dial, outbound: direct } # 直连拨号的其他域名 → local
     server: local
@@ -166,7 +166,7 @@ final: remote                                  # 兜底
 
 从上往下匹配，**命中第一条就停止**。规则的顺序就是优先级（第 6 节会用到这一点）。
 
-域名条件和路由规则一样有 `domain`、`domain-keyword`、`domain-wildcard`、`domain-regex` 四个字段，之间是"或"，见 [domain-match.md](domain-match.md)。
+域名条件和路由规则一样有 `domain`、`domain-keyword`、`domain-wildcard`、`domain-regex` 四个字段，之间是"或"，见 [domain-match.md](domain-match.md)。也可以用 `rule-set` 引用规则集，只看其中的域名条目（[rule-set.md](rule-set.md) 4.2）。
 
 - 第 1 条放在 fake 前面，局域网域名就不会拿到假 IP。这就是 mihomo `fake-ip-filter` 的作用，在这里只是规则顺序。
 - 第 2 条决定**哪些查询用假 IP**。上面的写法只对 `tun-in` 生效，从 `lan-dns` 进来的查询不命中，往下拿真实 IP。想对所有入站都用假 IP，去掉 `inbound` 即可。
@@ -217,19 +217,21 @@ TUN 地址与 fake-ip 地址池的关系、TUN 接管哪些 IP，见 [tun.md](tu
 rules:
   - match: { port: 53 }                     # 发往别处 53 端口的流量
     action: hijack-dns                      # 交给 DNS 模块
-  - match: { domain-set: geosite:cn }       # 只看域名
+  - match: { rule-set: geosite:cn }       # 只看域名
     outbound: direct
-  - match: { domain-set: geosite:geolocation-!cn }
+  - match: { rule-set: geosite:geolocation-!cn }
     outbound: proxy
   - match: { rule-set: my-mixed-list }      # 混合：既有域名又有 IP
     outbound: proxy
-  - match: { ip-set: geoip:private }        # 看 IP，但不主动解析
+  - match: { rule-set: geoip:private }        # 看 IP，但不主动解析
     outbound: direct
     no-resolve: true
-  - match: { ip-set: geoip:cn }             # 看 IP
+  - match: { rule-set: geoip:cn }             # 看 IP
     outbound: direct
 final: proxy
 ```
+
+`rule-set` 引用顶层 `rule-sets` 里声明的名单（`geosite:cn` 这类名字也只是 tag，要声明），写法、格式和匹配语义见 [rule-set.md](rule-set.md)。上面的 `no-resolve` 还没有实现。
 
 一条规则的结果是 `outbound`（交给某个出站），或者 `action`（特殊处理）。`hijack-dns` 把这条流量当作 DNS 查询交给 DNS 模块，对所有入站都生效。某个入站不想被劫持，就在 `match` 里加上 `inbound` 条件。这和 sing-box 的做法相同（`route/route.go` 中的 `RuleActionHijackDNS`）。mihomo 则是把 `dns-hijack` 写在 TUN 上，只对 TUN 生效。
 
@@ -267,7 +269,7 @@ sing-box 把这两种分成 `route` 和 `route-options` 两个动作名；这里
 所以带 `no-resolve` 的规则，结果取决于前面有没有规则触发过解析，和"一开始就解析"**不等价**。例如：
 
 ```yaml
-- match: { ip-set: geoip:cn }     # 第 1 条，no-resolve
+- match: { rule-set: geoip:cn }     # 第 1 条，no-resolve
   outbound: direct
   no-resolve: true
 - match: { domain: [a.com] }      # 第 2 条
@@ -449,7 +451,7 @@ D1 局域网 → local    D2 tun-in → fake    D3 cn → local    D4 !cn → re
 rules:
   - match: { purpose: dial, outbound: direct }   # ← 移到第一条
     server: local
-  - match: { domain-set: geosite:cn }
+  - match: { rule-set: geosite:cn }
     server: local
   ...
 ```

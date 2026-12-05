@@ -24,7 +24,13 @@ async fn main() -> anyhow::Result<()> {
         .nth(1)
         .unwrap_or_else(|| "config.yaml".into());
     let text = std::fs::read_to_string(&path).with_context(|| format!("读取配置 {path} 失败"))?;
-    let config = spectra::Config::parse(&text)?;
+    // 规则集的 path 相对主配置所在的目录（docs/design/rule-set.md 第 6 节）
+    let dir = std::path::Path::new(&path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let defaults = spectra::Defaults::default().with_resource_dir(dir);
+    let config = spectra::Config::parse_with(&text, &defaults)?;
 
     let mut instance = spectra::Instance::start(config).await?;
 

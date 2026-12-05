@@ -34,16 +34,16 @@ dns:
   #      node   = 代理节点解析自己的域名、查 ECH（附带 outbound = 哪个节点）
   #    解析也附带 inbound（连接或查询从哪个入站进来）；node 和健康检查是内核自己在问，没有入站
   rules:
-    - match: { domain-set: [geosite:private, "+.lan", "+.local"] }
+    - match: { rule-set: geosite:private }
       server: local             # 局域网域名要真实 IP（相当于 mihomo 的 fake-ip-filter）
     - match: { purpose: node }  # 代理节点解析自己（没写 server-resolve 时）。要放在 geosite 这些宽规则前面：
       server: local             # 节点域名命中走代理的 remote 的话，remote 又要经过这个节点，加载时报环
     - match: { inbound: tun-in, purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
       server: fake              # tun-in 进来的查询用假 IP；lan-dns 进来的不命中，拿真实 IP
                                 # fake 只回答 purpose=client：必须显式写出，漏写时加载报错
-    - match: { domain-set: geosite:cn }
+    - match: { rule-set: geosite:cn }
       server: local
-    - match: { domain-set: geosite:geolocation-!cn }
+    - match: { rule-set: geosite:geolocation-!cn }
       server: remote
     - match: { purpose: dial, outbound: direct }
       server: local
@@ -110,12 +110,12 @@ route:
       override: example.com:80
 
     # 拒绝（reject.md）：default 尽快告诉客户端，drop 不回应。全局、直连模式下不生效
-    - match: { domain-set: geosite:category-ads-all }
+    - match: { rule-set: geosite:category-ads-all }
       action: reject
 
-    - match: { domain-set: geosite:cn }
+    - match: { rule-set: geosite:cn }
       outbound: direct
-    - match: { domain-set: geosite:geolocation-!cn }
+    - match: { rule-set: geosite:geolocation-!cn }
       outbound: proxy
 
     # 混合规则集（同时包含域名和 IP）：
@@ -124,11 +124,11 @@ route:
       outbound: proxy
 
     # no-resolve：只用连接上已有的 IP 匹配，不主动触发解析
-    - match: { ip-set: geoip:private }
+    - match: { rule-set: geoip:private }
       outbound: direct
       no-resolve: true
 
-    - match: { ip-set: geoip:cn }   # 第一条需要 IP 的规则 → 在这里解析（若前面还没解析过）
+    - match: { rule-set: geoip:cn }   # 第一条需要 IP 的规则 → 在这里解析（若前面还没解析过）
       outbound: direct
   final: proxy
 

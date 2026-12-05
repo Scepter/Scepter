@@ -22,7 +22,8 @@ struct TunnelSettings: Decodable {
 
     static func parse(_ config: String) throws -> TunnelSettings {
         var error: UnsafeMutablePointer<CChar>?
-        guard let json = spectra_tun_settings(config, &error) else {
+        let resources = try AppGroup.directory().path
+        guard let json = spectra_tun_settings(config, resources, &error) else {
             throw rustFailure("解析配置", error)
         }
         defer { spectra_string_free(json) }

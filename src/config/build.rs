@@ -23,6 +23,7 @@ use crate::dns::Dns;
 use crate::health::{Checker, Condition};
 use crate::outbound::{Group, GroupSpec, Node, Outbound};
 use crate::route::{Action, Modes, Router, Rule};
+use crate::ruleset::RuleSets;
 use crate::session::Address;
 use crate::session::Network;
 use crate::tunnel::Tunnel;
@@ -74,7 +75,14 @@ fn build_with(
         Ok(())
     };
 
-    let dns = Arc::new(Dns::new(&config.dns, &config.limits, dialer)?);
+    // 规则集先加载：DNS 分流表和路由规则都引用它们（docs/design/rule-set.md）
+    let rule_sets = RuleSets::load(&config.rule_sets, config.resource_dir.as_deref())?;
+    let dns = Arc::new(Dns::with_rule_sets(
+        &config.dns,
+        &config.limits,
+        dialer,
+        &rule_sets,
+    )?);
 
     let checker = Arc::new(Checker::default());
     let (outbounds, groups) =
@@ -137,7 +145,7 @@ fn build_with(
     }
     check_fake_ip(&dns.fake_nets(), &tuns, hosted)?;
     for (i, c) in config.route.rules.iter().enumerate() {
-        let rule = build_rule(c, i + 1, &outbound, &check_inbound)
+        let rule = build_rule(c, i + 1, &outbound, &check_inbound, &rule_sets)
             .with_context(|| format!("第 {} 条路由规则", i + 1))?;
         rules.push(rule);
     }
@@ -414,7 +422,13 @@ fn system_dns_rule(tag: &str, address: &[IpNet]) -> anyhow::Result<Rule> {
         ip_cidr,
         ..Default::default()
     };
-    Rule::new(&matcher, None, Some(Action::HijackDns), "system-dns".into())
+    Rule::new(
+        &matcher,
+        Vec::new(),
+        None,
+        Some(Action::HijackDns),
+        "system-dns".into(),
+    )
 }
 
 /// 检查 TUN 入站的设置。`hosted`：托管模式，路由、DNS 由 App 按内核给的设置（`Config::hosted_tun`）装进系统。
@@ -526,10 +540,14 @@ fn build_rule(
     number: usize,
     outbound: &impl Fn(&str) -> anyhow::Result<Outbound>,
     check_inbound: &impl Fn(&str) -> anyhow::Result<()>,
+    rule_sets: &RuleSets,
 ) -> anyhow::Result<Rule> {
     for tag in &c.matcher.inbound {
         check_inbound(tag)?;
     }
+    let sets = rule_sets
+        .get(&c.matcher.rule_set)
+        .context("match.rule-set")?;
     let override_dst = match &c.override_dst {
         Some(dst) => Some(Address::parse(dst).context("override")?),
         None => None,
@@ -564,7 +582,7 @@ fn build_rule(
         }
     }
     let label = crate::route::label(number, &c.matcher);
-    Rule::new(&c.matcher, override_dst, action, label)
+    Rule::new(&c.matcher, sets, override_dst, action, label)
 }
 
 #[cfg(test)]

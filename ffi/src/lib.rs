@@ -174,6 +174,15 @@ fn parse_config(text: &str) -> anyhow::Result<spectra::Config> {
     spectra::Config::parse_with(text, &ne_defaults(cfg!(target_os = "ios")))
 }
 
+/// 同 [`parse_config`]，再带上资源目录（规则集的 `path` 相对它，docs/design/rule-set.md 第 6 节），NULL 时没有。
+fn parse_config_in(text: &str, resource_dir: Option<&str>) -> anyhow::Result<spectra::Config> {
+    let mut defaults = ne_defaults(cfg!(target_os = "ios"));
+    if let Some(dir) = resource_dir {
+        defaults = defaults.with_resource_dir(dir);
+    }
+    spectra::Config::parse_with(text, &defaults)
+}
+
 /// 宿主保存的分组选择，启动和离线预览共用。坏了当作没有（docs/design/groups.md 第 7 节），不让内核起不来。
 fn parse_selections(text: Option<&str>) -> spectra::Selections {
     let Some(text) = text else {
@@ -244,16 +253,18 @@ pub unsafe extern "C" fn spectra_config_mode(
 // ---------- 网卡设置 ----------
 
 /// # Safety
-/// `config` 指向 NUL 结尾的字符串；`err` 为 NULL 或可写。
+/// `config` 指向 NUL 结尾的字符串；`resource_dir` 为 NULL 或指向 NUL 结尾的字符串；`err` 为 NULL 或可写。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn spectra_tun_settings(
     config: *const c_char,
+    resource_dir: *const c_char,
     err: *mut *mut c_char,
 ) -> *mut c_char {
     let result = guard(|| {
         // SAFETY: 调用方保证
         let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
-        let tun = parse_config(text)?.hosted_tun()?;
+        // SAFETY: 调用方保证
+        let tun = parse_config_in(text, unsafe { opt_str(resource_dir) }?)?.hosted_tun()?;
         let nets = |nets: &[IpNet], v6: bool| -> Vec<serde_json::Value> {
             nets.iter()
                 .filter(|n| n.addr().is_ipv6() == v6)
@@ -342,12 +353,13 @@ mod instance {
     }
 
     /// # Safety
-    /// `config` 指向 NUL 结尾的字符串；`selections`、`mode` 为 NULL 或指向 NUL 结尾的字符串；
+    /// `config` 指向 NUL 结尾的字符串；`resource_dir`、`selections`、`mode` 为 NULL 或指向 NUL 结尾的字符串；
     /// `tun_fd` 是打开的 fd，调用期间有效；`err` 为 NULL 或可写；
     /// `exit_ctx` 由调用方保证在 `on_exit` 调用期间可用。
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn spectra_start(
         config: *const c_char,
+        resource_dir: *const c_char,
         selections: *const c_char,
         mode: *const c_char,
         tun_fd: i32,
@@ -362,7 +374,8 @@ mod instance {
         let result = guard(|| {
             // SAFETY: 调用方保证
             let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
-            let config = parse_config(text)?;
+            // SAFETY: 调用方保证
+            let config = parse_config_in(text, unsafe { opt_str(resource_dir) }?)?;
             // SAFETY: 调用方保证
             let selections = parse_selections(unsafe { opt_str(selections) }?);
             // SAFETY: 调用方保证
@@ -764,7 +777,7 @@ route: { final: direct }";
     fn tun_settings() {
         let config = CString::new(CONFIG).unwrap();
         let mut err = ptr::dangling_mut::<c_char>();
-        let json = unsafe { spectra_tun_settings(config.as_ptr(), &mut err) };
+        let json = unsafe { spectra_tun_settings(config.as_ptr(), ptr::null(), &mut err) };
         assert!(err.is_null(), "成功时清空 err");
         let json: serde_json::Value = serde_json::from_str(&take(json)).unwrap();
         assert_eq!(
@@ -783,11 +796,35 @@ route: { final: direct }";
         );
 
         let bad = CString::new(CONFIG.replace("auto-route: true", "strict-route: true")).unwrap();
-        let json = unsafe { spectra_tun_settings(bad.as_ptr(), &mut err) };
+        let json = unsafe { spectra_tun_settings(bad.as_ptr(), ptr::null(), &mut err) };
         assert!(json.is_null());
         assert!(take(err).contains("strict-route"));
         // err 为 NULL 时不写
-        assert!(unsafe { spectra_tun_settings(ptr::null(), ptr::null_mut()) }.is_null());
+        assert!(
+            unsafe { spectra_tun_settings(ptr::null(), ptr::null(), ptr::null_mut()) }.is_null()
+        );
+    }
+
+    /// 规则集的 path 相对传进来的资源目录；没传时只能用 inline。
+    #[test]
+    fn tun_settings_resource_dir() {
+        let dir = std::env::temp_dir().join(format!("spectra-ffi-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rules"), "spectra-rule-set 1\ndomain a.test\n").unwrap();
+        let text = CONFIG.replace(
+            "route: { final: direct }",
+            "rule-sets: [{ tag: a, path: a.rules }]\nroute: { final: direct, rules: [{ match: { rule-set: a }, outbound: direct }] }",
+        );
+        let config = CString::new(text).unwrap();
+        let root = CString::new(dir.to_str().unwrap()).unwrap();
+        let mut err = ptr::null_mut();
+        let json = unsafe { spectra_tun_settings(config.as_ptr(), root.as_ptr(), &mut err) };
+        assert!(err.is_null());
+        take(json);
+        let json = unsafe { spectra_tun_settings(config.as_ptr(), ptr::null(), &mut err) };
+        assert!(json.is_null());
+        assert!(take(err).contains("只能用 inline"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 离线预览：保存的选择生效；选择坏了当作没有；配置错了报错。
@@ -845,6 +882,7 @@ route: { final: proxy }";
         let instance = unsafe {
             spectra_start(
                 config.as_ptr(),
+                ptr::null(),
                 ptr::null(),
                 ptr::null(),
                 -1,

@@ -48,6 +48,8 @@ smoltcp = { version = "0.13", default-features = false, features = ["std", "medi
 # 规则的 domain-regex：线性时间；同一条规则的正则合成 RegexSet 一次判完。只要惰性 DFA 和字面量预筛，
 # 不要 Unicode 数据（域名是 ASCII），也不要只对捕获组有用的引擎（docs/design/domain-match.md 第 4 节）
 regex = { version = "1.13.1", default-features = false, features = ["std", "perf-dfa", "perf-literal"] }
+# 规则集里大量 domain-keyword 编成一个自动机（regex 的 perf-literal 已经带进来，docs/design/rule-set.md 第 5 节）
+aho-corasick = { version = "1.1.5", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # 测试用的 trojan 服务端：现签证书（rcgen），rustls 的 TLS 服务端，独立实现的 ws（tungstenite）

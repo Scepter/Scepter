@@ -8,6 +8,7 @@
 //! 路由可以修改 Metadata，但不碰网络：执行动作是 Tunnel 的事。
 
 use std::fmt::{self, Write as _};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use ipnet::IpNet;
@@ -18,6 +19,7 @@ use crate::dns::{Dns, Purpose, Query, RecordType};
 use crate::mode::{Mode, ModeCell, ModeInfo};
 use crate::outbound::Outbound;
 use crate::rule::{Common, any_of};
+use crate::ruleset::RuleSet;
 use crate::session::{Address, Metadata, Network};
 
 /// 一条规则命中后做什么。
@@ -105,6 +107,12 @@ pub struct Rule {
     network: Vec<Network>,
     port: Vec<u16>,
     ip_cidr: Vec<IpNet>,
+    /// `ip_cidr` 里出现过的地址族，加载时算好（目标是 IP 时不用每次扫一遍）。
+    ip_families: (bool, bool),
+    /// `rule-set` 引用的集合：一个独立的条件，任何一个集合的任何一个条目命中就算（docs/design/rule-set.md 4.1）。
+    sets: Vec<Arc<RuleSet>>,
+    /// 这些集合里有没有 IPv4、IPv6 网段：域名都没命中时，只为有的地址族解析。
+    set_families: (bool, bool),
     /// 命中时先把目标改成这个地址（配置里的 `override`）。
     override_dst: Option<Address>,
     /// 没有就继续匹配。
@@ -211,6 +219,21 @@ impl Router {
     }
 }
 
+/// 一个需要 IP 的条件。
+struct IpCond<'r> {
+    /// 条件里出现过的（IPv4, IPv6）：只为这些地址族解析。
+    families: (bool, bool),
+    hit: &'r (dyn Fn(&IpAddr) -> bool + Sync),
+}
+
+/// 一组网段里出现过的地址族（IPv4, IPv6）。
+fn families(nets: &[IpNet]) -> (bool, bool) {
+    (
+        nets.iter().any(|n| n.addr().is_ipv4()),
+        nets.iter().any(|n| n.addr().is_ipv6()),
+    )
+}
+
 /// 一次路由过程中的状态。
 struct Context<'a> {
     meta: &'a mut Metadata,
@@ -228,67 +251,99 @@ impl Context<'_> {
         self.queried.clear();
     }
 
-    /// 目标 IP 有没有落在 `nets` 里：目标本来就是 IP 就直接判断；是域名就解析，结果记到 `meta.resolved`。
-    /// 只有规则真正需要 IP 时才会调用，这就是"惰性解析"。解析失败时不命中。
-    /// 解析出多个 IP 时，有一个命中就算命中（和 sing-box 一致）。
+    /// 一条规则的 IP 条件（手写的 `ip-cidr`、规则集的网段）是不是**都**满足：目标本来就是 IP 就直接判断；
+    /// 是域名就解析，结果记到 `meta.resolved`。只有规则真正需要 IP 时才会调用，这就是"惰性解析"。
+    /// 解析失败时不命中。解析出多个 IP 时，有一个命中就算这个条件命中（和 sing-box 一致），
+    /// 不同的条件可以由不同的 IP 满足。
     ///
-    /// 只查 `nets` 里出现过的地址族：只有 IPv4 网段的规则只要 A 记录（见 [`Dns::resolve`]）。
-    /// 后面的规则要另一种时再补查，和先查到的合在一起。
-    async fn ip_in(&mut self, nets: &[IpNet]) -> bool {
+    /// 先用已有的地址判断：已经满足的条件不为它多查。还没满足的条件里，有一个出现过的地址族都查过了，
+    /// 就确定不命中、不再查。其余的只查它们出现过、还没查过的地址族，合在一次里（A、AAAA 同时查）：
+    /// 只有 IPv4 网段的规则只要 A 记录（见 [`Dns::resolve`]），后面的规则要另一种时再补查，和先查到的合在一起。
+    async fn ip_all(&mut self, conds: &[IpCond<'_>]) -> bool {
         let domain = match &self.meta.dst {
-            Address::Ip(addr) => return nets.iter().any(|net| net.contains(&addr.ip())),
+            Address::Ip(addr) => {
+                let ip = addr.ip();
+                return conds.iter().all(|c| (c.hit)(&ip));
+            }
             Address::Domain(domain, _) => domain,
         };
-        let need: Vec<RecordType> = [(RecordType::A, false), (RecordType::Aaaa, true)]
+        let ips: &[IpAddr] = self.meta.resolved.as_ref().map_or(&[], |r| &r.ips);
+        let pending = |c: &&IpCond| !ips.iter().any(|ip| (c.hit)(ip));
+        if !conds.iter().any(|c| pending(&c)) {
+            return true;
+        }
+        // 还没查过的地址族（IPv4, IPv6）
+        let unqueried = |(v4, v6): (bool, bool)| {
+            (
+                v4 && !self.queried.contains(&RecordType::A),
+                v6 && !self.queried.contains(&RecordType::Aaaa),
+            )
+        };
+        if conds
+            .iter()
+            .filter(pending)
+            .any(|c| unqueried(c.families) == (false, false))
+        {
+            return false;
+        }
+        let union = conds.iter().filter(pending).fold((false, false), |a, c| {
+            (a.0 || c.families.0, a.1 || c.families.1)
+        });
+        let (v4, v6) = unqueried(union);
+        let need: Vec<RecordType> = [(RecordType::A, v4), (RecordType::Aaaa, v6)]
             .into_iter()
-            .filter(|&(rtype, v6)| {
-                !self.queried.contains(&rtype) && nets.iter().any(|n| n.addr().is_ipv6() == v6)
-            })
+            .filter(|&(_, want)| want)
             .map(|(rtype, _)| rtype)
             .collect();
-        if !need.is_empty() {
-            self.queried.extend(&need);
-            let query = Query {
-                domain,
-                inbound: Some(&self.meta.inbound),
-                purpose: Purpose::Route,
-                qtype: None,
-            };
-            let found = self.dns.resolve(&query, &need).await;
-            match &mut self.meta.resolved {
-                // 同一个查询选的是同一个服务器，合在一起；A 记录的还在前面
-                Some(resolved) => resolved.merge(found),
-                None => self.meta.resolved = Some(found),
-            }
-            // 还缺的是一次都没查过的那种。查过、失败了的不算缺：拨号复用时查不到地址就照常重新解析
-            let queried = &self.queried;
-            if let Some(resolved) = &mut self.meta.resolved {
-                resolved.missing = [RecordType::A, RecordType::Aaaa]
-                    .into_iter()
-                    .find(|r| !queried.contains(r));
-            }
+        self.queried.extend(&need);
+        let query = Query {
+            domain,
+            inbound: Some(&self.meta.inbound),
+            purpose: Purpose::Route,
+            qtype: None,
+        };
+        let found = self.dns.resolve(&query, &need).await;
+        match &mut self.meta.resolved {
+            // 同一个查询选的是同一个服务器，合在一起；A 记录的还在前面
+            Some(resolved) => resolved.merge(found),
+            None => self.meta.resolved = Some(found),
         }
-        self.meta.resolved.as_ref().is_some_and(|r| {
-            r.ips
-                .iter()
-                .any(|ip| nets.iter().any(|net| net.contains(ip)))
-        })
+        // 还缺的是一次都没查过的那种。查过、失败了的不算缺：拨号复用时查不到地址就照常重新解析
+        let queried = &self.queried;
+        let Some(resolved) = &mut self.meta.resolved else {
+            unreachable!("刚写进去")
+        };
+        resolved.missing = [RecordType::A, RecordType::Aaaa]
+            .into_iter()
+            .find(|r| !queried.contains(r));
+        conds
+            .iter()
+            .all(|c| resolved.ips.iter().any(|ip| (c.hit)(ip)))
     }
 }
 
 impl Rule {
     /// `label` 是显示用的名字：用户的规则用 [`label`] 生成，内置的规则是它的名字（比如 `system-dns`）。
+    /// `sets` 是 `m.rule_set` 引用的集合，由 config::build 找好。
     pub fn new(
         m: &MatchConfig,
+        sets: Vec<Arc<RuleSet>>,
         override_dst: Option<Address>,
         action: Option<Action>,
         label: String,
     ) -> anyhow::Result<Self> {
+        let set_families = sets
+            .iter()
+            .map(|s| s.families())
+            .fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1));
         Ok(Rule {
             common: Common::new(&m.inbound, m.domains())?,
             network: m.network.clone(),
             port: m.port.clone(),
             ip_cidr: m.ip_cidr.clone(),
+            ip_families: families(&m.ip_cidr),
+            sets,
+            set_families,
             override_dst,
             action,
             label: label.into(),
@@ -322,8 +377,29 @@ impl Rule {
         {
             return false;
         }
+        // 规则集先看所有集合的域名条目：有一个命中，集合条件就满足了，不为它解析
+        let sets_need_ip = !self.sets.is_empty()
+            && !domain.is_some_and(|d| self.sets.iter().any(|s| s.matches_domain(d)));
+        if sets_need_ip && self.set_families == (false, false) {
+            return false;
+        }
         // 最后才判断 IP：只有前面的条件都满足，才值得为它解析
-        self.ip_cidr.is_empty() || ctx.ip_in(&self.ip_cidr).await
+        let cidr = |ip: &IpAddr| self.ip_cidr.iter().any(|net| net.contains(ip));
+        let sets = |ip: &IpAddr| self.sets.iter().any(|s| s.contains_ip(*ip));
+        let cidr = (!self.ip_cidr.is_empty()).then_some(IpCond {
+            families: self.ip_families,
+            hit: &cidr,
+        });
+        let sets = sets_need_ip.then_some(IpCond {
+            families: self.set_families,
+            hit: &sets,
+        });
+        // 最多两个条件，不为它分配
+        match (cidr, sets) {
+            (None, None) => true,
+            (Some(c), None) | (None, Some(c)) => ctx.ip_all(&[c]).await,
+            (Some(a), Some(b)) => ctx.ip_all(&[a, b]).await,
+        }
     }
 }
 
@@ -351,6 +427,7 @@ pub fn label(number: usize, m: &MatchConfig) -> String {
     add(&mut label, "domain-regex", &m.domain_regex);
     add(&mut label, "ip-cidr", &m.ip_cidr);
     add(&mut label, "port", &m.port);
+    add(&mut label, "rule-set", &m.rule_set);
     if label.len() > LABEL_LIMIT {
         let mut end = LABEL_LIMIT - '…'.len_utf8();
         while !label.is_char_boundary(end) {
@@ -383,6 +460,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(label(3, &m), "#3 domain=a.test,b.test,c.test,… port=443");
+        let sets = MatchConfig {
+            port: vec![443],
+            rule_set: vec!["cn".into(), "ads".into()],
+            ..Default::default()
+        };
+        assert_eq!(label(2, &sets), "#2 port=443 rule-set=cn,ads");
         let fields = MatchConfig {
             domain_keyword: vec!["cdn".into()],
             domain_wildcard: vec!["*.a.test".into()],

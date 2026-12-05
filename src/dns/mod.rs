@@ -63,6 +63,7 @@ use crate::config::{
 use crate::dial::{Budget, Dialer};
 use crate::outbound::{Outbound, WeakOutbound};
 use crate::rule::{Common, any_of};
+use crate::ruleset::{RuleSet, RuleSets};
 use crate::session::Address;
 use crate::transport::tls;
 
@@ -331,6 +332,8 @@ impl Resolved {
 /// 分流表里的一条规则。
 struct Rule {
     common: Common,
+    /// `rule-set`：查询名在这些集合的域名部分里（docs/design/rule-set.md 4.2）。
+    sets: Vec<Arc<RuleSet>>,
     purpose: Vec<PurposeConfig>,
     outbound: Vec<String>,
     qtype: Vec<u16>,
@@ -338,9 +341,22 @@ struct Rule {
 }
 
 impl Rule {
-    fn new(config: &DnsRuleConfig, servers: &HashMap<String, Arc<Server>>) -> anyhow::Result<Self> {
+    fn new(
+        config: &DnsRuleConfig,
+        servers: &HashMap<String, Arc<Server>>,
+        rule_sets: &RuleSets,
+    ) -> anyhow::Result<Self> {
         let m = &config.matcher;
         let server = find(servers, &config.server)?;
+        let sets = rule_sets.get(&m.rule_set).context("match.rule-set")?;
+        // 选上游时还没有回答，只能看集合的域名部分；一个域名条目都没有的集合永远不会命中
+        if let Some((i, set)) = sets.iter().enumerate().find(|(_, s)| !s.has_domain()) {
+            bail!(
+                "match.rule-set 第 {} 项：规则集 `{}` 只有网段，DNS 规则只看域名条目（选上游时还没有 IP）",
+                i + 1,
+                set.tag()
+            );
+        }
         let client_only = m.purpose == [PurposeConfig::Client];
         if !m.qtype.is_empty() && !client_only {
             bail!("写了 qtype 就要写 purpose: client（只有客户端的查询带着记录类型）");
@@ -356,6 +372,7 @@ impl Rule {
         }
         Ok(Rule {
             common: Common::new(&m.inbound, m.domains())?,
+            sets,
             purpose: m.purpose.clone(),
             outbound: m.outbound.clone(),
             qtype: m.qtype.iter().map(|t| t.code()).collect(),
@@ -369,11 +386,13 @@ impl Rule {
             Purpose::Dial(outbound) | Purpose::Node(outbound) => Some(outbound),
             _ => None,
         };
+        // 便宜的先判，规则集（可能是大名单）最后
         self.common.matches(query.inbound, Some(query.domain))
             && any_of(&self.purpose, |&p| p == query.purpose.kind())
             && any_of(&self.qtype, |&t| Some(t) == query.qtype)
             && (self.outbound.is_empty()
                 || outbound.is_some_and(|o| self.outbound.iter().any(|t| t == o)))
+            && (self.sets.is_empty() || self.sets.iter().any(|s| s.matches_domain(query.domain)))
     }
 }
 
@@ -418,7 +437,19 @@ struct Upstream {
 }
 
 impl Dns {
+    /// 没有规则集时（测试里）。
+    #[cfg(test)]
     pub fn new(config: &DnsConfig, limits: &LimitsConfig, dialer: &Dialer) -> anyhow::Result<Self> {
+        Self::with_rule_sets(config, limits, dialer, &RuleSets::default())
+    }
+
+    /// `rule_sets` 是加载好的规则集，分流表的 `rule-set` 在里面找。
+    pub fn with_rule_sets(
+        config: &DnsConfig,
+        limits: &LimitsConfig,
+        dialer: &Dialer,
+        rule_sets: &RuleSets,
+    ) -> anyhow::Result<Self> {
         let mut servers = HashMap::new();
         let mut fake = None;
         for c in &config.servers {
@@ -442,7 +473,8 @@ impl Dns {
             .iter()
             .enumerate()
             .map(|(i, r)| {
-                Rule::new(r, &servers).with_context(|| format!("第 {} 条 DNS 规则", i + 1))
+                Rule::new(r, &servers, rule_sets)
+                    .with_context(|| format!("第 {} 条 DNS 规则", i + 1))
             })
             .collect::<anyhow::Result<_>>()?;
         let final_server = find(&servers, &config.final_server)?;
@@ -1555,7 +1587,74 @@ dns:
     fn try_dns(yaml: &str) -> anyhow::Result<Dns> {
         let text = format!("{yaml}\ninbounds: []\noutbounds: []\nroute: {{ final: x }}");
         let config = Config::parse(&text).unwrap();
-        Dns::new(&config.dns, &config.limits, &Dialer::default())
+        let sets = RuleSets::load(&config.rule_sets, None)?;
+        Dns::with_rule_sets(&config.dns, &config.limits, &Dialer::default(), &sets)
+    }
+
+    /// rule-set 只看集合的域名部分，和其他条件"且"；只有网段的集合不能用在 DNS 规则里。
+    #[test]
+    fn pick_rule_set() {
+        let dns = try_dns(
+            r#"
+rule-sets:
+  - tag: office
+    inline: |
+      spectra-rule-set 1
+      domain +.office.test
+      domain-keyword corp
+      ip-cidr 10.0.0.0/8
+  - tag: other
+    inline: |
+      spectra-rule-set 1
+      domain other.test
+dns:
+  servers:
+    - { tag: local, address: "udp://223.5.5.5" }
+    - { tag: remote, address: "udp://1.1.1.1" }
+  rules:
+    - match: { purpose: client, rule-set: office }
+      server: local
+    - match: { rule-set: [office, other], domain: other.test }
+      server: local
+  final: remote
+"#,
+        )
+        .unwrap();
+        let pick = |domain, purpose| {
+            let q = Query {
+                domain,
+                inbound: None,
+                purpose,
+                qtype: None,
+            };
+            dns.pick(&q).tag.clone()
+        };
+        assert_eq!(pick("a.office.test", Purpose::Client), "local");
+        assert_eq!(pick("mycorp.example", Purpose::Client), "local");
+        assert_eq!(
+            pick("a.office.test", Purpose::Route),
+            "remote",
+            "purpose 不符"
+        );
+        assert_eq!(pick("other.test", Purpose::Route), "local", "两个集合是或");
+        assert_eq!(pick("10.1.2.3", Purpose::Client), "remote", "网段不参与");
+
+        let e = try_dns(
+            "rule-sets: [{ tag: ips, inline: \"spectra-rule-set 1\\nip-cidr 10.0.0.0/8\" }]\ndns:\n  servers: [{ tag: up, address: 'udp://1.1.1.1' }]\n  rules: [{ match: { rule-set: ips }, server: up }]\n  final: up",
+        )
+        .err()
+        .expect("只有网段的集合要报错");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("第 1 条 DNS 规则") && e.contains("第 1 项：规则集 `ips` 只有网段"),
+            "{e}"
+        );
+        let e = try_dns(
+            "dns:\n  servers: [{ tag: up, address: 'udp://1.1.1.1' }]\n  rules: [{ match: { rule-set: nope }, server: up }]\n  final: up",
+        )
+        .err()
+        .expect("不存在的集合要报错");
+        assert!(format!("{e:#}").contains("规则集 `nope` 不存在"));
     }
 
     const FAKE: &str = r#"

@@ -7,6 +7,7 @@
 #   domain：example.com 只匹配它本身；+.example.com 匹配它本身和所有子域名
 #   domain-keyword：域名里含有这段文字；domain-wildcard：通配符，* 任意多个字符、? 一个字符（都可以是点），要匹配整个域名；
 #   domain-regex：正则，不分大小写，不自动加 ^…$。这四个域名字段之间是"或"，再和其他字段"且"（docs/design/domain-match.md）
+#   rule-set：引用下面 rule-sets 里的名单，名单里任何一条命中就算；和其他字段（包括上面的域名字段）"且"
 
 dns:
   servers:
@@ -33,6 +34,8 @@ dns:
     #   server: fake
     - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"], domain-keyword: alicdn }
       server: local
+    - match: { rule-set: private }
+      server: local             # DNS 规则只看名单里的域名条目（网段不参与）
     - match: { inbound: dns-in, purpose: client }
       server: local             # 从 dns-in 进来的查询都问 local
     - match: { purpose: dial, outbound: direct }
@@ -135,10 +138,28 @@ outbounds:
 #     #   - { network: icmp }            # 本端地址的 ping 本地回答
 # route 里：- { match: { inbound: office-wg, port: 8443 }, override: '127.0.0.1:8443', outbound: direct }
 
+# 规则集（docs/design/rule-set.md）：具名的域名、网段名单，路由规则和 DNS 分流表用 rule-set 引用
+# 名单格式：第一个有效行是 spectra-rule-set 1，之后每行"字段 值"，字段是
+#   domain、domain-keyword、domain-wildcard、domain-regex（写法同 match）、ip-cidr（要写前缀长度）；# 开头的行是注释
+# 来源二选一：inline 直接写；path 是文件，相对这个配置文件所在的目录（iOS 上是 App 的共享目录 Library/Spectra/）
+rule-sets:
+  - tag: private
+    inline: |
+      spectra-rule-set 1
+      domain +.lan
+      domain +.local
+      ip-cidr 127.0.0.0/8
+      ip-cidr 10.0.0.0/8
+      ip-cidr 172.16.0.0/12
+      ip-cidr 192.168.0.0/16
+      ip-cidr fc00::/7
+  # - tag: cn
+  #   path: rules/cn.rules
+
 route:
   # 从上往下匹配。写了 outbound 或 action 的规则命中就结束，两者只能写一个；
   # 只写 override 的规则改写目标后继续匹配
-  # 可以按 inbound、network（tcp、udp、icmp）、port、domain（还有 domain-keyword、domain-wildcard、domain-regex）、ip-cidr 匹配
+  # 可以按 inbound、network（tcp、udp、icmp）、port、domain（还有 domain-keyword、domain-wildcard、domain-regex）、ip-cidr、rule-set 匹配
   # TUN 收到的 ping（ICMP Echo）也走规则（docs/design/icmp.md）：交给 direct 真的 ping 出去，
   # 交给不能 ping 的代理节点回"主机不可达"；写了 port、override、hijack-dns 的规则对 ping 跳过
   rules:
@@ -166,8 +187,8 @@ route:
       outbound: direct
     # - match: { domain-wildcard: "*.googlevideo.com", domain-regex: '^img\d+\.example\.net$' }
     #   outbound: select
-    # 目标是域名时，走到这条才会解析（purpose=route，前面的规则命中就不解析）
-    - match: { ip-cidr: [127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, "fc00::/7"] }
+    # 规则集先比域名条目；都没命中、名单里有网段时才解析（purpose=route，只查名单里有的 IPv4/IPv6，前面的规则命中就不解析）
+    - match: { rule-set: private }
       outbound: direct
   final: select                 # 都没命中时用这个（可以是分组）
 
