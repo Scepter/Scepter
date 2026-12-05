@@ -37,7 +37,7 @@ concord 的连接表（owner 持有登记、关闭项带最终计数）；没有
 | `network`、`inbound`、`source` | 来自 `Metadata` |
 | `destination` | 客户端要去的地址（反查、改写之前）；ICMP 没有端口，`source`、`destination` 都只是 IP |
 | `echoId` | ping 的 Echo ID（`network` 是 `icmp` 时才有） |
-| `domain` | 目标是 IP 时反查到的域名：`fake-ip` 换回的（会替换目标）或 real-ip 的提示（只给规则用）。`domainSource` 是 `fake-ip` / `hint` |
+| `domain` | 目标是 IP 时反查到、嗅出的域名：`fake-ip` 换回的（会替换目标），real-ip 的提示或从首包嗅出的（只给规则用，[sniff.md](sniff.md)）。`domainSource` 是 `fake-ip` / `hint` / `tls` / `http` / `quic` |
 | `override` | 规则把目标改写成了什么（没改写时没有） |
 | `resolved` | 路由时为了匹配 IP 规则解析到的地址（最多 8 个）和回答的 DNS 服务器。**不是实际连的 IP**：direct 拨号可能另外解析，代理节点在远端解析 |
 | `rule` | 命中的终点规则：用户规则写成 `#序号 条件`（序号按配置顺序，从 1 开始，不算内置规则），`final`，内置的 `system-dns` |
@@ -50,7 +50,7 @@ concord 的连接表（owner 持有登记、关闭项带最终计数）；没有
 原因：`done`（正常结束）、`error`（带 `error`）、`closed`（被宿主关闭）、`idle`（UDP flow 空闲删掉）、
 `network-changed`（换网）、`stopped`（内核停止）、`rejected`（被规则拒绝，字节是 0/0，UDP 的下行也是已知的 0）。
 
-不做：嗅探（没有 SNI 嗅探就不填，不拿 hint 冒充）、进程归属（iOS 拿不到）、实际连上的对端地址。
+不做：进程归属（iOS 拿不到）、实际连上的对端地址。
 
 ## 3. 计数和关闭
 

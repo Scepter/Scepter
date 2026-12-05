@@ -35,6 +35,7 @@ mod route;
 mod rule;
 mod ruleset;
 mod session;
+mod sniff;
 mod transport;
 mod tunnel;
 

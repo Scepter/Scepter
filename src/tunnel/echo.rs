@@ -411,6 +411,8 @@ impl EchoSession {
                     Target::Reject(method) => Ok(Verdict::Reject { method, lease }),
                     // ICMP 跳过劫持规则（route.rs），不会走到这里
                     Target::Dns => Err(io::Error::other("ICMP 不能劫持成 DNS")),
+                    // ICMP 跳过嗅探规则（没有能嗅的协议），也不会走到这里
+                    Target::Sniff(_) => Err(io::Error::other("ICMP 不能嗅探")),
                     Target::Forward(picked) => {
                         let backend = match tunnel.echo_backend(&picked.node) {
                             Ok(backend) => backend,

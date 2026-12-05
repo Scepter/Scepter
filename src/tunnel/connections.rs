@@ -112,7 +112,7 @@ struct Info {
 /// 路由的结果，见 [`Tunnel::route`](super::Tunnel::route)。
 #[derive(Clone)]
 pub struct Route {
-    /// 目标是 IP 时反查到的域名，和它是怎么来的。
+    /// 目标是 IP 时反查到、嗅出的域名，和它是怎么来的。
     pub domain: Option<(Arc<str>, DomainSource)>,
     /// 规则改写后的目标（没改写是 None）。
     pub override_dst: Option<Address>,
@@ -130,6 +130,31 @@ pub enum DomainSource {
     FakeIp,
     /// real-ip 反查的提示，只给规则用。
     Hint,
+    /// 从首包嗅出的提示（docs/design/sniff.md），只给规则用：TLS 的 SNI、HTTP 的 Host、QUIC 的 SNI。
+    Tls,
+    Http,
+    Quic,
+}
+
+impl DomainSource {
+    /// 日志里的写法，和连接表里的一样。
+    pub fn name(self) -> &'static str {
+        match self {
+            DomainSource::FakeIp => "fake-ip",
+            DomainSource::Hint => "hint",
+            DomainSource::Tls => "tls",
+            DomainSource::Http => "http",
+            DomainSource::Quic => "quic",
+        }
+    }
+
+    pub fn sniffed(protocol: crate::sniff::Protocol) -> Self {
+        match protocol {
+            crate::sniff::Protocol::Tls => DomainSource::Tls,
+            crate::sniff::Protocol::Http => DomainSource::Http,
+            crate::sniff::Protocol::Quic => DomainSource::Quic,
+        }
+    }
 }
 
 /// 连接为什么结束。

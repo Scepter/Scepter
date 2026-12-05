@@ -73,7 +73,7 @@ inbounds:
     route-exclude: [192.168.0.0/16]   # 不进网卡的网段（要 auto-route）
     strict-route: false         # 网卡接不住的流量不让走：没有 IPv6 地址时禁 IPv6 等（要 auto-route，见 tun.md 4.0）
                                 # 更细的接管范围以后由 TUN 规则统一管理（见 tun.md）
-    sniff: true                 # 从 TLS/HTTP 中嗅探出域名
+                                # 嗅探写在路由规则里（sniff），不在入站上
 
   - tag: socks-in
     type: socks
@@ -93,7 +93,8 @@ inbounds:
 # 带 no-resolve 的规则只看匹配到它时已有的 IP，结果会受前面规则是否触发过解析的影响（见 README 4.5）。
 # 一条规则的结果是 outbound（交给某个出站），或者 action（特殊处理）。
 # 写了 outbound / action 的规则命中就结束；都没写的只修改连接，然后继续匹配。
-# 目前的修改项只有 override: host:port（改写目标，端口转发用），后面的规则看到新目标；不能和 action 一起写。
+# 修改项有 override: host:port（改写目标，端口转发用），后面的规则看到新目标；不能和 action 一起写。
+# 还有 sniff：目标是 IP 时从首包嗅出域名，只给后面的规则用（sniff.md）；不能和 outbound、action、override 一起写。
 route:
   rules:
     # direct 入站没有规则接住时会按目标直连回自己，形成环路
@@ -108,6 +109,12 @@ route:
     # 端口转发：只写 override 的规则改写目标后继续匹配，后面的规则看到的是新目标
     - match: { inbound: forward-in }
       override: example.com:80
+
+    # 嗅探（sniff.md）：目标是 IP 的连接读首包（TLS 的 SNI、HTTP 的 Host、QUIC Initial 里的 SNI），
+    # 嗅出的域名给后面的域名规则用，不改目标。timeout 默认 300ms，最长 2s；skip-domain 里的不认。
+    # 只嗅客户端先说话的端口：服务器先说话的协议（SMTP 等）会白等 timeout
+    - match: { inbound: tun-in, port: [80, 443] }
+      sniff: { protocol: [tls, http, quic], timeout: 300ms, skip-domain: [+.cloudflare-ech.com] }
 
     # 拒绝（reject.md）：default 尽快告诉客户端，drop 不回应。全局、直连模式下不生效
     - match: { rule-set: geosite:category-ads-all }

@@ -1694,6 +1694,91 @@ route: {{ final: direct }}",
         }
     }
 
+    /// 对端主动的 TCP 嗅探后才被拒绝（`default`）：发 RST，不是 FIN（docs/design/sniff.md 4.1）。
+    #[tokio::test]
+    async fn accept_reset_after_sniff() {
+        let port = {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: direct, type: direct }}]
+endpoints:
+  - tag: wg
+    type: wireguard
+    address: [10.77.0.2/32]
+    private-key: '{}'
+    listen-port: {port}
+    peers:
+      - public-key: '{}'
+        allowed-ips: [10.77.0.9/32]
+    accept:
+      - {{ network: tcp, port: 8080 }}
+route:
+  rules:
+    - {{ match: {{ network: tcp }}, sniff: {{ protocol: http }} }}
+    - {{ match: {{ domain: blocked.test }}, action: reject }}
+  final: direct",
+            fake::private_b64(fake::OURS),
+            fake::public_b64(fake::THEIRS)
+        );
+        let config = Config::parse(&text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let wg = tunnel.endpoints().pop().unwrap();
+        let serving = tokio::spawn(super::super::wgaccept::serve(wg.clone(), tunnel.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut peer = fake::Peer::new().await;
+        peer.connect_to(SocketAddr::from(([127, 0, 0, 1], port)));
+        let tcp_of = |packet: &[u8]| {
+            let headers = PacketHeaders::from_ip_slice(packet).unwrap();
+            match headers.transport {
+                Some(etherparse::TransportHeader::Tcp(tcp)) => tcp,
+                _ => panic!("不是 TCP"),
+            }
+        };
+
+        let mut syn = Vec::new();
+        PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+            .tcp(40000, 8080, 1000, 65535)
+            .syn()
+            .write(&mut syn, &[])
+            .unwrap();
+        peer.send(&syn).await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+            .await
+            .unwrap();
+        let syn_ack = tcp_of(&reply);
+        assert!(syn_ack.syn && syn_ack.ack);
+
+        let request = b"GET / HTTP/1.1\r\nHost: blocked.test\r\n\r\n";
+        let mut data = Vec::new();
+        PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+            .tcp(40000, 8080, 1001, 65535)
+            .ack(syn_ack.sequence_number.wrapping_add(1))
+            .psh()
+            .write(&mut data, request)
+            .unwrap();
+        peer.send(&data).await;
+        let reset = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let tcp = tcp_of(&peer.recv().await);
+                assert!(!tcp.fin, "应该是 RST，不是 FIN");
+                if tcp.rst {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(reset.is_ok(), "收到 RST");
+        assert_eq!(tunnel.stats().route_rejects, 1);
+        serving.abort();
+        for task in wg.shutdown() {
+            let _ = task.await;
+        }
+    }
+
     /// ping：Echo Request 从本端地址发出，ID 由端点分；对端的 Echo Reply 交回去。
     #[tokio::test]
     async fn echo_through_tunnel() {

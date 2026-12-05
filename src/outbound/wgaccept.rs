@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use super::wireguard::WireGuard;
 use crate::config::AcceptConfig;
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::{ReplyKind, Tunnel};
+use crate::tunnel::{RejectedAfterSniff, ReplyKind, Tunnel};
 
 /// 对端主动新建的包最多排多少个。
 const QUEUE: usize = 256;
@@ -236,7 +236,12 @@ fn handle(
                     let mut meta =
                         Metadata::new(tag, Network::Tcp, remote, Address::from_ip(dst, port));
                     let connected = tunnel.connect(&mut meta).await?;
-                    tunnel.serve(&meta, connected, &mut stream).await
+                    let served = tunnel.serve(&mut meta, connected, &mut stream).await;
+                    // 和系统 TCP 的入站一样，嗅探后才被拒绝的发 RST（RejectedAfterSniff）
+                    if served.as_ref().is_err_and(RejectedAfterSniff::is) {
+                        stream.reset();
+                    }
+                    served
                 }
                 .await;
                 if let Err(e) = result {

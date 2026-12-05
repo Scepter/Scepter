@@ -21,6 +21,7 @@ pub(crate) use self::connections::{Handle, Registration};
 pub use self::echo::{EchoEvent, EchoRequest, EchoSession};
 pub use self::udp::{ReplyKind, UdpSession, unreachable_allowed};
 
+use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -40,8 +41,9 @@ use crate::dial::{Budget, Stream};
 use crate::dns::{Dns, Reversed, Via};
 use crate::health::{Checker, Key};
 use crate::outbound::{Group, Outbound, Picked};
-use crate::route::{Action, RejectMethod, Router};
+use crate::route::{Action, RejectMethod, Resume, Router, Verdict};
 use crate::session::{Address, Metadata};
+use crate::sniff::{Found, Protocols, Sniffed};
 
 /// 从开始路由到连接建立，最多花多久。
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -121,6 +123,33 @@ pub(crate) enum Target {
     Dns,
     /// 被规则拒绝。
     Reject(RejectMethod),
+    /// 走到了嗅探规则，还没裁定：读到首包后 [`Tunnel::resume_until`]（docs/design/sniff.md 第 4 节）。
+    Sniff(Box<Paused>),
+}
+
+/// 停在嗅探规则的路由。
+pub struct Paused {
+    resume: Resume,
+    trail: Trail,
+}
+
+impl Paused {
+    /// 要嗅的协议（已经按连接的网络筛过）。
+    pub fn protocols(&self) -> Protocols {
+        self.resume.protocols
+    }
+
+    /// 首包最多等多久。
+    pub fn timeout(&self) -> Duration {
+        self.resume.rule.timeout
+    }
+}
+
+/// 路由过程中给连接表和日志记下的：客户端原来的目标，反查、嗅出的域名，规则改写之前的目标。
+struct Trail {
+    original: Address,
+    restored: Address,
+    domain: Option<(Arc<str>, DomainSource)>,
 }
 
 /// 客户端将要和谁通信。
@@ -131,6 +160,9 @@ pub enum Peer {
     Dns,
     /// 被规则拒绝。`drop` 时带着等待（[`DropWait`]）；等待名额满了的已经改成 `default`。
     Reject(RejectMethod, Option<DropWait>),
+    /// 路由停在嗅探规则，还没拨号：[`Tunnel::serve`] 读首包、续判、拨号（docs/design/sniff.md 4.1）。
+    /// 带着路由开始时定的期限。
+    Sniff(Box<Paused>, tokio::time::Instant),
 }
 
 /// 一条 `reject: drop` 的 TCP 连接的等待，判决时就定下：名额、截止时间、换网通知都从判决起算，
@@ -417,6 +449,11 @@ impl Tunnel {
                 conn.end(Reason::Rejected);
                 Ok(Connected { peer, conn })
             }
+            // 还在连接中：serve 读首包、续判、拨号
+            Ok(peer @ Peer::Sniff(..)) => {
+                conn.fail(&"还没读到首包就结束了");
+                Ok(Connected { peer, conn })
+            }
             Ok(peer) => {
                 handle.established(true);
                 // 没走到 serve 就结束（比如 socks5 回复成功时客户端断了）算出错；serve 会改成实际的结果
@@ -457,6 +494,7 @@ impl Tunnel {
         let picked = match target {
             Target::Forward(picked) => picked,
             Target::Dns => return Ok(Peer::Dns),
+            Target::Sniff(paused) => return Ok(Peer::Sniff(paused, deadline)),
             Target::Reject(method) => {
                 self.count_reject(method);
                 if method == RejectMethod::Default {
@@ -551,8 +589,67 @@ impl Tunnel {
             }
         }
         // 规则 override 时会换掉目标，记下换之前的
-        let restored = meta.dst.clone();
-        let (action, rule) = self.router.route_in(meta, &self.dns, mode).await;
+        let trail = Trail {
+            original,
+            restored: meta.dst.clone(),
+            domain,
+        };
+        let verdict = self.router.route_in(meta, &self.dns, mode).await;
+        self.conclude(meta, conn, verdict, trail)
+    }
+
+    /// 嗅完了（`found` 是嗅出的域名，没嗅出是 None），从停下的地方接着路由，在 `deadline` 之前路由完。
+    /// 嗅出的域名记成提示（覆盖反查的），命中规则的 `skip-domain` 的不要（docs/design/sniff.md 第 3 节）。
+    pub(crate) async fn resume_until(
+        &self,
+        meta: &mut Metadata,
+        conn: &Handle,
+        paused: Box<Paused>,
+        found: Option<Found>,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<Target> {
+        let timed_out =
+            |dst: &Address| io::Error::new(io::ErrorKind::TimedOut, format!("连接 {dst} 超时"));
+        // 等首包时已经到了整个连接的期限：直接结束，不再选节点、记拒绝
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timed_out(&meta.dst));
+        }
+        let Paused { resume, mut trail } = *paused;
+        if let Some(found) = found.filter(|f| resume.rule.accepts(f)) {
+            let name: Arc<str> = found.domain.into();
+            meta.domain_hint = Some(name.clone());
+            trail.domain = Some((name, DomainSource::sniffed(found.protocol)));
+        }
+        let resumed = async {
+            let verdict = self.router.resume(meta, &self.dns, resume).await;
+            // 续判可能等了 DNS：期间被关闭、到期的不再选节点、记日志
+            if conn.close_requested() {
+                return Err(closed());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timed_out(&meta.dst));
+            }
+            self.conclude(meta, conn, verdict, trail)
+        };
+        tokio::time::timeout_at(deadline, resumed)
+            .await
+            .unwrap_or_else(|_| Err(timed_out(&meta.dst)))
+    }
+
+    /// 路由走完了一段：停在嗅探规则的原样交回去；裁定了的选节点，结果记进连接表和日志。
+    fn conclude(
+        &self,
+        meta: &Metadata,
+        conn: &Handle,
+        verdict: Verdict<'_>,
+        trail: Trail,
+    ) -> io::Result<Target> {
+        let (action, rule) = match verdict {
+            Verdict::Done(action, rule) => (action, rule),
+            Verdict::Sniff(resume) => {
+                return Ok(Target::Sniff(Box::new(Paused { resume, trail })));
+            }
+        };
         let target = match action {
             Action::Forward(outbound) => outbound.pick().and_then(|picked| {
                 // 从端点进来的又交回同一个端点：对端发给本端的包又发回隧道，绕圈。
@@ -570,8 +667,8 @@ impl Tunnel {
             Action::Reject(method) => Ok(Target::Reject(*method)),
         };
         let route = Route {
-            domain,
-            override_dst: (meta.dst != restored).then(|| meta.dst.clone()),
+            domain: trail.domain,
+            override_dst: (meta.dst != trail.restored).then(|| meta.dst.clone()),
             resolved: meta
                 .resolved
                 .as_ref()
@@ -584,12 +681,12 @@ impl Tunnel {
                     .map(|g| g.tag().to_string())
                     .chain([picked.node.tag.clone()])
                     .collect(),
-                Ok(Target::Dns | Target::Reject(_)) => vec![action.to_string()],
+                Ok(_) => vec![action.to_string()],
                 Err(_) => Vec::new(),
             },
         };
         if tracing::enabled!(tracing::Level::INFO) {
-            log_route(meta, &original, &route, action, &target);
+            log_route(meta, &trail.original, &route, action, &target);
         }
         conn.routed(route);
         target
@@ -599,7 +696,7 @@ impl Tunnel {
     /// 字节数按客户端这一侧算（[`Counted`]）。
     pub async fn serve<S>(
         &self,
-        meta: &Metadata,
+        meta: &mut Metadata,
         connected: Connected,
         client: &mut S,
     ) -> io::Result<()>
@@ -607,9 +704,46 @@ impl Tunnel {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let Connected { peer, mut conn } = connected;
+        // 停在嗅探的：读首包、续判、拨号。读出的字节之后回放给对端（或 DNS 劫持）
+        let mut first = Vec::new();
+        let peer = match peer {
+            Peer::Sniff(paused, deadline) => {
+                let handle = conn.handle().clone();
+                // 关闭请求放在前面：已经受理的关闭不再续判、记拒绝、拨号
+                let resolved = tokio::select! {
+                    biased;
+                    () = handle.closed() => Err(closed()),
+                    peer = self.sniff_and_dial(meta, &handle, paused, deadline, client, &mut first) => peer,
+                };
+                match resolved {
+                    Ok(peer @ Peer::Reject(..)) => {
+                        handle.rejected();
+                        conn.end(Reason::Rejected);
+                        // `default`：交给入站零 linger 关闭（RST），见 [`RejectedAfterSniff`]
+                        if let Peer::Reject(RejectMethod::Default, _) = peer {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                RejectedAfterSniff,
+                            ));
+                        }
+                        peer
+                    }
+                    Ok(peer) => {
+                        handle.established(true);
+                        peer
+                    }
+                    Err(e) => {
+                        conn.fail(&e);
+                        return Err(e);
+                    }
+                }
+            }
+            peer => peer,
+        };
         if let Peer::Reject(_, wait) = peer {
-            // connect 已经记成 rejected，被打断时改成相应的原因
+            // 已经记成 rejected，被打断时改成相应的原因
             if let Some(wait) = wait {
+                drop(first);
                 let handle = conn.handle().clone();
                 tokio::select! {
                     // 客户端发的数据读出来丢掉，不算流量
@@ -624,7 +758,8 @@ impl Tunnel {
         // 开始转发了：connect 预设的"还没开始转发"不再适用。被 abort（内核停止）时就按 done / stopped 记
         conn.end(Reason::Done);
         let handle = conn.handle().clone();
-        let mut client = Counted::new(client, &handle);
+        let mut client = Rewind::new(first, client);
+        let mut client = Counted::new(&mut client, &handle);
         let result = match peer {
             // 一边关闭写方向后，另一个方向继续转发，直到两边都结束
             Peer::Remote(mut remote) => tokio::select! {
@@ -639,12 +774,30 @@ impl Tunnel {
                 result = self.serve_dns(meta, &mut client) => result,
                 () = handle.closed() => Err(closed()),
             },
-            Peer::Reject(..) => unreachable!("上面处理过了"),
+            Peer::Reject(..) | Peer::Sniff(..) => unreachable!("上面处理过了"),
         };
         if let Err(e) = &result {
             conn.fail(e);
         }
         result
+    }
+
+    /// 读首包、嗅探，从停下的地方接着路由，再按结果拨号（docs/design/sniff.md 4.1）。读出的字节留在 `first` 里。
+    async fn sniff_and_dial<S: AsyncRead + Unpin>(
+        &self,
+        meta: &mut Metadata,
+        handle: &Handle,
+        paused: Box<Paused>,
+        deadline: tokio::time::Instant,
+        client: &mut S,
+        first: &mut Vec<u8>,
+    ) -> io::Result<Peer> {
+        let wait = (tokio::time::Instant::now() + paused.timeout()).min(deadline);
+        let found = read_first(client, paused.protocols(), wait, first).await?;
+        let target = self
+            .resume_until(meta, handle, paused, found, deadline)
+            .await?;
+        self.dial(meta, target, deadline).await
     }
 
     /// 在 TCP 上回答 DNS 查询（RFC 1035 4.2.2）：每个报文前面有 2 字节的长度。
@@ -680,6 +833,130 @@ impl Tunnel {
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS 应答写不出去"))??;
         }
+    }
+}
+
+/// 嗅探后才被拒绝（`default`）时 [`Tunnel::serve`] 返回的错误（包在 `ConnectionRefused` 里）：这时已经回复过客户端
+/// （socks5 的成功、TUN 的握手），入站零 linger 关闭，客户端看到 RST（[`RejectedAfterSniff::is`]）。
+#[derive(Debug)]
+pub struct RejectedAfterSniff;
+
+impl RejectedAfterSniff {
+    pub fn is(e: &io::Error) -> bool {
+        e.get_ref()
+            .is_some_and(|inner| inner.is::<RejectedAfterSniff>())
+    }
+}
+
+impl fmt::Display for RejectedAfterSniff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("嗅探后被规则拒绝")
+    }
+}
+
+impl std::error::Error for RejectedAfterSniff {}
+
+/// TCP 首包最多读这么多（docs/design/sniff.md 4.2）：一个最大的 TLS 记录连记录头。尽力而为，
+/// 拆成多个记录的超大 ClientHello 可能读不全，就当没嗅出。
+const SNIFF_LIMIT: usize = 5 + 16 * 1024;
+/// 首包缓冲一开始的大小：常见的 ClientHello、HTTP 请求头都放得下。
+const SNIFF_INITIAL: usize = 4 * 1024;
+
+/// 读客户端的首段数据，边读边嗅：嗅出、确定不是、读满、到 `wait`、读到 EOF 就停（后三种算没嗅出，
+/// 到 `wait` 才读到的也算）。
+/// 读出的字节都留在 `first` 里。读到 EOF 也不算出错：客户端可能只是关了写方向，还在等回应，
+/// 读出的字节照样转发，之后的 EOF 由转发处理。
+async fn read_first<S: AsyncRead + Unpin>(
+    client: &mut S,
+    protocols: Protocols,
+    wait: tokio::time::Instant,
+    first: &mut Vec<u8>,
+) -> io::Result<Option<Found>> {
+    use bytes::BufMut;
+    first.reserve(SNIFF_INITIAL);
+    while first.len() < SNIFF_LIMIT {
+        let room = SNIFF_LIMIT - first.len();
+        let mut limited = (&mut *first).limit(room);
+        match tokio::time::timeout_at(wait, client.read_buf(&mut limited)).await {
+            Err(_) | Ok(Ok(0)) => break,
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(e),
+        }
+        // 已经就绪的读会赶在时限之前返回：过了时限才到的字节照样转发，但不拿来嗅探，
+        // 结果不随调度先后变
+        if tokio::time::Instant::now() >= wait {
+            break;
+        }
+        match crate::sniff::stream(first, protocols) {
+            Sniffed::Found(found) => return Ok(Some(found)),
+            Sniffed::No => break,
+            Sniffed::More => {}
+        }
+    }
+    Ok(None)
+}
+
+/// 客户端那一端包一层：先读出嗅探时读走的字节，再读客户端。写原样交给客户端。
+struct Rewind<'a, S> {
+    first: Vec<u8>,
+    read: usize,
+    inner: &'a mut S,
+}
+
+impl<'a, S> Rewind<'a, S> {
+    fn new(first: Vec<u8>, inner: &'a mut S) -> Self {
+        Rewind {
+            // 什么也没读到时（服务器先说话）不留着预留的缓冲
+            first: if first.is_empty() { Vec::new() } else { first },
+            read: 0,
+            inner,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Rewind<'_, S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.read < this.first.len() {
+            let rest = &this.first[this.read..];
+            let n = rest.len().min(buf.remaining());
+            buf.put_slice(&rest[..n]);
+            this.read += n;
+            if this.read == this.first.len() {
+                this.first = Vec::new();
+                this.read = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut *this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<'_, S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        Pin::new(&mut *self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -721,10 +998,8 @@ fn log_route(
     target: &io::Result<Target>,
 ) {
     let mut dst = original.to_string();
-    match &route.domain {
-        Some((name, DomainSource::FakeIp)) => dst.push_str(&format!(" (fake-ip {name})")),
-        Some((name, DomainSource::Hint)) => dst.push_str(&format!(" (hint {name})")),
-        None => {}
+    if let Some((name, source)) = &route.domain {
+        dst.push_str(&format!(" ({} {name})", source.name()));
     }
     if let Some(to) = &route.override_dst {
         dst.push_str(&format!(" (override {to})"));
@@ -763,7 +1038,7 @@ route: { final: direct }";
         let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
         let serve = |tunnel: Arc<Tunnel>| {
             let addr = "127.0.0.1:1".parse().unwrap();
-            let meta = Metadata::new("in".into(), Network::Tcp, addr, Address::Ip(addr));
+            let mut meta = Metadata::new("in".into(), Network::Tcp, addr, Address::Ip(addr));
             let (mut client, client_end) = tokio::io::duplex(64);
             let (remote, remote_end) = tokio::io::duplex(64);
             tokio::spawn(async move {
@@ -773,7 +1048,7 @@ route: { final: direct }";
                     peer: Peer::Remote(Box::new(remote)),
                     conn: tunnel.connections.open(&meta, Arc::new(Notify::new())),
                 };
-                tunnel.serve(&meta, connected, &mut client).await
+                tunnel.serve(&mut meta, connected, &mut client).await
             })
         };
         let first = serve(tunnel.clone());
@@ -1165,6 +1440,93 @@ route:
         (action.to_string(), rule.to_string(), meta.dst)
     }
 
+    /// 嗅探规则（docs/design/sniff.md）：目标是 IP、网络对得上才停；续判时嗅出的提示参与后面的域名规则
+    /// （覆盖反查的），`skip-domain` 命中的不要；之后的嗅探规则不再停；目标是域名的不停。
+    /// 强制模式下嗅探规则不延长扫描范围。
+    #[tokio::test]
+    async fn route_stops_at_sniff() {
+        use crate::sniff::{Found, Protocol};
+        let tunnel = tunnel_with(
+            "127.0.0.1:1".parse().unwrap(),
+            "[{ match: { network: udp }, sniff: { protocol: quic } },
+              { match: { network: tcp }, sniff: { protocol: [tls, quic], skip-domain: +.cdn.test } },
+              { match: { domain: x.test }, outbound: a },
+              { match: { network: tcp }, sniff: { protocol: http } },
+              { match: { network: tcp, port: 1 }, outbound: b }]",
+        );
+        let conn = tunnel.connections.open(
+            &Metadata::new(
+                "in".into(),
+                Network::Tcp,
+                "127.0.0.1:1".parse().unwrap(),
+                Address::parse("1.1.1.1:443").unwrap(),
+            ),
+            Arc::new(Notify::new()),
+        );
+        let handle = conn.handle().clone();
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let paused = |dst: &str| {
+            Metadata::new(
+                "in".into(),
+                Network::Tcp,
+                "127.0.0.1:1".parse().unwrap(),
+                Address::parse(dst).unwrap(),
+            )
+        };
+        let found = |domain: &str| Found {
+            protocol: Protocol::Tls,
+            domain: domain.into(),
+        };
+        let chain = |target: &io::Result<Target>| match target {
+            Ok(Target::Forward(picked)) => picked.node.tag.clone(),
+            _ => panic!("应该交给出站"),
+        };
+
+        // 第一条只对 UDP：停在第二条，只嗅 TCP 上的 tls
+        let mut meta = paused("1.1.1.1:443");
+        let Ok(Target::Sniff(p)) = tunnel.route(&mut meta, &handle).await else {
+            panic!("应该停在嗅探")
+        };
+        assert_eq!(p.protocols(), [Protocol::Tls].into_iter().collect());
+        let target = tunnel
+            .resume_until(&mut meta, &handle, p, Some(found("x.test")), deadline)
+            .await;
+        assert_eq!(chain(&target), "a");
+        assert_eq!(meta.domain_hint.as_deref(), Some("x.test"));
+
+        // 没嗅出：后面的嗅探规则不再停，落到 final
+        let mut meta = paused("1.1.1.1:443");
+        let Ok(Target::Sniff(p)) = tunnel.route(&mut meta, &handle).await else {
+            panic!()
+        };
+        let target = tunnel
+            .resume_until(&mut meta, &handle, p, None, deadline)
+            .await;
+        assert_eq!(chain(&target), "c");
+
+        // skip-domain 命中：当没嗅出
+        let mut meta = paused("1.1.1.1:443");
+        let Ok(Target::Sniff(p)) = tunnel.route(&mut meta, &handle).await else {
+            panic!()
+        };
+        let target = tunnel
+            .resume_until(&mut meta, &handle, p, Some(found("a.cdn.test")), deadline)
+            .await;
+        assert_eq!(chain(&target), "c");
+        assert_eq!(meta.domain_hint, None);
+
+        // 目标是域名：不停
+        let mut meta = paused("x.test:443");
+        assert_eq!(chain(&tunnel.route(&mut meta, &handle).await), "a");
+
+        // 强制模式：嗅探规则不延长扫描范围，直接是模式的出站
+        tunnel.router.set_mode(Mode::Global);
+        let mut meta = paused("1.1.1.1:443");
+        assert_eq!(chain(&tunnel.route(&mut meta, &handle).await), "c");
+        tunnel.router.set_mode(Mode::Rule);
+        drop(conn);
+    }
+
     /// 强制模式：终点规则交给出站时换成模式的出站（global 默认 = final，direct 默认 = 第一个 direct 节点），
     /// 劫持照常；最后一条劫持之后的规则不看，不会为 ip-cidr 解析域名。
     #[tokio::test]
@@ -1426,7 +1788,10 @@ route:
         let connected = tunnel.connect(&mut meta).await.unwrap();
         assert_eq!(connected.rejected(), Some(RejectMethod::Default));
         let (mut client, _peer) = tokio::io::duplex(64);
-        tunnel.serve(&meta, connected, &mut client).await.unwrap();
+        tunnel
+            .serve(&mut meta, connected, &mut client)
+            .await
+            .unwrap();
 
         let page = tunnel.connections.read(0, 16, false);
         let info = page.connections.last().unwrap();
@@ -1491,7 +1856,7 @@ route:
                 let mut client = client;
                 let mut meta = connect_meta("x.test:1");
                 let connected = tunnel.connect(&mut meta).await.unwrap();
-                tunnel.serve(&meta, connected, &mut client).await
+                tunnel.serve(&mut meta, connected, &mut client).await
             });
             let writer = tokio::spawn(async move {
                 // 一直发数据也不续期
@@ -1518,7 +1883,10 @@ route:
         let mut meta = connect_meta("x.test:1");
         let connected = tunnel.connect(&mut meta).await.unwrap();
         let mut client = client;
-        tunnel.serve(&meta, connected, &mut client).await.unwrap();
+        tunnel
+            .serve(&mut meta, connected, &mut client)
+            .await
+            .unwrap();
         assert!(start.elapsed() < Duration::from_secs(1));
 
         // 被宿主关闭
@@ -1553,7 +1921,10 @@ route:
         tunnel.reset();
         let (mut client, _peer) = tokio::io::duplex(64);
         let start = tokio::time::Instant::now();
-        tunnel.serve(&meta, connected, &mut client).await.unwrap();
+        tunnel
+            .serve(&mut meta, connected, &mut client)
+            .await
+            .unwrap();
         assert_eq!(start.elapsed(), Duration::ZERO);
         let page = tunnel.connections.read(0, 16, false);
         assert_eq!(
@@ -1567,7 +1938,10 @@ route:
         let connected = tunnel.connect(&mut meta).await.unwrap();
         tokio::time::sleep(Duration::from_secs(20)).await;
         let start = tokio::time::Instant::now();
-        tunnel.serve(&meta, connected, &mut client).await.unwrap();
+        tunnel
+            .serve(&mut meta, connected, &mut client)
+            .await
+            .unwrap();
         assert_eq!(start.elapsed(), DROP_WAIT - Duration::from_secs(20));
     }
 
@@ -1702,7 +2076,7 @@ route:
         let (mut client, mut user) = tokio::io::duplex(64);
         let serving = {
             let tunnel = tunnel.clone();
-            tokio::spawn(async move { tunnel.serve(&meta, connected, &mut client).await })
+            tokio::spawn(async move { tunnel.serve(&mut meta, connected, &mut client).await })
         };
         user.write_all(b"hello").await.unwrap();
         let mut echo = [0u8; 5];
@@ -1751,7 +2125,7 @@ route:
         let (mut client, _user) = tokio::io::duplex(64);
         let serving = {
             let tunnel = tunnel.clone();
-            tokio::spawn(async move { tunnel.serve(&meta, connected, &mut client).await })
+            tokio::spawn(async move { tunnel.serve(&mut meta, connected, &mut client).await })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
         tunnel.connections().stopping();

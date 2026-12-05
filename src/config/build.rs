@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 use super::plan;
 use super::{
     ActionConfig, Config, InboundConfig, LimitsConfig, MatchConfig, OutboundConfig, RuleConfig,
-    TunConfig, tun_peer,
+    SniffConfig, TunConfig, tun_peer,
 };
 use crate::control::Selections;
 use crate::dial::{self, Dialer};
@@ -555,6 +555,9 @@ fn build_rule(
     if c.reject.is_some() && !matches!(c.action, Some(ActionConfig::Reject)) {
         bail!("reject 只能和 action: reject 一起写");
     }
+    if c.sniff.is_some() && (c.outbound.is_some() || c.action.is_some()) {
+        bail!("sniff 不能和 outbound、action 一起写：嗅出的域名只给后面的规则用");
+    }
     let action = match (&c.outbound, c.action) {
         (Some(tag), None) => Some(Action::Forward(outbound(tag)?)),
         // 改写对劫持、拒绝没有意义；想先改写再劫持，拆成两条
@@ -562,12 +565,20 @@ fn build_rule(
         (None, Some(ActionConfig::HijackDns)) => Some(Action::HijackDns),
         (None, Some(ActionConfig::Reject)) => Some(Action::Reject(c.reject.unwrap_or_default())),
         (Some(_), Some(_)) => bail!("outbound 和 action 只能写一个"),
-        (None, None) if override_dst.is_none() => {
-            bail!("规则什么都没做：要写 outbound、action 或 override")
+        (None, None) if override_dst.is_none() && c.sniff.is_none() => {
+            bail!("规则什么都没做：要写 outbound、action、override 或 sniff")
         }
         // 只修改连接，继续往下匹配
         (None, None) => None,
     };
+    if c.sniff.is_some() && override_dst.is_some() {
+        bail!("sniff 不能和 override 一起写：先后不清楚，要的话拆成两条");
+    }
+    let sniff = c
+        .sniff
+        .as_ref()
+        .map(|s| sniff_rule(s, &c.matcher.network))
+        .transpose()?;
     // 只写了 icmp 的规则配上这些就永远不会命中（ICMP 跳过它们，docs/design/icmp.md 第 2 节），多半是写错了
     let network = &c.matcher.network;
     if !network.is_empty() && network.iter().all(|&n| n == Network::Icmp) {
@@ -582,7 +593,36 @@ fn build_rule(
         }
     }
     let label = crate::route::label(number, &c.matcher);
-    Rule::new(&c.matcher, sets, override_dst, action, label)
+    Rule::new(&c.matcher, sets, override_dst, action, label).map(|r| r.with_sniff(sniff))
+}
+
+/// 规则的 `sniff`。协议和规则的 `network` 一个都对不上的（比如 `network: udp` 配 `tls`），这条规则永远不起作用，多半是写错了。
+fn sniff_rule(c: &SniffConfig, network: &[Network]) -> anyhow::Result<Arc<crate::sniff::Rule>> {
+    let protocols: crate::sniff::Protocols = c.protocol.iter().copied().collect();
+    let networks = if network.is_empty() {
+        &[Network::Tcp, Network::Udp][..]
+    } else {
+        network
+    };
+    if networks.iter().all(|&n| protocols.on(n).is_empty()) {
+        bail!("sniff 的 protocol 和规则的 network 对不上：tls、http 只对 tcp，quic 只对 udp");
+    }
+    let timeout = c.timeout.unwrap_or(crate::sniff::DEFAULT_TIMEOUT);
+    if timeout.is_zero() || timeout > crate::sniff::MAX_TIMEOUT {
+        bail!("sniff.timeout 要大于 0、不超过 2s");
+    }
+    let skip = crate::domain::DomainMatcher::new(crate::domain::DomainFields {
+        domain: &c.skip_domain,
+        keyword: &[],
+        wildcard: &[],
+        regex: &[],
+    })
+    .context("sniff.skip-domain")?;
+    Ok(Arc::new(crate::sniff::Rule {
+        protocols,
+        timeout,
+        skip,
+    }))
 }
 
 #[cfg(test)]
@@ -782,6 +822,48 @@ route: {route}"
             rule("{ match: { domain-glob: a }, outbound: direct }").is_err(),
             "不认识的字段"
         );
+    }
+
+    /// 嗅探规则（docs/design/sniff.md 第 2 节）：只能单独写；协议要和 network 对得上；时限有上下限。
+    #[test]
+    fn sniff_rules() {
+        let rule = |r: &str| build_yaml(&format!("{{ rules: [{r}], final: direct }}"));
+        let error = |r: &str| format!("{:#}", rule(r).err().expect("应该报错"));
+        assert!(rule("{ match: {}, sniff: { protocol: [tls, http, quic] } }").is_ok());
+        assert!(
+            rule("{ match: { network: tcp }, sniff: { protocol: tls, timeout: 1s, skip-domain: +.a.test } }")
+                .is_ok()
+        );
+        assert!(
+            error("{ match: {}, sniff: { protocol: tls }, outbound: direct }")
+                .contains("sniff 不能和 outbound")
+        );
+        assert!(
+            error("{ match: {}, sniff: { protocol: tls }, action: reject }")
+                .contains("sniff 不能和 outbound")
+        );
+        assert!(
+            error("{ match: {}, sniff: { protocol: tls }, override: 'a.test:1' }")
+                .contains("override")
+        );
+        assert!(
+            error("{ match: { network: udp }, sniff: { protocol: [tls, http] } }")
+                .contains("对不上")
+        );
+        assert!(error("{ match: {}, sniff: { protocol: tls, timeout: 3s } }").contains("timeout"));
+        assert!(
+            error("{ match: {}, sniff: { protocol: tls, skip-domain: '*.a' } }")
+                .contains("skip-domain")
+        );
+        assert!(
+            rule("{ match: {}, sniff: { protocol: [] } }").is_err(),
+            "协议不能是空的"
+        );
+        assert!(
+            rule("{ match: {}, sniff: { protocol: ssh } }").is_err(),
+            "不认识的协议"
+        );
+        assert!(rule("{ match: {}, sniff: {} }").is_err(), "协议必填");
     }
 
     fn build_groups(outbounds: &str, selections: &[(&str, &str)]) -> anyhow::Result<Tunnel> {

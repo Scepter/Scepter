@@ -94,8 +94,19 @@ async fn relay_tcp(
         // 设不上就是普通关闭，客户端看到 EOF
         tracing::debug!("{} 设置零 linger 失败: {e}", meta.source);
     }
-    tunnel.serve(&meta, connected, stream).await?;
-    Ok(())
+    let served = tunnel.serve(&mut meta, connected, stream).await;
+    Ok(reset_if_refused(stream, served)?)
+}
+
+/// [`Tunnel::serve`] 嗅探后才拒绝（`default`）的：零 linger 关闭，客户端看到 RST（docs/design/sniff.md 4.1）。
+fn reset_if_refused(stream: &TcpStream, served: std::io::Result<()>) -> std::io::Result<()> {
+    if let Err(e) = &served
+        && crate::tunnel::RejectedAfterSniff::is(e)
+        && let Err(e) = stream.set_zero_linger()
+    {
+        tracing::debug!("设置零 linger 失败: {e}");
+    }
+    served
 }
 
 /// 监听 TCP 端口。和 `serve_tcp` 分开，是为了让"端口被占用"这类错误在启动时就返回给调用方，

@@ -557,14 +557,15 @@ async fn handle_tcp(
     let Some((flow, _open)) = accepted.nat.open(peer.port()) else {
         bail!("找不到转换端口 {} 对应的连接", peer.port());
     };
-    let Some(routed) = accepted.handoff.take(accepted.v6, peer.port()) else {
+    let Some(mut routed) = accepted.handoff.take(accepted.v6, peer.port()) else {
         let _ = stream.set_zero_linger();
         bail!("{} → {} 握手完成时路由结果已经过期", flow.client, flow.dst);
     };
     let connected = tunnel
         .connect_routed(&routed.meta, routed.conn, routed.target, routed.deadline)
         .await?;
-    tunnel.serve(&routed.meta, connected, &mut stream).await?;
+    let served = tunnel.serve(&mut routed.meta, connected, &mut stream).await;
+    super::reset_if_refused(&stream, served)?;
     Ok(())
 }
 
@@ -1332,6 +1333,34 @@ limits: {limits}"
         host.send(syn_packet(client, blocked, 50, b"")).await;
         let (.., flags) = tcp_fields(&host.next_raw().await);
         assert_eq!(flags, 0x14, "旧转换上的新连接照样被拒绝");
+    }
+
+    /// 走到嗅探规则的 SYN（docs/design/sniff.md 4.1）：不在 SYN 上判，改写给系统栈，accept 后读首包续判；
+    /// 后面按域名的拒绝这时还不知道。嗅探规则前面能判的照样在 SYN 上判（回 RST）。
+    #[tokio::test]
+    async fn syn_stops_at_sniff() {
+        let dns = udp_server(fake_dns).await;
+        let echo = udp_server(|data| data.to_vec()).await;
+        let mut host = Host::with_config(
+            dns,
+            echo,
+            "{ match: { port: 9 }, action: reject },
+             { match: { network: tcp }, sniff: { protocol: tls } },
+             { match: { port: 443 }, action: reject },",
+            "{}",
+        )
+        .await;
+        let client = v4(CLIENT, 5100);
+        host.send(syn_packet(client, v4(REMOTE, 443), 1, b"")).await;
+        let (.., flags) = tcp_fields(&host.next_raw().await);
+        assert_eq!(flags, 0x02, "改写给系统栈的 SYN，不是 RST");
+        let records = host.tunnel.connections().read(0, 64, false).connections;
+        assert_eq!(records[0].phase, "connecting");
+        assert_eq!(host.tunnel.stats().route_rejects, 0);
+
+        host.send(syn_packet(client, v4(REMOTE, 9), 1, b"")).await;
+        let (.., flags) = tcp_fields(&host.next_raw().await);
+        assert_eq!(flags, 0x14, "嗅探规则前面的拒绝在 SYN 上回 RST");
     }
 
     /// 要等 DNS 的判决（fake-ip 换回域名、遇到 ip-cidr 规则）：SYN 先暂存，异步判完再回 RST，

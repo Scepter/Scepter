@@ -21,6 +21,7 @@ use crate::outbound::Outbound;
 use crate::rule::{Common, any_of};
 use crate::ruleset::RuleSet;
 use crate::session::{Address, Metadata, Network};
+use crate::sniff::{self, Protocols};
 
 /// 一条规则命中后做什么。
 pub enum Action {
@@ -75,6 +76,27 @@ pub struct Router {
     forced_scan: [usize; 2],
 }
 
+/// 一次路由走到哪了。
+pub enum Verdict<'a> {
+    /// 裁定了：动作，和决定它的规则的名字（都没命中是 `final`）。
+    Done(&'a Action, &'a Arc<str>),
+    /// 走到了起作用的嗅探规则：调用方读首包、嗅完（结果写进 `meta.domain_hint`），再 [`Router::resume`]。
+    Sniff(Resume),
+}
+
+/// 停在嗅探规则时的恢复点（docs/design/sniff.md 第 4 节）。前一段对 Metadata 的修改（解析结果、改写）都留在它上面。
+pub struct Resume {
+    /// 从这条规则接着匹配。
+    next: usize,
+    /// 前一段用的模式：两段用同一个。
+    mode: Mode,
+    queried: Vec<RecordType>,
+    /// 这条规则的设置。
+    pub rule: Arc<sniff::Rule>,
+    /// 要嗅的协议，已经按连接的网络筛过（不是空的）。
+    pub protocols: Protocols,
+}
+
 /// 路由的结果：动作，和决定它的规则的名字（给连接表和路由日志看）。
 struct Decision {
     action: Action,
@@ -89,8 +111,8 @@ impl Decision {
         }
     }
 
-    fn parts(&self) -> (&Action, &Arc<str>) {
-        (&self.action, &self.label)
+    fn verdict(&self) -> Verdict<'_> {
+        Verdict::Done(&self.action, &self.label)
     }
 }
 
@@ -115,6 +137,8 @@ pub struct Rule {
     set_families: (bool, bool),
     /// 命中时先把目标改成这个地址（配置里的 `override`）。
     override_dst: Option<Address>,
+    /// 嗅探规则（配置里的 `sniff`）：命中时停下来要首包。和 `override`、`action` 不会同时有。
+    sniff: Option<Arc<sniff::Rule>>,
     /// 没有就继续匹配。
     action: Option<Action>,
     /// 显示用的名字：`#序号 条件`，内置的规则是它的名字（见 [`Rule::new`]）。
@@ -128,9 +152,10 @@ impl Router {
             rules
                 .iter()
                 .rposition(|r| {
+                    // 嗅探规则不延长范围：只有范围里有劫持、改写时，嗅出的域名才可能有用
                     any_of(&r.network, |&n| n == network)
                         && (r.override_dst.is_some()
-                            || !r.action.as_ref().is_some_and(Action::yields_to_mode))
+                            || r.action.as_ref().is_some_and(|a| !a.yields_to_mode()))
                 })
                 .map_or(0, |i| i + 1)
         };
@@ -170,17 +195,36 @@ impl Router {
     /// 只是终点规则交给出站（或拒绝）时换成模式的出站（docs/design/mode.md 第 2 节）。
     #[cfg(test)]
     pub async fn route(&self, meta: &mut Metadata, dns: &Dns) -> (&Action, &Arc<str>) {
-        self.route_in(meta, dns, self.mode.get()).await
+        match self.route_in(meta, dns, self.mode.get()).await {
+            Verdict::Done(action, label) => (action, label),
+            Verdict::Sniff(resume) => match self.resume(meta, dns, resume).await {
+                Verdict::Done(action, label) => (action, label),
+                Verdict::Sniff(_) => unreachable!("嗅过一次就不再停"),
+            },
+        }
     }
 
     /// 同 [`route`](Self::route)，按调用方取好的模式 `mode`：调用方要用同一个模式标记判决结果时
-    /// （ping 记着的拒绝，tunnel/echo.rs），模式只读一次。
-    pub async fn route_in(
+    /// （ping 记着的拒绝，tunnel/echo.rs），模式只读一次。走到嗅探规则时停下（[`Verdict::Sniff`]）。
+    pub async fn route_in(&self, meta: &mut Metadata, dns: &Dns, mode: Mode) -> Verdict<'_> {
+        self.run(meta, dns, mode, 0, Vec::new(), false).await
+    }
+
+    /// 嗅完了，从停下的地方接着匹配。后面的嗅探规则都跳过（一条连接只读一次首包）。
+    pub async fn resume(&self, meta: &mut Metadata, dns: &Dns, resume: Resume) -> Verdict<'_> {
+        self.run(meta, dns, resume.mode, resume.next, resume.queried, true)
+            .await
+    }
+
+    async fn run(
         &self,
         meta: &mut Metadata,
         dns: &Dns,
         mode: Mode,
-    ) -> (&Action, &Arc<str>) {
+        start: usize,
+        queried: Vec<RecordType>,
+        sniffed: bool,
+    ) -> Verdict<'_> {
         let forced = match mode {
             Mode::Rule => None,
             Mode::Global => Some(&self.global),
@@ -195,14 +239,28 @@ impl Router {
         if meta.network == Network::Icmp
             && let Some(forced) = forced
         {
-            return forced.parts();
+            return forced.verdict();
         }
-        let mut ctx = Context {
-            meta,
-            dns,
-            queried: Vec::new(),
-        };
-        for rule in rules {
+        let mut ctx = Context { meta, dns, queried };
+        for (i, rule) in rules.iter().enumerate().skip(start) {
+            if let Some(sniff) = &rule.sniff {
+                // 先判不用看规则的：嗅过了、目标已经是域名、协议和网络对不上的都跳过
+                let protocols = sniff.protocols.on(ctx.meta.network);
+                if sniffed
+                    || protocols.is_empty()
+                    || !matches!(ctx.meta.dst, Address::Ip(_))
+                    || !rule.matches(&mut ctx).await
+                {
+                    continue;
+                }
+                return Verdict::Sniff(Resume {
+                    next: i + 1,
+                    mode,
+                    queried: ctx.queried,
+                    rule: sniff.clone(),
+                    protocols,
+                });
+            }
             if !rule.matches(&mut ctx).await {
                 continue;
             }
@@ -211,11 +269,13 @@ impl Router {
             }
             match (&rule.action, forced) {
                 (None, _) => {}
-                (Some(action), Some(forced)) if action.yields_to_mode() => return forced.parts(),
-                (Some(action), _) => return (action, &rule.label),
+                (Some(action), Some(forced)) if action.yields_to_mode() => {
+                    return forced.verdict();
+                }
+                (Some(action), _) => return Verdict::Done(action, &rule.label),
             }
         }
-        forced.unwrap_or(&self.fallback).parts()
+        forced.unwrap_or(&self.fallback).verdict()
     }
 }
 
@@ -345,9 +405,16 @@ impl Rule {
             sets,
             set_families,
             override_dst,
+            sniff: None,
             action,
             label: label.into(),
         })
+    }
+
+    /// 设成嗅探规则（docs/design/sniff.md）。
+    pub fn with_sniff(mut self, sniff: Option<Arc<sniff::Rule>>) -> Self {
+        self.sniff = sniff;
+        self
     }
 
     /// 这条规则对 ICMP 没有意义：写了端口（ICMP 没有端口），或者要改写目标（`override` 是 `host:port`）、

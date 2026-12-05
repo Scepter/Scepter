@@ -928,7 +928,7 @@ pub struct RouteConfig {
 }
 
 /// 写了 `outbound`（交给出站）或 `action`（特殊处理）的规则是终点，命中就结束，两者只能写一个。
-/// 都没写的规则只修改连接（`override`），然后继续往下匹配。
+/// 都没写的规则只修改连接（`override`、`sniff`），然后继续往下匹配。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct RuleConfig {
@@ -941,6 +941,23 @@ pub struct RuleConfig {
     /// 把目标改成这个地址（`host:port`），用来做端口转发、反向代理。后面的规则看到的是新目标。
     #[serde(rename = "override")]
     pub override_dst: Option<String>,
+    /// 读首包，嗅出域名给后面的规则用（docs/design/sniff.md）。
+    pub sniff: Option<SniffConfig>,
+}
+
+/// 规则的 `sniff`（docs/design/sniff.md 第 2 节）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct SniffConfig {
+    /// 嗅哪些协议：`tls`、`http`（TCP），`quic`（UDP）。
+    #[serde(deserialize_with = "one_or_more")]
+    pub protocol: Vec<crate::sniff::Protocol>,
+    /// 最多等多久，默认 300ms。
+    #[serde(default, deserialize_with = "opt_duration_ms")]
+    pub timeout: Option<Duration>,
+    /// 嗅出的名字命中这些（写法同 `match.domain`）就当没嗅出，比如 ECH 的公共名。
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub skip_domain: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]

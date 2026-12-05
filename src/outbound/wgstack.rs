@@ -7,6 +7,7 @@
 //! - 每条连接一个 smoltcp socket，收发缓冲各 [`BUFFER`]（受限环境下的连接数由 `tcp-connections` 管）。
 //!   对外是 [`WgStream`]（`AsyncRead` + `AsyncWrite`），读写时唤醒驱动。
 //! - 连接 drop 时正常关闭（FIN），[`CLOSE_WAIT`] 内没关完就 RST，关完了删掉 socket、还回端口。
+//!   [`WgStream::reset`] 直接 RST。RST 发出去了才删（发送队列满时最多再等 [`RST_WAIT`]）。
 //!
 //! 端点停止（换网、内核停止）时驱动任务被取消、接口丢掉，还开着的连接读写报错。
 
@@ -43,6 +44,8 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(120);
 const KEEPALIVE: Duration = Duration::from_secs(60);
 /// 在关闭的连接最多几条，满了 RST 最早的。
 const MAX_CLOSING: usize = 256;
+/// RST 发不出去（发送队列一直满）时最多再留这么久，过了不等，直接删。
+const RST_WAIT: Duration = Duration::from_secs(5);
 
 /// 一个端点的用户态 TCP，见模块说明。
 pub struct Stack {
@@ -176,6 +179,7 @@ impl Stack {
             stack: self.clone(),
             handle,
             fin_seen: false,
+            reset: false,
         };
         std::future::poll_fn(|cx| stream.poll_established(cx)).await?;
         Ok(stream)
@@ -219,6 +223,7 @@ impl Stack {
             stack: self.clone(),
             handle,
             fin_seen: false,
+            reset: false,
         })
     }
 
@@ -324,12 +329,16 @@ async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) 
                 ..
             } = &mut *inner;
             iface.poll(now, device, sockets);
-            // 关完了的删掉；关太久的 RST（下一次推的时候发出去，再下一次删掉）
+            // 关完了的删掉；关太久的 RST（下一次推的时候发出去，发出去了再删掉）
             let deadline = Instant::now();
             let mut released = Vec::new();
             closing.retain(|&handle, until| {
                 let socket = sockets.get_mut::<tcp::Socket>(handle);
-                if matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait) {
+                // abort 之后 smoltcp 发出 RST 才忘掉对端；发送队列满了这一轮没发出去的，留到下一轮
+                let rst_pending =
+                    socket.state() == tcp::State::Closed && socket.remote_endpoint().is_some();
+                let done = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
+                if done && !(rst_pending && deadline < *until + RST_WAIT) {
                     sockets.remove(handle);
                     if let Some(port) = ports.remove(&handle) {
                         released.push(port);
@@ -381,9 +390,16 @@ pub struct WgStream {
     handle: SocketHandle,
     /// 见过对方的 FIN（区分正常 EOF 和被重置）。
     fin_seen: bool,
+    /// 关闭时发 RST 而不是 FIN（[`WgStream::reset`]）。
+    reset: bool,
 }
 
 impl WgStream {
+    /// 发 RST 关闭（系统 TCP 的零 linger 关闭）：对端看到连接被重置，不是正常结束。
+    pub fn reset(mut self) {
+        self.reset = true;
+    }
+
     fn poll_established(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.stack.is_dead() {
             return Poll::Ready(Err(aborted()));
@@ -512,6 +528,14 @@ impl Drop for WgStream {
         if self.stack.is_dead() {
             inner.sockets.remove(self.handle);
             inner.closing.remove(&self.handle);
+            return;
+        }
+        if self.reset {
+            // 驱动下一次发出 RST、清掉
+            inner.sockets.get_mut::<tcp::Socket>(self.handle).abort();
+            inner.closing.insert(self.handle, Instant::now());
+            drop(inner);
+            self.stack.wake.notify_one();
             return;
         }
         inner.sockets.get_mut::<tcp::Socket>(self.handle).close();

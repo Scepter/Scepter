@@ -18,8 +18,9 @@ use crate::mode::Mode;
 use crate::outbound::Node;
 use crate::route::RejectMethod;
 use crate::session::{Address, Metadata, Network};
+use crate::sniff::{Found, Quic, Sniffed};
 use crate::tunnel::connections::{Handle, Reason, Registration};
-use crate::tunnel::{CONNECT_TIMEOUT, Reject, Target, Tunnel};
+use crate::tunnel::{CONNECT_TIMEOUT, Paused, Reject, Target, Tunnel};
 
 /// 没有通道的映射（通常只有劫持的 DNS）多久没有客户端发出的包就结束。
 /// 它在外面没有占着端口，没有要保持的 NAT 映射，不必等 [`udp_timeout`](Tunnel::udp_timeout)。
@@ -61,6 +62,9 @@ pub(super) struct Mapping {
     tasks: JoinSet<Event>,
     /// 正在路由的 flow 数。
     routing: usize,
+    /// 等嗅探的 flow 各拿一份（[`Sniffing`]），引用数减一就是等嗅探的个数，也算在"同时路由"里。
+    /// 第一次嗅探时才建，不嗅探的映射不多分配。
+    sniffing: Option<Arc<()>>,
     dns_queries: usize,
     /// 下一个通道的代号。同一个 key 的通道可能删掉又重建，事件按代号认通道，见 [`Event::Connected`]。
     next_generation: u64,
@@ -109,15 +113,20 @@ struct Rejected {
 }
 
 impl Flow {
-    fn hold(&mut self, data: Held) {
-        if self.pending.len() < PENDING {
+    /// 攒下这个包，攒满了就丢掉。返回攒下了没有。
+    fn hold(&mut self, data: Held) -> bool {
+        let room = self.pending.len() < PENDING;
+        if room {
             self.pending.push(data);
         }
+        room
     }
 }
 
 enum FlowState {
     Routing,
+    /// 路由停在嗅探规则，等 QUIC 的 ClientHello（docs/design/sniff.md 4.3）。
+    Sniffing(Box<Sniffing>),
     /// 走 `channel` 这个通道，包实际发往 `targets[0]`（direct 已经把域名换成了 IP）。
     /// 其余的是备选，只在本机发不出去时换，见 [`transmit`]。
     Forward {
@@ -126,6 +135,21 @@ enum FlowState {
     },
     /// 被劫持的 DNS：每个包都是一个查询。
     Dns,
+}
+
+/// 停在嗅探规则的 flow：攒着的包挨个喂进嗅探器，有结论（或者超时、攒满）就接着路由。
+struct Sniffing {
+    meta: Metadata,
+    paused: Box<Paused>,
+    quic: Quic,
+    /// 嗅探的时限：过了时限才到的包不拿来嗅探，结果不随定时器和收包谁先被处理而变。
+    wait: Instant,
+    /// 首判开始时定的期限，续判也用它。
+    deadline: Instant,
+    /// 等嗅探也占着一个"同时路由"的名额（[`Mapping::sniffing`]），flow 删掉、接着路由时还回去。
+    _slot: Arc<()>,
+    /// 首批包没判完才起：到时发 [`Event::SniffTimeout`]。flow 删掉、接着路由时跟着取消。
+    timer: Option<Task>,
 }
 
 /// 通道是哪个。同一个节点的 flow 共用一个通道，对外是同一个地址（EIM）。
@@ -214,6 +238,8 @@ enum Event {
     },
     /// 一个劫持的 DNS 查询处理完了（应答已经由子任务交给会话）。
     Answered,
+    /// 嗅探等到时限了。`id` 同 [`Event::Routed`]。
+    SniffTimeout { dst: Address, id: u64 },
 }
 
 enum Route {
@@ -232,6 +258,8 @@ enum Route {
         method: RejectMethod,
         lease: Option<Lease>,
     },
+    /// 停在嗅探规则：Metadata 交回映射，等首包。带着首判开始时定的期限。
+    Sniff(Box<(Metadata, Box<Paused>, Instant)>),
 }
 
 impl Mapping {
@@ -250,6 +278,7 @@ impl Mapping {
             channels: HashMap::new(),
             tasks: JoinSet::new(),
             routing: 0,
+            sniffing: None,
             next_generation: 0,
             next_flow: 0,
             flow_pressure,
@@ -317,11 +346,20 @@ impl Mapping {
 
     /// 映射空闲多久结束。正在路由、建通道、回答 DNS 时按有通道算，等它们做完再决定。
     fn idle_timeout(&self) -> Duration {
-        if self.channels.is_empty() && self.routing == 0 && self.dns_queries == 0 {
+        if self.channels.is_empty() && self.routing() == 0 && self.dns_queries == 0 {
             NO_CHANNEL_IDLE_TIMEOUT
         } else {
             self.tunnel.udp_timeout
         }
+    }
+
+    /// 同时在路由的 flow（包括等嗅探的）。
+    fn routing(&self) -> usize {
+        self.routing
+            + self
+                .sniffing
+                .as_ref()
+                .map_or(0, |s| Arc::strong_count(s) - 1)
     }
 
     /// 子任务也算内核的任务，[`Instance::stop`](crate::Instance::stop) 要等它们结束。
@@ -368,7 +406,15 @@ impl Mapping {
             flow.kept = now;
         }
         match &mut flow.state {
-            FlowState::Routing => flow.hold(data),
+            FlowState::Routing => {
+                flow.hold(data);
+            }
+            FlowState::Sniffing(_) => {
+                let from = flow.pending.len();
+                if flow.hold(data) {
+                    self.sniff(&dst, from);
+                }
+            }
             FlowState::Forward { channel, targets } => {
                 match self.channels.get_mut(channel) {
                     Some(Channel::Ready { conn, .. }) => transmit(
@@ -379,7 +425,9 @@ impl Mapping {
                         flow.conn.handle(),
                     ),
                     // 通道还在建立。通道关闭时会一起删掉用它的 flow，正常不会是 None
-                    _ => flow.hold(data),
+                    _ => {
+                        flow.hold(data);
+                    }
                 }
             }
             FlowState::Dns => {
@@ -438,7 +486,7 @@ impl Mapping {
 
     /// 新目标：记下 flow，开始路由。
     fn new_flow(&mut self, dst: Address, data: Held) {
-        if self.routing >= MAX_ROUTING {
+        if self.routing() >= MAX_ROUTING {
             tracing::debug!("{} 同时路由的目标太多，丢掉发往 {dst} 的包", self.source);
             return;
         }
@@ -495,28 +543,94 @@ impl Mapping {
 
         let tunnel = self.tunnel.clone();
         self.spawn(async move {
-            // 路由、出站解析目标共用一个时限，和 TCP 一样。建通道另算（见 connect）
+            // 路由、出站解析目标共用一个时限，和 TCP 一样，停在嗅探的续判也算在里面。建通道另算（见 connect）
+            let deadline = Instant::now() + CONNECT_TIMEOUT;
             let route = async {
-                match tunnel.route(&mut meta, &handle).await? {
-                    Target::Forward(picked) => {
-                        let node = picked.node;
-                        let targets = node.packet_targets(meta.dial(), &tunnel.dns).await?;
-                        let overridden = meta.dst != key;
-                        Ok(Route::Forward {
-                            node,
-                            targets,
-                            overridden,
-                            lease: meta.fake.take(),
-                        })
-                    }
-                    Target::Dns => Ok(Route::Dns),
-                    Target::Reject(method) => Ok(Route::Reject {
-                        method,
-                        lease: meta.fake.take(),
-                    }),
-                }
+                let target = tunnel.route(&mut meta, &handle).await?;
+                routed(&tunnel, meta, &key, target, deadline).await
             };
-            let result = tokio::time::timeout(CONNECT_TIMEOUT, route)
+            let result = tokio::time::timeout_at(deadline, route)
+                .await
+                .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "路由超时")));
+            Event::Routed {
+                dst: key,
+                id,
+                result,
+            }
+        });
+    }
+
+    /// 嗅探中的 flow 攒着的包从第 `from` 个起喂进嗅探器。嗅出了、确定不是、攒满了就接着路由。
+    fn sniff(&mut self, dst: &Address, from: usize) {
+        let Some(flow) = self.flows.get_mut(dst) else {
+            return;
+        };
+        let FlowState::Sniffing(sniffing) = &mut flow.state else {
+            return;
+        };
+        if Instant::now() >= sniffing.wait {
+            return self.resume(dst, None);
+        }
+        let mut decided = None;
+        for held in &flow.pending[from..] {
+            match sniffing.quic.feed(held.data()) {
+                Sniffed::More => {}
+                Sniffed::Found(found) => {
+                    decided = Some(Some(found));
+                    break;
+                }
+                Sniffed::No => {
+                    decided = Some(None);
+                    break;
+                }
+            }
+        }
+        match decided {
+            Some(found) => self.resume(dst, found),
+            None if flow.pending.len() >= PENDING => self.resume(dst, None),
+            None => {}
+        }
+    }
+
+    /// 嗅完了（`found` 是嗅出的域名），从停下的地方接着路由。之后和第一次路由一样，结果是 [`Event::Routed`]。
+    fn resume(&mut self, dst: &Address, found: Option<Found>) {
+        let Some(flow) = self.flows.get_mut(dst) else {
+            return;
+        };
+        let FlowState::Sniffing(_) = flow.state else {
+            return;
+        };
+        // 已经受理的关闭不再续判（关闭请求的处理可能还排在后面）
+        if flow.conn.handle().close_requested() {
+            if let Some(mut flow) = self.flows.remove(dst) {
+                flow.conn.end(Reason::Closed);
+            }
+            return;
+        }
+        let FlowState::Sniffing(sniffing) = std::mem::replace(&mut flow.state, FlowState::Routing)
+        else {
+            unreachable!("刚看过")
+        };
+        // 定时器在这里跟着取消，名额换成路由的
+        let Sniffing {
+            mut meta,
+            paused,
+            deadline,
+            ..
+        } = *sniffing;
+        let id = flow.id;
+        let handle = flow.conn.handle().clone();
+        self.routing += 1;
+        let tunnel = self.tunnel.clone();
+        let key = dst.clone();
+        self.spawn(async move {
+            let route = async {
+                let target = tunnel
+                    .resume_until(&mut meta, &handle, paused, found, deadline)
+                    .await?;
+                routed(&tunnel, meta, &key, target, deadline).await
+            };
+            let result = tokio::time::timeout_at(deadline, route)
                 .await
                 .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "路由超时")));
             Event::Routed {
@@ -612,14 +726,16 @@ impl Mapping {
                 if flow.id != id || !matches!(flow.state, FlowState::Routing) {
                     return;
                 }
+                // 期间被宿主关闭的就按关闭算：不记拒绝、不嗅探、不发出攒着的包
+                if flow.conn.handle().close_requested() {
+                    if let Some(mut flow) = self.flows.remove(&dst) {
+                        flow.conn.end(Reason::Closed);
+                    }
+                    return;
+                }
                 match result {
                     Ok(Route::Reject { method, lease }) => {
                         let mut flow = self.flows.remove(&dst).expect("上面找到了");
-                        // 期间被宿主关闭的就按关闭算，不记着
-                        if flow.conn.handle().close_requested() {
-                            flow.conn.end(Reason::Closed);
-                            return;
-                        }
                         flow.conn.handle().rejected();
                         flow.conn.end(Reason::Rejected);
                         self.tunnel.count_reject(method);
@@ -699,6 +815,41 @@ impl Mapping {
                             None => self.connect(node, channel, to, first),
                         }
                     }
+                    Ok(Route::Sniff(paused)) => {
+                        let (meta, paused, deadline) = *paused;
+                        let wait = (Instant::now() + paused.timeout()).min(deadline);
+                        let slot = self.sniffing.get_or_insert_with(Arc::default).clone();
+                        flow.state = FlowState::Sniffing(Box::new(Sniffing {
+                            meta,
+                            paused,
+                            quic: Quic::default(),
+                            wait,
+                            deadline,
+                            _slot: slot,
+                            timer: None,
+                        }));
+                        // 攒着的包先判，判不完才要定时器
+                        self.sniff(&dst, 0);
+                        if !self
+                            .flows
+                            .get(&dst)
+                            .is_some_and(|f| matches!(f.state, FlowState::Sniffing(_)))
+                        {
+                            return;
+                        }
+                        let key = dst.clone();
+                        let timer = Task(self.spawn(async move {
+                            tokio::time::sleep_until(wait).await;
+                            Event::SniffTimeout { dst: key, id }
+                        }));
+                        if let Some(Flow {
+                            state: FlowState::Sniffing(sniffing),
+                            ..
+                        }) = self.flows.get_mut(&dst)
+                        {
+                            sniffing.timer = Some(timer);
+                        }
+                    }
                     // 删掉 flow，下一个包会重新路由
                     Err(e) => {
                         tracing::debug!("{} => {dst} 路由失败: {e}", self.source);
@@ -738,7 +889,9 @@ impl Mapping {
                         self.replies.tx.clone(),
                     ));
                     for flow in self.flows.values_mut() {
+                        // 已经受理关闭的不发出攒着的包，留给关闭请求的处理删掉
                         if matches!(&flow.state, FlowState::Forward { channel: c, .. } if *c == channel)
+                            && !flow.conn.handle().close_requested()
                         {
                             established(flow, &channel);
                             flush(flow, conn.as_mut(), self.source);
@@ -760,6 +913,11 @@ impl Mapping {
                 error,
             } => self.close_generation(&channel, generation, error),
             Event::Answered => self.dns_queries -= 1,
+            Event::SniffTimeout { dst, id } => {
+                if self.flows.get(&dst).is_some_and(|flow| flow.id == id) {
+                    self.resume(&dst, None);
+                }
+            }
         }
     }
 
@@ -849,6 +1007,35 @@ impl Mapping {
             !uses
         });
     }
+}
+
+/// 路由的结果（TCP 那边是拨号）：交给出站的再按节点算出包实际发往哪里，停在嗅探规则的把 Metadata 交回映射。
+async fn routed(
+    tunnel: &Tunnel,
+    mut meta: Metadata,
+    key: &Address,
+    target: Target,
+    deadline: Instant,
+) -> io::Result<Route> {
+    Ok(match target {
+        Target::Forward(picked) => {
+            let node = picked.node;
+            let targets = node.packet_targets(meta.dial(), &tunnel.dns).await?;
+            let overridden = meta.dst != *key;
+            Route::Forward {
+                node,
+                targets,
+                overridden,
+                lease: meta.fake.take(),
+            }
+        }
+        Target::Dns => Route::Dns,
+        Target::Reject(method) => Route::Reject {
+            method,
+            lease: meta.fake.take(),
+        },
+        Target::Sniff(paused) => Route::Sniff(Box::new((meta, paused, deadline))),
+    })
 }
 
 /// flow 的通道建好了：连接表里算活跃。独占通道上的回包都是它的；共用通道上分不清，
@@ -1176,6 +1363,63 @@ route: { final: direct }";
         // 删掉通道时名额还回来
         mapping.channels.clear();
         assert_eq!(permits.available_permits(), 2);
+    }
+
+    /// 数发出了几个包的报文通道。
+    struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl PacketSend for Counting {
+        fn send_to(&mut self, _: Held, _: &Address) -> io::Result<()> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// 通道建好时 flow 已经被请求关闭（关闭的处理还排在后面）：攒着的包不发出去。
+    #[tokio::test]
+    async fn closed_flow_not_flushed() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }";
+        let config = crate::config::Config::parse(text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let (replies, _) = mpsc::channel(1);
+        let mut mapping = Mapping::new(tunnel.clone(), "in".into(), addr(), Replies::new(replies));
+        let channel = ChannelKey {
+            node: "direct".into(),
+            dedicated: None,
+        };
+        let dst = Address::Ip(SocketAddr::from(([192, 0, 2, 1], 9)));
+        mapping.send(dst.clone(), Held::new(&tunnel.udp_buffer, b"x").unwrap());
+        // 假装路由完了、在等通道
+        let flow = mapping.flows.get_mut(&dst).unwrap();
+        flow.state = FlowState::Forward {
+            channel: channel.clone(),
+            targets: vec![dst.clone()],
+        };
+        mapping.channels.insert(
+            channel.clone(),
+            Channel::Connecting {
+                generation: 0,
+                _dial: Task(tokio::spawn(std::future::pending::<()>()).abort_handle()),
+            },
+        );
+        tunnel.connections.close_all();
+
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        mapping.handle(Event::Connected {
+            channel,
+            generation: 0,
+            result: Ok((
+                Box::new(Counting(sent.clone())) as Box<dyn PacketSend>,
+                Box::new(Nop) as Box<dyn PacketRecv>,
+            )),
+            permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        });
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), 0);
+        mapping.close_requested();
+        assert!(mapping.flows.is_empty());
     }
 
     /// 全局 flow 名额满了：只清掉自己超时的 flow 腾名额，还在用的不动；删掉 flow 时名额还回去。

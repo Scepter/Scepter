@@ -17,7 +17,7 @@ struct Connection: Codable, Equatable, Identifiable, Sendable {
     let source: String
     /// 客户端要去的地址（反查、改写之前）。
     let destination: String
-    /// 目标是 IP 时反查到的域名，`domainSource` 是 fake-ip 或 hint。
+    /// 目标是 IP 时反查到、嗅出的域名，`domainSource` 是 fake-ip、hint，或者嗅出它的协议 tls、http、quic。
     let domain: String?
     let domainSource: String?
     /// 规则改写后的目标。

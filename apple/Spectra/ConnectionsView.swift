@@ -173,7 +173,7 @@ private struct ConnectionDetail: View {
                 Section("目标") {
                     LabeledContent("目标", value: c.destination)
                     if let domain = c.domain {
-                        LabeledContent(c.domainSource == "fake-ip" ? "域名（fake-ip）" : "域名（反查提示）", value: domain)
+                        LabeledContent(domainLabel(c.domainSource), value: domain)
                     }
                     if let override = c.override { LabeledContent("改写成", value: override) }
                     if let resolved = c.resolved {
@@ -256,4 +256,15 @@ private extension Connection {
 
 private func date(_ ms: UInt64) -> Date {
     Date(timeIntervalSince1970: Double(ms) / 1000)
+}
+
+/// 目标域名那一行的标题：域名是怎么来的（fake-ip 换回的、反查的提示、从首包嗅出的）。
+private func domainLabel(_ source: String?) -> String {
+    switch source {
+    case "fake-ip": return "域名（fake-ip）"
+    case "tls": return "域名（嗅探 TLS）"
+    case "http": return "域名（嗅探 HTTP）"
+    case "quic": return "域名（嗅探 QUIC）"
+    default: return "域名（反查提示）"
+    }
 }
