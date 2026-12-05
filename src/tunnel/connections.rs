@@ -121,6 +121,9 @@ pub struct Route {
     pub rule: Arc<str>,
     /// 分组从外到内，最后是节点；劫持的 DNS 是 `hijack-dns`，拒绝是 `reject` / `reject(drop)`；路由失败是空的。
     pub chain: Vec<String>,
+    /// 节点经过的 detour 路径，每一跳写成 `分组/…/节点`，从近到远（`A.detour=B`、`B.detour=C` 时是 `[B, C]`，
+    /// 本机先连 C）。没有 detour 是空的。见 docs/design/layers.md 3.1。
+    pub via: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -431,6 +434,7 @@ impl Entry {
                 }),
             rule: route.map(|r| r.rule.to_string()),
             chain: route.map(|r| r.chain.clone()).unwrap_or_default(),
+            via: route.map(|r| r.via.clone()).unwrap_or_default(),
             upload,
             download,
             start: self.start,
@@ -584,6 +588,9 @@ pub struct ConnectionInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
     pub chain: Vec<String>,
+    /// 见 [`Route::via`]。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<String>,
     pub upload: u64,
     /// None：没法按这条连接算（共用通道的 UDP）。
     pub download: Option<u64>,
@@ -733,6 +740,7 @@ mod tests {
             resolved: None,
             rule: "final".into(),
             chain: vec!["proxy".into(), "hk".into()],
+            via: Vec::new(),
         }
     }
 

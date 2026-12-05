@@ -54,7 +54,7 @@ struct Idle {
     stream: Stream,
     since: Instant,
     /// 经过哪个节点（detour 选中的），直连是 None。只借给选中同一个节点的交换（docs/design/dns-detour.md 第 6 节）。
-    via: Option<Arc<str>>,
+    via: Option<Arc<[String]>>,
 }
 
 /// 借出的连接名额。拿着它才能从池里取连接或者新建。
@@ -108,7 +108,7 @@ impl Pool {
     }
 
     /// 取一条经过 `via` 的空闲连接（最近还回来的），没有时返回 None，由调用方新建。
-    pub fn take(&self, slot: &Slot, via: Option<&str>) -> Option<Stream> {
+    pub fn take(&self, slot: &Slot, via: Option<&[String]>) -> Option<Stream> {
         let mut state = self.state.lock().unwrap();
         if state.generation != slot.generation {
             return None;
@@ -125,7 +125,7 @@ impl Pool {
     }
 
     /// 还回一条用完、检查过的连接。换过网（代次不对）、空闲的已经够多时直接关掉。
-    pub fn put(self: &Arc<Self>, slot: &Slot, via: Option<&str>, stream: Stream) {
+    pub fn put(self: &Arc<Self>, slot: &Slot, via: Option<&[String]>, stream: Stream) {
         let mut state = self.state.lock().unwrap();
         if state.generation != slot.generation || state.closed {
             return;
@@ -250,15 +250,21 @@ mod tests {
         assert!(pool.take(&new, None).is_some());
     }
 
-    /// 空闲连接只借给经过同一个节点的交换。
+    /// 空闲连接只借给经过同一条路径（节点和它的 detour）的交换。按 tag 的列表比较，不拼字符串：
+    /// tag 可以有任何字，`a<b` 一个节点和 `[a, b]` 两跳不能混。
     #[tokio::test]
     async fn take_by_node() {
+        let path = |tags: &[&str]| tags.iter().map(|t| t.to_string()).collect::<Vec<_>>();
         let pool = Arc::new(Pool::default());
         let slot = pool.slot().await;
-        pool.put(&slot, Some("a"), stream());
-        assert!(pool.take(&slot, Some("b")).is_none());
+        pool.put(&slot, Some(&path(&["a"])), stream());
+        assert!(pool.take(&slot, Some(&path(&["b"]))).is_none());
         assert!(pool.take(&slot, None).is_none());
-        assert!(pool.take(&slot, Some("a")).is_some());
+        assert!(pool.take(&slot, Some(&path(&["a", "b"]))).is_none());
+        assert!(pool.take(&slot, Some(&path(&["a"]))).is_some());
+        pool.put(&slot, Some(&path(&["a", "b"])), stream());
+        assert!(pool.take(&slot, Some(&path(&["a<b"]))).is_none());
+        assert!(pool.take(&slot, Some(&path(&["a", "b"]))).is_some());
     }
 
     /// 换网时，旧代次的名额上等着的 reset_after 醒来；新代次的不醒。

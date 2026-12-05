@@ -54,6 +54,17 @@ pub const BANNER_PORT: u16 = 1;
 pub const BANNER: &[u8] = b"SSH-2.0-test\r\n";
 
 pub async fn start(ws: bool) -> TrojanServer {
+    start_with(ws, true).await
+}
+
+/// 不套 TLS 的 trojan 服务端（明文 trojan，或者明文 ws 上的 trojan）。
+pub async fn start_plain(ws: bool) -> TrojanServer {
+    start_with(ws, false).await
+}
+
+/// 测试用的 TLS 服务端设置：rcgen 现签的证书（名字见 [`CERT_NAMES`]），ALPN 支持 http/1.1 和 h2。
+/// 返回接受器和信任它的 CA（PEM）。
+pub fn tls_acceptor() -> (tokio_rustls::TlsAcceptor, String) {
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -82,21 +93,43 @@ pub async fn start(ws: bool) -> TrojanServer {
     )
     .unwrap();
     config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    (tokio_rustls::TlsAcceptor::from(Arc::new(config)), ca.pem())
+}
 
+async fn start_with(ws: bool, tls: bool) -> TrojanServer {
+    let (acceptor, ca) = tls_acceptor();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();
     let frames = Arc::new(Mutex::new(Vec::new()));
     let frames_record = frames.clone();
+    let accepts: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let counted = accepts.clone();
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let acceptor = acceptor.clone();
             let record = record.clone();
             let frames = frames_record.clone();
             tokio::spawn(async move {
+                if !tls {
+                    let seen = Seen::default();
+                    if ws {
+                        let (stream, info) = ws_accept(tcp).await;
+                        let seen = Seen {
+                            path: Some(info.0),
+                            headers: info.1,
+                            early: info.2,
+                            ..seen
+                        };
+                        serve(stream, seen, record, frames).await;
+                    } else {
+                        serve(tcp, seen, record, frames).await;
+                    }
+                    return;
+                }
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
                 };
@@ -120,10 +153,10 @@ pub async fn start(ws: bool) -> TrojanServer {
     });
     TrojanServer {
         addr,
-        ca: ca.pem(),
+        ca,
         seen,
         frames,
-        accepts: Arc::default(),
+        accepts,
         ech_config: String::new(),
         conns: Arc::default(),
     }
@@ -326,7 +359,7 @@ fn ech_key(id: u8) -> (Vec<u8>, Vec<u8>) {
 /// ws 握手，然后把消息接到一条本地管道上，当成字节流用。
 #[allow(clippy::result_large_err)] // tungstenite 的回调签名
 #[allow(clippy::type_complexity)]
-async fn ws_accept<S>(
+pub async fn ws_accept<S>(
     stream: S,
 ) -> (
     tokio::io::DuplexStream,

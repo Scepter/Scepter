@@ -11,7 +11,7 @@
 //! 由 `Instance` 启动之后起、停止时第一个取消（`build` 不起任务）。测试在子任务里，
 //! 也登记在 `Tunnel` 上，停止时一起等它们结束。
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,10 +60,17 @@ async fn schedule(tunnel: Arc<Tunnel>) {
         queue: VecDeque::new(),
         queued: HashSet::new(),
         running: HashSet::new(),
+        restarts: HashMap::new(),
         probes: JoinSet::new(),
     };
     scheduler.run().await
 }
+
+/// 测试期间 detour 换了路径时最多重测几次（见 [`Scheduler::finished`]）。
+const MAX_RESTARTS: u8 = 2;
+
+/// 一次探测的结果：测的是什么、经过的 detour 路径（没有 detour 是 None）、结果。
+type Probed = (Key, Option<Vec<String>>, Result<Duration, Failure>);
 
 struct Scheduler {
     tunnel: Arc<Tunnel>,
@@ -89,7 +96,9 @@ struct Scheduler {
     queued: HashSet<Key>,
     /// 正在测的。
     running: HashSet<Key>,
-    probes: JoinSet<(Key, Result<Duration, Failure>)>,
+    /// 因为 detour 换了路径而重测了几次（见 [`finished`](Self::finished)），测完清掉。
+    restarts: HashMap<Key, u8>,
+    probes: JoinSet<Probed>,
 }
 
 impl Scheduler {
@@ -107,7 +116,7 @@ impl Scheduler {
             };
             tokio::select! {
                 Some(joined) = self.probes.join_next() => match joined {
-                    Ok((key, result)) => self.finished(key, result),
+                    Ok((key, path, result)) => self.finished(key, path, result),
                     Err(e) if e.is_cancelled() => {}
                     Err(e) => std::panic::resume_unwind(e.into_panic()),
                 },
@@ -202,15 +211,44 @@ impl Scheduler {
             self.running.insert(key.clone());
             let tunnel = self.tunnel.clone();
             self.probes.spawn(self.tunnel.track(async move {
-                // 探测里经 DNS detour 选分组时不算"用到"分组（docs/design/dns-detour.md 第 2 节）
-                let result =
-                    crate::dns::quietly(probe(&key.node, &key.condition, tunnel.dns())).await;
-                (key, result)
+                // 节点有 detour 时只读地选路径（不刷新自动分组的活跃时间、不轮转），探测走真实的 detour
+                // （docs/design/layers.md 第 3 节）。探测里经 DNS detour 选分组时同样不算"用到"（dns-detour.md 第 2 节）
+                let (path, result) = match key.node.detour_path(true) {
+                    Ok(via) => {
+                        let path = via.as_ref().map(|p| p.path());
+                        let result = crate::dns::quietly(probe(
+                            &key.node,
+                            via.as_deref(),
+                            &key.condition,
+                            tunnel.dns(),
+                        ))
+                        .await;
+                        (path, result)
+                    }
+                    Err(e) => (None, Err(Failure::Dial(e.to_string()))),
+                };
+                (key, path, result)
             }));
         }
     }
 
-    fn finished(&mut self, key: Key, result: Result<Duration, Failure>) {
+    /// `path`：探测经过的 detour 路径（[`Picked::path`](crate::outbound::Picked::path)），没有 detour 是 None。
+    fn finished(&mut self, key: Key, path: Option<Vec<String>>, result: Result<Duration, Failure>) {
+        // 测的期间 detour 换了路径（比如 detour 是分组、切换了选择）：结果是旧路径的，不记，按新路径重测
+        let current = key.node.detour_path(true).ok().flatten().map(|p| p.path());
+        // 最多重测 MAX_RESTARTS 次：detour 是 load-balance 时业务连接一直在轮转，路径可能每次都变，
+        // 不封顶的话这一轮一直测不完，等它的回调、等它发布的父组都卡住。到了就记下最后这次的结果
+        if current != path {
+            let restarts = self.restarts.entry(key.clone()).or_default();
+            if *restarts < MAX_RESTARTS {
+                *restarts += 1;
+                tracing::debug!("{} 测试期间 detour 换了路径，重测", key.node.tag);
+                self.running.remove(&key);
+                self.enqueue(key);
+                return;
+            }
+        }
+        self.restarts.remove(&key);
         match &result {
             Ok(delay) => tracing::debug!("{} 测试成功 {delay:?}", key.node.tag),
             Err(e) => tracing::debug!("{} 测试失败: {e}", key.node.tag),

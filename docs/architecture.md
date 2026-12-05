@@ -108,7 +108,7 @@ src/
 | `Tunnel` | 执行 Action：是分组就先选到节点（每条连接、每个 UDP flow 只选一次）；限时；转发；连接表（[connections.md](design/connections.md)） | 不解析协议 |
 | `UdpSession` | 一个入站会话的映射表：每个来源一个映射任务，任务里管 flow、通道、空闲回收，收回包 | 不碰入站协议（socks5 包头由入站处理） |
 | `Outbound` | `Node`（真正拨号）或 `Group`（从成员里选），`pick` 选到节点。`Node::connect` 返回通用的 `Stream`，`connect_packet` 返回报文通道 `Packet` | 不自己建 socket，走 `dial`；分组不拨号 |
-| `dial` | 建 TCP/UDP socket、Happy Eyeballs、防回环（`Protect`）；以后 detour 也接在这里 | 不决定该连哪个 IP（那是出站的 `resolve` 设置） |
+| `dial` | 建 TCP/UDP socket、Happy Eyeballs、防回环（`Protect`）；节点的 detour 不经过这里，而是在 `outbound/server.rs` 换成下一跳 | 不决定该连哪个 IP（那是出站的 `resolve` 设置） |
 | `Dns` | 两层：`exchange` 回答客户端（完整报文，fake-ip 在本地构造）；`resolve` / `lookup` 给内核要 IP（带来源服务器）。两层共用分流表，都经过 `Server::exchange` 收发。`reverse` 给 Tunnel 反查目标 IP：假 IP 换回域名，真实 IP 给出提示 | 客户端查询暂不走缓存（见第 6 节） |
 
 ---
@@ -133,7 +133,7 @@ src/
 
 | 问题 | 设计 |
 |---|---|
-| detour | `Packet` 不用改；但 socks 出站的控制连接和发往中继的 UDP 都要接到下一跳上，不只是换一个底层 socket。上游把中继地址回复成 `0.0.0.0` 时，现在用控制连接的 `peer_addr` 补全；经过 detour 后那是第一跳的地址，要改用 socks 节点自己的地址（或它的解析结果） |
+| detour | 已经实现（[design/layers.md](design/layers.md) 第 4 节）：`Packet` 不用改；socks 的控制连接和发往中继的 UDP 都接到下一跳上，中继地址是 `0.0.0.0` 时用这次连上的服务器地址补全 |
 | 流上的通道（UDP over TCP 等） | trojan 已经实现，做法见 [design/trojan.md](design/trojan.md) 3.3：接收端拥有整条流，`ready()` 同时推进写队列和读帧，不另起写任务；排队的包带着自己的预算（`Held`）；读了一半的帧存在接收端上。以后的 vless、UDP over TCP 照这个做 |
 
 ### 5.2 分组
@@ -154,11 +154,11 @@ selector、url-test、fallback、load-balance 和健康检查（`health/`）已�
 
 | 问题 | 设计 |
 |---|---|
-| 放在哪 | `dial` 多一种"下一跳"：不是自己建 socket，而是让另一个出站去连 |
+| 放在哪 | 已经实现（[design/layers.md](design/layers.md)）：节点连自己的服务器时多一种"下一跳"（`outbound/server.rs` 的 `Via`）：不是自己建 socket，而是让 detour 选出的出站去连。TLS、传输层是和协议无关的另一层（`outbound/stack.rs`），都可选 |
 | 和路由的关系 | detour **直接调用指定的出站**，不再走一遍路由（mihomo 的 DNS 可以绕回流量路由，不学） |
 | DNS 的 detour | DNS 上游通过注入的拨号能力发查询，DNS 模块本身不依赖出站列表 |
 | 内部拨号 | 已经做了：出站拿的是 `session::Dial`（目标 + 可选的入站 + 可选的路由解析结果），正常流量从 `Metadata::dial` 来，健康检查的入站为空。DNS detour 照这个用 |
-| 成环 | 节点解析（`server-resolve`，或按分流表选出的服务器）、DNS detour、分组成员已经合成一张依赖图在 `build` 里检查（dns-detour.md 第 3 节）；以后的出站 detour 也要加进这张图 |
+| 成环 | 节点解析（`server-resolve`，或按分流表选出的服务器）、DNS detour、分组成员、节点的 detour 合成一张依赖图在 `build` 里检查（dns-detour.md 第 3 节、[design/layers.md](design/layers.md) 第 5 节） |
 
 DNS 和出站互相依赖（解析节点要 DNS，DNS 走 detour 要出站），排不成严格的上下层；靠这张图保证不成环。
 

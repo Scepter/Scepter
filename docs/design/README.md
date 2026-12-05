@@ -309,7 +309,8 @@ server-resolve: local     # 节点自己的域名用哪个 DNS 解析，可以�
 
 目标域名原样交给远端解析。
 
-trojan（可以叠 WebSocket）的 TLS、传输层设置见 [trojan.md](trojan.md)。
+代理节点（socks、trojan）的 `tls`（不写就是明文）、`transport`（WebSocket）、`detour`（经过别的出站连到节点，链式代理）
+见 [layers.md](layers.md)，trojan 的字段见 [trojan.md](trojan.md)。经过 detour 时节点的域名仍按下面的方式在本机解析，交给下一跳的是 IP。
 
 时刻 ④：代理节点经常写成域名，连接它之前得先查出它的 IP。写了 `server-resolve` 就问这台；没写时查分流表，
 查询是（节点的域名，`purpose=node`，`outbound=节点的 tag`，没有入站）。trojan 动态 ECH 的 HTTPS 记录同理

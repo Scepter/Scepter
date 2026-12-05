@@ -1,18 +1,28 @@
 //! 连到配置里的代理节点：所有代理出站（socks、trojan……）共用。
 //!
 //! 节点地址是 IP，或者域名加上用哪个 DNS 服务器解析它：`server-resolve`，不写时按分流表选
-//! （`purpose: node`，README 4.6，时刻 ④）。连到节点本身是一次直连；以后有了出站的 detour，换掉的是这里的 TCP。
+//! （`purpose: node`，README 4.6，时刻 ④）。连到节点本身可以是本机直接连，也可以经过 detour 选出的路径
+//! （[`Via`]，docs/design/layers.md 第 2、3 节）。经过 detour 时域名还是由节点自己解析，交给下一跳的是 IP。
 
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
-use tokio::net::TcpStream;
 
-use crate::dial::Dialer;
+use super::Picked;
+use crate::dial::{Budget, Dialer, Packet, Stream};
 use crate::dns::{Dns, Purpose, Query, Server as DnsServer};
-use crate::session::Address;
+use crate::session::{Address, Dial};
+
+/// 怎么连到节点的服务器：本机直接连，或者经过 detour 选出的路径（一个操作选一次，见 [`Picked::via`]）。
+#[derive(Clone, Copy)]
+pub enum Via<'a> {
+    Local,
+    Detour(&'a Picked),
+}
 
 /// 代理节点的地址和连接它的方式。
 pub struct Server {
@@ -108,10 +118,38 @@ impl Server {
         }
     }
 
-    /// 建一条到节点的 TCP 连接。域名先用 `server-resolve` 解析，再 Happy Eyeballs。
-    pub async fn connect(&self, dns: &Dns) -> io::Result<TcpStream> {
-        match &self.addr {
-            ServerAddr::Ip(addr) => self.dialer.tcp(*addr).await,
+    /// 建一条到节点的连接，返回连上的地址（ECH 重试时重连它；socks 的中继地址是 0.0.0.0 时换成它的 IP）。
+    /// - 本机：域名先用 `server-resolve` 解析，再 Happy Eyeballs；
+    /// - 经 detour：解析出的地址依次试，第一个成功的就用。不竞速：经过 trojan 这类没有应答的协议时，
+    ///   "连上"不代表通了，竞速就是在几条路上重复发同一个连接。只有下一跳明确报告连这个地址失败
+    ///   （[`TargetFailed`]）才换下一个。
+    /// - detour 选到的是 direct 节点：同本机。
+    pub async fn connect(&self, via: Via<'_>, dns: &Dns) -> io::Result<(Stream, SocketAddr)> {
+        let picked = match via {
+            Via::Local => {
+                let tcp = match &self.addr {
+                    ServerAddr::Ip(addr) => self.dialer.tcp(*addr).await?,
+                    ServerAddr::Domain {
+                        name,
+                        port,
+                        resolve,
+                        ..
+                    } => {
+                        let (resolved, late) = dns.lookup(resolve, name).await?;
+                        self.dialer.tcp_any(&resolved.ips, late, *port).await?
+                    }
+                };
+                let addr = tcp.peer_addr()?;
+                return Ok((Box::new(tcp), addr));
+            }
+            // 选到的是 direct（没有再往下的 detour）：和不写 detour 一样本机 Happy Eyeballs，只是记在这条路径上
+            Via::Detour(picked) if picked.via.is_none() && picked.node.is_direct() => {
+                return Box::pin(self.connect(Via::Local, dns)).await;
+            }
+            Via::Detour(picked) => picked,
+        };
+        let (first, late) = match &self.addr {
+            ServerAddr::Ip(addr) => (vec![*addr], None),
             ServerAddr::Domain {
                 name,
                 port,
@@ -119,9 +157,63 @@ impl Server {
                 ..
             } => {
                 let (resolved, late) = dns.lookup(resolve, name).await?;
-                self.dialer.tcp_any(&resolved.ips, late, *port).await
+                let port = *port;
+                let first = resolved
+                    .ips
+                    .iter()
+                    .map(|ip| SocketAddr::new(*ip, port))
+                    .collect();
+                (first, late.map(|late| (late, port)))
+            }
+        };
+        let mut candidates: std::collections::VecDeque<SocketAddr> = first.into();
+        // 另一种地址族的结果（Late）要一直有人轮询：DNS 的合并查询由等待者推动，没人轮询的话它占着的
+        // `dns-inflight` 名额还不回去，下一跳解析自己时可能等不到名额。所以拨号的同时也等它，到了就排到后面
+        let mut late = late.map(|(late, port)| (Box::pin(late), port));
+        let mut last = None;
+        loop {
+            let Some(addr) = candidates.pop_front() else {
+                // 先到的那种地址族都不行（或者没有），再等另一种
+                match late.take() {
+                    Some((late, port)) => {
+                        candidates
+                            .extend(late.await.into_iter().map(|ip| SocketAddr::new(ip, port)));
+                        if candidates.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                    None => break,
+                }
+            };
+            let mut dial = connect_picked(picked, addr, dns);
+            let result = loop {
+                match &mut late {
+                    Some((pending, port)) => tokio::select! {
+                        result = &mut dial => break result,
+                        ips = pending => {
+                            let port = *port;
+                            candidates.extend(ips.into_iter().map(|ip| SocketAddr::new(ip, port)));
+                            late = None;
+                        }
+                    },
+                    None => break dial.await,
+                }
+            };
+            match result {
+                Ok(stream) => return Ok((stream, addr)),
+                Err(e) => {
+                    tracing::debug!("经 {picked} 连 {addr} 失败: {e}");
+                    // 只有下一跳明确说"连这个地址失败"才换下一个（见 TargetFailed）
+                    let retry = target_failed(&e);
+                    last = Some(e);
+                    if !retry {
+                        break;
+                    }
+                }
             }
         }
+        Err(last.map_or_else(|| no_address(&self.host()), unmark))
     }
 
     /// 解析出要发往的地址（WireGuard 这类走 UDP 的节点用：只发往一个地址，没有 TCP 那样的竞速）。
@@ -148,17 +240,120 @@ impl Server {
         }
     }
 
-    /// 重连一个之前连上过的地址（ECH 被拒后重试用：tls.md 3.3），不重新解析。
-    pub async fn redial(&self, addr: SocketAddr) -> io::Result<TcpStream> {
-        self.dialer.tcp(addr).await
+    /// 经同一条路径重连一个之前连上过的地址（ECH 被拒后重试用：tls.md 3.3），不重新解析、不重新选 detour。
+    pub async fn redial(&self, via: Via<'_>, addr: SocketAddr, dns: &Dns) -> io::Result<Stream> {
+        match via {
+            Via::Local => Ok(Box::new(self.dialer.tcp(addr).await?)),
+            Via::Detour(picked) => connect_picked(picked, addr, dns).await.map_err(unmark),
+        }
     }
 
-    /// 建一个只和 `addr` 通信的 UDP socket（socks5 的中继）。
+    /// 本机建一个只和 `addr` 通信的 UDP socket（socks5 的中继）。
     pub async fn udp(&self, addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
         self.dialer.udp(addr).await
     }
 }
 
+/// 经过选出的路径连 `addr`（下一跳的服务器）：不走路由，没有入站、没有路由时的解析结果。
+/// 装箱成 `dyn Future + Send`：类型上是递归的（节点 → 下一跳 → 节点……），同 DNS 的 detour。
+fn connect_picked<'a>(
+    picked: &'a Picked,
+    addr: SocketAddr,
+    dns: &'a Dns,
+) -> Pin<Box<dyn Future<Output = io::Result<Stream>> + Send + 'a>> {
+    Box::pin(async move {
+        let dst = Address::Ip(addr);
+        let dial = Dial {
+            dst: &dst,
+            inbound: None,
+            resolved: None,
+        };
+        picked.connect(dial, dns).await
+    })
+}
+
+/// 经过选出的路径建一个发往 `addr` 的报文通道（socks5 的中继经 detour）。装箱的原因同 [`connect_picked`]。
+pub fn packet_picked<'a>(
+    picked: &'a Picked,
+    addr: SocketAddr,
+    dns: &'a Dns,
+    budget: &'a Budget,
+) -> Pin<Box<dyn Future<Output = io::Result<Packet>> + Send + 'a>> {
+    Box::pin(async move {
+        let dst = Address::Ip(addr);
+        picked.connect_packet(dns, Some(addr), &dst, budget).await
+    })
+}
+
+/// 下一跳明确报告"连这个目标失败"（socks 的 CONNECT 回复码、WireGuard 隧道里连目标被拒或超时）。
+/// 只有带这个标记的错误才让 [`Server::connect`] 换下一个地址：下一跳自己连不上、认证失败、证书错误、
+/// 中途断开，换地址也一样，还会把凭据多发几遍。每一层 [`Server::connect`] 返回前去掉标记：
+/// A 经 B 时，B 连不上自己的服务器是 A 的路径问题，不是 A 的某个地址的问题。
+#[derive(Debug)]
+struct TargetFailed(String);
+
+impl std::fmt::Display for TargetFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TargetFailed {}
+
+/// 一个"下一跳连这个目标失败"的错误，见 [`TargetFailed`]。
+pub fn target_error(kind: io::ErrorKind, msg: impl Into<String>) -> io::Error {
+    io::Error::new(kind, TargetFailed(msg.into()))
+}
+
+/// 是连目标那类错误（拒绝、不可达、超时）的话，标记成"下一跳连这个目标失败"。
+pub fn mark_target(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::TimedOut => target_error(e.kind(), e.to_string()),
+        _ => e,
+    }
+}
+
+pub(super) fn target_failed(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<TargetFailed>())
+}
+
+/// 去掉 [`TargetFailed`] 标记，种类和文字不变。
+fn unmark(e: io::Error) -> io::Error {
+    if target_failed(&e) {
+        io::Error::new(e.kind(), e.to_string())
+    } else {
+        e
+    }
+}
+
 fn no_address(name: &str) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, format!("{name} 没有地址"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker() {
+        let e = target_error(io::ErrorKind::ConnectionRefused, "x");
+        assert!(target_failed(&e));
+        // 去掉标记后种类、文字不变：上一层不会把它当成自己目标的失败
+        let plain = unmark(e);
+        assert!(!target_failed(&plain));
+        assert_eq!(plain.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(plain.to_string(), "x");
+        // 种类对的普通错误（比如连下一跳本身被拒）不算
+        assert!(!target_failed(&io::Error::from(
+            io::ErrorKind::ConnectionRefused
+        )));
+        assert!(target_failed(&mark_target(io::ErrorKind::TimedOut.into())));
+        assert!(!target_failed(&mark_target(
+            io::ErrorKind::PermissionDenied.into()
+        )));
+    }
 }

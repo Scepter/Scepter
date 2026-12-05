@@ -519,9 +519,7 @@ impl Tunnel {
         };
         // 拨号超时也要知道是哪个节点，见下面
         let result =
-            match tokio::time::timeout_at(deadline, picked.node.connect(meta.dial(), &self.dns))
-                .await
-            {
+            match tokio::time::timeout_at(deadline, picked.connect(meta.dial(), &self.dns)).await {
                 Ok(result) => result,
                 Err(_) => Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -531,11 +529,16 @@ impl Tunnel {
         if result.is_err() {
             // 节点可能坏了：经过的自动分组按自己的条件测它一次（有频率限制）。
             // 不直接标记不通，一个目标连不上不代表节点坏了
-            for group in picked.groups.iter().filter(|g| g.is_auto()) {
-                self.checker.passive(Key {
-                    node: picked.node.clone(),
-                    condition: group.condition().clone(),
-                });
+            // detour 路径上每一跳经过的自动分组也一样（docs/design/layers.md 第 3 节）：测的是那一跳的节点
+            let mut hop = Some(&picked);
+            while let Some(p) = hop {
+                for group in p.groups.iter().filter(|g| g.is_auto()) {
+                    self.checker.passive(Key {
+                        node: p.node.clone(),
+                        condition: group.condition().clone(),
+                    });
+                }
+                hop = p.via.as_deref();
             }
         }
         result.map(Peer::Remote)
@@ -652,13 +655,17 @@ impl Tunnel {
         };
         let target = match action {
             Action::Forward(outbound) => outbound.pick().and_then(|picked| {
-                // 从端点进来的又交回同一个端点：对端发给本端的包又发回隧道，绕圈。
+                // 从端点进来的又交回同一个端点：对端发给本端的包又发回隧道，绕圈。经过的 detour 路径上也不行。
                 // 只看端点：普通入站和出站是两个名字空间，同名（入站 direct、出站 direct）是正常的
-                if picked.node.wireguard().is_some() && *picked.node.tag == *meta.inbound {
-                    return Err(io::Error::other(format!(
-                        "从 {} 进来的连接又交回 {}（回环）",
-                        meta.inbound, picked.node.tag
-                    )));
+                let mut hop = Some(&picked);
+                while let Some(p) = hop {
+                    if p.node.wireguard().is_some() && *p.node.tag == *meta.inbound {
+                        return Err(io::Error::other(format!(
+                            "从 {} 进来的连接又交回 {}（回环）",
+                            meta.inbound, picked
+                        )));
+                    }
+                    hop = p.via.as_deref();
                 }
                 Ok(Target::Forward(picked))
             }),
@@ -683,6 +690,10 @@ impl Tunnel {
                     .collect(),
                 Ok(_) => vec![action.to_string()],
                 Err(_) => Vec::new(),
+            },
+            via: match &target {
+                Ok(Target::Forward(picked)) => picked.via_hops(),
+                _ => Vec::new(),
             },
         };
         if tracing::enabled!(tracing::Level::INFO) {

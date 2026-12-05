@@ -26,7 +26,7 @@ async fn start_client_tls(server: &TrojanServer, extra: &str, tls_extra: &str) -
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds:
   - {{ tag: proxy, type: trojan, server: '{addr}', password: {PASSWORD}, {extra}
-       tls: {{ server-name: trojan.test, certificate: \"{ca}\" {tls_extra} }} }}
+       tls: {{ enabled: true, server-name: trojan.test, certificate: \"{ca}\" {tls_extra} }} }}
 route: {{ final: proxy }}",
         addr = server.addr
     ))
@@ -153,7 +153,7 @@ async fn untrusted_certificate() {
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds:
   - {{ tag: proxy, type: trojan, server: '{addr}', password: {PASSWORD},
-       tls: {{ server-name: trojan.test, certificate: \"{ca}\" }} }}
+       tls: {{ enabled: true, server-name: trojan.test, certificate: \"{ca}\" }} }}
 route: {{ final: proxy }}",
         addr = server.addr
     ))
@@ -401,7 +401,7 @@ async fn start_dns_ech(server: &TrojanServer, dns: SocketAddr) -> (u16, Instance
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds:
   - {{ tag: proxy, type: trojan, server: '{addr}', password: {PASSWORD},
-       tls: {{ server-name: trojan.test, certificate: \"{ca}\", ech: {{ enabled: true, resolve: d }} }} }}
+       tls: {{ enabled: true, server-name: trojan.test, certificate: \"{ca}\", ech: {{ enabled: true, resolve: d }} }} }}
 route: {{ final: proxy }}",
         addr = server.addr
     ))
@@ -516,7 +516,7 @@ async fn ech_retry_does_not_resolve_again() {
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds:
   - {{ tag: proxy, type: trojan, server: 'trojan.test:{}', server-resolve: d, password: {PASSWORD},
-       tls: {{ certificate: \"{ca}\", ech: {{ enabled: true, config: '{}' }} }} }}
+       tls: {{ enabled: true, certificate: \"{ca}\", ech: {{ enabled: true, config: '{}' }} }} }}
 route: {{ final: proxy }}",
         server.addr.port(),
         server.ech_config

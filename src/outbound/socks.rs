@@ -5,18 +5,23 @@ use std::sync::Arc;
 
 use anyhow::bail;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 
-use super::server::Server;
+use super::server::{Server, Via, packet_picked, target_error};
+use super::stack::{Stack, StackConfig};
 use crate::config::SocksOutboundConfig;
-use crate::dial::{self, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend};
+use crate::dial::{
+    self, Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Stream,
+};
 use crate::dns::Dns;
 use crate::protocol::socks5;
 use crate::session::Address;
 
 /// 上游 socks5 代理（无认证或用户名密码认证；CONNECT 和 UDP ASSOCIATE）。
+/// 控制连接可以套 TLS、传输层，可以经过 detour（docs/design/layers.md）。
 pub struct Socks {
     server: Server,
+    stack: Stack,
     auth: Option<Auth>,
 }
 
@@ -50,7 +55,21 @@ impl Socks {
             dns,
             dialer,
         )?;
-        Ok(Socks { server, auth })
+        let stack = Stack::new(
+            StackConfig {
+                tls: config.tls.as_ref(),
+                transport: config.transport.as_ref(),
+                server_resolve: config.server_resolve.as_deref(),
+                node: &config.tag,
+            },
+            &server,
+            dns,
+        )?;
+        Ok(Socks {
+            server,
+            stack,
+            auth,
+        })
     }
 
     /// 连这个节点要问的 DNS 服务器，见 [`Node::dns_deps`](super::Node::dns_deps)。
@@ -59,19 +78,27 @@ impl Socks {
             .resolver()
             .map(|(how, tag)| (how.to_owned(), tag.to_owned()))
             .into_iter()
+            .chain(self.stack.dns_deps())
             .collect()
     }
 
-    pub async fn connect(&self, dst: &Address, dns: &Dns) -> io::Result<TcpStream> {
-        let mut stream = self.server.connect(dns).await?;
+    pub async fn connect(&self, via: Via<'_>, dst: &Address, dns: &Dns) -> io::Result<Stream> {
+        let (mut stream, _) = self.stack.open(&self.server, via, dns, Vec::new()).await?;
         handshake(&mut stream, self.auth.as_ref(), socks5::CMD_CONNECT, dst).await?;
         Ok(stream)
     }
 
-    /// UDP ASSOCIATE：在 TCP 控制连接上申请一个 UDP 中继，之后的包都发给中继。
+    /// UDP ASSOCIATE：在控制连接上申请一个 UDP 中继，之后的包都发给中继。
     /// 目标是域名时原样写进 UDP 包头，由上游解析，和 TCP 一样。
-    pub async fn connect_packet(&self, dns: &Dns) -> io::Result<Packet> {
-        let mut control = self.server.connect(dns).await?;
+    /// 控制连接和发往中继的包走同一条路径：本机时是受保护的 UDP socket；经 detour 时是下一跳的报文通道
+    /// （docs/design/layers.md 第 4 节），下一跳不能转发 UDP 时就失败，不另开本地 UDP。
+    pub async fn connect_packet(
+        &self,
+        via: Via<'_>,
+        dns: &Dns,
+        budget: &Budget,
+    ) -> io::Result<Packet> {
+        let (mut control, server) = self.stack.open(&self.server, via, dns, Vec::new()).await?;
         // 我们还不知道自己会从哪个地址发 UDP 包，按 RFC 1928 第 6 节填 0.0.0.0:0
         let unknown = Address::Ip((Ipv4Addr::UNSPECIFIED, 0).into());
         let relay = match handshake(
@@ -88,22 +115,41 @@ impl Socks {
                     "上游 socks5 回复的中继端口是 0",
                 ));
             }
-            // 服务器监听在 0.0.0.0 时会把它原样回过来，这时中继就在我们连上的那个地址上。
-            // 以后控制连接经过 detour 时，peer_addr 是第一跳，不是这个代理，要改用代理自己的地址
+            // 服务器监听在 0.0.0.0 时会把它原样回过来，这时中继就在我们连上的那个服务器地址上
+            // （不是 socket 的 peer_addr：经 detour 时那是第一跳）
             Address::Ip(addr) if addr.ip().is_unspecified() => {
-                SocketAddr::new(control.peer_addr()?.ip(), addr.port())
+                SocketAddr::new(server.ip(), addr.port())
             }
             Address::Ip(addr) => addr,
             Address::Domain(..) => {
                 return Err(io::Error::other("上游 socks5 的中继地址是域名，暂不支持"));
             }
         };
-        let socket = Arc::new(self.server.udp(relay).await?);
-        let send = SocksSend {
-            socket: socket.clone(),
-            head: Vec::new(),
-        };
-        Ok((Box::new(send), Box::new(SocksRecv { socket, control })))
+        match via {
+            Via::Local => {
+                let socket = Arc::new(self.server.udp(relay).await?);
+                let send = SocksSend {
+                    socket: socket.clone(),
+                    head: Vec::new(),
+                };
+                Ok((Box::new(send), Box::new(SocksRecv { socket, control })))
+            }
+            Via::Detour(picked) => {
+                let (lower_send, lower_recv) = packet_picked(picked, relay, dns, budget).await?;
+                let relay = Address::Ip(relay);
+                let send = RelaySend {
+                    lower: lower_send,
+                    relay: relay.clone(),
+                    head: Vec::new(),
+                };
+                let recv = RelayRecv {
+                    lower: lower_recv,
+                    relay,
+                    control,
+                };
+                Ok((Box::new(send), Box::new(recv)))
+            }
+        }
     }
 }
 
@@ -127,9 +173,9 @@ impl PacketSend for SocksSend {
 
 struct SocksRecv {
     socket: Arc<UdpSocket>,
-    /// TCP 控制连接。它断开，这个 UDP 关联就结束了（RFC 1928 第 7 节），所以收包时要一直读着它。
+    /// 控制连接。它断开，这个 UDP 关联就结束了（RFC 1928 第 7 节），所以收包时要一直读着它。
     /// 归接收端所有：通道坏了只通过接收端报告（见 [`dial::Packet`]）。
-    control: TcpStream,
+    control: Stream,
 }
 
 impl PacketRecv for SocksRecv {
@@ -150,13 +196,63 @@ impl PacketRecv for SocksRecv {
             Err(e) if dial::udp_reset(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
-        match socks5::decode_udp(&buf[..n]) {
-            Ok((from, start)) => Ok(Some((start..n, from))),
-            Err(e) => {
-                tracing::debug!("丢掉上游 socks5 发来的坏包: {e}");
-                Ok(None)
-            }
+        Ok(decode(buf, 0..n))
+    }
+}
+
+/// `buf[range]` 是中继发来的一个包：去掉 socks5 的 UDP 包头，给出载荷的范围（不用再挪）和真正的发送方。坏包是 None。
+fn decode(buf: &[u8], range: Range<usize>) -> Option<(Range<usize>, Address)> {
+    match socks5::decode_udp(&buf[range.clone()]) {
+        Ok((from, start)) => Some((range.start + start..range.end, from)),
+        Err(e) => {
+            tracing::debug!("丢掉上游 socks5 发来的坏包: {e}");
+            None
         }
+    }
+}
+
+/// 经 detour 时发往中继的发送端：加上 socks5 的 UDP 包头，交给下一跳的报文通道发往中继。
+struct RelaySend {
+    lower: Box<dyn PacketSend>,
+    relay: Address,
+    head: Vec<u8>,
+}
+
+impl PacketSend for RelaySend {
+    fn send_to(&mut self, mut packet: Held, to: &Address) -> io::Result<()> {
+        socks5::encode_udp(&mut self.head, to, &[])?;
+        packet.prepend(&self.head);
+        self.lower.send_to(packet, &self.relay)
+    }
+}
+
+/// 经 detour 时的接收端：只收中继发来的包，去掉包头。控制连接断了通道就坏了。
+struct RelayRecv {
+    lower: Box<dyn PacketRecv>,
+    relay: Address,
+    control: Stream,
+}
+
+impl PacketRecv for RelayRecv {
+    fn ready(&mut self) -> PacketFuture<'_, ()> {
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                e = closed(&mut self.control) => Err(e),
+                ready = self.lower.ready() => ready,
+            }
+        })
+    }
+
+    fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(Range<usize>, Address)>> {
+        let Some((range, from)) = self.lower.try_recv(buf)? else {
+            return Ok(None);
+        };
+        if from != self.relay {
+            tracing::debug!("丢掉不是中继 {} 发来的包（来自 {from}）", self.relay);
+            return Ok(None);
+        }
+        Ok(decode(buf, range))
     }
 }
 
@@ -174,7 +270,7 @@ async fn closed<S: AsyncRead + Unpin>(control: &mut S) -> io::Error {
 
 /// 在已经连上代理服务器的流上握手，发出请求 `cmd`，返回服务器回复的绑定地址。
 /// CONNECT 成功后这条流就通到了 `dst`；UDP ASSOCIATE 的绑定地址是 UDP 中继的地址。
-/// 不要求是 TCP：以后经过 detour 或 TLS 的流也能用。
+/// 不要求是 TCP：经过 detour、TLS、传输层的流都行。
 async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     auth: Option<&Auth>,
@@ -186,7 +282,9 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         Some(_) => socks5::METHOD_PASSWORD,
         None => socks5::METHOD_NO_AUTH,
     };
+    // 每轮写完、读应答前都 flush：下面可能是 TLS、ws，不 flush 就可能没发出去，两边互等
     stream.write_all(&[socks5::VERSION, 1, method]).await?;
+    stream.flush().await?;
     let mut resp = [0u8; 2];
     stream.read_exact(&mut resp).await?;
     if resp != [socks5::VERSION, method] {
@@ -203,6 +301,7 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     let mut req = vec![socks5::VERSION, cmd, 0];
     socks5::write_addr(&mut req, dst)?;
     stream.write_all(&req).await?;
+    stream.flush().await?;
 
     // 3. 回复：VER REP RSV + 绑定地址
     let mut head = [0u8; 3];
@@ -215,10 +314,22 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         ));
     }
     if head[1] != socks5::REPLY_SUCCEEDED {
-        return Err(io::Error::other(format!(
-            "上游 socks5 拒绝连接，错误码 {}",
-            head[1]
-        )));
+        // 按 RFC 1928 第 6 节的错误码给出错误种类。网络/主机不可达、拒绝、TTL 过期、地址类型不支持是
+        // "连这个目标失败"：经 detour 依次试地址时换下一个（比如 IPv6 不支持就试 IPv4）
+        let msg = format!("上游 socks5 拒绝连接，错误码 {}", head[1]);
+        return Err(match head[1] {
+            socks5::REPLY_NETWORK_UNREACHABLE => {
+                target_error(io::ErrorKind::NetworkUnreachable, msg)
+            }
+            socks5::REPLY_HOST_UNREACHABLE => target_error(io::ErrorKind::HostUnreachable, msg),
+            socks5::REPLY_CONNECTION_REFUSED => target_error(io::ErrorKind::ConnectionRefused, msg),
+            socks5::REPLY_TTL_EXPIRED => target_error(io::ErrorKind::TimedOut, msg),
+            socks5::REPLY_ADDRESS_TYPE_NOT_SUPPORTED => {
+                target_error(io::ErrorKind::Unsupported, msg)
+            }
+            socks5::REPLY_NOT_ALLOWED => io::Error::new(io::ErrorKind::PermissionDenied, msg),
+            _ => io::Error::other(msg),
+        });
     }
     Ok(bound)
 }
@@ -235,6 +346,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
         req.extend_from_slice(field.as_bytes());
     }
     stream.write_all(&req).await?;
+    stream.flush().await?;
     let mut resp = [0u8; 2];
     stream.read_exact(&mut resp).await?;
     if resp[0] != socks5::PASSWORD_VERSION {
@@ -300,6 +412,42 @@ mod tests {
         }
     }
 
+    /// 只有"连这个目标失败"的回复码让经 detour 的拨号换下一个地址。
+    #[tokio::test]
+    async fn reply_codes() {
+        let dst = Address::parse("1.2.3.4:80").unwrap();
+        let cases = [
+            (1, false),
+            (2, false),
+            (3, true),
+            (4, true),
+            (5, true),
+            (6, true),
+            (7, false),
+            (8, true),
+        ];
+        for (rep, retry) in cases {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            let fake = tokio::spawn(async move {
+                let mut head = [0u8; 3];
+                server.read_exact(&mut head).await.unwrap();
+                server.write_all(&[5, 0]).await.unwrap();
+                let mut req = [0u8; 3];
+                server.read_exact(&mut req).await.unwrap();
+                socks5::read_addr(&mut server).await.unwrap();
+                server
+                    .write_all(&[5, rep, 0, 1, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+            });
+            let e = handshake(&mut client, None, socks5::CMD_CONNECT, &dst)
+                .await
+                .unwrap_err();
+            assert_eq!(super::super::server::target_failed(&e), retry, "{rep}: {e}");
+            fake.await.unwrap();
+        }
+    }
+
     #[test]
     fn auth_config() {
         let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
@@ -315,6 +463,9 @@ route: { final: x }";
                 server_resolve: None,
                 username: u.map(Into::into),
                 password: p.map(Into::into),
+                detour: None,
+                tls: None,
+                transport: None,
             };
             Socks::new(&config, &dns, &Dialer::default()).is_ok()
         };
@@ -324,17 +475,67 @@ route: { final: x }";
         assert!(!new(Some(""), Some("p")));
     }
 
+    /// 经 detour 的接收端：下一跳给的范围不从 0 开始也能正确去头；不是中继发来的、坏的包丢掉；控制连接断开时 ready 报错。
+    #[tokio::test]
+    async fn relay_recv() {
+        use std::collections::VecDeque;
+        /// 假的下一跳：每个包放在缓冲的第 7 个字节以后，带着发送方。
+        struct Lower(VecDeque<(Vec<u8>, Address)>);
+        impl PacketRecv for Lower {
+            fn ready(&mut self) -> PacketFuture<'_, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(Range<usize>, Address)>> {
+                let (data, from) = self.0.pop_front().ok_or(io::ErrorKind::WouldBlock)?;
+                buf[7..7 + data.len()].copy_from_slice(&data);
+                Ok(Some((7..7 + data.len(), from)))
+            }
+        }
+        let relay = Address::Ip("10.0.0.1:1080".parse().unwrap());
+        let other = Address::Ip("10.0.0.2:1080".parse().unwrap());
+        let from = Address::Ip("1.2.3.4:53".parse().unwrap());
+        let mut good = Vec::new();
+        socks5::encode_udp(&mut good, &from, b"hello").unwrap();
+        let (client, server_side) = tokio::io::duplex(64);
+        let mut recv = RelayRecv {
+            lower: Box::new(Lower(VecDeque::from([
+                (good.clone(), other),
+                (vec![0, 0, 1], relay.clone()),
+                (good, relay.clone()),
+            ]))),
+            relay,
+            control: Box::new(client),
+        };
+        let mut buf = vec![0u8; 1024];
+        assert!(recv.try_recv(&mut buf).unwrap().is_none(), "不是中继发来的");
+        assert!(recv.try_recv(&mut buf).unwrap().is_none(), "坏包");
+        let (range, got_from) = recv.try_recv(&mut buf).unwrap().unwrap();
+        assert_eq!((&buf[range], got_from), (&b"hello"[..], from));
+        assert_eq!(
+            recv.try_recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(server_side);
+        tokio::time::timeout(std::time::Duration::from_secs(5), recv.ready())
+            .await
+            .unwrap()
+            .expect_err("控制连接断了，通道坏了");
+    }
+
     /// 接收端：好包给出载荷的范围（不用再挪），坏包消费掉、返回 None，控制连接断开时 ready 报错。
     #[tokio::test]
     async fn packet_recv() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let relay = socket.local_addr().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let control = TcpStream::connect(listener.local_addr().unwrap())
+        let control = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (server_side, _) = listener.accept().await.unwrap();
-        let mut recv = SocksRecv { socket, control };
+        let mut recv = SocksRecv {
+            socket,
+            control: Box::new(control),
+        };
 
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut good = Vec::new();

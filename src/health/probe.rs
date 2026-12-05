@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use super::{Condition, Failure};
 use crate::dial::Stream;
 use crate::dns::Dns;
-use crate::outbound::Node;
+use crate::outbound::{Node, Picked, Via};
 use crate::session::{Address, Dial};
 use crate::transport::tls;
 
@@ -22,17 +22,31 @@ const MAX_INFORMATIONAL: usize = 4;
 /// 读到最终的状态行之前，最多一共读多少字节（含跳过的 1xx 头部）。
 const MAX_HEAD: usize = 8 * 1024;
 
-/// 经过 `node` 测一次，成功返回延迟。
-pub async fn probe(node: &Node, condition: &Condition, dns: &Dns) -> Result<Duration, Failure> {
+/// 经过 `node`（和它的 detour 路径 `via`）测一次，成功返回延迟。
+pub async fn probe(
+    node: &Node,
+    via: Option<&Picked>,
+    condition: &Condition,
+    dns: &Dns,
+) -> Result<Duration, Failure> {
     let start = Instant::now();
-    match tokio::time::timeout(condition.timeout, attempt(node, condition, dns)).await {
+    let via = match via {
+        Some(picked) => Via::Detour(picked),
+        None => Via::Local,
+    };
+    match tokio::time::timeout(condition.timeout, attempt(node, via, condition, dns)).await {
         Ok(Ok(())) => Ok(start.elapsed()),
         Ok(Err(e)) => Err(e),
         Err(_) => Err(Failure::Timeout),
     }
 }
 
-async fn attempt(node: &Node, condition: &Condition, dns: &Dns) -> Result<(), Failure> {
+async fn attempt(
+    node: &Node,
+    via: Via<'_>,
+    condition: &Condition,
+    dns: &Dns,
+) -> Result<(), Failure> {
     let url = &condition.url;
     let dst = Address::from_host(&url.host, url.port);
     // 内核自己拨号：没有入站，也没有路由时的解析结果
@@ -42,7 +56,7 @@ async fn attempt(node: &Node, condition: &Condition, dns: &Dns) -> Result<(), Fa
         resolved: None,
     };
     let stream = node
-        .connect(dial, dns)
+        .connect(via, dial, dns)
         .await
         .map_err(|e| Failure::Dial(e.to_string()))?;
     // https：在节点给的流上再握一次 TLS，外层（如果有）验证的是节点，这一层验证测试站

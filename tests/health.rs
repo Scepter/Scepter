@@ -563,3 +563,62 @@ async fn parent_not_starved() {
     connect_named(setup.port).await;
     wait_for(&control, "p", "p 换到 z", |g| g.selected == "z").await;
 }
+
+/// detour 是 load-balance、每次探测期间都有业务连接让它轮转：探测的路径每次都变，最多重测两次就结算，
+/// 手动测试的回调恰好一次，之后别的分组照常能测。
+/// `auto = url-test[exit]`，`exit` 是经 `lb = load-balance[a, b]` 连到上游 Z 的 socks 节点；业务连接走 lb。
+#[tokio::test]
+async fn probe_path_keeps_switching() {
+    let dns = server(fake_dns).await;
+    let z = upstream(dns, b'Z').await;
+    z.behavior.delay_ms.store(200, Ordering::Relaxed);
+    let setup = setup(
+        &format!(
+            "  - {{ tag: auto, type: url-test, members: [exit], {PROBE_URL}, interval: 1m }}
+  - {{ tag: lb, type: load-balance, members: [a, b], {PROBE_URL}, interval: 1m }}
+  - {{ tag: exit, type: socks, server: '127.0.0.1:{}', detour: lb }}",
+            z.port
+        ),
+        "lb",
+        "",
+    )
+    .await;
+    let control = setup.c.control();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    control
+        .probe("auto", move |ok| tx.send(ok).unwrap())
+        .unwrap();
+    // Z 每收到一个探测请求（挂 200ms），就发一条业务连接让 lb 轮到下一个
+    let mut seen = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let ok = loop {
+        assert!(tokio::time::Instant::now() < deadline, "回调没来");
+        let requests = z.behavior.requests.load(Ordering::Relaxed);
+        if requests > seen {
+            seen = requests;
+            connect_named(setup.port).await;
+        }
+        if let Ok(ok) = rx.try_recv() {
+            break ok;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert!(ok);
+    // 第一次 + 两次重测，之后按最后一次的结果记下
+    assert_eq!(z.behavior.requests.load(Ordering::Relaxed), 3);
+    assert_eq!(group(&control, "auto").members[0].state, "up");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(rx.try_recv().is_err(), "回调只能来一次");
+    assert_eq!(
+        z.behavior.requests.load(Ordering::Relaxed),
+        3,
+        "不再接着重测"
+    );
+    // 别的分组没有被卡住
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    control.probe("lb", move |ok| tx.send(ok).unwrap()).unwrap();
+    let ok = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap();
+    assert_eq!(ok, Some(true));
+}

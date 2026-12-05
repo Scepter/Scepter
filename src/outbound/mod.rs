@@ -14,6 +14,7 @@ mod group;
 pub mod ping;
 mod server;
 mod socks;
+mod stack;
 mod trojan;
 pub mod wgaccept;
 mod wgstack;
@@ -21,7 +22,7 @@ pub mod wireguard;
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use anyhow::Context;
 
@@ -33,6 +34,7 @@ use crate::session::{Address, Dial};
 pub use direct::Direct;
 pub use group::{Group, GroupInfo, GroupSpec, Kind as GroupKind, MemberInfo, Picked};
 pub use ping::EchoBackend;
+pub use server::Via;
 pub use socks::Socks;
 pub use trojan::Trojan;
 pub use wireguard::WireGuard;
@@ -67,13 +69,18 @@ impl Outbound {
 
     /// 选到实际拨号的节点。一条 TCP 连接、一个 UDP flow 只调用一次，之后只用选出来的节点，
     /// 期间切换选择也不影响它。只读内存里的状态，不等网络。
+    ///
+    /// 选到的节点写了 detour 时，接着对 detour 选，一直到没有 detour 的节点（[`Picked::via`]）：整条路径一次选定。
     pub fn pick(&self) -> io::Result<Picked> {
         let mut groups = Vec::new();
         let mut current = self.clone();
         // build 检查过不成环，一定会走到节点
         loop {
             match current {
-                Outbound::Node(node) => return Ok(Picked { node, groups }),
+                Outbound::Node(node) => {
+                    let via = node.detour_path(false)?;
+                    return Ok(Picked { node, groups, via });
+                }
                 Outbound::Group(group) => {
                     current = group.choose()?;
                     groups.push(group);
@@ -95,12 +102,16 @@ impl Outbound {
 
     /// 同 [`pick`](Self::pick)，但不算"用到"分组：不刷新自动分组的活跃时间、不让 load-balance 轮转。
     /// 健康检查里经 DNS detour 选节点时用，不然分组会被自己的探测一直维持在活跃状态。
-    pub fn peek(&self) -> Picked {
+    /// detour 路径同样只读地选。
+    pub fn peek(&self) -> io::Result<Picked> {
         let mut groups = Vec::new();
         let mut current = self.clone();
         loop {
             match current {
-                Outbound::Node(node) => return Picked { node, groups },
+                Outbound::Node(node) => {
+                    let via = node.detour_path(true)?;
+                    return Ok(Picked { node, groups, via });
+                }
                 Outbound::Group(group) => {
                     current = group.peek();
                     groups.push(group);
@@ -141,6 +152,10 @@ impl WeakOutbound {
 pub struct Node {
     pub tag: String,
     kind: Kind,
+    /// 配置里的 `detour`：经过哪个出站连到自己的服务器（docs/design/layers.md）。
+    detour: Option<String>,
+    /// 建完所有出站后绑定（可以引用后面的分组）。弱引用：出站之间不能有 `Arc` 的环，强引用由 `Tunnel` 持有。
+    detour_target: OnceLock<WeakOutbound>,
 }
 
 enum Kind {
@@ -153,22 +168,25 @@ enum Kind {
 impl Node {
     /// `config` 不能是分组，分组在 config::build 里单独建。
     pub fn new(config: &OutboundConfig, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
-        let (tag, kind) = match config {
+        let (tag, kind, detour) = match config {
             OutboundConfig::Direct { tag, resolve } => {
                 let direct = Direct::new(resolve, dns, dialer);
-                (tag, direct.map(Kind::Direct))
+                (tag, direct.map(Kind::Direct), None)
             }
             OutboundConfig::Socks(config) => (
                 &config.tag,
                 Socks::new(config, dns, dialer).map(Kind::Socks),
+                config.detour.clone(),
             ),
             OutboundConfig::Trojan(config) => (
                 &config.tag,
                 Trojan::new(config, dns, dialer).map(Kind::Trojan),
+                config.detour.clone(),
             ),
             OutboundConfig::WireGuard(config) => (
                 &config.tag,
                 WireGuard::new(config, dns, dialer).map(|wg| Kind::WireGuard(Arc::new(wg))),
+                None,
             ),
             OutboundConfig::Selector(_)
             | OutboundConfig::UrlTest(_)
@@ -180,14 +198,47 @@ impl Node {
         Ok(Node {
             tag: tag.clone(),
             kind: kind.with_context(|| format!("出站 {tag} 配置错误"))?,
+            detour,
+            detour_target: OnceLock::new(),
         })
     }
 
-    pub async fn connect(&self, dial: Dial<'_>, dns: &Dns) -> io::Result<Stream> {
+    /// 配置里的 `detour`（出站的 tag）。
+    pub fn detour(&self) -> Option<&str> {
+        self.detour.as_deref()
+    }
+
+    /// 绑定 detour 指向的出站（建完所有出站、检查过拨号依赖图之后，见 config::build）。
+    pub fn bind_detour(&self, target: &Outbound) {
+        let _ = self.detour_target.set(target.downgrade());
+    }
+
+    /// 对 detour 选出路径（`peek`：只读地选，不算"用到"分组）。没写 detour 是 None。
+    /// 写了但出站已经没了（实例正在停止）时报错，不退回直连：那样会悄悄绕开用户要的路径。
+    pub fn detour_path(&self, peek: bool) -> io::Result<Option<Box<Picked>>> {
+        let Some(tag) = &self.detour else {
+            return Ok(None);
+        };
+        let target = self
+            .detour_target
+            .get()
+            .and_then(WeakOutbound::upgrade)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    format!("出站 {} 的 detour `{tag}` 不可用", self.tag),
+                )
+            })?;
+        let picked = if peek { target.peek()? } else { target.pick()? };
+        Ok(Some(Box::new(picked)))
+    }
+
+    /// 经 `via` 拨 `dial.dst`。`via` 是这个节点的 detour 选出的路径（[`Picked::via`]），没有 detour 的节点是 `Local`。
+    pub async fn connect(&self, via: Via<'_>, dial: Dial<'_>, dns: &Dns) -> io::Result<Stream> {
         match &self.kind {
             Kind::Direct(o) => Ok(Box::new(o.connect(&self.tag, dial, dns).await?)),
-            Kind::Socks(o) => Ok(Box::new(o.connect(dial.dst, dns).await?)),
-            Kind::Trojan(o) => o.connect(dial.dst, dns).await,
+            Kind::Socks(o) => o.connect(via, dial.dst, dns).await,
+            Kind::Trojan(o) => o.connect(via, dial.dst, dns).await,
             // 字节流来源（socks、direct 入站、DNS、健康检查）走用户态协议栈；TUN 的 TCP 走包级直通
             Kind::WireGuard(o) => Ok(Box::new(o.connect_tcp(dial, dns).await?)),
         }
@@ -212,7 +263,6 @@ impl Node {
     }
 
     /// 是不是 direct 节点。
-    #[cfg(test)]
     pub fn is_direct(&self) -> bool {
         matches!(self.kind, Kind::Direct(_))
     }
@@ -250,6 +300,7 @@ impl Node {
     /// - `budget`：`limits.udp-buffer`。流上的通道读到大的帧时，先按它申请额度再收。
     pub async fn connect_packet(
         &self,
+        via: Via<'_>,
         dns: &Dns,
         to: Option<SocketAddr>,
         first: &Address,
@@ -257,10 +308,10 @@ impl Node {
     ) -> io::Result<Packet> {
         match &self.kind {
             Kind::Direct(o) => o.connect_packet(to).await,
-            Kind::Socks(o) => o.connect_packet(dns).await,
+            Kind::Socks(o) => o.connect_packet(via, dns, budget).await,
             // 关掉了 UDP 的节点：DNS 的 detour 直接建通道，不经过 packet_targets，这里也要拒绝
             Kind::Trojan(o) if !o.udp() => Err(udp_disabled(&self.tag)),
-            Kind::Trojan(o) => o.connect_packet(dns, first, budget).await,
+            Kind::Trojan(o) => o.connect_packet(via, dns, first, budget).await,
             Kind::WireGuard(o) => o.connect_packet(dns).await,
         }
     }
@@ -279,6 +330,34 @@ impl Node {
                 Ok(vec![Address::from_ip(ip, dial.dst.port())])
             }
         }
+    }
+}
+
+impl Picked {
+    /// 这条路径上节点的 detour 路径（作为 [`Via`]）。
+    pub fn via(&self) -> Via<'_> {
+        match &self.via {
+            Some(picked) => Via::Detour(picked),
+            None => Via::Local,
+        }
+    }
+
+    /// 经整条路径拨号，见 [`Node::connect`]。
+    pub async fn connect(&self, dial: Dial<'_>, dns: &Dns) -> io::Result<Stream> {
+        self.node.connect(self.via(), dial, dns).await
+    }
+
+    /// 经整条路径建报文通道，见 [`Node::connect_packet`]。
+    pub async fn connect_packet(
+        &self,
+        dns: &Dns,
+        to: Option<SocketAddr>,
+        first: &Address,
+        budget: &Budget,
+    ) -> io::Result<Packet> {
+        self.node
+            .connect_packet(self.via(), dns, to, first, budget)
+            .await
     }
 }
 

@@ -74,11 +74,11 @@ pub enum Route {
 }
 
 impl Route {
-    /// 经过的节点（池里的空闲连接按它分），直连是 None。
-    pub fn via(&self) -> Option<&str> {
+    /// 经过的节点和它的 detour 路径（池里的空闲连接按它分，docs/design/layers.md 第 3 节），直连是 None。
+    pub fn via(&self) -> Option<Vec<String>> {
         match self {
             Route::Direct => None,
-            Route::Node(picked) => Some(&picked.node.tag),
+            Route::Node(picked) => Some(picked.path()),
         }
     }
 }
@@ -153,7 +153,7 @@ impl Upstream {
 
     /// 从池里借一条经过同一个节点（`route`）的空闲连接。
     pub fn take(&self, slot: &Slot, route: &Route) -> Option<Stream> {
-        self.pool.take(slot, route.via())
+        self.pool.take(slot, route.via().as_deref())
     }
 
     /// 建一条新连接：TCP（本机直连，或者经过选中的节点），再按协议做 **DNS 服务器自己的** TLS。
@@ -201,7 +201,7 @@ impl Upstream {
         let result = parse(&response);
         let malformed = matches!(&result, Err(e) if e.kind() == io::ErrorKind::InvalidData);
         if let Some(stream) = stream.filter(|_| !malformed) {
-            self.pool.put(slot, route.via(), stream);
+            self.pool.put(slot, route.via().as_deref(), stream);
         }
         Ok(result?)
     }
@@ -257,7 +257,7 @@ pub(super) fn connect_node<'a>(
             inbound: None,
             resolved: None,
         };
-        picked.node.connect(dial, dns).await
+        picked.connect(dial, dns).await
     })
 }
 
@@ -269,7 +269,7 @@ pub(super) fn connect_node_packet<'a>(
     dns: &'a Dns,
     budget: &'a Budget,
 ) -> Pin<Box<dyn Future<Output = io::Result<Packet>> + Send + 'a>> {
-    Box::pin(picked.node.connect_packet(dns, Some(dst), target, budget))
+    Box::pin(picked.connect_packet(dns, Some(dst), target, budget))
 }
 
 fn network_changed() -> io::Error {

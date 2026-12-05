@@ -15,7 +15,7 @@ use super::{Replies, Reply, answer_dns, deliver, unreachable};
 use crate::dial::{self, Budget, Held, Packet, PacketRecv, PacketSend};
 use crate::dns::Lease;
 use crate::mode::Mode;
-use crate::outbound::Node;
+use crate::outbound::Picked;
 use crate::route::RejectMethod;
 use crate::session::{Address, Metadata, Network};
 use crate::sniff::{Found, Quic, Sniffed};
@@ -155,6 +155,7 @@ struct Sniffing {
 /// 通道是哪个。同一个节点的 flow 共用一个通道，对外是同一个地址（EIM）。
 /// 按实际拨号的节点分，不按分组：经过不同分组、选到同一个节点的 flow 也共用；
 /// 同一个分组前后选了不同节点的 flow 各用各的（docs/design/groups.md 3.2）。
+/// 节点有 detour 时按整条路径分：同一个节点经过不同 detour 的不共用（docs/design/layers.md 第 3 节）。
 ///
 /// 目标被换过的 flow（fake-ip 换回了域名、被 override 改写）例外，单独一个通道（和 sing-box 一样）：它的回包要把发送方换回
 /// 客户端原来的目标，否则客户端认不出（TUN 下系统会直接丢掉）。共用的通道上分不清回包属于哪个 flow：
@@ -162,17 +163,18 @@ struct Sniffing {
 /// 回包的发送方是 IP，也对不上。独占的通道上，所有回包都属于这个 flow。
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ChannelKey {
-    /// 节点的 tag，在一份 `Tunnel` 里唯一。
-    node: String,
+    /// 节点和它的 detour 路径上各节点的 tag（从近到远，见 [`Picked::path`]），tag 在一份 `Tunnel` 里唯一。
+    path: Vec<String>,
     /// 独占这个通道的 flow（客户端原来的目标）。共用的是 None。
     dedicated: Option<Address>,
 }
 
 impl fmt::Display for ChannelKey {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.path.join(" 经 "))?;
         match &self.dedicated {
-            None => write!(f, "{}", self.node),
-            Some(dst) => write!(f, "{}（{dst} 独占）", self.node),
+            None => Ok(()),
+            Some(dst) => write!(f, "（{dst} 独占）"),
         }
     }
 }
@@ -244,8 +246,8 @@ enum Event {
 
 enum Route {
     Forward {
-        /// 路由时选出的节点。建通道也用它，不再问分组：期间可能切换了选择。
-        node: Arc<Node>,
+        /// 路由时选出的节点和它的 detour 路径。建通道也用它，不再问分组：期间可能切换了选择。
+        picked: Picked,
         targets: Vec<Address>,
         /// 目标被换过：fake-ip 换回了域名，或者规则改写了目标（override）。
         overridden: bool,
@@ -769,14 +771,14 @@ impl Mapping {
                         }
                     }
                     Ok(Route::Forward {
-                        node,
+                        picked,
                         targets,
                         overridden,
                         lease,
                     }) => {
                         flow.lease = lease;
                         let channel = ChannelKey {
-                            node: node.tag.clone(),
+                            path: picked.path(),
                             dedicated: overridden.then(|| dst.clone()),
                         };
                         if overridden
@@ -812,7 +814,7 @@ impl Mapping {
                                 flush(flow, conn.as_mut(), self.source)
                             }
                             Some(Channel::Connecting { .. }) => {}
-                            None => self.connect(node, channel, to, first),
+                            None => self.connect(picked, channel, to, first),
                         }
                     }
                     Ok(Route::Sniff(paused)) => {
@@ -926,7 +928,7 @@ impl Mapping {
     /// `to`、`first` 见 [`Node::connect_packet`]。
     fn connect(
         &mut self,
-        node: Arc<Node>,
+        picked: Picked,
         channel: ChannelKey,
         to: Option<SocketAddr>,
         first: Address,
@@ -968,7 +970,7 @@ impl Mapping {
                     rejects.reject(Reject::UdpBuffer)
                 })
             };
-            let connect = node.connect_packet(&tunnel.dns, to, &first, &budget);
+            let connect = picked.connect_packet(&tunnel.dns, to, &first, &budget);
             let result = tokio::time::timeout(CONNECT_TIMEOUT, connect)
                 .await
                 .unwrap_or_else(|_| {
@@ -1019,11 +1021,10 @@ async fn routed(
 ) -> io::Result<Route> {
     Ok(match target {
         Target::Forward(picked) => {
-            let node = picked.node;
-            let targets = node.packet_targets(meta.dial(), &tunnel.dns).await?;
+            let targets = picked.node.packet_targets(meta.dial(), &tunnel.dns).await?;
             let overridden = meta.dst != *key;
             Route::Forward {
-                node,
+                picked,
                 targets,
                 overridden,
                 lease: meta.fake.take(),
@@ -1253,7 +1254,7 @@ limits: { udp-timeout: 3m }";
         assert_eq!(mapping.idle_timeout(), configured, "还在路由");
         mapping.routing = 0;
         let channel = ChannelKey {
-            node: "direct".into(),
+            path: vec!["direct".into()],
             dedicated: None,
         };
         mapping.channels.insert(
@@ -1323,7 +1324,7 @@ route: { final: direct }";
         let (replies, _) = mpsc::channel(1);
         let mut mapping = Mapping::new(tunnel, "in".into(), addr(), Replies::new(replies));
         let channel = ChannelKey {
-            node: "direct".into(),
+            path: vec!["direct".into()],
             dedicated: None,
         };
         // 每一代的名额在自己的建立结果里
@@ -1387,7 +1388,7 @@ route: { final: direct }";
         let (replies, _) = mpsc::channel(1);
         let mut mapping = Mapping::new(tunnel.clone(), "in".into(), addr(), Replies::new(replies));
         let channel = ChannelKey {
-            node: "direct".into(),
+            path: vec!["direct".into()],
             dedicated: None,
         };
         let dst = Address::Ip(SocketAddr::from(([192, 0, 2, 1], 9)));

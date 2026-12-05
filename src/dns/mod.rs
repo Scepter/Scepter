@@ -77,6 +77,11 @@ const QUERY_TIMEOUT: Duration = udp::MAX_TIME.saturating_add(Duration::from_secs
 const MAX_UDP_ANSWER: usize = 65000;
 /// 用 UDP 发给上游的查询最长多少字节（IPv4 的 UDP 载荷上限），加 ECS 后超过的不加。
 const MAX_UDP_PAYLOAD: usize = 65507;
+
+/// 经过代理发的 UDP 查询给代理协议的包头留多少字节：每层最多 26 字节（IPv6 目标的 socks5 头 22 字节、trojan 帧头 22 + 4），
+/// 最多 9 层（节点和它最多 8 个 detour）。
+const DETOUR_UDP_OVERHEAD: usize = 26 * 9;
+
 /// 区传送（AXFR、IXFR）：在 TCP 上应答是好几个报文，不转发，本地回 NOTIMP。
 const QTYPE_IXFR: u16 = 251;
 const QTYPE_AXFR: u16 = 252;
@@ -235,7 +240,7 @@ impl Server {
             ))
         })?;
         let picked = if is_quiet() {
-            outbound.peek()
+            outbound.peek()?
         } else {
             outbound.pick()?
         };
@@ -680,9 +685,10 @@ impl Dns {
         // 加不加 ECS 先定下来（Some：加了，里面是 OPT 是不是也是我们加的），只看不复制；转发的报文拿到名额以后再构造：
         // 排队的查询不多拿一份报文（docs/design/dns-transport.md 4.3）。UDP 发出去的不能超过 UDP 的上限
         let limit = if server.over_udp(via) {
-            // 经过代理的 UDP 还要加代理协议的包头（socks5 最多 22 字节）
+            // 经过代理的 UDP 还要加代理协议的包头（socks5、trojan 每层最多 22 + 4 字节）。节点还可能经过 detour，
+            // 一层层地加（docs/design/layers.md），按最长的链（节点 + 8 个 detour）留够
             match server.detour {
-                Some(_) => MAX_UDP_PAYLOAD - crate::dial::HEADROOM,
+                Some(_) => MAX_UDP_PAYLOAD - DETOUR_UDP_OVERHEAD,
                 None => MAX_UDP_PAYLOAD,
             }
         } else {
@@ -1308,7 +1314,9 @@ async fn both<F>(mut v4: F, mut v6: F, wait: Duration) -> (IpResult, IpResult, O
 where
     F: Future<Output = IpResult> + Unpin,
 {
+    // 先轮询 A：名额不够时（`dns-inflight` 很小）总是先发 A，行为不因随机的轮询顺序而不同
     tokio::select! {
+        biased;
         first = &mut v4 => {
             let (late, pending) = late(&first, v6, wait).await;
             (first, late, pending)

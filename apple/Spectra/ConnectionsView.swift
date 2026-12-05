@@ -184,6 +184,9 @@ private struct ConnectionDetail: View {
                 Section("路由") {
                     LabeledContent("规则", value: c.rule ?? "—")
                     LabeledContent("出站", value: c.chain.isEmpty ? "—" : c.chain.joined(separator: " → "))
+                    if let via = c.via, !via.isEmpty {
+                        LabeledContent("经过", value: via.joined(separator: " → "))
+                    }
                 }
                 Section {
                     if c.phase != "closed" {

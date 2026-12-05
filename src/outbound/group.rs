@@ -451,20 +451,60 @@ pub struct MemberInfo {
     pub error: Option<String>,
 }
 
-/// [`Outbound::pick`] 的结果：实际拨号的节点，和一路经过的分组。
+/// [`Outbound::pick`] 的结果：实际拨号的节点，一路经过的分组，和节点经过的 detour 路径。
 pub struct Picked {
     pub node: Arc<Node>,
     /// 从外到内。直接路由到节点时为空（不分配内存）。
     pub groups: Vec<Arc<Group>>,
+    /// 节点写了 detour 时，对 detour 选出的路径（它也可能有自己的 detour）。一个操作选一次，见 docs/design/layers.md 第 3 节。
+    pub via: Option<Box<Picked>>,
 }
 
-/// 写成 `proxy/auto/hk`，日志用。
+impl Picked {
+    /// 这一跳本身：`proxy/auto/hk`。
+    pub fn hop(&self) -> String {
+        let mut out = String::new();
+        for group in &self.groups {
+            out.push_str(&group.tag);
+            out.push('/');
+        }
+        out.push_str(&self.node.tag);
+        out
+    }
+
+    /// detour 路径上的各跳（不含自己），从近到远，每一跳写成 [`hop`](Self::hop)。连接表的 `via`。
+    pub fn via_hops(&self) -> Vec<String> {
+        let mut hops = Vec::new();
+        let mut next = self.via.as_deref();
+        while let Some(p) = next {
+            hops.push(p.hop());
+            next = p.via.as_deref();
+        }
+        hops
+    }
+
+    /// 实际经过的节点，从近到远（`[exit, access]`）：UDP 通道、DNS 连接池按它分。
+    pub fn path(&self) -> Vec<String> {
+        let mut path = vec![self.node.tag.clone()];
+        let mut next = self.via.as_deref();
+        while let Some(p) = next {
+            path.push(p.node.tag.clone());
+            next = p.via.as_deref();
+        }
+        path
+    }
+}
+
+/// 写成 `proxy/auto/hk`，有 detour 时接着写 ` 经 uplink/access`，日志用。
 impl fmt::Display for Picked {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for group in &self.groups {
-            write!(f, "{}/", group.tag)?;
+        f.write_str(&self.hop())?;
+        let mut next = self.via.as_deref();
+        while let Some(p) = next {
+            write!(f, " 经 {}", p.hop())?;
+            next = p.via.as_deref();
         }
-        f.write_str(&self.node.tag)
+        Ok(())
     }
 }
 

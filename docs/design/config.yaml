@@ -172,8 +172,14 @@ outbounds:
     type: trojan
     server: 104.16.0.1:443      # CDN 的 IP
     password: secret
-    tls: { server-name: a.example.com }   # SNI；ws 的 Host 默认也用它
+    tls: { enabled: true, server-name: a.example.com }   # 不写 tls 就是明文；SNI，ws 的 Host 默认也用它
     transport: { type: ws, path: /ws }
+
+  - tag: proxy-d               # 链式代理：经过 proxy-c 连到这台 socks（layers.md）
+    type: socks
+    server: 198.51.100.7:1080
+    detour: proxy-c             # 可以是节点或分组；不写就是本机直接连
+    tls: { enabled: true, server-name: socks.example.com }   # socks 也能套 TLS、ws
 
   # ---------- 分组：本身也是出站，只是“从几条路线里挑一条” ----------
   # 种类和参数见 groups.md 第 2 节；这里主要演示 members（详见 providers.md 第 6 节）

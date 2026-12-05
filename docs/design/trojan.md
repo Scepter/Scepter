@@ -2,6 +2,9 @@
 
 第一个正式的代理协议。配置的分块参考 sing-box（协议、`tls`、`transport` 三块），字段名按本仓库的习惯（kebab-case、`server: host:port`、`server-resolve`）。
 
+> TLS、传输层和 `detour` 后来拆成了和协议无关的几层（[layers.md](layers.md)）：**`tls` 不写就是明文 trojan**，写了要写 `enabled`；
+> 可以只套 ws；可以经过别的出站。下面第 1 节的字段含义不变，第 2 节的分层以 layers.md 为准。
+
 ---
 
 ## 1. 配置
@@ -14,17 +17,18 @@ outbounds:
     server-resolve: local          # server 是域名时用哪个 DNS 解析，不写按分流表选（purpose=node，README 4.6）
     password: secret
     udp: true                      # 默认 true
-    tls:                           # trojan 一定走 TLS；整块可以不写
+    tls:                           # 不写就是明文 trojan（layers.md 第 1 节）
+      enabled: true                # 写了 tls 就要写
       server-name: cert.example.org  # SNI 和证书校验用的名字，默认 server 的主机名
       alpn: [http/1.1]             # 默认：有 ws 时 [http/1.1]，没有时不发
       insecure: false              # 不校验证书
       certificate: |               # 只信任这些 CA（PEM），代替内置的根证书
         -----BEGIN CERTIFICATE-----
         ...
-    transport:                     # 不写 = trojan 直接跑在 TLS 上
+    transport:                     # 不写 = trojan 直接跑在（TLS 或裸的）流上
       type: ws
       path: /gateway?region=hk     # 默认 /
-      host: cdn.example.org        # Host 头，默认 tls.server-name，再默认 server 的主机名
+      host: cdn.example.org        # Host 头，默认 tls.server-name（开了 TLS 时），再默认 server 的主机名
       headers: { User-Agent: x }   # 其他请求头
 ```
 

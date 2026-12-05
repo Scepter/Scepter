@@ -347,7 +347,7 @@ pub enum OutboundConfig {
         #[serde(default)]
         resolve: DirectResolveConfig,
     },
-    Socks(SocksOutboundConfig),
+    Socks(Box<SocksOutboundConfig>),
     /// trojan，可以叠 WebSocket，见 docs/design/trojan.md。
     Trojan(Box<TrojanOutboundConfig>),
     /// 手动选择的分组，见 docs/design/groups.md。
@@ -535,6 +535,16 @@ pub struct SocksOutboundConfig {
     /// 用户名密码认证（RFC 1929），两个要么都写，要么都不写。
     pub username: Option<String>,
     pub password: Option<String>,
+    /// 经过哪个出站连到 `server`，不写是本机直接连。见 docs/design/layers.md。
+    /// 写成 `null` 报错：不能悄悄变成直连。
+    #[serde(default, deserialize_with = "present")]
+    pub detour: Option<String>,
+    /// 不写就不套 TLS。
+    /// 写成 `null` 报错（不当成没写）。
+    #[serde(default, deserialize_with = "present")]
+    pub tls: Option<TlsConfig>,
+    /// 不写就直接跑在（TLS 或裸的）流上。
+    pub transport: Option<TransportConfig>,
 }
 
 /// trojan 出站，见 docs/design/trojan.md 第 1 节。
@@ -551,9 +561,15 @@ pub struct TrojanOutboundConfig {
     /// 是否经过它转发 UDP。
     #[serde(default = "yes")]
     pub udp: bool,
-    #[serde(default)]
-    pub tls: TlsConfig,
-    /// 不写就是 trojan 直接跑在 TLS 上。
+    /// 经过哪个出站连到 `server`，不写是本机直接连。见 docs/design/layers.md。
+    /// 写成 `null` 报错：不能悄悄变成直连。
+    #[serde(default, deserialize_with = "present")]
+    pub detour: Option<String>,
+    /// 不写就不套 TLS（明文 trojan）。
+    /// 写成 `null` 报错（不当成没写）。
+    #[serde(default, deserialize_with = "present")]
+    pub tls: Option<TlsConfig>,
+    /// 不写就直接跑在（TLS 或裸的）流上。
     pub transport: Option<TransportConfig>,
 }
 
@@ -576,6 +592,7 @@ impl fmt::Debug for TrojanOutboundConfig {
             .field("server", &self.server)
             .field("server_resolve", &self.server_resolve)
             .field("udp", &self.udp)
+            .field("detour", &self.detour)
             .field("tls", &self.tls)
             .field("transport", &self.transport)
             .finish_non_exhaustive()
@@ -607,23 +624,30 @@ fn secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
         .map_err(|_| serde::de::Error::custom("要写成字符串（数字等要加引号），这里不显示它的值"))
 }
 
-/// 代理节点外层的 TLS。
+/// 代理节点外层的 TLS（docs/design/layers.md 第 1 节）。写了这块就要写 `enabled`：内核不替用户决定加不加密。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct TlsConfig {
+    /// 必须写。`false` 时不能再写别的字段（哪怕写的是默认值）。
+    pub enabled: bool,
     /// SNI 和证书校验用的名字，不写用 server 的主机名。
+    /// 这一块的字段写成 `null` 都报错（不当成没写），`enabled: false` 时才查得出"写了别的字段"。
+    #[serde(default, deserialize_with = "present")]
     pub server_name: Option<String>,
     /// 不写时：有 WebSocket 就是 `[http/1.1]`，没有就不发。
-    #[serde(default)]
-    pub alpn: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub alpn: Option<Vec<String>>,
     /// 不校验证书。
-    #[serde(default)]
-    pub insecure: bool,
+    #[serde(default, deserialize_with = "present")]
+    pub insecure: Option<bool>,
     /// 只信任这些 CA（PEM 文本），代替内置的根证书。
+    #[serde(default, deserialize_with = "present")]
     pub certificate: Option<String>,
     /// ClientHello 照着谁的样子发：`none`（默认，BoringSSL 自己的）或 `chrome`。见 docs/design/tls.md 第 2 节。
+    #[serde(default, deserialize_with = "present")]
     pub client_fingerprint: Option<String>,
     /// Encrypted Client Hello，见 docs/design/tls.md 第 3 节。
+    #[serde(default, deserialize_with = "present")]
     pub ech: Option<EchConfig>,
 }
 
@@ -634,11 +658,14 @@ pub struct EchConfig {
     #[serde(default)]
     pub enabled: bool,
     /// 写死的 ECHConfigList（标准 base64，含 2 字节总长度）。不写就查 DNS 的 HTTPS 记录。
+    #[serde(default, deserialize_with = "present")]
     pub config: Option<String>,
     /// 查谁的 HTTPS 记录，默认 `tls.server-name`。
+    #[serde(default, deserialize_with = "present")]
     pub query_server_name: Option<String>,
     /// 用哪个 DNS 服务器查。不写时用节点写出来的 `server-resolve`，也没写时按查询名查分流表（purpose=node），
     /// 不沿用按节点地址选出的那台。
+    #[serde(default, deserialize_with = "present")]
     pub resolve: Option<String>,
 }
 
@@ -657,6 +684,7 @@ pub struct WsConfig {
     #[serde(default = "root_path")]
     pub path: String,
     /// `Host` 头，不写用 TLS 的名字。
+    #[serde(default, deserialize_with = "present")]
     pub host: Option<String>,
     /// 其他请求头，按书写顺序发出。
     #[serde(default, deserialize_with = "ordered_map")]
@@ -1173,11 +1201,16 @@ impl LimitsInput {
     }
 }
 
-/// 写了的字段：按 `T` 解析，`null` 也按 `T` 解析（多半是报错），不当成没写。没写时由 `#[serde(default)]` 给 `None`。
+/// 写了的字段必须有值：写成 `null`（`~`、空着）报错，不当成没写——"写了却没生效"比报错更难发现
+/// （比如 `detour: null` 悄悄变成本机直连）。没写时由 `#[serde(default)]` 给 `None`。
+/// 先按 `Option<T>` 解析：直接按 `T` 解析的话，YAML 会把裸 `null` 当成字符串 `"null"`。
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
+    match Option::<T>::deserialize(deserializer)? {
+        Some(value) => Ok(Some(value)),
+        None => Err(D::Error::custom("不能写成 null，不要这一项就别写")),
+    }
 }
 
 fn present_duration<'de, D: Deserializer<'de>>(

@@ -530,9 +530,11 @@ impl WireGuard {
         let ip = self.resolve_target(dial, dns, None).await?;
         self.prepare(dns).await?;
         let stack = self.stack()?;
+        // 隧道已经准备好，这时连不上（被拒、超时）是目标的问题：经它 detour 时可以换下一个地址
         stack
             .connect(self, SocketAddr::new(ip, dial.dst.port()))
             .await
+            .map_err(super::server::mark_target)
     }
 
     /// 这次运行的用户态协议栈，没有就建一个（驱动任务随这次运行结束）。

@@ -28,6 +28,8 @@ struct Connection: Codable, Equatable, Identifiable, Sendable {
     let rule: String?
     /// 分组从外到内，最后是节点；劫持的 DNS 是 hijack-dns；还没路由、路由失败时是空的。
     let chain: [String]
+    /// 节点经过的 detour 路径，每一跳是 `分组/…/节点`，从近到远（最后一跳是本机最先连的）。没有 detour 时没有这个字段。
+    let via: [String]?
     /// ping 的 Echo ID（network 是 icmp 时才有）。
     let echoId: Int?
     var upload: UInt64
