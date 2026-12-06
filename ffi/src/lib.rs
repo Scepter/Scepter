@@ -625,6 +625,27 @@ mod instance {
         unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
     }
 
+    /// 首页流量图的数据，JSON（[`scepter::TrafficPage`]），见 include/scepter.h。只读内存。
+    ///
+    /// # Safety
+    /// 同 [`scepter_groups`]。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn scepter_traffic(
+        instance: *const Instance,
+        has_since: bool,
+        since: u64,
+        err: *mut *mut c_char,
+    ) -> *mut c_char {
+        let result = guard(|| {
+            // SAFETY: 调用方保证
+            let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
+            let page = instance.control.traffic(has_since.then_some(since));
+            Ok(to_cstring(serde_json::to_vec(&page)?).into_raw())
+        });
+        // SAFETY: 调用方保证
+        unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+    }
+
     /// 连接表里 `since` 之后的变化，JSON（[`scepter::ConnectionPage`]），见 include/scepter.h。只读内存。
     ///
     /// # Safety
@@ -1156,8 +1177,11 @@ route: { final: proxy }";
         assert!(take(err).contains("NULL"));
         use super::instance::{
             scepter_close_all_connections, scepter_close_connection, scepter_connections,
+            scepter_traffic,
         };
         assert!(unsafe { scepter_connections(ptr::null(), 0, 10, true, &mut err) }.is_null());
+        assert!(take(err).contains("NULL"));
+        assert!(unsafe { scepter_traffic(ptr::null(), true, 3, &mut err) }.is_null());
         assert!(take(err).contains("NULL"));
         assert_eq!(unsafe { scepter_close_connection(ptr::null(), 1) }, -1);
         assert_eq!(unsafe { scepter_close_all_connections(ptr::null()) }, -1);

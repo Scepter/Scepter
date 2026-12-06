@@ -41,7 +41,7 @@ mod tunnel;
 
 pub use crate::config::{Config, Defaults, GroupPreview};
 pub use crate::control::{
-    ConnectionInfo, ConnectionPage, Control, GroupInfo, MemberInfo, Selections, Stats,
+    ConnectionInfo, ConnectionPage, Control, GroupInfo, MemberInfo, Selections, Stats, TrafficPage,
 };
 pub use crate::instance::Instance;
 pub use crate::mode::{Mode, ModeInfo};

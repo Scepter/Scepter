@@ -39,6 +39,8 @@ struct ScepterApp: App {
             switch phase {
             case .active:
                 vpn.enterForeground()
+                // 首页在看的话马上读流量：轮询的这一拍可能刚好在回到前台之前，不等它再睡满一轮
+                traffic.poke()
                 Task { await vpn.resume() }
             case .background:
                 vpn.enterBackground()

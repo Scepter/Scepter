@@ -17,6 +17,29 @@ pub use crate::tunnel::{ConnectionInfo, ConnectionPage};
 /// 下次启动时交给内核（docs/design/groups.md 第 7 节）。成员已经不在分组里时忽略，回到默认。
 pub type Selections = HashMap<String, String>;
 
+/// 首页流量图的一次读数，见 [`Control::traffic`]。
+///
+/// 时间是这次运行开始后的秒号（含设备睡眠的单调时钟），第 `n` 秒是 `[n, n+1)` 秒里计的字节，口径同 [`Stats`] 的总量。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TrafficPage {
+    /// 覆盖的秒是 `[from, to)`，都已经结束、不会再变。`to` 是读的时候正在记的这一秒，下一次把它当 `since` 传回来。
+    /// `from` 等于传的 `since` 时是接着上一次的增量，不等于时是时间窗（最近 120 秒）的全量，宿主整个替换，
+    /// `from` 之前的不知道，不能当成 0。
+    pub from: u64,
+    pub to: u64,
+    /// 范围里有流量的秒，`[秒号, 上行字节, 下行字节]`，从小到大。范围里没列出来的秒是 0。
+    pub buckets: Vec<[u64; 3]>,
+    /// 读的时候这次运行开始了多少毫秒，和 `to` 是同一次取的时间（`sampled_ms / 1000 == to`）。宿主拿它把内核的秒
+    /// 换算到自己的时钟上（对准下一个整秒去读、让图平滑地滚动）。这次没取到时间时不出现。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampled_ms: Option<u64>,
+    /// 这次运行一共的上行、下行字节，同 [`Stats`]，可以包含正在记的这一秒。
+    pub upload: u64,
+    pub download: u64,
+    /// 现在的 TCP 连接数加 UDP flow 数。
+    pub connections: usize,
+}
+
 /// 运行中各项资源用了多少（对照 `limits` 里的上限），和一共传了多少字节。
 /// 除了 `upload`、`download` 和 `*_rejects` 是累计值，都是某一时刻的计数。各项分别读取，不是同一瞬间的快照。
 #[derive(Debug, Default, Clone, serde::Serialize)]
@@ -88,6 +111,12 @@ impl Control {
     /// 现在各项资源用了多少。只读计数，很快。
     pub fn stats(&self) -> Stats {
         self.tunnel.stats()
+    }
+
+    /// 首页流量图的数据：按秒的流水账里 `since`（上一次的 [`to`](TrafficPage::to)）之后已经结束的秒，
+    /// 和现在的累计。第一次传 None；游标掉出时间窗时给全量。契约见 docs/design/connections.md 第 7 节。只读内存。
+    pub fn traffic(&self, since: Option<u64>) -> TrafficPage {
+        self.tunnel.traffic(since)
     }
 
     /// 所有分组的状态，内层的在前。只读，不改变任何状态。

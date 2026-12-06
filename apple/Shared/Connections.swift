@@ -100,20 +100,50 @@ struct LogPage: Codable, Sendable {
     let more: Bool
 }
 
-/// 内核的计数（scepter_stats 的 JSON），只解码 App 用到的。
-struct KernelStats: Codable, Sendable {
+/// 首页流量图的一页（scepter_traffic 的 JSON，docs/design/connections.md 第 7 节）。
+struct TrafficPage: Codable, Sendable {
+    /// 覆盖的秒是 `[from, to)`（这次运行开始后的秒号，含设备睡眠），都已经结束、不会再变。`to` 是读的时候正在记的
+    /// 这一秒，下一次当 `since` 传回去。`from` 等于传的 `since` 是增量；不等于是最近 120 秒的全量，整个替换，
+    /// `from` 之前的不知道，不能当成 0。
+    let from: UInt64
+    let to: UInt64
+    /// 范围里有流量的秒，从小到大。范围里没列出来的秒是 0。
+    let buckets: [TrafficBucket]
     /// 这次运行一共的上行、下行字节（客户端这一侧，含已经关闭的连接和不属于哪条连接的流量）。
     let upload: UInt64
     let download: UInt64
-    /// 读的时候这次运行开始多久了（单调时钟，毫秒）。两次读数的字节差除以它的差就是速度。
-    let uptimeMs: UInt64
-    let tcpConnections: Int
-    let udpFlows: Int
+    /// 现在的 TCP 连接数加 UDP flow 数。
+    let connections: Int
+    /// 读的时候这次运行开始了多少毫秒，和 `to` 同一次取的（`sampledMs / 1000 == to`）：App 拿它对准下一个整秒去读、
+    /// 把内核的秒换算到自己的时钟上画平滑的图。内核没取到时间时没有。
+    let sampledMs: UInt64?
 
     enum CodingKeys: String, CodingKey {
-        case upload, download
-        case uptimeMs = "uptime_ms"
-        case tcpConnections = "tcp_connections"
-        case udpFlows = "udp_flows"
+        case from, to, buckets, upload, download, connections
+        case sampledMs = "sampled_ms"
+    }
+}
+
+/// 流水账里的一秒，JSON 是 `[秒号, 上行字节, 下行字节]`。不是三个数的整页解不开（不能把它当成 0、推进游标）。
+struct TrafficBucket: Codable, Sendable {
+    let second: UInt64
+    let upload: UInt64
+    let download: UInt64
+
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        second = try container.decode(UInt64.self)
+        upload = try container.decode(UInt64.self)
+        download = try container.decode(UInt64.self)
+        guard container.isAtEnd else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "流量的一秒应该正好是三个数")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.unkeyedContainer()
+        try container.encode(second)
+        try container.encode(upload)
+        try container.encode(download)
     }
 }

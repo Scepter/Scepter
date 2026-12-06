@@ -151,7 +151,7 @@ scepter_instance *scepter_start(const char *config, const char *resource_dir, co
                                 scepter_exit_fn on_exit, void *exit_ctx, char **err);
 
 // 同一个 instance 上的 scepter_groups、scepter_select、scepter_mode、scepter_set_mode、scepter_probe、scepter_network_changed、scepter_stats、
-// scepter_connections、scepter_close_connection、scepter_close_all_connections、scepter_stop 必须由调用方串行
+// scepter_traffic、scepter_connections、scepter_close_connection、scepter_close_all_connections、scepter_stop 必须由调用方串行
 // （比如都放在同一个串行队列上），scepter_stop 之后 instance 失效。内核因为出错自己停下后（on_exit 之后），
 // 在 scepter_stop 之前仍然可以调用。它们只读写内存，不等网络（耗时和分组的成员数成正比，还会写日志），
 // 可以在任何线程上调用（内核的回调里除外）。
@@ -208,6 +208,17 @@ void scepter_network_changed(const scepter_instance *instance);
 // 次数（docs/design/reject.md 第 7 节），不是名额满。其余是计数（udp_buffer 是字节）。各项分别读取，不是同一瞬间的快照。
 // 和 scepter_groups 一样要和同一个 instance 上的其他调用串行。
 char *scepter_stats(const scepter_instance *instance, char **err);
+
+// 首页流量图的数据（docs/design/connections.md 第 7 节）：按秒的流水账里 `since` 之后已经结束的秒，和现在的累计。
+// 第一次 has_since 传 false；之后传上一次的 to。用 scepter_string_free 释放；失败返回 NULL，错误写进 *err：
+// {"from":40,"to":160,"buckets":[[41,1200,53000],[97,80,0]],"sampled_ms":160420,"upload":..,"download":..,"connections":12}
+// 秒号从这次运行开始算（含设备睡眠的单调时钟），第 n 秒是 [n, n+1) 秒里计的字节，口径同 scepter_stats 的总量。
+// 覆盖的秒是 [from, to)，都已经结束、不会再变；范围里没列出来的秒是 0。from 等于 since 时是增量，接在后面；
+// 不等于时（第一次、游标已经掉出最近 120 秒）是时间窗的全量，整个替换，from 之前的不知道，不能当成 0。
+// sampled_ms 是读的时候这次运行开始了多少毫秒，和 to 同一次取的（sampled_ms / 1000 == to），宿主拿它对准下一个整秒
+// 去读、换算到自己的时钟上画平滑的图；取不到时间时不出现。换了 instance 时游标作废，has_since 传 false。upload、download 是这次运行一共的字节，connections 是现在的
+// TCP 连接数加 UDP flow 数。和 scepter_groups 一样要和同一个 instance 上的其他调用串行。
+char *scepter_traffic(const scepter_instance *instance, bool has_since, uint64_t since, char **err);
 
 // 连接表（docs/design/connections.md）：`since` 之后打开、更新、关闭了的连接，最多 `limit` 条（至少 1 条），
 // `with_active` 时附上所有活跃连接的计数。第一次传 0，之后传上一次的 next；换了 instance 从 0 读。

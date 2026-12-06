@@ -7,7 +7,8 @@ enum TunnelIPC {
     /// 协议版本。App 更新后旧的扩展进程会一直跑到隧道重启，两边版本不同是正常情况：扩展回 `unsupported`。
     /// 2：加了连接表、日志和流量（docs/design/connections.md）。
     /// 3：加了出站模式（docs/design/mode.md）。
-    static let version = 3
+    /// 4：流量图改成读内核按秒的流水账（`traffic`，替换了 `stats`），离开首页、App 在后台期间也连续。
+    static let version = 4
 }
 
 /// 扩展每次成功启动内核时生成，停止时丢掉。带状态的回复都带着它。
@@ -53,13 +54,14 @@ enum TunnelCommand: Codable, Sendable {
     case closeAllConnections
     /// 读扩展进程的日志缓冲 `since` 之后的日志。
     case logs(since: UInt64, limit: Int)
-    /// 读内核的计数（这次运行一共的字节数等），App 隔一秒读一次算速度、画流量图。
-    case stats
+    /// 读首页流量图的数据：内核按秒的流水账里 `since`（上一次的 `to`）之后已经结束的秒和现在的累计
+    /// （docs/design/connections.md 第 7 节）。游标属于请求带的 `run`：和现在这次运行对不上时扩展当成第一次读。
+    case traffic(since: UInt64?)
 
     /// 有副作用：必须带 run。
     var mutates: Bool {
         switch self {
-        case .groups, .connections, .logs, .stats: false
+        case .groups, .connections, .logs, .traffic: false
         case .select, .setMode, .probe, .closeConnection, .closeAllConnections: true
         }
     }
@@ -75,7 +77,7 @@ enum TunnelCommand: Codable, Sendable {
         case .closeConnection: "closeConnection"
         case .closeAllConnections: "closeAllConnections"
         case .logs: "logs"
-        case .stats: "stats"
+        case .traffic: "traffic"
         }
     }
 }
@@ -97,8 +99,8 @@ enum TunnelResult: Codable, Sendable {
     case closing(accepted: Int)
     /// 日志的一页。日志缓冲属于扩展进程，不属于某次运行：`process` 换了，游标就作废了，从 0 读。
     case logs(process: UUID, page: LogPage)
-    /// 内核的计数，属于 `run` 这次运行（字节数从这次运行开始算）。
-    case stats(run: RunInfo, stats: KernelStats)
+    /// 流量图的一页，属于 `run` 这次运行（游标、秒号、字节数都从这次运行开始算）。
+    case traffic(run: RunInfo, page: TrafficPage)
     case failure(TunnelFailure)
 }
 

@@ -16,6 +16,7 @@ use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
+use super::history::{History, Window};
 use crate::session::{Address, Metadata, Network};
 
 /// 最近关闭的留多少条。
@@ -35,6 +36,8 @@ pub struct Connections {
     /// 这次运行一共传了多少字节（客户端这一侧，口径同每条连接），包括已经关闭的连接，
     /// 和不属于哪条连接的流量（共用通道的 UDP 回包、TUN 的 system-dns）。宿主拿它算总速度、画流量图。
     total: Totals,
+    /// 和 `total` 同一个口径的按秒流水账，画流量图用（离开页面、App 在后台期间也连续）。
+    history: History,
 }
 
 impl Default for Connections {
@@ -44,6 +47,7 @@ impl Default for Connections {
             state: Mutex::default(),
             stopping: AtomicBool::default(),
             total: Totals::default(),
+            history: History::default(),
         }
     }
 }
@@ -279,6 +283,7 @@ impl Connections {
     /// 不属于哪条连接的上行，只记进总量（TUN 的 system-dns 查询）。
     pub fn count_upload(&self, bytes: usize) {
         self.total.upload.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.history.record(bytes as u64, 0);
     }
 
     /// 不属于哪条连接的下行，只记进总量（共用通道的 UDP 回包、system-dns 的应答）。
@@ -286,12 +291,18 @@ impl Connections {
         self.total
             .download
             .fetch_add(bytes as u64, Ordering::Relaxed);
+        self.history.record(0, bytes as u64);
     }
 
-    /// 这次运行开始多久了（单调时钟，毫秒）。和读数一起给宿主：两次读数的字节差除以它的差就是速度，
+    /// 这次运行开始多久了（单调时钟，毫秒）。和连接页的读数一起给宿主：两次读数的字节差除以它的差就是每条连接的速度，
     /// 不受 IPC 来回快慢的影响。只在同一次运行里比较。
     pub fn uptime_ms(&self) -> u64 {
         self.born.elapsed().as_millis() as u64
+    }
+
+    /// 按秒的流水账里 `since` 之后已经结束的秒，见 [`History::read`]。
+    pub fn history(&self, since: Option<u64>) -> Window {
+        self.history.read(since)
     }
 
     /// 这次运行一共的 `(上行, 下行)` 字节。
@@ -727,6 +738,19 @@ mod tests {
 
     fn open(table: &Arc<Connections>, port: u16) -> Registration {
         table.open(&meta(port), Arc::new(Notify::new()))
+    }
+
+    /// 总量的两个入口（每条连接的计数也经过它们）都记进按秒的流水账，和总量一样多。
+    #[test]
+    fn totals_feed_the_history() {
+        let table = Arc::new(Connections::default());
+        let reg = open(&table, 1);
+        reg.handle().upload(5);
+        reg.handle().download(7);
+        table.count_upload(11);
+        table.count_download(13);
+        assert_eq!(table.totals(), (16, 20));
+        assert_eq!(table.history.recorded(), (16, 20));
     }
 
     fn ids(page: &ConnectionPage) -> Vec<(u64, &str)> {

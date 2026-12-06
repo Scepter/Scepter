@@ -12,6 +12,7 @@
 
 mod connections;
 mod echo;
+mod history;
 mod rejects;
 mod udp;
 
@@ -355,6 +356,23 @@ impl Tunnel {
         };
         self.dns.fill_stats(&mut stats);
         stats
+    }
+
+    /// 流量图的数据：按秒的流水账里 `since` 之后已经结束的秒，加上现在的累计，见 [`TrafficPage`](crate::TrafficPage)。
+    pub fn traffic(&self, since: Option<u64>) -> crate::TrafficPage {
+        let used = |limit: usize, s: &Semaphore| limit - s.available_permits();
+        let window = self.connections.history(since);
+        let (upload, download) = self.connections.totals();
+        crate::TrafficPage {
+            from: window.from,
+            to: window.to,
+            buckets: window.buckets,
+            sampled_ms: window.sampled_ms,
+            upload,
+            download,
+            connections: used(self.limits.tcp_connections, &self.tcp_connections)
+                + used(self.limits.udp_flows, &self.udp_flows),
+        }
     }
 
     pub fn groups(&self) -> &[Arc<Group>] {
@@ -2120,6 +2138,12 @@ route:
         assert_eq!((c.upload, c.download), (5, Some(5)));
         let stats = tunnel.stats();
         assert_eq!((stats.upload, stats.download), (5, 5), "总量和这条连接一样");
+        let traffic = tunnel.traffic(None);
+        assert_eq!((traffic.upload, traffic.download), (5, 5));
+        assert_eq!(traffic.connections, stats.tcp_connections + stats.udp_flows);
+        // 流水账和总量同一个口径：这一秒还在记，读到的已经结束的秒加上它不会超过总量
+        let listed: u64 = traffic.buckets.iter().map(|b| b[1] + b[2]).sum();
+        assert!(listed <= 10);
 
         assert!(tunnel.connections().close(c.id));
         let e = tokio::time::timeout(Duration::from_secs(1), serving)

@@ -189,6 +189,9 @@ final class TunnelController: ObservableObject {
     private var active = false {
         didSet { if active != oldValue { wake() } }
     }
+    /// 回到前台的次数。在途的只读请求发出前记下，回复时对不上就作废：进后台前发出、回前台后才到的回复
+    /// 不能凭"现在又在前台了"被当成现在的。
+    private(set) var foregrounds = 0
     /// 因为 `configurationStale` 重读过 VPN 配置的次数，校准成功后清零：重读后还是过时就不再重读，免得循环。
     private var staleReloads = 0
     /// 等同步状态、前后台变化的在线命令（见 `ready(for:)`）。
@@ -339,6 +342,7 @@ final class TunnelController: ObservableObject {
     /// 先把显示的标成待校准、再标成前台：后台积压的在线命令不会凭进后台前的"同步上了"抢在校准前发出。
     func enterForeground() {
         if sync == .synced { sync = .syncing }
+        foregrounds += 1
         active = true
     }
 

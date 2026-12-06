@@ -334,9 +334,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let accepted = scepter_close_all_connections(instance)
             guard accepted >= 0 else { throw TunnelFailure(.kernel, "关闭连接失败") }
             reply(.closing(accepted: Int(accepted)))
-        case .stats:
-            let stats: KernelStats = try rustJSON("读计数") { scepter_stats(instance, &$0) }
-            reply(.stats(run: run, stats: stats))
+        case .traffic(let since):
+            // 游标属于 App 以为的那次运行：对不上（扩展重启过）就当第一次读，给全量
+            let since = request.run == run.id ? since : nil
+            let page: TrafficPage = try rustJSON("读流量") { scepter_traffic(instance, since != nil, since ?? 0, &$0) }
+            reply(.traffic(run: run, page: page))
         case .logs:
             break // 上面已经回复
         }
