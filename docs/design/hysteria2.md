@@ -39,7 +39,7 @@ outbounds:
 | `obfs` | 现在只有 `salamander`，密码至少 4 字节 | 和协议的参考实现一样 |
 | `tls` | 专用的块：QUIC 一定是 TLS 1.3、ALPN 一定是 `h3`，所以没有 `enabled`、`alpn`；`client-fingerprint`、`ech` 是 TCP 上的 ClientHello 才有的，这里也没有（写了按未知字段报错）。`insecure` 和 `certificate` 不能同时写 | 不让用户以为能关掉 TLS 或换 ALPN |
 | `tls.pin-sha256` | 64 个十六进制字符，可以用 `:`、`-`、空格分隔。写了就必须对上（`insecure: true` 时只看它，常见的自签部署），在发密码之前检查 | 对不上时不能把密码发给冒充的服务器 |
-| `detour` | 不能写（未知字段），见第 7 节 | |
+| `detour` | 出站的 tag（节点或分组）：QUIC 的包经它的报文通道发出，见 [layers.md](layers.md) 第 8 节。不写是本机直接发 | 下一跳只要能转发 UDP |
 
 `limits` 多一项 `quic-window`（README 4.7），见第 5 节。
 
@@ -71,7 +71,7 @@ Node(hysteria2) ─ outbound/hysteria2.rs：连接管理、认证、TCP 流、UD
 
 ## 3. 连接和 TCP
 
-**一个节点一条连接。** 所有 TCP、UDP 共用一条认证过的 QUIC 连接（每条连接自己一个 UDP socket、一个 quinn `Endpoint`）。
+**一个节点一条连接**（写了 detour 时一条路径一条，见 [layers.md](layers.md) 第 8.2 节）。 所有 TCP、UDP 共用一条认证过的 QUIC 连接（每条连接自己一个 UDP socket、一个 quinn `Endpoint`）。
 第一次用时才建（`build` 不起任务），同时来的请求只建一条（异步锁）；断了（空闲超时、对方关闭、服务器发 GOAWAY 或关了控制流）下一次用时重建。
 换下来的旧连接不主动关：每条 TCP 流、每个 UDP 会话都拿着自己的连接，旧连接等它们都结束才关；节点另外记着所有还活着的连接（弱引用），换网、停止时一起关。
 连接断了（对方关闭、空闲超时）时它的看守任务立刻把它从节点上摘掉，节点之后没人用也不会一直拿着它的 socket 和发送队列。
@@ -146,7 +146,7 @@ Brutal 按参考实现的算法：确认率是最近 5 秒确认的占（确认 
 - 参考实现的服务端收发 UDP 的缓冲是 4096 字节，更大的包它会丢；空包它也丢。这是它的限制，客户端不跟着限。
 
 **内存：** 每条连接最多缓冲 `limits.quic-window` 的收到还没读走的数据（单个流四分之一），发送方向还没确认的数据同样多；收发 datagram 的队列各 256 KiB。
-默认 16 MiB，受限环境（iOS NE）4 MiB：100ms RTT 下单连接约 300 Mbit/s、单个流约 80 Mbit/s 的窗口上限。一个节点只有一条连接，这是最坏情况的内存。
+默认 16 MiB，受限环境（iOS NE）4 MiB：100ms RTT 下单连接约 300 Mbit/s、单个流约 80 Mbit/s 的窗口上限。不写 detour 时一个节点只有一条连接，这是最坏情况的内存；写了 detour 时每条还有流在用的路径各有一条连接，各占一份窗口。
 （参考实现默认流 8 MiB、连接 20 MiB，不能照搬进 50 MB 的 NE。）
 
 QUIC 的其他参数：空闲超时 30 秒，保活 10 秒；包从 1200 字节起，socket 设上"不分片"时探测路径 MTU，最多 1452（混淆时再减 8）；
@@ -174,8 +174,6 @@ QUIC 的其他参数：空闲超时 30 秒，保活 10 秒；包从 1200 字节�
 
 ## 7. 不做的
 
-- **detour**（经过别的出站连服务器）：外层 UDP 是本机 socket，同 WireGuard 端点。以后要做时把 socket 换成桥接下一跳的报文通道
-  （`server::packet_picked`），连接按整条 detour 路径分开，纯 TCP 的首拨也要能拿到 `udp-buffer` 预算。别的节点**经过** hysteria2 照常可以。
 - Brutal 下，被 pacing 挡住的那个包重发之前 quinn 不会生成下一个包，ACK 也要跟着等：上行限得很低、同时下载时下行会受影响。
   要彻底解决得在 quinn-proto 组包之前做 pacing（改上游）。
 - 分片发送时每片复制一份，原包留到最后一片发出（积压时数据占两份内存，预算只算一份）。

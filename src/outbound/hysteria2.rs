@@ -6,6 +6,8 @@
 //! - 建连：解析服务器 → 受保护的 UDP socket（可以跳端口、混淆）→ QUIC 握手（BoringSSL，ALPN h3）→
 //!   检查证书 pin → HTTP/3 认证（`POST /auth`，233 是成功）→ 按服务器的回答选拥塞控制。
 //! - 换网（[`Runtime::reset`]）时关掉连接，下一次用时重建。
+//! - 写了 detour 时 QUIC 的包经下一跳的报文通道发出（docs/design/layers.md 第 8 节）。连接记着自己的 detour 路径，
+//!   每个操作按它选出的路径找连接：路径一样的复用，没有就在这条路径上建一条。
 
 use std::collections::HashMap;
 use std::io;
@@ -25,10 +27,12 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
 
-use super::Runtime;
-use super::server::{Server, target_error};
+use super::server::{Server, Via, outer_path, packet_picked, target_error};
+use super::{Picked, Runtime};
 use crate::config::{Hysteria2OutboundConfig, LimitsConfig, ObfsConfig};
-use crate::dial::{Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Stream};
+use crate::dial::{
+    self, Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Stream,
+};
 use crate::dns::Dns;
 use crate::protocol::h3;
 use crate::protocol::hysteria2::{
@@ -59,6 +63,8 @@ const CHANNEL_QUEUE: usize = 64;
 const DATAGRAM_QUEUE_BYTES: usize = 256 * 1024;
 /// 本地关了写方向之后，下行多久没有数据就结束（同 ws，docs/design/hysteria2.md 第 3 节）。
 const SHUTDOWN_IDLE: Duration = Duration::from_secs(120);
+/// 跳端口时开新外层的时限（经 detour 时下一跳可能要握手）。超时就接着用现在的。
+const HOP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTTP/3 的 GOAWAY 帧：服务器不再接受新请求，新的流要换连接。
 const FRAME_GOAWAY: u64 = 0x07;
 
@@ -80,11 +86,15 @@ pub struct Hysteria2 {
     tls: Arc<Connector>,
     pin: Option<Pin32>,
     window: u64,
+    /// `limits.udp-buffer`：经 detour 时外层的每个 QUIC 包按它复制（纯 TCP 的业务也要用）。
+    budget: Budget,
+    /// 跳端口经 detour 重开通道时用（下一跳解析自己的服务器）。弱引用：DNS 不归节点管。
+    dns: Weak<Dns>,
     /// 连接的登记（一把锁：发布新连接和换网、停止时的清理不会交错）。
     /// 连接自己断了时它的看守任务凭弱引用把它从这里摘掉。
     state: Arc<Mutex<State>>,
-    /// 建连时拿着，同时来的请求只建一条。
-    connecting: tokio::sync::Mutex<()>,
+    /// 建连时拿着，同一条路径上同时来的请求只建一条。按路径分：一条路径卡在握手时不挡着别的路径建连。
+    connecting: Mutex<HashMap<Vec<String>, Weak<tokio::sync::Mutex<()>>>>,
     /// 代次变了（换网、停止）的通知：正在建的连接立刻放弃，不占着建连锁。
     changed: watch::Sender<u64>,
 }
@@ -95,7 +105,8 @@ struct State {
     generation: u64,
     /// 停止了（或者实例被 drop）：不再建新连接。
     stopped: bool,
-    /// 现在的连接（可能已经不能开新流了：用之前看 `usable`）。
+    /// 最近用的连接（可能已经不能开新流了：用之前看 `usable`）。节点只强持有它一条：
+    /// 别的路径上的连接只被它上面的流、会话拿着，都结束了就关，不会为每条用过的路径一直保活。
     current: Option<Arc<Conn>>,
     /// 建过的所有还活着的连接（换了新连接后，旧的还有流、会话在用）：换网、停止时都要关掉。
     all: Vec<Weak<Conn>>,
@@ -158,9 +169,10 @@ impl Drop for Dialing {
 impl Hysteria2 {
     pub fn new(
         config: &Hysteria2OutboundConfig,
-        dns: &Dns,
+        dns: &Arc<Dns>,
         dialer: &Dialer,
         limits: &LimitsConfig,
+        budget: &Budget,
     ) -> anyhow::Result<Self> {
         if config.password.is_empty() {
             bail!("password 不能为空");
@@ -231,8 +243,10 @@ impl Hysteria2 {
             tls: Arc::new(connector),
             pin,
             window: limits.quic_window as u64,
+            budget: budget.clone(),
+            dns: Arc::downgrade(dns),
             state: Arc::default(),
-            connecting: tokio::sync::Mutex::new(()),
+            connecting: Mutex::default(),
             changed: watch::Sender::new(0),
         })
     }
@@ -250,15 +264,15 @@ impl Hysteria2 {
             .collect()
     }
 
-    /// 经过它连 `dst`：一个新的双向流，写请求、等服务器的回答。
-    pub async fn connect(&self, dst: &Address, dns: &Dns) -> io::Result<Stream> {
-        let (conn, fresh) = self.connection(dns).await?;
+    /// 经过它连 `dst`：一个新的双向流，写请求、等服务器的回答。`via` 是这次操作选出的 detour 路径。
+    pub async fn connect(&self, via: Via<'_>, dst: &Address, dns: &Dns) -> io::Result<Stream> {
+        let (conn, fresh) = self.connection(via, dns).await?;
         match self.open_tcp(&conn, dst).await {
             // 等流名额时服务器发了 GOAWAY：请求还没发，换新连接；旧连接不关（上面还有别的流、会话）
             Err(Failure::Goaway) => {
                 tracing::debug!("hysteria2 {} 的服务器发了 GOAWAY，换新连接", self.tag);
                 self.forget(&conn);
-                let (conn, _) = self.connection(dns).await?;
+                let (conn, _) = self.connection(via, dns).await?;
                 self.open_tcp(&conn, dst).await.map_err(Failure::into_io)
             }
             // 用的是之前的连接、它刚好断了（手机休眠后 NAT 过期）：换一条新的重试一次。
@@ -266,7 +280,7 @@ impl Hysteria2 {
             Err(Failure::Conn(e)) if !fresh => {
                 tracing::debug!("hysteria2 {} 的连接断了，重连: {e}", self.tag);
                 self.drop_conn(&conn);
-                let (conn, _) = self.connection(dns).await?;
+                let (conn, _) = self.connection(via, dns).await?;
                 self.open_tcp(&conn, dst).await.map_err(Failure::into_io)
             }
             result => result.map_err(Failure::into_io),
@@ -349,8 +363,13 @@ impl Hysteria2 {
     }
 
     /// UDP 通道：这条连接上的一个新会话。
-    pub async fn connect_packet(&self, dns: &Dns, budget: &Budget) -> io::Result<Packet> {
-        let (mut conn, _) = self.connection(dns).await?;
+    pub async fn connect_packet(
+        &self,
+        via: Via<'_>,
+        dns: &Dns,
+        budget: &Budget,
+    ) -> io::Result<Packet> {
+        let (mut conn, _) = self.connection(via, dns).await?;
         // 刚建好（或者正要用）的连接已经收到 GOAWAY：换一条；换来的也是这样就算了
         for retry in [true, false] {
             if !conn.draining() {
@@ -363,7 +382,7 @@ impl Hysteria2 {
                     format!("hysteria2 {} 的服务器发了 GOAWAY", self.tag),
                 ));
             }
-            conn = self.connection(dns).await?.0;
+            conn = self.connection(via, dns).await?.0;
         }
         if !conn.udp {
             return Err(io::Error::new(
@@ -412,14 +431,28 @@ impl Hysteria2 {
         Ok((Box::new(send), Box::new(recv)))
     }
 
-    /// 现在能用的连接，没有就建一条。返回的第二项是不是刚建的。
-    async fn connection(&self, dns: &Dns) -> io::Result<(Arc<Conn>, bool)> {
-        if let Some(conn) = self.current() {
+    /// 这条 detour 路径上能用的连接，没有就建一条。返回的第二项是不是刚建的。
+    async fn connection(&self, via: Via<'_>, dns: &Dns) -> io::Result<(Arc<Conn>, bool)> {
+        // 选到末端是 direct 时和不写 detour 一样走本机 socket（outer_path），连接也一样
+        let path = outer_path(via).map(Picked::path).unwrap_or_default();
+        if let Some(conn) = self.find(&path) {
             return Ok((conn, false));
         }
-        let _guard = self.connecting.lock().await;
+        let lock = {
+            let mut locks = self.connecting.lock().unwrap();
+            locks.retain(|_, l| l.strong_count() > 0);
+            match locks.get(&path).and_then(Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(path.clone(), Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        let _guard = lock.lock().await;
         // 等锁的时候别人可能已经建好了
-        if let Some(conn) = self.current() {
+        if let Some(conn) = self.find(&path) {
             return Ok((conn, false));
         }
         let mut changed = self.changed.subscribe();
@@ -438,7 +471,7 @@ impl Hysteria2 {
             )
         };
         let conn = tokio::select! {
-            conn = self.dial(dns) => Arc::new(conn?),
+            conn = self.dial(via, path, dns) => Arc::new(conn?),
             _ = changed.changed() => return Err(aborted()),
         };
         let mut state = self.state.lock().unwrap();
@@ -449,7 +482,8 @@ impl Hysteria2 {
             conn.close();
             return Err(aborted());
         }
-        // 旧的（断了，或者服务器发了 GOAWAY）不主动关：还在用它的流、会话拿着它，都结束了它才关（Conn 的 drop）
+        // 旧的（断了，服务器发了 GOAWAY，或者是别的路径上的）不主动关：还在用它的流、会话拿着它，
+        // 都结束了它才关（Conn 的 drop）
         state.current = Some(conn.clone());
         state.all.retain(|c| c.strong_count() > 0);
         state.all.push(Arc::downgrade(&conn));
@@ -458,7 +492,9 @@ impl Hysteria2 {
         Ok((conn, true))
     }
 
-    fn current(&self) -> Option<Arc<Conn>> {
+    /// `path` 上还能用的连接：先看最近用的，再找还活着的（别的路径上的连接在流、会话结束前还在，
+    /// detour 在两条路径之间来回切换时能接着用）。找到的成为最近用的。
+    fn find(&self, path: &[String]) -> Option<Arc<Conn>> {
         let mut state = self.state.lock().unwrap();
         // 断了的不再拿着（看守任务也会摘，这里是兜底）
         if state
@@ -468,7 +504,20 @@ impl Hysteria2 {
         {
             state.current = None;
         }
-        state.current.as_ref().filter(|c| c.usable()).cloned()
+        if let Some(conn) = state
+            .current
+            .as_ref()
+            .filter(|c| c.path == path && c.usable())
+        {
+            return Some(conn.clone());
+        }
+        let found = state
+            .all
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|c| c.path == path && c.usable())?;
+        state.current = Some(found.clone());
+        Some(found)
     }
 
     /// 之后的请求不用这条连接（不关它：上面还有流、会话）。
@@ -489,17 +538,22 @@ impl Hysteria2 {
         conn.close();
     }
 
-    /// 建一条新连接并认证。
-    async fn dial(&self, dns: &Dns) -> io::Result<Conn> {
+    /// 建一条新连接并认证。`path` 是 `via` 的路径键（本机是空的）。
+    async fn dial(&self, via: Via<'_>, path: Vec<String>, dns: &Dns) -> io::Result<Conn> {
+        // 节点的域名由节点自己解析，经 detour 时交给下一跳的是 IP（docs/design/layers.md 第 2 节）
         let resolved = self.server.resolve(dns).await?;
         let peer = match &self.hop {
             Some((ports, _)) => SocketAddr::new(resolved.ip(), ports[random_index(ports.len())]),
             None => resolved,
         };
-        let udp = self.server.udp(peer).await?;
+        let detour = outer_path(via);
+        let outer = match detour {
+            None => socket::Outer::Udp(self.server.udp(peer).await?),
+            Some(picked) => self.outer(picked, peer, dns).await?,
+        };
         let cc = cc::Handle::default();
         let obfs = self.obfs.as_deref().map(Salamander::new);
-        let socket = Arc::new(socket::Socket::new(udp, peer, obfs, cc.clone())?);
+        let socket = Arc::new(socket::Socket::new(outer, peer, obfs, cc.clone())?);
         let endpoint = Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::new(Arc::new(crypto::HmacKey::random())),
             None,
@@ -518,7 +572,7 @@ impl Hysteria2 {
                 return Err(quic_error(&self.tag, "握手", e));
             }
         };
-        let conn = Conn::new(endpoint, quic);
+        let conn = Conn::new(endpoint, quic, path);
         // 握手完成以后、发密码之前，检查 ALPN 和 pin
         if let Err(e) = self.check_peer(&conn.quic) {
             conn.close();
@@ -554,10 +608,18 @@ impl Hysteria2 {
             first: peer.port(),
             dialer: self.dialer.clone(),
             socket,
+            detour: detour.cloned(),
+            dns: self.dns.clone(),
+            budget: self.budget.clone(),
+            tag: self.tag.clone(),
         }));
         tracing::debug!(
-            "hysteria2 {} 已连上 {peer}（UDP {}，{}）",
+            "hysteria2 {} 已连上 {peer}{}（UDP {}，{}）",
             self.tag,
+            match detour {
+                Some(picked) => format!("，经 {picked}"),
+                None => String::new(),
+            },
             conn.udp,
             match cc.pace() {
                 0 => "自动探测带宽".to_owned(),
@@ -566,6 +628,20 @@ impl Hysteria2 {
         );
         dialing.done = true;
         Ok(conn)
+    }
+
+    /// 经 detour 选出的路径开一个发往 `peer` 的报文通道，当作 QUIC 的外层。
+    async fn outer(
+        &self,
+        picked: &Picked,
+        peer: SocketAddr,
+        dns: &Dns,
+    ) -> io::Result<socket::Outer> {
+        open_outer(picked, peer, dns, &self.budget)
+            .await
+            .map_err(|e| {
+                io::Error::new(e.kind(), format!("hysteria2 {} 经 {picked}: {e}", self.tag))
+            })
     }
 
     fn client_config(&self, cc: &cc::Handle) -> quinn::ClientConfig {
@@ -806,6 +882,18 @@ fn quic_error(tag: &str, stage: &str, e: quinn::ConnectionError) -> io::Error {
     io::Error::new(kind, format!("hysteria2 {tag} {stage}失败: {e}"))
 }
 
+/// 经 `picked` 开一个只发往 `peer` 的报文通道（建连和跳端口共用）。
+async fn open_outer(
+    picked: &Picked,
+    peer: SocketAddr,
+    dns: &Dns,
+    budget: &Budget,
+) -> io::Result<socket::Outer> {
+    let packet = packet_picked(picked, Some(peer), peer, dns, budget).await?;
+    let (send, recv) = dial::outer(packet, budget.clone());
+    Ok(socket::Outer::Channel { send, recv, peer })
+}
+
 fn random_index(len: usize) -> usize {
     let mut b = [0u8; 8];
     let _ = getrandom::fill(&mut b);
@@ -864,6 +952,8 @@ fn parse_pin(text: &str) -> anyhow::Result<Pin32> {
 struct Conn {
     endpoint: Endpoint,
     quic: Connection,
+    /// 经过的 detour 路径（[`Picked::path`]），本机直接发是空的。按它找连接。
+    path: Vec<String>,
     /// 服务器支持、我们也开了 UDP。
     udp: bool,
     /// HTTP/3 的控制流，开着就行。
@@ -977,13 +1067,19 @@ struct Hopper {
     first: u16,
     dialer: Dialer,
     socket: Arc<socket::Socket>,
+    /// 建连时选出的 detour 路径：跳端口也经它（一条连接只走一条路径）。
+    detour: Option<Picked>,
+    dns: Weak<Dns>,
+    budget: Budget,
+    tag: String,
 }
 
 impl Conn {
-    fn new(endpoint: Endpoint, quic: Connection) -> Self {
+    fn new(endpoint: Endpoint, quic: Connection, path: Vec<String>) -> Self {
         Conn {
             endpoint,
             quic,
+            path,
             udp: false,
             control: Mutex::new(None),
             goaway: Arc::new(watch::Sender::new(false)),
@@ -1251,14 +1347,35 @@ async fn hop_ports(hop: Hopper, quic: Connection) {
             others[random_index(others.len())]
         };
         let addr = SocketAddr::new(hop.ip, port);
-        match hop.dialer.udp(addr).await {
-            Ok(socket) => {
-                tracing::trace!("hysteria2 跳到端口 {port}");
-                hop.socket.hop(socket);
+        let opened = tokio::select! {
+            opened = tokio::time::timeout(HOP_DIAL_TIMEOUT, hop.open(addr)) => opened
+                .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "超时"))),
+            _ = quic.closed() => return,
+        };
+        match opened {
+            Ok(outer) => {
+                tracing::trace!("hysteria2 {} 跳到端口 {port}", hop.tag);
+                hop.socket.hop(outer);
                 current = port;
             }
             // 建不了新的就接着用现在的
-            Err(e) => tracing::debug!("hysteria2 端口跳跃建不了 socket: {e}"),
+            Err(e) => tracing::debug!("hysteria2 {} 端口跳跃建不了外层: {e}", hop.tag),
+        }
+    }
+}
+
+impl Hopper {
+    /// 跳到 `addr` 用的新外层：本机 socket，或者经建连时的 detour 路径开一个新通道。
+    async fn open(&self, addr: SocketAddr) -> io::Result<socket::Outer> {
+        match &self.detour {
+            None => Ok(socket::Outer::Udp(self.dialer.udp(addr).await?)),
+            Some(picked) => {
+                let dns = self
+                    .dns
+                    .upgrade()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "内核在停止"))?;
+                open_outer(picked, addr, &dns, &self.budget).await
+            }
         }
     }
 }

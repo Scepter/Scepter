@@ -74,7 +74,8 @@ route:
 - 可以引用它的地方：`outbound`、`final`、`route.global`、分组的 `members`、DNS 的 `detour`。`route.direct` 仍只接受 `type: direct` 的节点。
 - 健康检查照旧经过节点实际拨 TCP：握手成功不代表目标服务可达。
 - 解析**对端外层域名**是 `purpose=node`，用 `server-resolve` 或分流表；"DNS 经过它 → 它又靠这个 DNS 解析对端"加入现有的依赖图判环（[dns-detour.md](dns-detour.md) 第 3 节）。
-- 第一版外层 UDP 只从受保护的物理网卡直接发出（像 direct 一样经 `Protect`）；"外层再经过别的出站"（detour）以后再做。
+- 外层 UDP 默认从受保护的物理网卡直接发出（像 direct 一样经 `Protect`）；写了 `detour` 时经那个出站的报文通道发出，
+  路径一次运行选一次，和 `listen-port` 不能同时写（[layers.md](layers.md) 第 8.3 节）。
 
 ## 5. 流量怎么走
 
@@ -133,4 +134,4 @@ route:
 | **B1a：TUN → WireGuard 直通**（iOS 主路径） | 顶层 `endpoints:`、单运行时、受保护的外层 UDP；TUN 的 TCP SYN、UDP 首包、Echo 判给它时走包级直通，含有界的 DNS 等待、双向转换、MTU、连接表；已有 flow 的回包可用，对端主动的新 flow 默认不收 | A1 的首包判决骨架（[icmp.md](icmp.md)）；WireGuard 设备本身可以并行开发。**不依赖用户态 TCP 栈** | 真机对比 footprint、CPU、吞吐、直通命中率，用现有的 fake-ip 范本；重传、半关闭（客户端发 FIN 后仍能收到完整响应）、端口冲突、PMTU（大响应、ICMP 错误归属）、关闭后迟到的包、`allowed-ips` 重叠时的源地址校验。**发布前必须有 fake-ip 的异步目标解析和 MTU 处理**。示例里 DNS 的 `detour: office-wg` 要到 B1b 才能用 |
 | **B1b：用户态栈** | 按需启动、小缓冲的用户态栈：socks / direct 入站、必须先读字节流的 TUN TCP、DNS detour、健康检查；和 B1a 共用设备、身份、端口分配 | B1a 的运行时 | 总缓冲有上限；DNS 引导不成环；包 / socket 回包分派正确。**对外宣称"WireGuard 可以当通用出站"要等 B1b**；只有 B1a 时，字节流来源选到它明确报错 |
 | **B2：受控双向** | `listen-port`、`accept`（路由前、不受模式影响）、以 tag / 对端身份进入路由、用户态 accept、回包原路返回 | B1a 的反向分派、B1b | 回包和主动新建分清；切模式不扩大准入；同 endpoint 回环；同地址不同对端不串；对端撤销、换网、停止都收干净 |
-| 以后 | 带控制面的覆盖网络（ACL、子网发布 / exit node）、系统网卡模式、外层 detour、provider 热替换 | | 各自的生命周期和权限 |
+| 以后 | 带控制面的覆盖网络（ACL、子网发布 / exit node）、系统网卡模式、provider 热替换 | | 各自的生命周期和权限 |

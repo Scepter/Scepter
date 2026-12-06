@@ -185,9 +185,10 @@ impl Node {
     /// `config` 不能是分组，分组在 config::build 里单独建。
     pub fn new(
         config: &OutboundConfig,
-        dns: &Dns,
+        dns: &Arc<Dns>,
         dialer: &Dialer,
         limits: &LimitsConfig,
+        budget: &Budget,
     ) -> anyhow::Result<Self> {
         let (tag, kind, detour) = match config {
             OutboundConfig::Direct { tag, resolve } => {
@@ -206,13 +207,14 @@ impl Node {
             ),
             OutboundConfig::Hysteria2(config) => (
                 &config.tag,
-                Hysteria2::new(config, dns, dialer, limits).map(|h| Kind::Hysteria2(Arc::new(h))),
-                None,
+                Hysteria2::new(config, dns, dialer, limits, budget)
+                    .map(|h| Kind::Hysteria2(Arc::new(h))),
+                config.detour.clone(),
             ),
             OutboundConfig::WireGuard(config) => (
                 &config.tag,
-                WireGuard::new(config, dns, dialer).map(|wg| Kind::WireGuard(Arc::new(wg))),
-                None,
+                WireGuard::new(config, dns, dialer, budget).map(|wg| Kind::WireGuard(Arc::new(wg))),
+                config.detour.clone(),
             ),
             OutboundConfig::Selector(_)
             | OutboundConfig::UrlTest(_)
@@ -237,11 +239,18 @@ impl Node {
     /// 绑定 detour 指向的出站（建完所有出站、检查过拨号依赖图之后，见 config::build）。
     pub fn bind_detour(&self, target: &Outbound) {
         let _ = self.detour_target.set(target.downgrade());
+        if let Kind::WireGuard(wg) = &self.kind {
+            wg.bind_detour(target);
+        }
     }
 
     /// 对 detour 选出路径（`peek`：只读地选，不算"用到"分组）。没写 detour 是 None。
     /// 写了但出站已经没了（实例正在停止）时报错，不退回直连：那样会悄悄绕开用户要的路径。
+    /// WireGuard 端点的路径按运行定下（[`WireGuard::detour_path`]）：一次运行上的所有流走同一条。
     pub fn detour_path(&self, peek: bool) -> io::Result<Option<Box<Picked>>> {
+        if let Kind::WireGuard(wg) = &self.kind {
+            return wg.detour_path(peek);
+        }
         let Some(tag) = &self.detour else {
             return Ok(None);
         };
@@ -265,9 +274,9 @@ impl Node {
             Kind::Direct(o) => Ok(Box::new(o.connect(&self.tag, dial, dns).await?)),
             Kind::Socks(o) => o.connect(via, dial.dst, dns).await,
             Kind::Trojan(o) => o.connect(via, dial.dst, dns).await,
-            Kind::Hysteria2(o) => o.connect(dial.dst, dns).await,
+            Kind::Hysteria2(o) => o.connect(via, dial.dst, dns).await,
             // 字节流来源（socks、direct 入站、DNS、健康检查）走用户态协议栈；TUN 的 TCP 走包级直通
-            Kind::WireGuard(o) => Ok(Box::new(o.connect_tcp(dial, dns).await?)),
+            Kind::WireGuard(o) => Ok(Box::new(o.connect_tcp(via, dial, dns).await?)),
         }
     }
 
@@ -349,8 +358,8 @@ impl Node {
             Kind::Trojan(o) if !o.udp() => Err(udp_disabled(&self.tag)),
             Kind::Trojan(o) => o.connect_packet(via, dns, first, budget).await,
             Kind::Hysteria2(o) if !o.udp() => Err(udp_disabled(&self.tag)),
-            Kind::Hysteria2(o) => o.connect_packet(dns, budget).await,
-            Kind::WireGuard(o) => o.connect_packet(dns).await,
+            Kind::Hysteria2(o) => o.connect_packet(via, dns, budget).await,
+            Kind::WireGuard(o) => o.connect_packet(via, dns).await,
         }
     }
 

@@ -588,7 +588,7 @@ async fn decide(
         return Ok(Decision::Target(target));
     };
     let resolve = async {
-        wg.prepare(tunnel.dns()).await?;
+        wg.prepare_for(picked.via(), tunnel.dns()).await?;
         let ip = wg.echo_target(meta.dial(), tunnel.dns(), v6).await?;
         io::Result::Ok(SocketAddr::new(ip, meta.dst.port()))
     };

@@ -202,6 +202,123 @@ pub trait PacketRecv: Send {
 /// 一次可读时最多收几次（包括丢掉的坏包），收满就让出，别的任务、同一个循环里别的事也有机会处理。
 pub const READ_BATCH: usize = 32;
 
+/// 把报文通道当成外层 UDP 用：hysteria2 的 QUIC 包、WireGuard 的密文经 detour 发出时，下面是下一跳的报文通道，
+/// 不是本机 socket（docs/design/layers.md 第 8 节）。发送端见 [`OuterSend`]，接收端见 [`OuterRecv`]。
+pub fn outer((send, recv): Packet, budget: Budget) -> (OuterSend, OuterRecv) {
+    (
+        OuterSend { send, budget },
+        OuterRecv {
+            state: RecvState::Idle(recv),
+        },
+    )
+}
+
+/// 外层的发送端：每个包按 `udp-buffer` 预算复制一份（前面留出下一跳包头的空位），交给下一跳发往 `to`。
+pub struct OuterSend {
+    send: Box<dyn PacketSend>,
+    budget: Budget,
+}
+
+impl OuterSend {
+    /// 同 [`PacketSend::send_to`]：不等待，返回错误只表示这个包丢了。预算不够时返回 `WouldBlock`。
+    pub fn send(&mut self, data: &[u8], to: SocketAddr) -> io::Result<()> {
+        let Some(held) = self.budget.hold(data) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "udp-buffer 预算不够，丢掉外层的包",
+            ));
+        };
+        self.send.send_to(held, &Address::Ip(to))
+    }
+}
+
+/// 外层的接收端。可以在同步的 `poll` 里用（quinn 的 socket 只给 `&self` 和 `Context`）：
+/// 等待时把下一跳的接收端移进一个 future（[`PacketRecv::ready`] 借用它），就绪后再交还，
+/// 等待登记一直留在同一个 future 里，不会因为每次 poll 重建而丢掉唤醒。
+pub struct OuterRecv {
+    state: RecvState,
+}
+
+/// 等待中的 future：带着接收端，就绪后连同结果一起交还。
+type Waiting = Pin<Box<dyn Future<Output = (Box<dyn PacketRecv>, io::Result<()>)> + Send>>;
+
+enum RecvState {
+    Idle(Box<dyn PacketRecv>),
+    Waiting(Waiting),
+    Broken(String),
+}
+
+impl OuterRecv {
+    /// 收一个包进 `buf`：载荷是 `buf[range]`，来源是 IP（IPv4 映射的 IPv6 换回 IPv4）。来源是域名、坏包都丢掉接着收。
+    /// 通道坏了返回 `BrokenPipe`，之后一直返回它。一次最多处理 [`READ_BATCH`] 个丢掉的包，满了让出。
+    pub fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<(Range<usize>, SocketAddr)>> {
+        for _ in 0..READ_BATCH {
+            match std::mem::replace(&mut self.state, RecvState::Broken(String::new())) {
+                RecvState::Broken(why) => {
+                    let e = broken(&why);
+                    self.state = RecvState::Broken(why);
+                    return Poll::Ready(Err(e));
+                }
+                RecvState::Waiting(mut waiting) => match waiting.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        self.state = RecvState::Waiting(waiting);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready((recv, Ok(()))) => self.state = RecvState::Idle(recv),
+                    Poll::Ready((_, Err(e))) => return self.fail(e),
+                },
+                RecvState::Idle(mut recv) => match recv.try_recv(buf) {
+                    Ok(Some((range, Address::Ip(from)))) => {
+                        self.state = RecvState::Idle(recv);
+                        let from = match from {
+                            SocketAddr::V6(v6) if let Some(v4) = v6.ip().to_ipv4_mapped() => {
+                                SocketAddr::new(IpAddr::V4(v4), v6.port())
+                            }
+                            other => other,
+                        };
+                        return Poll::Ready(Ok((range, from)));
+                    }
+                    Ok(_) => self.state = RecvState::Idle(recv),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        self.state = RecvState::Waiting(Box::pin(async move {
+                            let ready = recv.ready().await;
+                            (recv, ready)
+                        }));
+                    }
+                    Err(e) => return self.fail(e),
+                },
+            }
+        }
+        // 连着丢了很多包：让出，马上再来
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    /// 等着收一个包，见 [`poll_recv`](Self::poll_recv)。
+    pub async fn recv(&mut self, buf: &mut [u8]) -> io::Result<(Range<usize>, SocketAddr)> {
+        poll_fn(|cx| self.poll_recv(cx, buf)).await
+    }
+
+    fn fail<T>(&mut self, e: io::Error) -> Poll<io::Result<T>> {
+        let why = e.to_string();
+        let e = broken(&why);
+        self.state = RecvState::Broken(why);
+        Poll::Ready(Err(e))
+    }
+}
+
+/// 通道坏了：一律是 `BrokenPipe`（下一跳报的种类可能是 quinn 会忽略的 `ConnectionReset`）。
+fn broken(why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        format!("detour 的报文通道断了: {why}"),
+    )
+}
+
 /// socket 可读之后调用：不等待地收最多 `batch` 个包，每个交给 `f(数据, 发送方)`，数据在线程共用的缓冲上
 /// （[`with_scratch`]），`f` 返回前要处理完。没有包了就提前返回。返回收了几次（包括被对方拒绝的错误，
 /// 见 [`udp_reset`]），等于 `batch` 说明可能还有，调用方让出一次再收。

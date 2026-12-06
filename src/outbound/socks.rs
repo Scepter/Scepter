@@ -135,7 +135,8 @@ impl Socks {
                 Ok((Box::new(send), Box::new(SocksRecv { socket, control })))
             }
             Via::Detour(picked) => {
-                let (lower_send, lower_recv) = packet_picked(picked, relay, dns, budget).await?;
+                let (lower_send, lower_recv) =
+                    packet_picked(picked, Some(relay), relay, dns, budget).await?;
                 let relay = Address::Ip(relay);
                 let send = RelaySend {
                     lower: lower_send,

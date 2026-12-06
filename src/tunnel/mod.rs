@@ -196,6 +196,30 @@ impl Connected {
     }
 }
 
+/// `limits.udp-buffer` 的预算和拒绝计数。在出站之前建好：hysteria2、WireGuard 的外层经 detour 时，
+/// 发出的每个包都按它复制（docs/design/layers.md 第 8 节），之后交给 [`Tunnel::new`] 共用同一份。
+pub struct UdpBuffer {
+    semaphore: Arc<Semaphore>,
+    rejects: Arc<Rejects>,
+}
+
+impl UdpBuffer {
+    pub fn new(limits: &LimitsConfig) -> Self {
+        UdpBuffer {
+            semaphore: Arc::new(Semaphore::new(limits.udp_buffer)),
+            rejects: Arc::new(Rejects::default()),
+        }
+    }
+
+    /// 出站拿着的预算：申请不到时记进 `udp_buffer_rejects`。回调只拿着计数器，不拿着 Tunnel。
+    pub fn budget(&self) -> Budget {
+        let rejects = self.rejects.clone();
+        Budget::new(self.semaphore.clone(), move || {
+            rejects.note(Reject::UdpBuffer)
+        })
+    }
+}
+
 impl Tunnel {
     /// 组装和校验在 config::build 里做。
     pub fn new(
@@ -205,9 +229,12 @@ impl Tunnel {
         groups: Vec<Arc<Group>>,
         checker: Arc<Checker>,
         limits: &LimitsConfig,
+        buffer: UdpBuffer,
     ) -> Self {
-        let rejects = Arc::new(Rejects::default());
-        let udp_buffer = Arc::new(Semaphore::new(limits.udp_buffer));
+        let UdpBuffer {
+            semaphore: udp_buffer,
+            rejects,
+        } = buffer;
         // DNS 经 detour 用报文通道问上游时，发的包也用 udp-buffer 的预算（docs/design/dns-detour.md 第 5 节）
         dns.bind_budget(Budget::new(udp_buffer.clone(), {
             let rejects = rejects.clone();

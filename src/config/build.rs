@@ -18,7 +18,7 @@ use super::{
     SniffConfig, TunConfig, tun_peer,
 };
 use crate::control::Selections;
-use crate::dial::{self, Dialer};
+use crate::dial::{self, Budget, Dialer};
 use crate::dns::Dns;
 use crate::health::{Checker, Condition};
 use crate::outbound::{Group, GroupSpec, Node, Outbound};
@@ -27,7 +27,7 @@ use crate::route::{Action, Modes, Router, Rule};
 use crate::ruleset::{Overrides, RuleSets, Sources};
 use crate::session::Address;
 use crate::session::Network;
-use crate::tunnel::Tunnel;
+use crate::tunnel::{Tunnel, UdpBuffer};
 
 /// `dialer` 是内核建向外 socket 的地方，交给 DNS 和出站。
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -117,11 +117,14 @@ fn build_with(
     )?);
 
     let checker = Arc::new(Checker::default());
+    let buffer = UdpBuffer::new(&config.limits);
+    let budget = buffer.budget();
     let (outbounds, groups) = build_outbounds(
         &config.outbounds,
         &dns,
         dialer,
         &config.limits,
+        &budget,
         selections,
         &checker,
     )?;
@@ -229,6 +232,7 @@ fn build_with(
                 &dns,
                 dialer,
                 &config.limits,
+                &budget,
             )?))
         }
     };
@@ -251,7 +255,15 @@ fn build_with(
     };
     let router = Router::new(rules, final_outbound, modes);
 
-    let mut tunnel = Tunnel::new(router, dns, detours, groups, checker, &config.limits);
+    let mut tunnel = Tunnel::new(
+        router,
+        dns,
+        detours,
+        groups,
+        checker,
+        &config.limits,
+        buffer,
+    );
     if let (false, Some(dir), Some(lock)) = (
         remote_sets.is_empty(),
         &config.cache_dir,
@@ -471,9 +483,10 @@ type Outbounds = (HashMap<String, Outbound>, Vec<Arc<Group>>);
 /// 这里只把成员 tag 换成对象。返回的分组列表是依赖顺序（内层在前）。
 fn build_outbounds(
     configs: &[OutboundConfig],
-    dns: &Dns,
+    dns: &Arc<Dns>,
     dialer: &Dialer,
     limits: &crate::config::LimitsConfig,
+    budget: &Budget,
     selections: &Selections,
     checker: &Arc<Checker>,
 ) -> anyhow::Result<Outbounds> {
@@ -481,7 +494,7 @@ fn build_outbounds(
 
     let mut built = HashMap::new();
     for c in configs.iter().filter(|c| c.members().is_none()) {
-        let node = Node::new(c, dns, dialer, limits)?;
+        let node = Node::new(c, dns, dialer, limits, budget)?;
         built.insert(c.tag().to_string(), Outbound::Node(Arc::new(node)));
     }
     // selector 手动测试用的默认测试条件，所有 selector 共用一份
@@ -1330,6 +1343,24 @@ route: {{ final: direct }}"
             ),
         ));
         assert!(e.contains("`a` -detour-> `g` -成员-> `a`"), "{e}");
+        // hysteria2 的外层经 detour：同样参与判环（经过包含自己的分组）
+        let e = error(build_detour(
+            LOCAL,
+            &format!(
+                "{direct}, {{ tag: h, type: hysteria2, server: '1.2.3.4:443', password: x, detour: g }}, \
+                 {{ tag: g, type: selector, members: [direct, h] }}"
+            ),
+        ));
+        assert!(e.contains("`h` -detour-> `g` -成员-> `h`"), "{e}");
+        // hysteria2 经 socks 合法
+        build_detour(
+            LOCAL,
+            &format!(
+                "{direct}, {}, {{ tag: h, type: hysteria2, server: '1.2.3.4:443', password: x, detour: a }}",
+                socks("a", "direct")
+            ),
+        )
+        .unwrap();
         // 没被路由引用、没选中的成员成环也要报
         let e = error(build_detour(
             LOCAL,

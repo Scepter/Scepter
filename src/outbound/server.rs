@@ -272,17 +272,30 @@ fn connect_picked<'a>(
     })
 }
 
-/// 经过选出的路径建一个发往 `addr` 的报文通道（socks5 的中继经 detour）。装箱的原因同 [`connect_picked`]。
+/// 经过选出的路径建一个报文通道（socks5 的中继、hysteria2 和 WireGuard 的外层经 detour）。装箱的原因同 [`connect_picked`]。
+/// `to`：通道只发往一个地址时是它（socks5 的中继、hysteria2 的服务器）；`first`：建通道时第一个发往的地址
+/// （trojan 写进请求头）。WireGuard 一个通道发往所有对端，`to` 是 None，每个包另带地址。
 pub fn packet_picked<'a>(
     picked: &'a Picked,
-    addr: SocketAddr,
+    to: Option<SocketAddr>,
+    first: SocketAddr,
     dns: &'a Dns,
     budget: &'a Budget,
 ) -> Pin<Box<dyn Future<Output = io::Result<Packet>> + Send + 'a>> {
     Box::pin(async move {
-        let dst = Address::Ip(addr);
-        picked.connect_packet(dns, Some(addr), &dst, budget).await
+        let first = Address::Ip(first);
+        picked.connect_packet(dns, to, &first, budget).await
     })
+}
+
+/// 外层 UDP（hysteria2、WireGuard）经 detour 时实际怎么发：选到的是 direct 且没有更深的 detour 时和不写 detour 一样
+/// 用本机受保护的 socket（同 [`Server::connect`]），其余经下一跳的报文通道。
+pub fn outer_path(via: Via<'_>) -> Option<&Picked> {
+    match via {
+        Via::Local => None,
+        Via::Detour(picked) if picked.via.is_none() && picked.node.is_direct() => None,
+        Via::Detour(picked) => Some(picked),
+    }
 }
 
 /// 下一跳明确报告"连这个目标失败"（socks 的 CONNECT 回复码、WireGuard 隧道里连目标被拒或超时）。

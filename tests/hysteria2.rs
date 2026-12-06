@@ -22,6 +22,11 @@ async fn client(hy: &Hy2Server, extra: &str) -> (u16, Instance) {
 }
 
 async fn client_at(hy: &Hy2Server, server: &str, extra: &str) -> (u16, Instance) {
+    client_with(hy, server, extra, "").await
+}
+
+/// 同 [`client_at`]，`more` 是另外的出站（YAML 流式映射，整行），比如 hysteria2 的 detour。
+async fn client_with(hy: &Hy2Server, server: &str, extra: &str, more: &str) -> (u16, Instance) {
     let port = free_port().await;
     let cert = hy.cert_pem.replace('\n', "\\n");
     let instance = start(&format!(
@@ -30,6 +35,7 @@ inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds:
   - {{ tag: proxy, type: hysteria2, server: '{server}', password: {PASSWORD}, {extra}
        tls: {{ server-name: {CERT_NAME}, certificate: \"{cert}\" }} }}
+{more}
 route: {{ final: proxy }}"
     ))
     .await;
@@ -448,4 +454,133 @@ fn drop_outside_runtime() {
         .await
         .expect("连接没有关");
     });
+}
+
+/// 上游 socks5 服务器：另一个内核，socks 入站 + 直连。返回端口。
+async fn socks_server() -> (u16, Instance) {
+    let port = free_port().await;
+    let instance = start(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:9' }}], final: d }}
+inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ final: direct }}"
+    ))
+    .await;
+    (port, instance)
+}
+
+/// detour（docs/design/layers.md 第 8 节）：QUIC 的包经 socks5 的 UDP 中继发出。TCP、UDP（含分片）都通，
+/// 连接表记着经过的路径；停掉 socks 服务器后已有的连接断开、新的连不上，不会绕过它直连服务端。
+#[tokio::test]
+async fn via_socks() {
+    let hy = hysteria2::start(Options::default()).await;
+    let (socks, upstream) = socks_server().await;
+    let (port, instance) = client_with(
+        &hy,
+        &hy.addr.to_string(),
+        "detour: up,",
+        &format!("  - {{ tag: up, type: socks, server: '127.0.0.1:{socks}' }}"),
+    )
+    .await;
+    let echo = echo_server().await;
+    roundtrip(port, echo, 300_000).await;
+    let a = server(common::echo).await;
+    let client = Client::associate(port).await;
+    let (from, data) = client.exchange(&ip_addr(a), b"hello").await;
+    assert_eq!((from, data), (ip_addr(a), b"hello".to_vec()));
+    let big: Vec<u8> = (0..4000).map(|i| i as u8).collect();
+    let (_, data) = client.exchange(&ip_addr(a), &big).await;
+    assert!(data == big, "大包不对");
+    assert_eq!(
+        hy.connections.load(Ordering::Relaxed),
+        1,
+        "TCP、UDP 共用一条连接"
+    );
+
+    let page = serde_json::to_value(instance.control().connections(0, 1000, false)).unwrap();
+    let conn = page["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["network"] == "tcp")
+        .expect("有一条 TCP 连接");
+    assert_eq!(conn["chain"], serde_json::json!(["proxy"]));
+    assert_eq!(conn["via"], serde_json::json!(["up"]));
+
+    // 停掉中间一跳：socks 的控制连接断了，QUIC 连接跟着断；新的请求要经它重建，连不上，也没有直连服务端
+    drop(upstream);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = hy.connections.load(Ordering::Relaxed);
+    let reply = connect(port, echo).await.map(drop);
+    assert!(reply.is_err(), "中间一跳停了还能连: {reply:?}");
+    assert_eq!(
+        hy.connections.load(Ordering::Relaxed),
+        before,
+        "绕过 socks 直连了服务端"
+    );
+}
+
+/// 经 detour 跳端口：每次跳跃经同一条路径开一个新的报文通道，连接不断、只认证一次。
+#[tokio::test]
+async fn port_hopping_via_socks() {
+    let hy = hysteria2::start(Options::default()).await;
+    let relay = hysteria2::relay(hy.addr, 3, None).await;
+    let (socks, _upstream) = socks_server().await;
+    let ports = format!("{},{}", relay.ports[1], relay.ports[2]);
+    let (port, _instance) = client_with(
+        &hy,
+        &format!("127.0.0.1:{}", relay.ports[0]),
+        &format!("hop-ports: '{ports}', hop-interval: 5s, detour: up,"),
+        &format!("  - {{ tag: up, type: socks, server: '127.0.0.1:{socks}' }}"),
+    )
+    .await;
+    let echo = echo_server().await;
+    let mut stream = connect(port, echo).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(16);
+    let mut buf = [0u8; 4];
+    while Instant::now() < deadline {
+        stream.write_all(b"ping").await.unwrap();
+        tokio::time::timeout(TIMEOUT, stream.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if relay.hits.lock().unwrap().len() == 3 {
+            break;
+        }
+    }
+    let hits = relay.hits.lock().unwrap().clone();
+    assert!(hits.len() >= 2, "没有跳到别的端口：{hits:?}");
+    assert_eq!(hy.auths.lock().unwrap().len(), 1);
+}
+
+/// hysteria2 经 hysteria2：内层的 QUIC 包是外层的 UDP 会话里的包（外层放不下时分片）。
+#[tokio::test]
+async fn via_hysteria2() {
+    let outer = hysteria2::start(Options::default()).await;
+    let inner = hysteria2::start(Options::default()).await;
+    let cert = outer.cert_pem.replace('\n', "\\n");
+    let (port, _instance) = client_with(
+        &inner,
+        &inner.addr.to_string(),
+        "detour: outer,",
+        &format!(
+            "  - {{ tag: outer, type: hysteria2, server: '{}', password: {PASSWORD},
+       tls: {{ server-name: {CERT_NAME}, certificate: \"{cert}\" }} }}",
+            outer.addr
+        ),
+    )
+    .await;
+    let echo = echo_server().await;
+    roundtrip(port, echo, 300_000).await;
+    let a = server(common::echo).await;
+    let client = Client::associate(port).await;
+    let (_, data) = client.exchange(&ip_addr(a), b"hello").await;
+    assert_eq!(data, b"hello");
+    assert_eq!(inner.connections.load(Ordering::Relaxed), 1);
+    assert_eq!(outer.connections.load(Ordering::Relaxed), 1);
+    let seen = outer.datagrams.lock().unwrap().clone();
+    // 外层服务端转发的 UDP 目标是内层服务端
+    let target = inner.addr.to_string();
+    assert!(seen.iter().any(|d| d.1 == target), "{seen:?}");
 }

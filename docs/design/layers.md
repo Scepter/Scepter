@@ -44,7 +44,7 @@ outbounds:
 **破坏性变化：** 原来 trojan 不写 `tls` 是默认 TLS，现在是明文。旧配置要补 `tls: { enabled: true }`。不做兼容开关：
 加载时不认识的情况都报错，但"不写 tls"本身合法，所以这条变化只能靠文档和提交说明告诉用户。
 
-WireGuard 端点这一版**不能**写 `detour`（外层 UDP 还是本机的 socket，见第 7 节）；但它可以被别人当 detour。
+hysteria2 和 WireGuard 端点也能写 `detour`：它们的外层是 UDP，经 detour 时换成下一跳的报文通道（第 8 节）。
 
 ---
 
@@ -157,10 +157,98 @@ SNI、证书校验名、ws 的 Host 仍按本节点的配置，和经不经过 d
 
 ## 7. 这一版不做
 
-- WireGuard 端点的外层 UDP 经 detour（要把 `Running` 的外层 socket 换成报文通道，监听端口、漫游另有约束）。
 - 节点域名交给 detour 远端解析（第 2 节）。
 - 更多传输层（grpc、httpupgrade）、mux、更多协议：分层好以后各自只加一种。
 - 健康记录按路径分开：结果还是记在被测节点名下。探测结束时核对一次路径（第 3 节），挡不住记下之后 detour 再切换；
   fallback 的"连续两次成功"可能分别来自经过 B 和经过 C 的两次探测。被动复测（业务连接失败触发）也只测业务节点和
   顶层的自动分组，不按失败时实际经过的 detour 分组复测。要做的话被动请求带上失败时的路径，记录带上路径键。
 - DNS 给经 detour 的 UDP 查询加 ECS 时按最长的链（9 层、每层 26 字节）留包头的地方，不按实际选中的路径算。
+
+---
+
+## 8. 外层是 UDP 的节点经 detour（hysteria2、WireGuard）
+
+hysteria2 的 QUIC 包、WireGuard 的密文本来从本机受保护的 UDP socket 发出。写了 `detour` 时换成**下一跳的报文通道**
+（`connect_packet`）：下一跳能转发 UDP 就行（socks 的中继、trojan 的 UDP 帧、另一个 hysteria2 的 datagram、WireGuard 隧道）。
+下一跳不支持 UDP 时建连失败，不另开本地 socket 绕过去。
+
+```yaml
+outbounds:
+  - { tag: hy, type: hysteria2, server: hy.example:443, password: x, detour: uplink }
+endpoints:
+  - { tag: wg, type: wireguard, ..., detour: uplink }   # 不能再写 listen-port
+```
+
+### 8.1 共用的外层（`dial::outer`）
+
+把一个 [`Packet`] 包成"给 IP:端口发字节 / 收（字节, 来源）"：
+
+- **发：** 每个包按 `limits.udp-buffer` 复制一份（前面留出下一跳包头的空位），交给下一跳。预算不够、下一跳的队列满时这个包丢掉。
+  QUIC 的 socket 不把它报成 `WouldBlock`：报文通道没有"可写"的通知，quinn 会一直等下去。流上的数据 QUIC 会重传，
+  承载 UDP 的 datagram 丢了就是丢了（和 UDP 一样）。
+- **收：** quinn 的 `poll_recv` 只给 `&self` 和 `Context`，不能 `await`。等待时把下一跳的接收端**移进**一个 future
+  （`ready()` 借用它），就绪后连同结果交还；等待的登记一直在同一个 future 里，不会因为每次 poll 重建而丢掉唤醒。
+  不改 `PacketRecv`，不另起泵任务、不多一次复制。来源是域名的包丢掉，IPv4 映射的 IPv6 换回 IPv4。
+- **通道断了**一律报 `BrokenPipe`（下一跳报的种类可能恰好是 quinn 会忽略的 `ConnectionReset`），之后一直报它。
+- **预算在构造时注入。** 纯 TCP 的 hysteria2 业务、TUN 直通到 WireGuard 的首包都没有调用方给的预算，所以 `UdpBuffer`
+  （信号量 + 拒绝计数）在建出站之前建好，出站、DNS、Tunnel 共用同一份；拒绝回调只拿着计数器，不拿着 Tunnel。
+- 选到的末端是 direct（没有更深的 detour）时和不写一样用本机 socket（`server::outer_path`，同 `Server::connect`）。
+- 节点自己的域名仍由节点自己解析，交给下一跳的是 IP（第 2 节）。
+
+### 8.2 hysteria2：连接按路径分
+
+- 每条连接记着自己的路径（`Picked::path`，本机直接发是空的）。每个操作按它这次选出的路径找连接：最近用的那条路径一样就用它，
+  否则在还活着的连接（登记里的弱引用）里找同一条路径、还能开流的；都没有才在这条路径上建一条。找到或建好的成为"最近用的"。
+- 节点只强持有最近用的一条：别的路径上的连接只被它上面的流、会话拿着，都结束了就关，不会为每条用过的路径一直保活。
+  detour 是 selector 时切换只影响之后的操作；在两条路径之间来回切换时，旧路径上还有流的话接着用它。
+  detour 是 load-balance 时两条路径都空闲后交替使用会重新握手、认证（代价是握手，不是错误）。
+- 建连按路径各有一把锁：同一条路径上同时来的请求只建一条，一条路径卡在握手时不挡着别的路径。
+- QUIC 的 socket 下面是"本机 socket 或报文通道"。经 detour 时不设不分片、quinn 不探测路径 MTU，一直用 1200 字节的包
+  （中间还有别的协议的包头；混淆时每个包再加 8 字节的盐，发出 1208 字节）。来源不是这个通道发往的服务器地址的包丢掉。
+  **现在的**通道断了，`poll_recv` 返回 `BrokenPipe`：quinn 0.11 的 endpoint 驱动除了 `ConnectionReset` 对任何错误都会结束，
+  连接立刻报错（每条连接一个 Endpoint，不影响别的连接），看守任务把它从节点上摘掉。暂时没有包时一定返回 `Pending`（`WouldBlock` 也会结束驱动）。
+  跳端口前的旧通道断了只是不再收它：返回错误前按此刻的"现在的外层"核对，刚跳过端口时坏的那个已经是旧的。
+- **端口跳跃**经建连时选出的同一条路径（`Picked` 的克隆）开新通道，10 秒时限，连接关了就放弃；开不了就接着用现在的。
+  跳跃要的 DNS 是弱引用（DNS 不归节点管）。
+
+### 8.3 WireGuard：路径按运行定
+
+WireGuard 的一次运行（外层、所有对端的会话）被很多入口共用：业务的 TCP/UDP/ping、TUN 直通、对端主动的流、用户态栈。
+后几种不经过 `pick`。所以 detour 路径**一次运行选一次**：
+
+- `Node::detour_path` 对端点转给 `WireGuard::detour_path`：这次运行已经定下路径就返回它；还没定时现在选并定下（`peek` 只读地选、不定下，
+  健康检查不替业务做决定，真的启动时再选）。定下在同一把锁里，同时来的几个 `pick` 看到同一条路径。
+  所以连接表的 `via`、回环检查（第 5 节，端点送回自己）、UDP 通道的路径键看到的都是实际的路径。
+- 定下了却一直没启动（那次操作被回环检查拒绝、被取消）的路径 15 秒后作废，重新选：不会一直钉在一条路径上，手动切换 detour 分组照样生效。
+  启动失败时只清掉自己用的那份（按编号核对，不清换网后别人新定的）。启动有 10 秒时限，卡住的下一跳不会一直占着启动锁。
+- 业务操作（用户态栈的 TCP、UDP 通道、TUN 直通的判决）准备好运行后**核对**运行实际的路径就是自己选出的 `via`：
+  选路之后运行可能作废、按新选的路径重启了，这时放弃这次操作，不走一条没经过回环检查的路径。对端主动的流（`accept`）不经过 `pick`，不核对。
+- 运行结束（换网、停止、外层断了）时在同一个临界区里增代、清 UDP 表、摘下运行、**清掉定下的路径**，下一次用时重新选。
+  启动失败也清掉（比如 detour 的成员连不上，分组下一次可以选别的）。detour 是分组时，切换只影响下一次运行，不打断这次运行上所有的流。
+- 外层是一个通道，发往所有对端（`connect_packet(to = None, first = 第一个对端)`，每个包带地址）。认证通过的包照常按来源更新对端地址（漫游），
+  来源是下一跳报告的。
+- **外层断了**：收包任务把整次运行作废（和换网同样的清理），已有的 UDP 通道收到错误、映射结束，不会一直等。
+  原来本机 socket 收包出错也改成这样（之前只标记坏了，等下一次 `prepare` 才清理）。外层在运行发布之前就断了（收包任务的作废找不到它）时，
+  发布前看到它已经坏了就不发布；`prepare` 遇到坏了的运行也做完整的作废，不只是停掉任务。
+- 通道一直有包时收包不会让出，收包任务每 32 个包让出一次。
+- `listen-port` 和 `detour` 不能同时写：经 detour 时本机没有让对端连过来的端口。每个对端都要写 `server`（原来的规则：
+  没有 `listen-port` 时对端必须写 `server`）。`accept` 照常有效：会话建立后对端主动发起的流照样能进来。
+
+### 8.4 限制
+
+- 经 detour 时不探测路径 MTU。WireGuard 经 WireGuard：两层 `mtu` 都是 1420 时，满长的内层包在下层是 1420 + 32 + 28 = 1480 字节，
+  放不进下层 1420 的内层包，会被丢掉；小包（握手）能通不代表大包能通。要把上层的 `mtu` 调小（例如 1340）。
+- hysteria2 的 Brutal、端口跳跃、混淆照常生效；pacing 在报文通道上方，下一跳自己的拥塞控制再管一层。
+- 外层的包和业务的 UDP 共用 `udp-buffer`：业务一个很大的 UDP 首包（等通道建好才发）可能占掉大部分预算，`udp-buffer` 很小时
+  QUIC 的握手包会因为预算不够发不出去，只能等建通道超时。默认的预算远大于一个包，没有为握手单独预留。
+- 健康检查冷启动 WireGuard 时，启动真的选一次 detour（会推进 load-balance、定下路径给之后的业务用）；hysteria2 由探测建起来的连接，
+  之后跳端口时下一跳解析自己用的不是只读的方式。
+- 宿主直接 drop 实例（没有 stop）时，同步关闭只覆盖 hysteria2，不覆盖 WireGuard 端点（原来就是这样）：经 detour 的 WireGuard 外层
+  要等实例里的 Tunnel 释放才关。
+
+### 8.5 测试
+
+- 单元：WireGuard 经 socks 收发内层 UDP、路径按运行定下（`peek` 不定下）、socks 停了通道报错、运行作废、表清空、不退回本机（`outer_via_socks`）；
+  `detour` 和 `listen-port` 互斥；hysteria2 的 detour 参与判环。
+- 集成（tests/hysteria2.rs）：经 socks 的 TCP、UDP（4000 字节，含 hysteria2 的分片），连接表的 `via`，停掉 socks 后连不上、没有直连服务端（`via_socks`）；
+  经 socks 跳端口，只认证一次（`port_hopping_via_socks`）；hysteria2 经 hysteria2（`via_hysteria2`）。

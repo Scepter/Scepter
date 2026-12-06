@@ -9,13 +9,16 @@
 //!   回包按端口 / ID 分回去。TUN 的 TCP 走包级直通（inbound/tun/judge.rs）；别的来源的 TCP 用用户态栈（wgstack.rs）。
 //!
 //! 运行状态（socket、对端的会话）在换网（[`EchoBackend::reset`]）时整个丢掉，下一次用时重新握手。
+//!
+//! 写了 `detour` 时外层不是本机 socket，而是经 detour 的一个报文通道（发往所有对端，每个包带地址），
+//! 见 docs/design/layers.md 第 8 节。detour 路径一次运行选一次（[`WireGuard::detour_path`]），整次运行都走它。
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -34,10 +37,13 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::ping::{EchoBackend, EchoReplyTo, would_block};
-use super::server::Server;
+use super::server::{Server, Via, outer_path, packet_picked};
 use super::wgstack::{Stack, WgStream};
+use super::{Picked, WeakOutbound};
 use crate::config::WireGuardConfig;
-use crate::dial::{self, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend};
+use crate::dial::{
+    self, Budget, Dialer, Held, OuterRecv, OuterSend, Packet, PacketFuture, PacketRecv, PacketSend,
+};
 use crate::dns::{Dns, Purpose, Query};
 use crate::session::{Address, Dial};
 
@@ -81,6 +87,15 @@ pub struct WireGuard {
     listen_port: Option<u16>,
     /// 允许对端主动新建的 flow（wgaccept.rs）。
     accept: Vec<crate::config::AcceptConfig>,
+    /// 配置里的 `detour`，和它绑定的出站（同 [`Node`](super::Node) 的，建完所有出站后绑定）。
+    detour: Option<String>,
+    detour_target: OnceLock<WeakOutbound>,
+    /// 这次运行（正在跑的，或者下一次要启动的）走的 detour 路径：第一次选路时定下，运行结束（换网、停止、外层断了）、
+    /// 启动失败时清掉；定下了却一直没启动的过 [`PLAN_TTL`] 作废。业务的 `pick`、启动、连接表、回环检查看到的都是它。
+    plan: Mutex<Option<Plan>>,
+    next_plan: AtomicU64,
+    /// `limits.udp-buffer`：经 detour 时外层的每个包按它复制。
+    budget: Budget,
 }
 
 /// 端点编号的计数。
@@ -97,8 +112,9 @@ struct PeerSpec {
 
 /// 一次运行：外层 socket、各对端的会话、收包和计时器任务。
 struct Running {
-    socket: Arc<UdpSocket>,
-    dual_stack: bool,
+    outer: Outer,
+    /// 外层经过的 detour 路径（[`Picked::path`]），没写 detour 是空的。业务按它核对自己选出的路径。
+    path: Vec<String>,
     peers: Vec<Peer>,
     /// 对端公钥 → 下标：对端主动握手时认人（不挨个试）。
     by_key: HashMap<[u8; 32], usize>,
@@ -115,6 +131,36 @@ struct Running {
     dead: AtomicBool,
     /// 非 TUN 来源的 TCP 用的用户态协议栈（wgstack.rs），第一次用时才建，随这次运行一起结束。
     stack: Mutex<Option<Arc<Stack>>>,
+}
+
+/// 定下的 detour 路径（[`WireGuard::detour_path`]）。
+struct Plan {
+    /// 清掉时核对：启动失败只清自己用的那份，不清换网后别人新定的。
+    id: u64,
+    picked: Box<Picked>,
+    at: Instant,
+}
+
+/// 定下了路径却一直没启动（比如那次操作被回环检查拒绝、被取消）：过了这么久重新选，不一直钉在一条路径上。
+/// 比启动的时限长：启动期间定下的路径不会过期。
+const PLAN_TTL: Duration = Duration::from_secs(15);
+/// 启动一次运行（解析对端、经 detour 建外层）的时限：卡住时不能一直占着启动锁。
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 外层的发送端：本机 socket，或者经 detour 的报文通道。
+enum Outer {
+    /// `dual_stack`：IPv6 的双栈 socket，发往 IPv4 要写成映射地址。
+    Udp {
+        socket: Arc<UdpSocket>,
+        dual_stack: bool,
+    },
+    Channel(Mutex<OuterSend>),
+}
+
+/// 外层的接收端，归收包任务。
+enum Inbox {
+    Udp(Arc<UdpSocket>),
+    Channel(OuterRecv),
 }
 
 struct Peer {
@@ -178,7 +224,16 @@ struct EchoSlot {
 }
 
 impl WireGuard {
-    pub fn new(config: &WireGuardConfig, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
+    pub fn new(
+        config: &WireGuardConfig,
+        dns: &Dns,
+        dialer: &Dialer,
+        budget: &Budget,
+    ) -> anyhow::Result<Self> {
+        if config.detour.is_some() && config.listen_port.is_some() {
+            // 经 detour 时外层是下一跳的报文通道，本机没有可以让对端连过来的端口
+            bail!("detour 和 listen-port 不能同时写");
+        }
         let mut local_v4 = None;
         let mut local_v6 = None;
         for net in &config.address {
@@ -284,7 +339,82 @@ impl WireGuard {
                     source: a.source.clone(),
                 })
                 .collect(),
+            detour: config.detour.clone(),
+            detour_target: OnceLock::new(),
+            plan: Mutex::new(None),
+            next_plan: AtomicU64::new(1),
+            budget: budget.clone(),
         })
+    }
+
+    /// 绑定 detour 指向的出站（同 [`Node::bind_detour`](super::Node::bind_detour)）。
+    pub fn bind_detour(&self, target: &super::Outbound) {
+        let _ = self.detour_target.set(target.downgrade());
+    }
+
+    /// 外层经过的 detour 路径（`Node::detour_path` 对端点调用它）：这次运行已经定下的就是它；还没定时现在选，
+    /// `peek` 只读地选、不定下（健康检查不替业务做决定，真的启动时再选）。没写 detour 是 None。
+    /// 定下的路径在运行结束时清掉（[`stop`](Self::stop)、外层断了），下一次运行重新选：detour 是分组时，
+    /// 切换只影响下一次运行，不打断这次运行上所有的流。
+    pub fn detour_path(&self, peek: bool) -> io::Result<Option<Box<Picked>>> {
+        Ok(self.plan(peek)?.map(|(_, picked)| picked))
+    }
+
+    /// 同 [`detour_path`](Self::detour_path)，带上定下的编号（只读地选的是 0）。
+    fn plan(&self, peek: bool) -> io::Result<Option<(u64, Box<Picked>)>> {
+        let Some(tag) = &self.detour else {
+            return Ok(None);
+        };
+        // 先看有没有在跑（不和 plan 的锁嵌套：invalidate 是先 running 后 plan）
+        let running = self.current().is_some();
+        let mut plan = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = &*plan
+            && (running || p.at.elapsed() < PLAN_TTL)
+        {
+            return Ok(Some((p.id, p.picked.clone())));
+        }
+        let target = self
+            .detour_target
+            .get()
+            .and_then(WeakOutbound::upgrade)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    format!("端点 {} 的 detour `{tag}` 不可用", self.tag),
+                )
+            })?;
+        let picked = Box::new(if peek { target.peek()? } else { target.pick()? });
+        if peek {
+            return Ok(Some((0, picked)));
+        }
+        let id = self.next_plan.fetch_add(1, Ordering::Relaxed);
+        *plan = Some(Plan {
+            id,
+            picked: picked.clone(),
+            at: Instant::now(),
+        });
+        Ok(Some((id, picked)))
+    }
+
+    /// 准备好收发，并核对这次运行走的就是 `via`（业务操作选出的路径，连接表、回环检查按它判断过）：
+    /// 选路之后运行可能作废、重新选了别的路径（外层断了、换网），这时放弃这次操作，不走一条没检查过的路径。
+    pub async fn prepare_for(self: &Arc<Self>, via: Via<'_>, dns: &Dns) -> io::Result<()> {
+        self.prepare(dns).await?;
+        let want = match via {
+            Via::Local => Vec::new(),
+            Via::Detour(picked) => picked.path(),
+        };
+        match self.current() {
+            Some(running) if running.path == want => Ok(()),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!("WireGuard {} 的 detour 刚换了路径，放弃这次连接", self.tag),
+            )),
+            None => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!("WireGuard {} 刚停止运行", self.tag),
+            )),
+        }
     }
 
     pub fn tag(&self) -> &str {
@@ -314,7 +444,7 @@ impl WireGuard {
     }
 
     /// 准备好收发：还没启动（或者换网后丢掉了、出错了）就启动——建 socket、解析对端地址、起任务。
-    pub async fn prepare(&self, dns: &Dns) -> io::Result<()> {
+    pub async fn prepare(self: &Arc<Self>, dns: &Dns) -> io::Result<()> {
         if self.current().is_some() {
             return Ok(());
         }
@@ -325,27 +455,50 @@ impl WireGuard {
         if self.closed.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "内核在停止"));
         }
-        // 坏了的那次运行：先停掉它的任务
+        // 坏了的那次运行（外层断了、收包出错）：和换网一样整个作废（增代、关掉 UDP 通道），收包任务可能还没来得及做
         let old = self
             .running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
+            .clone();
         if let Some(old) = old {
-            old.abort();
+            drop(self.invalidate(Some(&old)));
         }
         let generation = self.generation.load(Ordering::Relaxed);
-        let running = self.start(dns).await?;
+        // 超时被取消时不知道定下的是哪份路径：按 0（不清）；它没启动起来，过 PLAN_TTL 自然作废
+        let started = tokio::time::timeout(START_TIMEOUT, self.start(dns))
+            .await
+            .unwrap_or_else(|_| {
+                Err((
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("WireGuard {} 启动超时", self.tag),
+                    ),
+                    None,
+                ))
+            });
+        let running = match started {
+            Ok((running, _)) => running,
+            Err((e, plan)) => {
+                // 没启动起来：这次选的 detour 路径不留着（比如它连不上，分组下一次可以选别的）。只清自己用的那份
+                let mut slot = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+                if plan.is_some() && slot.as_ref().map(|p| p.id) == plan {
+                    *slot = None;
+                }
+                return Err(e);
+            }
+        };
         let mut slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        // 启动期间换网 / 停止了：这次运行属于旧网络，不要
+        // 启动期间换网 / 停止了：这次运行属于旧网络，不要。外层在发布之前就断了（收包任务的作废找不到它）：也不要
         if self.generation.load(Ordering::Relaxed) != generation
             || self.closed.load(Ordering::Relaxed)
+            || running.dead.load(Ordering::Relaxed)
         {
             drop(slot);
             running.abort();
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "启动期间网络变了",
+                "启动期间网络变了，或者外层断了",
             ));
         }
         *slot = Some(running);
@@ -361,34 +514,76 @@ impl WireGuard {
             .cloned()
     }
 
-    async fn start(&self, dns: &Dns) -> io::Result<Arc<Running>> {
-        let (socket, dual_stack) = match self.listen_port {
-            Some(port) => {
-                // 刚停掉的上一次运行：被取消的收包任务可能还没退出、还拿着这个端口，等一下再试
-                let mut tries = 0;
-                loop {
-                    match listen(&self.dialer, port) {
-                        Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries < 10 => {
-                            tries += 1;
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                        }
-                        other => break other?,
-                    }
-                }
+    /// 启动一次运行。返回（或者失败时带上）用的 detour 路径定下的编号，见 [`Plan`]。
+    #[allow(clippy::type_complexity)]
+    async fn start(
+        self: &Arc<Self>,
+        dns: &Dns,
+    ) -> Result<(Arc<Running>, Option<u64>), (io::Error, Option<u64>)> {
+        let plan = self.plan(false).map_err(|e| (e, None))?;
+        let id = plan.as_ref().map(|(id, _)| *id);
+        let path = plan.map(|(_, picked)| picked);
+        self.start_on(path, dns)
+            .await
+            .map(|running| (running, id))
+            .map_err(|e| (e, id))
+    }
+
+    async fn start_on(
+        self: &Arc<Self>,
+        path: Option<Box<Picked>>,
+        dns: &Dns,
+    ) -> io::Result<Arc<Running>> {
+        // 对端的地址先解析好：经 detour 时建通道要第一个对端的地址
+        let mut addrs = Vec::with_capacity(self.peers.len());
+        for spec in &self.peers {
+            addrs.push(match &spec.server {
+                Some(server) => Some(server.resolve(dns).await?),
+                None => None,
+            });
+        }
+        let (outer, inbox) = match path.as_deref().and_then(|p| outer_path(Via::Detour(p))) {
+            Some(picked) => {
+                // 构造时检查过：写了 detour 时没有 listen-port，每个对端都有 server
+                let first = addrs.iter().flatten().next().copied().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "没有写了 server 的对端")
+                })?;
+                let packet = packet_picked(picked, None, first, dns, &self.budget)
+                    .await
+                    .map_err(|e| {
+                        io::Error::new(e.kind(), format!("WireGuard {} 经 {picked}: {e}", self.tag))
+                    })?;
+                let (send, recv) = dial::outer(packet, self.budget.clone());
+                (Outer::Channel(Mutex::new(send)), Inbox::Channel(recv))
             }
-            None => self.dialer.udp_unconnected(None).await?,
+            None => {
+                let (socket, dual_stack) = match self.listen_port {
+                    Some(port) => {
+                        // 刚停掉的上一次运行：被取消的收包任务可能还没退出、还拿着这个端口，等一下再试
+                        let mut tries = 0;
+                        loop {
+                            match listen(&self.dialer, port) {
+                                Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries < 10 => {
+                                    tries += 1;
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                                other => break other?,
+                            }
+                        }
+                    }
+                    None => self.dialer.udp_unconnected(None).await?,
+                };
+                let socket = Arc::new(socket);
+                let inbox = Inbox::Udp(socket.clone());
+                (Outer::Udp { socket, dual_stack }, inbox)
+            }
         };
-        let socket = Arc::new(socket);
         let public = PublicKey::from(&self.private);
         let limiter = Arc::new(RateLimiter::new(&public, HANDSHAKE_RATE_LIMIT));
         let inner_limiter = Arc::new(RateLimiter::new(&public, u64::MAX));
         let mut peers = Vec::with_capacity(self.peers.len());
         let mut by_key = HashMap::new();
-        for (index, spec) in self.peers.iter().enumerate() {
-            let addr = match &spec.server {
-                Some(server) => Some(server.resolve(dns).await?),
-                None => None,
-            };
+        for ((index, spec), addr) in self.peers.iter().enumerate().zip(addrs) {
             let tunn = Tunn::new(
                 self.private.clone(),
                 spec.public,
@@ -405,8 +600,8 @@ impl WireGuard {
             });
         }
         let running = Arc::new(Running {
-            socket,
-            dual_stack,
+            outer,
+            path: path.as_deref().map(Picked::path).unwrap_or_default(),
             peers,
             by_key,
             private: self.private.clone(),
@@ -419,6 +614,8 @@ impl WireGuard {
         });
         let receive = tokio::spawn(receive(
             running.clone(),
+            inbox,
+            Arc::downgrade(self),
             self.shared.clone(),
             self.local_v4,
             self.local_v6,
@@ -427,9 +624,13 @@ impl WireGuard {
         let timers = tokio::spawn(timers(running.clone()));
         *running.tasks.lock().unwrap() = vec![receive, timers];
         tracing::info!(
-            "WireGuard {} 启动，{} 个对端",
+            "WireGuard {} 启动，{} 个对端{}",
             self.tag,
-            running.peers.len()
+            running.peers.len(),
+            match &path {
+                Some(picked) => format!("，外层经 {picked}"),
+                None => String::new(),
+            }
         );
         Ok(running)
     }
@@ -526,9 +727,14 @@ impl WireGuard {
     }
 
     /// 在隧道里建一条 TCP 连接（非 TUN 来源：socks、direct 入站、DNS、健康检查），用用户态协议栈。
-    pub async fn connect_tcp(self: &Arc<Self>, dial: Dial<'_>, dns: &Dns) -> io::Result<WgStream> {
+    pub async fn connect_tcp(
+        self: &Arc<Self>,
+        via: Via<'_>,
+        dial: Dial<'_>,
+        dns: &Dns,
+    ) -> io::Result<WgStream> {
         let ip = self.resolve_target(dial, dns, None).await?;
-        self.prepare(dns).await?;
+        self.prepare_for(via, dns).await?;
         let stack = self.stack()?;
         // 隧道已经准备好，这时连不上（被拒、超时）是目标的问题：经它 detour 时可以换下一个地址
         stack
@@ -575,9 +781,9 @@ impl WireGuard {
     }
 
     /// 建一个 UDP 报文通道：分一个本地端口，内层包自己构造。
-    pub async fn connect_packet(self: &Arc<Self>, dns: &Dns) -> io::Result<Packet> {
+    pub async fn connect_packet(self: &Arc<Self>, via: Via<'_>, dns: &Dns) -> io::Result<Packet> {
         let generation = self.generation.load(Ordering::Relaxed);
-        self.prepare(dns).await?;
+        self.prepare_for(via, dns).await?;
         let (tx, rx) = mpsc::channel(CHANNEL_QUEUE);
         let weak = tx.downgrade();
         let port = {
@@ -710,13 +916,24 @@ impl WireGuard {
     /// 网络变了 / 停止：丢掉这次运行（socket、会话、任务），返回被取消的任务。UDP 通道一起关掉：
     /// 用它们的映射结束，客户端的下一个包重新建通道、重新准备（按新网络握手）。
     fn stop(&self) -> Vec<JoinHandle<()>> {
-        // 增代、清 UDP 表、摘下运行在同一个临界区（先 udp 表再 running，和登记、发送的加锁顺序一致）：
-        // 登记通道的看到旧代次就不会登记进清过的表，发送的看不到摘下了一半的状态
+        self.invalidate(None)
+    }
+
+    /// 丢掉这次运行（`only`：只在现在的运行还是它时）。增代、清 UDP 表、摘下运行、清掉定下的 detour 路径在同一个临界区
+    /// （先 udp 表再 running，和登记、发送的加锁顺序一致）：登记通道的看到旧代次就不会登记进清过的表，
+    /// 发送的看不到摘下了一半的状态。
+    fn invalidate(&self, only: Option<&Arc<Running>>) -> Vec<JoinHandle<()>> {
         let running = {
             let mut udp = self.shared.udp.lock().unwrap_or_else(|e| e.into_inner());
             let mut slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(only) = only
+                && !slot.as_ref().is_some_and(|r| Arc::ptr_eq(r, only))
+            {
+                return Vec::new();
+            }
             self.generation.fetch_add(1, Ordering::Relaxed);
             udp.clear();
+            *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let running = slot.take();
             if let Some(running) = &running {
                 running.dead.store(true, Ordering::Relaxed);
@@ -891,13 +1108,28 @@ impl Running {
     }
 
     fn send_outer(&self, data: &[u8], to: SocketAddr) -> io::Result<()> {
+        let (socket, dual_stack) = match &self.outer {
+            Outer::Udp { socket, dual_stack } => (socket, *dual_stack),
+            Outer::Channel(send) => {
+                let sent = send
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send(data, to);
+                return match sent {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(would_block(
+                        "WireGuard 的外层经 detour 发不出去（队列或缓冲满了）",
+                    )),
+                    other => other,
+                };
+            }
+        };
         let to = match to.ip() {
-            IpAddr::V4(ip) if self.dual_stack => {
+            IpAddr::V4(ip) if dual_stack => {
                 SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), to.port())
             }
             _ => to,
         };
-        match dial::udp_send_now(&self.socket, data, Some(to)) {
+        match dial::udp_send_now(socket, data, Some(to)) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 Err(would_block("WireGuard 的 socket 发送缓冲满了"))
             }
@@ -909,6 +1141,8 @@ impl Running {
 /// 收包任务：解密，把内层包分给它的去处。
 async fn receive(
     running: Arc<Running>,
+    mut inbox: Inbox,
+    wg: Weak<WireGuard>,
     shared: Arc<Shared>,
     local_v4: Option<Ipv4Addr>,
     local_v6: Option<Ipv6Addr>,
@@ -916,13 +1150,32 @@ async fn receive(
 ) {
     let mut datagram = vec![0u8; dial::MAX_PACKET];
     let mut out = vec![0u8; dial::MAX_PACKET];
+    let mut batch = 0;
     loop {
-        let (n, from) = match running.socket.recv_from(&mut datagram).await {
+        // 报文通道一直有包时 recv 不会让出：收满一批让出一次，别的任务也有机会跑
+        batch += 1;
+        if batch == dial::READ_BATCH {
+            batch = 0;
+            tokio::task::yield_now().await;
+        }
+        let received = match &mut inbox {
+            Inbox::Udp(socket) => match socket.recv_from(&mut datagram).await {
+                Ok((n, from)) => Ok((0..n, from)),
+                Err(e) if dial::udp_reset(&e) => continue,
+                Err(e) => Err(e),
+            },
+            Inbox::Channel(recv) => recv.recv(&mut datagram).await,
+        };
+        let (range, from) = match received {
             Ok(received) => received,
-            Err(e) if dial::udp_reset(&e) => continue,
             Err(e) => {
+                // 外层坏了（detour 断开、socket 出错）：整次运行作废，UDP 通道一起关掉，下一次用时重新选路、重新握手
                 tracing::debug!("WireGuard 收包失败: {e}");
                 running.dead.store(true, Ordering::Relaxed);
+                if let Some(wg) = wg.upgrade() {
+                    // 会取消这个任务自己：放到最后，之后马上返回
+                    drop(wg.invalidate(Some(&running)));
+                }
                 return;
             }
         };
@@ -933,7 +1186,7 @@ async fn receive(
             }
             other => other,
         };
-        let datagram = &datagram[..n];
+        let datagram = &datagram[range];
         // 所有包先过共用的限速器：握手包验 MAC1，负载高时验 MAC2、没有就要求 cookie（回给完整的来源地址）
         let parsed = match running
             .limiter
@@ -1444,6 +1697,7 @@ outbounds: [{{ tag: direct, type: direct }}]
             },
             tunnel.dns(),
             &Dialer::default(),
+            &Budget::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), || {}),
         )
         .unwrap();
         (Arc::new(wg), tunnel)
@@ -1455,7 +1709,7 @@ outbounds: [{{ tag: direct, type: direct }}]
     async fn udp_through_tunnel() {
         let mut peer = fake::Peer::new().await;
         let (wg, tunnel) = endpoint(peer.addr()).await;
-        let (mut send, mut recv) = wg.connect_packet(tunnel.dns()).await.unwrap();
+        let (mut send, mut recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
         let budget = Arc::new(tokio::sync::Semaphore::new(1 << 20));
         let to = Address::parse("10.77.0.9:53").unwrap();
         send.send_to(Held::new(&budget, b"question").unwrap(), &to)
@@ -1522,14 +1776,14 @@ outbounds: [{{ tag: direct, type: direct }}]
     async fn reset_and_resolve() {
         let mut peer = fake::Peer::new().await;
         let (wg, tunnel) = endpoint(peer.addr()).await;
-        let (_send, mut recv) = wg.connect_packet(tunnel.dns()).await.unwrap();
+        let (_send, mut recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
         wg.reset();
         let closed = tokio::time::timeout(Duration::from_secs(1), recv.ready())
             .await
             .unwrap();
         assert!(closed.is_err(), "通道关了");
         assert!(wg.send_ip(&[0x45; 20]).is_err(), "运行停了");
-        let (mut send, _recv) = wg.connect_packet(tunnel.dns()).await.unwrap();
+        let (mut send, _recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
         let budget = Arc::new(tokio::sync::Semaphore::new(1 << 20));
         let to = Address::parse("10.77.0.9:53").unwrap();
         send.send_to(Held::new(&budget, b"again").unwrap(), &to)
@@ -1589,7 +1843,7 @@ outbounds: [{{ tag: direct, type: direct }}]
                 inbound: None,
                 resolved: None,
             };
-            wg2.connect_tcp(dial, &dns).await.map(drop)
+            wg2.connect_tcp(Via::Local, dial, &dns).await.map(drop)
         });
         let syn = tokio::time::timeout(Duration::from_secs(5), peer.recv())
             .await
@@ -1622,6 +1876,116 @@ outbounds: [{{ tag: direct, type: direct }}]
         for task in wg.shutdown() {
             let _ = task.await;
         }
+    }
+
+    /// 外层经 detour（docs/design/layers.md 第 8 节）：密文经 socks5 的 UDP 中继发给对端、收回来；
+    /// 路径按运行定下；socks 停了，外层断开，整次运行作废（UDP 通道报错、表清空），下一次用时重新选路。
+    #[tokio::test]
+    async fn outer_via_socks() {
+        let socks_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let upstream = crate::Instance::start(
+            Config::parse(&format!(
+                "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{socks_port}' }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ final: direct }}"
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut peer = fake::Peer::new().await;
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: up, type: socks, server: '127.0.0.1:{socks_port}' }}]
+{}    detour: up
+route: {{ final: wg }}",
+            fake::endpoint(peer.addr())
+        );
+        let config = Config::parse(&text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let wg = tunnel.endpoints().pop().unwrap();
+        // 还没运行：只读地看一眼不定下
+        assert_eq!(wg.detour_path(true).unwrap().unwrap().path(), vec!["up"]);
+        assert!(wg.plan.lock().unwrap().is_none());
+
+        // 业务先选路（定下），再按这条路径建通道
+        let picked = wg.detour_path(false).unwrap().unwrap();
+        assert!(wg.plan.lock().unwrap().is_some(), "选路时定下了路径");
+        // 和定下的不一样的路径：放弃，不走没检查过的路径
+        assert!(wg.connect_packet(Via::Local, tunnel.dns()).await.is_err());
+        let (mut send, mut recv) = wg
+            .connect_packet(Via::Detour(&picked), tunnel.dns())
+            .await
+            .unwrap();
+        let budget = Arc::new(tokio::sync::Semaphore::new(1 << 20));
+        let to = Address::parse("10.77.0.9:53").unwrap();
+        send.send_to(Held::new(&budget, b"question").unwrap(), &to)
+            .unwrap();
+        let inner = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+            .await
+            .unwrap();
+        let headers = etherparse::PacketHeaders::from_ip_slice(&inner).unwrap();
+        assert_eq!(headers.payload.slice(), b"question");
+        let Some(etherparse::TransportHeader::Udp(udp)) = &headers.transport else {
+            panic!()
+        };
+        let mut reply = Vec::new();
+        PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+            .udp(53, udp.source_port)
+            .write(&mut reply, b"answer")
+            .unwrap();
+        peer.send(&reply).await;
+        tokio::time::timeout(Duration::from_secs(5), recv.ready())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let (range, _) = recv.try_recv(&mut buf).unwrap().unwrap();
+        assert_eq!(&buf[range], b"answer");
+
+        // 停掉 socks：控制连接断了，外层的通道报错，这次运行作废
+        upstream.stop().await;
+        let broken = tokio::time::timeout(Duration::from_secs(5), recv.ready())
+            .await
+            .expect("通道要报错，不能一直等");
+        assert!(broken.is_err());
+        assert!(wg.current().is_none());
+        assert!(wg.plan.lock().unwrap().is_none(), "定下的路径清掉了");
+        assert!(wg.shared.udp.lock().unwrap().is_empty());
+        // 下一次用时经 detour 重新启动：socks 停了，起不来，也不会退回本机直接发
+        let picked = wg.detour_path(false).unwrap().unwrap();
+        assert!(
+            wg.connect_packet(Via::Detour(&picked), tunnel.dns())
+                .await
+                .is_err()
+        );
+        for task in wg.shutdown() {
+            let _ = task.await;
+        }
+    }
+
+    /// 经 detour 时本机没有监听端口：detour 和 listen-port 不能同时写。
+    #[test]
+    fn detour_excludes_listen_port() {
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: direct, type: direct }}]
+{}    detour: direct
+    listen-port: 51820
+route: {{ final: wg }}",
+            fake::endpoint("127.0.0.1:51821".parse().unwrap())
+        );
+        let config = Config::parse(&text).unwrap();
+        let e = crate::config::build::build(&config, &Default::default())
+            .err()
+            .expect("应该报错");
+        assert!(format!("{e:#}").contains("listen-port"), "{e:#}");
     }
 
     /// 对端主动访问（B2）：对端握手进来，准入里的端口上先后两条连接都能拿到 SYN-ACK（每条新连接各开一个监听），

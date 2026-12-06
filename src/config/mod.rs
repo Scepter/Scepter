@@ -422,6 +422,10 @@ pub struct WireGuardConfig {
     pub peers: Vec<WireGuardPeerConfig>,
     /// 外层 UDP 监听的端口：写了才能让对端主动握手（对端可以不写 `server`，从它发来的包认地址）。
     pub listen_port: Option<u16>,
+    /// 外层 UDP 经过哪个出站发出，不写是本机直接发。和 `listen-port` 不能同时写，每个对端都要写 `server`。
+    /// 见 docs/design/layers.md 第 8 节。写成 `null` 报错：不能悄悄变成直连。
+    #[serde(default, deserialize_with = "present")]
+    pub detour: Option<String>,
     /// 允许对端主动新建哪些内层 flow（docs/design/endpoint.md 第 6 节），默认空：都不允许。
     /// 在路由之前判断，出站模式不能扩大它。这一版只接受发往端点自己内层地址的 flow。
     #[serde(default)]
@@ -643,6 +647,10 @@ pub struct Hysteria2OutboundConfig {
     /// QUIC 的 TLS。不写用默认（内置根证书、校验 server 的主机名）。
     #[serde(default, deserialize_with = "present")]
     pub tls: Option<QuicTlsConfig>,
+    /// QUIC 的 UDP 包经过哪个出站发出，不写是本机直接发。见 docs/design/layers.md 第 8 节。
+    /// 写成 `null` 报错：不能悄悄变成直连。
+    #[serde(default, deserialize_with = "present")]
+    pub detour: Option<String>,
 }
 
 /// UDP 包的混淆。

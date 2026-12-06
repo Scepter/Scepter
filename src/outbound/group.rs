@@ -452,6 +452,8 @@ pub struct MemberInfo {
 }
 
 /// [`Outbound::pick`] 的结果：实际拨号的节点，一路经过的分组，和节点经过的 detour 路径。
+/// clone 复制的是选好的路径（几个 `Arc`），不会重新选：hysteria2 跳端口、WireGuard 的一次运行都按它一直走同一条路径。
+#[derive(Clone)]
 pub struct Picked {
     pub node: Arc<Node>,
     /// 从外到内。直接路由到节点时为空（不分配内存）。
