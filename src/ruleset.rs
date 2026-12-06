@@ -200,7 +200,7 @@ fn load_remote(
     let (limit, note) = source_limit(budget);
     let Some(version) = manifest.current.as_ref() else {
         bail!(
-            "{} 还没下载（启动前要先准备，见 rule-set.md 7.4）",
+            "{} 还没下载（先更新：App 在「规则集」里，CLI 重新启动时会补下，见 rule-set.md 7.5）",
             remote.display()
         );
     };
@@ -214,7 +214,7 @@ fn load_remote(
             )
         }
         None => bail!(
-            "{} 的缓存没了或坏了（启动前的准备会重新下载，见 rule-set.md 7.4）",
+            "{} 的缓存没了或坏了（重新更新：App 在「规则集」里，CLI 重新启动时会补下，见 rule-set.md 7.5）",
             remote.display()
         ),
     };
