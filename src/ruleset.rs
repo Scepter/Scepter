@@ -649,12 +649,12 @@ impl Reader {
             }
             if rest.starts_with("payload:") {
                 bail!(
-                    "这是 mihomo 的 rule-provider 名单：内核只读自家格式，用 Worker 转换（docs/design/rule-set.md 第 10 节）"
+                    "这是 `payload:` 格式的名单：内核只读自家格式，用 Worker 转换（docs/design/rule-set.md 第 10 节）"
                 );
             }
             if looks_like_classical(rest) {
                 bail!(
-                    "这是 mihomo 的 classical 名单：内核只读自家格式，用 Worker 转换（docs/design/rule-set.md 第 10 节）"
+                    "这是逐行规则名单（`DOMAIN-SUFFIX,a.com` 这种）：内核只读自家格式，用 Worker 转换（docs/design/rule-set.md 第 10 节）"
                 );
             }
         }
@@ -1161,14 +1161,14 @@ mod tests {
         assert!(error("entries:\n  domain: a.test").contains("第一个键要是 `rule-set-version: 1`"));
         assert!(error("rule-set-version: 1\nentries: x").contains("后面不写值"));
         assert!(error("rule-set-version: 1\n  entries:").contains("顶格"));
-        // 别家的格式、以前的格式：说清楚怎么办
+        // 其他格式、以前的格式：说清楚怎么办
         assert!(error("spectra-rule-set 1\ndomain a.test").contains("以前的格式"));
         let e = error("# x\nDOMAIN-SUFFIX,a.test\nIP-CIDR,10.0.0.0/8,no-resolve");
         assert!(
-            e.contains("第 2 行") && e.contains("mihomo 的 classical") && e.contains("Worker"),
+            e.contains("第 2 行") && e.contains("逐行规则名单") && e.contains("Worker"),
             "{e}"
         );
-        assert!(error("payload:\n  - DOMAIN,a.test").contains("mihomo 的 rule-provider"));
+        assert!(error("payload:\n  - DOMAIN,a.test").contains("`payload:` 格式"));
         // 值写错：整份报错，带着字段和原文
         let e = error(&doc(&["domain ok.test", "domain *.a.test"]));
         assert!(

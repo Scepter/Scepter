@@ -2,7 +2,7 @@
 
 配置文件：[config.yaml](config.yaml)　流程图：[diagrams.md](diagrams.md)　provider 与 id：[providers.md](providers.md)　规则集：[rule-set.md](rule-set.md)　TUN 接管方式：[tun.md](tun.md)　出站模式：[mode.md](mode.md)
 
-这份文档从零开始解释：一个连接在什么时候需要 DNS、mihomo 在这方面有什么问题、新配置是怎么解决的。先读第 1、2 节就能抓住要点，后面的内容是细节。
+这份文档从零开始解释：一个连接在什么时候需要 DNS、DNS 分成两套配置时会出什么问题、新配置是怎么解决的。先读第 1、2 节就能抓住要点，后面的内容是细节。
 
 ---
 
@@ -39,24 +39,24 @@
 
 ---
 
-## 2. mihomo 的问题出在哪？
+## 2. DNS 分成两套配置会出什么问题？
 
-mihomo 为 ①② 和 ③ 各准备了一套 DNS 配置：
+假设为 ①② 和 ③ 各准备一套 DNS 配置：
 
-- ①② 使用 `nameserver` + `nameserver-policy`
-- ③ 使用 `direct-nameserver`
+- ①② 用"路由 DNS"：一组默认服务器，加上按域名分流
+- ③ 用"直连 DNS"：直连出站单独指定的服务器
 
 ### 问题 A：同一个域名被解析两次
 
-在 mihomo 里，直连出站在 TCP 拨号时传的是**域名**，所以 ② 已经解析出来的 IP 会被丢掉，③ 一定会再解析一次（见 `.tmp/mihomo/adapter/outbound/direct.go` 和 `constant/metadata.go` 中的 `RemoteAddress()`）。
+如果直连出站在 TCP 拨号时传的是**域名**，② 已经解析出来的 IP 就会被丢掉，③ 一定会再解析一次。
 
 如果两次用的是同一个 DNS 服务器，第二次通常能命中缓存，问题不大；如果用的是两个不同的服务器，就会真的发出两次查询。
 
 ### 问题 B（更严重）：判断时用的 IP 和实际连接的 IP 不一样
 
 ```
-② 路由解析 a.com（用 nameserver）       → 得到 1.1.1.1 → 命中 GEOIP,CN 规则 → 走直连
-③ 直连再解析 a.com（用 direct-nameserver）→ 得到 2.2.2.2 → 实际连的是 2.2.2.2
+② 路由解析 a.com（用路由 DNS）  → 得到 1.1.1.1 → 命中 GEOIP,CN 规则 → 走直连
+③ 直连再解析 a.com（用直连 DNS）→ 得到 2.2.2.2 → 实际连的是 2.2.2.2
 ```
 
 规则是基于 `1.1.1.1` 做出的判断，实际连接的却是 `2.2.2.2`。这次判断本身就不成立了。
@@ -168,7 +168,7 @@ final: remote                                  # 兜底
 
 域名条件和路由规则一样有 `domain`、`domain-keyword`、`domain-wildcard`、`domain-regex` 四个字段，之间是"或"，见 [domain-match.md](domain-match.md)。也可以用 `rule-set` 引用规则集，只看其中的域名条目（[rule-set.md](rule-set.md) 4.2）。
 
-- 第 1 条放在 fake 前面，局域网域名就不会拿到假 IP。这就是 mihomo `fake-ip-filter` 的作用，在这里只是规则顺序。
+- 第 1 条放在 fake 前面，局域网域名就不会拿到假 IP。不需要单独的"不发假 IP"名单，只是规则顺序。
 - 第 2 条决定**哪些查询用假 IP**。上面的写法只对 `tun-in` 生效，从 `lan-dns` 进来的查询不命中，往下拿真实 IP。想对所有入站都用假 IP，去掉 `inbound` 即可。
 - 第 2 条必须写 `purpose: client`（见 4.1），所以 `route` / `dial` 时不会命中它。
 
@@ -197,7 +197,7 @@ DNS 查询进入 DNS 模块有三种方式：
 | 发给 TUN 自己的 DNS 地址（`system-dns`） | 必然是 DNS，直接交给 DNS 模块 |
 | 混在其他流量里、发往别处 53 端口的包（写死 `8.8.8.8` 的应用、socks5 UDP 里的 DNS） | 由路由规则决定要不要劫持（4.5 节的 `hijack-dns`） |
 
-没有专门的 `dns` 入站，做法同 sing-box：`direct` 入站只是一个不握手的端口，收到的 TCP、UDP 原样交给路由，目标是监听地址本身，由规则决定拿它做什么（当 DNS 服务器、以后加上改写目标后做端口转发）。代价是要多写一条规则；忘了写时流量会按目标直连回自己，形成环路。
+没有专门的 `dns` 入站：`direct` 入站只是一个不握手的端口，收到的 TCP、UDP 原样交给路由，目标是监听地址本身，由规则决定拿它做什么（当 DNS 服务器、以后加上改写目标后做端口转发）。代价是要多写一条规则；忘了写时流量会按目标直连回自己，形成环路。
 
 所谓 fake-ip 模式 / real-ip 模式，现在只是分流表的结果：查询命中了指向 `fake` 的规则，就是 fake-ip；否则就是 real-ip，真解析（`purpose = client`），应答原样交给客户端。不同入站想要不同行为，用 `inbound` 条件区分即可（见 4.3）。
 
@@ -233,7 +233,7 @@ final: proxy
 
 `rule-set` 引用顶层 `rule-sets` 里声明的名单（`geosite:cn` 这类名字也只是 tag，要声明），写法、格式和匹配语义见 [rule-set.md](rule-set.md)。上面的 `no-resolve` 还没有实现。
 
-一条规则的结果是 `outbound`（交给某个出站），或者 `action`（特殊处理）。`hijack-dns` 把这条流量当作 DNS 查询交给 DNS 模块，对所有入站都生效。某个入站不想被劫持，就在 `match` 里加上 `inbound` 条件。这和 sing-box 的做法相同（`route/route.go` 中的 `RuleActionHijackDNS`）。mihomo 则是把 `dns-hijack` 写在 TUN 上，只对 TUN 生效。
+一条规则的结果是 `outbound`（交给某个出站），或者 `action`（特殊处理）。`hijack-dns` 把这条流量当作 DNS 查询交给 DNS 模块，对所有入站都生效。某个入站不想被劫持，就在 `match` 里加上 `inbound` 条件。劫持写在路由规则上，而不是写在 TUN 上，所以不只对 TUN 生效。
 
 写了 `outbound` 或 `action` 的规则是**终点**，命中就结束。两者都没写的规则只**修改连接**，然后继续往下匹配。目前唯一的修改项是 `override: host:port`：把目标改成这个地址，用来做端口转发、反向代理（配合 `direct` 入站）。后面的规则看到的是新目标，路由时为原目标解析出的 IP 随之作废。`override` 也可以和 `outbound` 写在同一条，意思是改完直接交给这个出站；和 `action` 写在一起则报错。
 
@@ -248,7 +248,7 @@ route:
       outbound: direct            # 看到的是 10.0.0.5:80
 ```
 
-sing-box 把这两种分成 `route` 和 `route-options` 两个动作名；这里靠"有没有写 outbound / action"区分，不另起名字。以后的嗅探等功能也归到修改类，见 [architecture.md](../architecture.md) 5.5。
+这两种靠"有没有写 outbound / action"区分，不另起动作名。以后的嗅探等功能也归到修改类，见 [architecture.md](../architecture.md) 5.5。
 
 规则**从上往下按顺序匹配**。解析时机是**用到时再解析**：
 
@@ -262,7 +262,7 @@ sing-box 把这两种分成 `route` 和 `route-options` 两个动作名；这里
 - 让每个连接都等待 DNS，DNS 一慢就全部变慢
 - 把本该走代理的域名也发给某个 DNS，造成泄露
 
-一个域名解析出多个 IP 时，IP 规则**只要有一个 IP 命中就算命中**，和 sing-box 一致（`route/rule/rule_item_cidr.go` 中的 `common.Any`）。规则判断的是"这个域名该走哪个出站"，而不是"该连哪个 IP"：命中后，出站拿到的是全部 IP，由它们竞速（见 4.6）。这样规则仍然严格按顺序生效，也不用为不同的 IP 分别走规则、重复发起连接。
+一个域名解析出多个 IP 时，IP 规则**只要有一个 IP 命中就算命中**。规则判断的是"这个域名该走哪个出站"，而不是"该连哪个 IP"：命中后，出站拿到的是全部 IP，由它们竞速（见 4.6）。这样规则仍然严格按顺序生效，也不用为不同的 IP 分别走规则、重复发起连接。
 
 **`no-resolve: true`**：这条规则只用**匹配到这一条时**连接上已有的 IP（比如客户端直接访问 IP、real-ip 模式下已经带着 IP、或者前面的规则已经触发过解析），不会为它专门发起解析。
 
@@ -294,11 +294,11 @@ resolve:
 |---|---|---|
 | `same-upstream`（默认） | 是同一个服务器解析的就复用，否则重新解析 | 大多数情况 |
 | `always` | 有 IP 就复用 | 要求路由判断和实际连接用同一份解析结果 |
-| `never` | 总是重新解析 | 与 mihomo 行为一致 |
+| `never` | 总是重新解析 | 直连只认自己问到的结果 |
 
 复用时，解析出的**全部** IP 一起竞速（Happy Eyeballs），包括没有命中规则的那些。复用保证的是"判断和连接用的是同一份解析结果"，不保证最终连上的就是命中规则的那个 IP（4.5 已经说明，规则决定的是出站）。`never` 仍然会用 DNS 缓存，只是不复用连接上记录的结果。
 
-`server` 也可以直接写成某个服务器的 tag（例如 `local`），相当于 mihomo 的 `direct-nameserver`。
+`server` 也可以直接写成某个服务器的 tag（例如 `local`），相当于给直连单独指定一台 DNS 服务器。
 
 **代理：**
 
@@ -340,8 +340,7 @@ server-resolve: local     # 节点自己的域名用哪个 DNS 解析，可以�
 不成环的都允许（依赖链最多经过 8 台 DNS 服务器），比如节点 B 的域名借一个地址是 IP 的节点 A 去解析。没有"必须直连"这种一刀切的规定，
 也不自动挑一台直连的 DNS：那会把节点域名发给用户没选的服务器。
 
-`server-resolve` 对应 mihomo 的 `proxy-server-nameserver`、sing-box 的 `domain_resolver`。不写时 mihomo 用普通的
-`nameserver` / `nameserver-policy`，sing-box 用 `route.default_domain_resolver`；这里是同一张分流表，靠 `purpose: node` 区分。
+节点的域名不另设一套 DNS 配置：不写 `server-resolve` 时用的是同一张分流表，靠 `purpose: node` 区分。
 
 ### 4.7 `limits` —— 资源上限
 
@@ -420,7 +419,7 @@ D1 局域网 → local    D2 tun-in → fake    D3 cn → local    D4 !cn → re
    → D5 命中 → local
    local ≠ remote → 重新解析，得到 6.6.6.6
 ```
-**共解析 2 次，并且判断用的 IP（5.5.5.5）和实际连接的 IP（6.6.6.6）不同。** 这正是 mihomo 中问题 B 的情况。区别在于，这里是配置明确要求的结果，并且可以修改：
+**共解析 2 次，并且判断用的 IP（5.5.5.5）和实际连接的 IP（6.6.6.6）不同。** 这正是第 2 节问题 B 的情况。区别在于，这里是配置明确要求的结果，并且可以修改：
 
 - 想让判断和连接一致 → 直连设置 `reuse: always`
 - 想让直连统一用国内 DNS，接受两次解析 → 保持现状
@@ -470,13 +469,13 @@ outbounds:
       reuse: always
 ```
 
-### "我就想要和 mihomo 一样的行为"
+### "直连总用自己的 DNS 重新解析"
 
 ```yaml
 outbounds:
   - tag: direct
     resolve:
-      server: local       # 相当于 direct-nameserver
+      server: local       # 直连固定问 local
       reuse: never
 ```
 
@@ -491,10 +490,10 @@ outbounds:
 1. **`purpose` 是否值得保留？**（倾向保留）用户手写时，实际只用到 `dial + outbound` 这一种组合，也许可以简化成 `match: { outbound: direct }`（隐含"拨号时"）。但内核内部必须区分 `client` 和其他 purpose，因为 fake 只回答 `client`（4.1）。所以这个概念要保留，只是用户很少需要手写。
 2. **`reuse` 的默认值应该是 `same-upstream` 还是 `always`？** `always` 最符合直觉，但直连有可能连到不是最优、甚至被污染的 IP。
 3. **real-ip 模式下，回答客户端之前要不要先跑一遍路由，预测这个域名会走哪个出站？** 对纯域名规则可以预测准确，遇到 IP 规则就又会变成"先有鸡还是先有蛋"的问题。
-4. **DNS 服务器地址允许写域名吗？** 允许的话，需要再加一个类似 `server-resolve` 的设置来解析它（对应 mihomo 的 `default-nameserver`）。
+4. **DNS 服务器地址允许写域名吗？** 允许的话，需要再加一个类似 `server-resolve` 的设置来解析它。
 5. ~~fake 应答查询 A/AAAA 以外的类型怎么办？~~ 已定（4.1）：指向 fake 的规则必须写 `qtype`，只能是 A、AAAA、HTTPS、SVCB，漏写或写了别的类型时加载配置报错。`qtype` 条件只有客户端的查询才有，所以写了它就要写 `purpose: client`。
 6. **路由规则的结果形式。** 目前是 `outbound:` 与 `action:` 二选一。以后还会有 `reject` 等动作，是否统一写成 `action:`（`outbound` 也算一种 action），等路由规则设计时再定。
-7. **路由时解析失败怎么办？** 现在（和 mihomo 一样）解析失败时，后面所有 IP 规则都按"没命中"处理，继续往下匹配。这可能改变结果：比如某条 IP 规则本该让连接走代理，`final` 是 direct，路由用的 DNS 刚好超时，这个连接就直连了。可选做法：
+7. **路由时解析失败怎么办？** 现在解析失败时，后面所有 IP 规则都按"没命中"处理，继续往下匹配。这可能改变结果：比如某条 IP 规则本该让连接走代理，`final` 是 direct，路由用的 DNS 刚好超时，这个连接就直连了。可选做法：
 
    | 做法 | 效果 |
    |---|---|
@@ -513,12 +512,12 @@ outbounds:
    - **不持久化。** 每次启动随机选起始代数，重启前发出的地址多半对不上任何槽（拒绝）。G 越大越可靠；小地址池上重启后仍可能把旧地址发给别的域名。
    - 连到一个查不到映射的假 IP 时直接拒绝连接。
    - 映射表和普通 DNS 缓存分开管理，进程内一份。热更新（architecture.md 5.4）时要留在 `Tunnel` 外面。
-9. ~~fake-ip 时，A/AAAA 以外的查询要和 TUN 接管范围一起设计。~~ 已定：HTTPS / SVCB 也交给 fake，回答空结果（4.1）。没有采用"去掉地址提示、保留其余参数"（meow-rs 的做法，保留 ECH）：要完整地重新编码记录，处理 `mandatory`、压缩指针和别的段，复杂得多。
+9. ~~fake-ip 时，A/AAAA 以外的查询要和 TUN 接管范围一起设计。~~ 已定：HTTPS / SVCB 也交给 fake，回答空结果（4.1）。没有采用"去掉地址提示、保留其余参数"（这样能保留 ECH）：要完整地重新编码记录，处理 `mandatory`、压缩指针和别的段，复杂得多。
 10. **"优先 IPv4 / 优先 IPv6 / 仅 IPv4 / 仅 IPv6"的设置（TODO）。** 拨号前的解析已经不会被一种不响应的记录拖住：
 
    | 解析时机 | 现在 |
    |---|---|
-   | ③ 直连拨号、④ 解析节点域名（`Dns::lookup`） | A 和 AAAA 同时查，一种先查到 IP 后，另一种最多再等 50ms，就先交给 `dial::tcp_any` 开始连；没等到的那种接着查，查到了加进正在进行的竞速（和 mihomo 一样） |
+   | ③ 直连拨号、④ 解析节点域名（`Dns::lookup`） | A 和 AAAA 同时查，一种先查到 IP 后，另一种最多再等 50ms，就先交给 `dial::tcp_any` 开始连；没等到的那种接着查，查到了加进正在进行的竞速 |
    | ② 路由（`Dns::resolve`） | 只查走到的那条规则的网段里出现过的地址族：只有 IPv4 网段的规则只查 A，两种都有的同时查、都等回来（"有一个命中就算命中"，少一种可能选错出站）。后面的规则要另一种时再补查。一个 IP 不会命中另一种地址族的网段，所以和两种都查时的结果一样 |
 
    内核自己的解析（路由、拨号、解析节点域名）不要 AAAA 里的 IPv4 映射地址（`::ffff:a.b.c.d`），转发给客户端的应答原样不动：正常的 AAAA 不会有它，它能让一条 IPv6 记录把连接引到任意 IPv4 地址（比如内网，DNS 重绑定常用的写法）。IPv4 地址只认 A 记录，上面"只有 IPv4 网段只查 A"才严格成立。
@@ -531,4 +530,4 @@ outbounds:
 
    剩下的是这个设置本身：加上时，"仅 IPv4 / 仅 IPv6"只查一种，"优先"改变 `tcp_any` 的排序。
 
-   这个设置**写在请求上**（在路由之前就已确定，例如入站上，或者像 sing-box 那样写成路由动作 `resolve` 的 `strategy`，见 `option/rule_action.go`），不写在出站上。这样路由时就知道它：选了"仅 IPv4"，路由那次也只查 A，IP 规则只拿 IPv4 去匹配。否则可能出现某个 IPv6 命中了规则、选出了出站，出站却只连 IPv4，实际连的地址没有被规则判断过。路由、出站拨号、复用路由结果，都用同一个设置。出站上以后如果也要"仅 IPv4"，只能在拨号时过滤已有地址，影响不到路由。
+   这个设置**写在请求上**（在路由之前就已确定，例如入站上，或者写成一个路由动作的参数），不写在出站上。这样路由时就知道它：选了"仅 IPv4"，路由那次也只查 A，IP 规则只拿 IPv4 去匹配。否则可能出现某个 IPv6 命中了规则、选出了出站，出站却只连 IPv4，实际连的地址没有被规则判断过。路由、出站拨号、复用路由结果，都用同一个设置。出站上以后如果也要"仅 IPv4"，只能在拨号时过滤已有地址，影响不到路由。

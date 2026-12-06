@@ -21,7 +21,7 @@ trojan 第一版（[trojan.md](trojan.md)）推迟的三件事：ECH、客户端
 | 体积 | 最小 TLS 客户端（macOS release strip）：BoringSSL 2.0 MB，rustls + aws-lc + webpki-roots 3.3 MB。最终以 NE 的 Mach-O 为准 |
 | Windows | boring-sys 在 Windows 主机上编 Windows 时强制 `OPENSSL_NO_ASM`。16 KiB 记录单核加密：AES-128-GCM 带汇编 10526 MB/s，不带 195 MB/s（慢约 54 倍）；ChaCha20 2252 / 808 MB/s。发布时用带汇编（nasm）预先编好的 BoringSSL，经 `BORING_BSSL_PATH` 链接，验收时确认汇编生效；本地开发可以用不带汇编的 |
 
-**阶段 1 的实测**：NE（Release、无签名）7.30 MB（rustls + aws-lc 时 8.4 MB；五个阶段都做完后 7.87 MB）；本机和 sing-box（trojan + ws + tls、纯 tls）互通，TCP 双向 20 MB、UDP 0 到 9000 字节都对。iOS 上要注意两点：BoringSSL 是 C++ 写的，NE 要链 `-lc++`（`apple/project.yml`）；C/C++ 要按 App 的最低系统版本编（`apple/build-rust.sh` 设 `IPHONEOS_DEPLOYMENT_TARGET=17.0`），不然默认按 SDK 的版本，在旧系统上可能用到不存在的函数。
+**阶段 1 的实测**：NE（Release、无签名）7.30 MB（rustls + aws-lc 时 8.4 MB；五个阶段都做完后 7.87 MB）；本机和一个独立实现的服务端（trojan + ws + tls、纯 tls）互通，TCP 双向 20 MB、UDP 0 到 9000 字节都对。iOS 上要注意两点：BoringSSL 是 C++ 写的，NE 要链 `-lc++`（`apple/project.yml`）；C/C++ 要按 App 的最低系统版本编（`apple/build-rust.sh` 设 `IPHONEOS_DEPLOYMENT_TARGET=17.0`），不然默认按 SDK 的版本，在旧系统上可能用到不存在的函数。
 
 rustls 只留在 dev-dependencies 里给测试的服务端用（tokio-rustls 的服务端）。ECH 的测试服务端用 BoringSSL（`SslEchKeys`）。
 
@@ -70,13 +70,13 @@ build 时为每个节点建好不可变的 `SslContext`（`SSL_CTX`），每条�
 | 其他扩展 | GREASE、扩展随机排序、OCSP、SCT、brotli 证书压缩、ECH GREASE（配了 ECH 就是真的）、Trust Anchor IDs（`0xca34`，Chrome 158 根证书库的 ID，原样照抄；只在用内置根证书时发：支持它的服务器按它挑证书链，自定义 CA、自签证书时 Chrome 的 ID 对不上我们信任的东西） |
 | brotli 解压 | 只解压（`brotli-decompressor` 的严格模式，不认非标准的 large-window）。输出长度 BoringSSL 先限住（最多 100 KiB，多了少了都报错）；解压器自己的工作内存（环形缓冲按流里声明的窗口分配，最大 16 MiB）用一个有总量的分配器限在 1 MiB，超了解压失败、握手失败 |
 
-测试（`fingerprint_tests`）和样本逐项比：legacy session id 长度、密码套件、组、key share（组和长度）、签名算法、ALPN、版本、证书压缩、PSK 模式、点格式、status_request、trust anchor ids、扩展集合；GREASE 的取值归一化，但要一头一尾各一个。扩展顺序每次都要不一样。ECH GREASE 的长度 BoringSSL 每次随机（载荷 32 × 4..=7 字节加 16 字节标签），Chrome 的样本和我们的都在这个范围里。另有一个测试让服务器用 brotli 压缩证书，确认解压的路径走到了、协商出了 X25519MLKEM768。每个配置项都做过变异检查（去掉它，对比测试就失败）。sing-box（Go 的 TLS）的 ws 和纯 TLS 入站互通。
+测试（`fingerprint_tests`）和样本逐项比：legacy session id 长度、密码套件、组、key share（组和长度）、签名算法、ALPN、版本、证书压缩、PSK 模式、点格式、status_request、trust anchor ids、扩展集合；GREASE 的取值归一化，但要一头一尾各一个。扩展顺序每次都要不一样。ECH GREASE 的长度 BoringSSL 每次随机（载荷 32 × 4..=7 字节加 16 字节标签），Chrome 的样本和我们的都在这个范围里。另有一个测试让服务器用 brotli 压缩证书，确认解压的路径走到了、协商出了 X25519MLKEM768。每个配置项都做过变异检查（去掉它，对比测试就失败）。和一个独立实现的服务端（用 Go 标准库的 TLS）的 ws、纯 TLS 入站互通。
 
 **差异和范围**：承诺的是**第一个冷 ClientHello**，而且只承诺 ws（ALPN 只有 http/1.1）时和 Chrome 的 wss 一样。之后的时序不一样：Chrome 开了 TLS 1.2 的 False Start（收到服务器的 Finished 之前就写数据），我们握完手才写，为了像而提前发 trojan 数据会改变连接的语义，不做。密码套件的顺序固定成这台 Mac（有 AES 硬件）上 Chrome 的：没有 AES 硬件的机器上，Chrome 会把 ChaCha20 提前，TLS 1.3 部分 BoringSSL 也会按本机硬件调整，那时和当地的 Chrome 不完全一样。ML-DSA 的验签有测试（服务器用 ML-DSA-65 证书签 TLS 1.3 握手）。纯 TLS 的 trojan 不发 ALPN（除非写了 `alpn`），而 Chrome 总会发，打开普通网页时还有 h2 和 ALPS（`17613`），这些不模仿：我们说不了 h2，ALPS 要给出 h2 的 SETTINGS。冷握手（不做会话恢复）。Chrome 升级后样本要跟着更新。
 
-字段叫 `client-fingerprint`（同 mihomo）：mihomo 里光秃秃的 `fingerprint` 是服务器证书的指纹。
+字段叫 `client-fingerprint`：光写 `fingerprint` 容易和服务器证书的指纹混淆。
 
-`chrome` 要配的（参考 Chromium 的 `ssl_client_socket_impl.cc`、meow-rs 的 `boring_backend.rs`）：GREASE、扩展随机排序（permute）、ECH GREASE（没开 ECH 时）、OCSP / SCT 请求、TLS 1.2 密码套件顺序、签名算法、supported groups 和实际发出的 key share（含 `X25519MLKEM768`）、brotli 证书压缩（注册**真能解压**的算法，限制解压后的长度）。
+`chrome` 要配的（参考 Chromium 的 `ssl_client_socket_impl.cc`）：GREASE、扩展随机排序（permute）、ECH GREASE（没开 ECH 时）、OCSP / SCT 请求、TLS 1.2 密码套件顺序、签名算法、supported groups 和实际发出的 key share（含 `X25519MLKEM768`）、brotli 证书压缩（注册**真能解压**的算法，限制解压后的长度）。
 
 - ALPN 由传输层决定：ws 只发 `http/1.1`（Chrome 这时也不发 ALPS）。所以 `chrome` 承诺的是"这个传输下 Chrome 会发的 ClientHello"。
 - `firefox`、`safari`、`ios`、`random` 第一版不做：它们不用 BoringSSL，换几个列表模仿不像。写了不认识的值 build 报错。
@@ -106,7 +106,7 @@ DNS 查询在 `Dns` 里加 `lookup_ech(server, name)`：复用 `Server::exchange
 
 - 校验 ID、问题、opcode；读附加部分 OPT 里的扩展错误码（BADVERS 的低 4 位是 0，只看低 4 位会当成成功）；NXDOMAIN 只走"没有记录"。跟着应答里的 CNAME 走（最多 8 跳，同一个名字有两个 CNAME 是错误）。
 - 同一个名字有 AliasMode（优先级 0）的记录：整组不用，报错（第一版不跟别名；RFC 9460 要求这时忽略 ServiceMode）。
-- ServiceMode 的记录要和要连的端点相容才用：目标名是 `.` 或者就是这个名字（写成自己的完整名字也算）；带了 port 要等于节点端口（不带不管，同 mihomo 按裸名字查）；mandatory 严格升序、不含 0、每个 key 都在这条记录里、都是我们认识的；ALPN：记录支持 `alpn` 里的，加上默认的 http/1.1（除非 `no-default-alpn`，它必须为空且有 `alpn`），去掉 h3（我们走 TCP），要和节点 TLS 实际发的 ALPN 对上（ws 是 http/1.1；节点不发 ALPN 时剩下的不空就行）；ipv4hint / ipv6hint 不用但长度要对；ech 的外形对、不超过 4 KiB。SvcParam 的格式（升序、长度）、目标名超长不对是协议错误。
+- ServiceMode 的记录要和要连的端点相容才用：目标名是 `.` 或者就是这个名字（写成自己的完整名字也算）；带了 port 要等于节点端口（不带不管，按裸名字查）；mandatory 严格升序、不含 0、每个 key 都在这条记录里、都是我们认识的；ALPN：记录支持 `alpn` 里的，加上默认的 http/1.1（除非 `no-default-alpn`，它必须为空且有 `alpn`），去掉 h3（我们走 TCP），要和节点 TLS 实际发的 ALPN 对上（ws 是 http/1.1；节点不发 ALPN 时剩下的不空就行）；ipv4hint / ipv6hint 不用但长度要对；ech 的外形对、不超过 4 KiB。SvcParam 的格式（升序、长度）、目标名超长不对是协议错误。
 - 应答本地最长 4 KiB（查询里声明 1232，收包缓冲能收 64 KiB），超了报错。OPT 最多一个、名字是根、数据和选项的边界都要完整。
 - 每条记录的 ech 和它自己的端点绑定，不把几条拼起来。能用的按 `SvcPriority`（数值小的在前）**全部**返回，出站挑第一个 BoringSSL 认的：坏的那条不会卡住后面能用的。HPKE 参数不支持的（握手时才知道）第一版不换下一条。
 - 写进缓存之前先让 BoringSSL 解析一遍候选，坏的去掉；全坏了就按"没有"缓存（最长 60 秒），不按正结果存一天。
@@ -142,14 +142,14 @@ transport:
   early-data-header-name: Sec-WebSocket-Protocol   # 不写：放进路径
 ```
 
-**已实现**（`transport/ws.rs` 的 `EarlyStream`、`connect_early`）。测试：服务端在回 101 之前就从 GET 里解出了"trojan 请求头 ∥ 第一段数据"（头里、路径里两种）；N 比请求头大、小；服务器先说话时 300ms 后只带请求头握手；101 被拒（错误里只有状态码）；10 秒超时；子协议回显。端到端经过 socks 入站跑 TCP、服务器先说话、UDP（第一个帧也进了 early data），以及 `max-early-data: 0` 时 `/x?ed=2048` 原样上线。和 sing-box 的 `max_early_data` 入站互通（`early_data_header_name: Sec-WebSocket-Protocol` 和放路径两种）。
+**已实现**（`transport/ws.rs` 的 `EarlyStream`、`connect_early`）。测试：服务端在回 101 之前就从 GET 里解出了"trojan 请求头 ∥ 第一段数据"（头里、路径里两种）；N 比请求头大、小；服务器先说话时 300ms 后只带请求头握手；101 被拒（错误里只有状态码）；10 秒超时；子协议回显。端到端经过 socks 入站跑 TCP、服务器先说话、UDP（第一个帧也进了 early data），以及 `max-early-data: 0` 时 `/x?ed=2048` 原样上线。和一个独立实现的服务端的 early data 入站互通（放在 `Sec-WebSocket-Protocol` 头里和放路径两种）。
 
-**省下的是"等 101 才发第一段数据"的那个来回**：服务器从 GET 请求里就拿到 trojan 请求头和第一段数据，101 回来之前就开始处理。要服务端也开了（Xray 的 `?ed=2048`、sing-box 的 `max_early_data`）才有用。
+**省下的是"等 101 才发第一段数据"的那个来回**：服务器从 GET 请求里就拿到 trojan 请求头和第一段数据，101 回来之前就开始处理。要服务端也开了 early data 才有用。
 
 | 问题 | 做法 |
 |---|---|
 | 放什么 | `trojan 请求头 ∥ 第一次写的数据` 的前 `min(N, 总长)` 字节，URL 安全 base64、不补 `=`。剩下的 101 之后按顺序发。N 比请求头还短也要能用 |
-| 放哪 | 写了头名就放这个头里；没写就接在路径后面、查询串之前（同 mihomo、sing-box） |
+| 放哪 | 写了头名就放这个头里；没写就接在路径后面、查询串之前（常见约定） |
 | 响应 | 用 `Sec-WebSocket-Protocol` 送的话，允许服务器原样回一次这个值，或者不回；别的值、回多个都拒绝 |
 | 什么时候握手 | **开了 early data 才推迟**（默认的 0 照旧：connect 里就握完 ws、发出 trojan 头）。`Trojan::open` 照样先做完 TCP、TLS（含证书和 ECH），然后返回一个"延迟流"：拿着 TLS 流、trojan 头和时限，第一次写时才发 Upgrade |
 | 服务器先说话 | 先来读的话起一个 300ms 的计时器，期间来了写就合在一起；到点只带 trojan 头发 Upgrade，SSH 这类的 banner 才回得来。`flush`、`shutdown` 也立即触发。不另起任务 |
@@ -161,7 +161,7 @@ transport:
 | 上限 | `max-early-data` 0 到 4096。只在开了 early data 时，build 按最长的编码（不补 `=`，和线上一致，有正好 8192 字节的边界测试）算整个 GET（请求行、所有头、末尾空行）不超过 8 KiB（不开的照旧，不让已有配置升级后失败）。头名要是合法 token，不能和自定义头、握手自己的头重复 |
 | 日志 | 只记字节数，不记内容：里面有 trojan 的 key（56 字节，等同密码），放在路径里时 CDN 的访问日志也会记下，要提醒用户。路径方式时编码后的路径不写回 `Request.path`（`redact_query` 只遮 `?` 之后）；握手被拒的错误只带状态码，不带服务器给的整行。测试用能认出来的假 key 检查 Debug 和错误文本 |
 
-mihomo 路径里的 `?ed=N`：原生配置照旧当普通查询串原样发（不改已有行为，有回归测试：`max-early-data: 0` 时 `/x?ed=2048` 原样上线）；以后做 mihomo 导入时，在导入里把它换成 `max-early-data: N` + `early-data-header-name: Sec-WebSocket-Protocol`。
+路径里的 `?ed=N`（另一种常见写法）：原生配置照旧当普通查询串原样发（不改已有行为，有回归测试：`max-early-data: 0` 时 `/x?ed=2048` 原样上线）；以后做其他格式的配置导入时，在导入里把它换成 `max-early-data: N` + `early-data-header-name: Sec-WebSocket-Protocol`。
 
 ---
 
@@ -171,10 +171,10 @@ mihomo 路径里的 `?ed=N`：原生配置照旧当普通查询串原样发（�
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| 1 | 换 BoringSSL：节点 TLS、https 健康检查、证书三种信任、ALPN、半关闭；rustls 只留在测试里 | 现有测试全过；名字校验的反例；纯 TLS 关了写方向后还能读；release 依赖树里没有 rustls；NE 体积；sing-box 互操作；以后在真机上测并发握手时的 `phys_footprint` |
+| 1 | 换 BoringSSL：节点 TLS、https 健康检查、证书三种信任、ALPN、半关闭；rustls 只留在测试里 | 现有测试全过；名字校验的反例；纯 TLS 关了写方向后还能读；release 依赖树里没有 rustls；NE 体积；和独立实现的服务端互操作；以后在真机上测并发握手时的 `phys_footprint` |
 | 2 | ECH：写死的配置；严格模式（首包前拦住）、内外层证书、被拒后同 IP 重试一次 | BoringSSL 的 ECH 测试服务端：接受、旧 key 被拒后重试成功、外层证书错不重试、第二次被拒不再试、"格式对但不能用"的列表一个字节都不发 |
 | 3 | ECH：DNS HTTPS 记录（`resolve`、`query-server-name`、缓存、CNAME、截断报错） | 假 DNS 上游：多条记录、mandatory、TTL 0、负缓存、并发只查一次、网络变化 |
 | 4 | `client-fingerprint: chrome` | 抓 ClientHello 和固定版本的 Chrome 样本逐字段比：随机数、公钥、GREASE 的具体取值归一化，但保留 GREASE 的存在、位置和个数；只承诺冷握手（连续两次都 `session_reused == false`），不为此删掉样本里本该有的扩展；brotli 压缩证书的握手 |
 | 5 | ws early data | 服务端扣住 101：GET 里已经有 `trojan 头 ∥ 第一段数据`；N 小于 / 等于 / 大于头长；路径和头两种放法；服务器先说话 300ms；101 失败；UDP |
 
-推迟的：TLS 会话恢复、DNS 截断后用 TCP 重查、HTTPS 的 AliasMode、HPKE 不支持时换下一个 ECH 候选、延迟握手失败触发被动健康检查、mihomo 导入、更多指纹、系统根证书。
+推迟的：TLS 会话恢复、DNS 截断后用 TCP 重查、HTTPS 的 AliasMode、HPKE 不支持时换下一个 ECH 候选、延迟握手失败触发被动健康检查、其他格式的配置导入、更多指纹、系统根证书。

@@ -1,11 +1,10 @@
 # iOS 策略页
 
-把 PharosPro 里打磨过的策略组页面（`PharosPro/Pharos Pro/Policy.swift`）搬到 Scepter，换掉隧道页里临时的分组区。
-界面、动画和 PharosPro 一致；数据换成 `TunnelController` 里真实的分组（[groups.md](groups.md) 7.1），去掉 mock。
+单独的策略组页面，换掉隧道页里临时的分组区。数据是 `TunnelController` 里真实的分组（[groups.md](groups.md) 7.1）。
 
 ## 1. 范围
 
-保留 PharosPro 的全部界面：
+界面：
 
 - 四种显示方式：列表（默认，可展开）、卡片、小卡片、标签。右上角菜单切换，`@AppStorage` 记住。
 - 卡片、小卡片点开是浮动面板：卡片四个角各自按弹簧飞到面板的四个角（`CornerFlight`，Heckbert 方形到四边形的投影），
@@ -16,7 +15,7 @@
 - 打开面板时把当前节点滚到中间，只在第一次有了视口尺寸时定位一次，之后的刷新不抢滚动位置。
 - 降低动态效果时不做动画。
 
-删掉的：mock 数据、随机测速、`SeededGenerator`、本地算当前节点和嵌套分组延迟的 `syncNestedGroups`（这些都由内核给出）。
+App 不自己算当前节点和嵌套分组的延迟，这些都由内核给出。
 
 ## 2. 数据
 
@@ -33,14 +32,14 @@
 
 `PolicyGroup` 是 `GroupState` 加上显示需要的派生值，纯函数从 `[GroupState]` 算出来，不存状态：
 
-| PharosPro | Scepter |
+| 显示项 | 来源 |
 |---|---|
-| `name` 作为 ID | `tag`。ID 用 `Data(tag.utf8)`：tag 按字节区分（`Groups.swift`），`String` 的 `==` 会把规范等价的两个 tag 当成一个 |
-| `PolicyGroupType` | `type` 字符串映射：selector 手动选择、url-test 自动测速、fallback 自动回退、load-balance 负载均衡 |
-| 本地算 `currentNode` | `selected`；load-balance 没有当前节点（`selected` 只是下一个轮询候选），和 PharosPro 一样显示可用数；离线预览里自动分组没有 `selected`（没有测试结果，不算选择），都显示成没有选中 |
-| `NodeLatency` 未测速 / 超时 / 毫秒 | `state` unknown 不显示 / down「失败」（红）/ up 毫秒，颜色阈值不变 |
+| ID | `tag`。ID 用 `Data(tag.utf8)`：tag 按字节区分（`Groups.swift`），`String` 的 `==` 会把规范等价的两个 tag 当成一个 |
+| 分组种类 | `type` 字符串映射：selector 手动选择、url-test 自动测速、fallback 自动回退、load-balance 负载均衡 |
+| 当前节点 | `selected`；load-balance 没有当前节点（`selected` 只是下一个轮询候选），显示可用数；离线预览里自动分组没有 `selected`（没有测试结果，不算选择），都显示成没有选中 |
+| 延迟 | `state` unknown 不显示 / down「失败」（红）/ up 毫秒，按阈值着色 |
 | 嵌套分组成员的延迟 | 父分组按自己的测试条件测出的（`members[i]`），不再从子分组镜像 |
-| 嵌套 load-balance 成员显示「N 可用」 | 同：在分组列表里按 tag 找到那个分组，数它自己 up 的直接成员 |
+| 嵌套 load-balance 成员 | 显示「N 可用」：在分组列表里按 tag 找到那个分组，数它自己 up 的直接成员 |
 | 可用数 | up 的成员数；没有任何健康结果（全是 unknown，比如离线预览）也不显示，不说「0 可用」 |
 
 ### 2.3 操作
@@ -73,7 +72,7 @@
 
 ### 2.5 状态和错误
 
-PharosPro 没有这些，用最少的系统控件补上，不改动原有的卡片和面板：
+用最少的系统控件显示，不改动卡片和面板：
 
 - 导航栏副标题（`navigationSubtitle`）：只写持续的状态——运行中导入了新配置时显示「新配置下次启动时使用」
   （运行配置的摘要和磁盘上的不一样）。连接中、断开中、同步中这些过渡状态不写，一闪而过只会打扰（见 app-ipc.md 5.4「页面不闪」）。
@@ -97,7 +96,7 @@ apple/Scepter/Policy/
   PolicyViews.swift     卡片、行、节点网格、标签栏、图标、测速按钮
 ```
 
-图标用系统的 SF Symbols（PharosPro 用的是 Lucide），不带图标资源。分组图标仍是按名字着色的首字。
+图标用系统的 SF Symbols，不带图标资源。分组图标仍是按名字着色的首字。
 
 `ScepterApp` 的 TabView 加「策略」，隧道页删掉分组区，只留配置和 VPN。部署目标升到 iOS 26（液态玻璃、`safeAreaBar`、
 `scrollEdgeEffectStyle`）。

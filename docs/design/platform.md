@@ -2,9 +2,9 @@
 
 相关文档：[tun.md](tun.md)
 
-来源：
-- sing-box 在 Apple Network Extension 上的做法（`.tmp/sing-box/experimental/libbox/`）。NE 只能在 App 的扩展里运行，内核不能自己打开 TUN，只能由 App 从系统拿到 fd 再交给内核。
-- mihomo 为 Android 客户端 CMFA 留的口子（编译标签 `cmfa`）。VpnService 也是由 App 创建 TUN，再把 fd 交给内核。
+前提：
+- Apple Network Extension：NE 只能在 App 的扩展里运行，内核不能自己打开 TUN，只能由 App 从系统拿到 fd 再交给内核。
+- Android VpnService：也是由 App 创建 TUN，再把 fd 交给内核。
 
 ---
 
@@ -20,7 +20,7 @@
    | 保护 socket | VpnService 要求内核自己发出的 socket 先 `protect(fd)`，否则会被吸回 TUN 形成环路。direct 出站、DNS 上游、连接代理服务器的 socket 都要保护 |
    | 提供系统 DNS | Android App 读不到 `/etc/resolv.conf`，要由 App 推送进来 |
 
-   学 sing-box 的 `PlatformInterface`，把这些集中在一处定义；不要学 mihomo 那样用零散的全局变量 hook（`dialer.DefaultSocketHook`、`process.DefaultPackageNameResolver` 等，每处都要加注释 "never change type traits because it's used in CMFA"）。
+   把这些集中在一处定义，不用零散的全局变量 hook：散在各处的 hook 看不全宿主要提供什么，改了其中一个的类型也容易悄悄弄坏宿主。
 
 ---
 
@@ -47,7 +47,7 @@ App 只负责装（iOS 上是 `includedRoutes`、`excludedRoutes`）；`strict-r
 
 - 只在 `cfg(desktop)`（Linux、macOS、Windows，见 build.rs）上有 `open_tun`、`Takeover`、`Network`；iOS 只能走托管模式。
 - 不建 `Network`：Network Extension 进程自己的 socket 本来就不走隧道（不开 `includeAllNetworks`）。
-- 转发 TCP 用的监听要绑在 utun 上（`IP_BOUND_IF`，同 sing-tun 的 `ForwarderBindInterface`）。不绑的话，
+- 转发 TCP 用的监听要绑在 utun 上（`IP_BOUND_IF`）。不绑的话，
   iOS 上改写后写回网卡的 SYN 得不到回应，TCP 全部不通（真机验证过）。
 - C 接口在 `ffi/`（头文件 `ffi/include/scepter.h`），iOS App 在 `apple/`。
 - 已知缺陷：网卡只配了 IPv4 时，IPv6 流量不进隧道，直接从物理网卡出去（相当于没有 `strict-route`）。
@@ -65,8 +65,7 @@ App 只负责装（iOS 上是 `includedRoutes`、`excludedRoutes`）；`strict-r
      和 `scepter_groups` 等一样要和同一个 instance 上的其他调用串行。效果：通知正在转发的连接和 UDP 映射结束，
      换网前发出的 DNS 查询回来时不再写缓存；已有的缓存照旧按 TTL 用，正在建立的连接有自己的时限。
    - 语义和桌面一致：只在**默认网卡变了**时调用，宿主负责去重。第一次读到只当基线；没网了、又有网了各算一次。
-     iOS 上是 `apple/PacketTunnel/DefaultNetworkMonitor.swift`（`NWPathMonitor`，同 sing-box 的
-     `startDefaultInterfaceMonitor`）：`availableInterfaces` 按系统偏好排序，取第一个 Wi-Fi、蜂窝或有线网卡，按 index 比较。
+     iOS 上是 `apple/PacketTunnel/DefaultNetworkMonitor.swift`（`NWPathMonitor`）：`availableInterfaces` 按系统偏好排序，取第一个 Wi-Fi、蜂窝或有线网卡，按 index 比较。
      同一个网卡上换了 Wi-Fi 而中间没断网时认不出来。回调在 provider 的串行队列上，核对是不是这一轮的内核，
      上一轮迟到的回调不会重置新的内核。Android 以后用 `ConnectivityManager.NetworkCallback`。
 2. **平台决定的默认值由宿主层按平台选一份 `Defaults`，用户配置里写了的照旧优先。**

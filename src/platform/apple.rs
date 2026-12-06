@@ -65,7 +65,7 @@ fn utun_control_id(fd: RawFd) -> io::Result<u32> {
     Ok(info.id)
 }
 
-/// 找出 Network Extension 打开的 utun 控制 socket（NE 不直接给 fd，和 WireGuard、sing-box 一样扫一遍进程的 fd）。
+/// 找出 Network Extension 打开的 utun 控制 socket（NE 不直接给 fd，只能扫一遍进程的 fd）。
 /// 返回的 fd 仍归 NE，调用方不能关掉它。
 ///
 /// 找到的不是正好一个时报错：多个 utun（比如进程里还有别的隧道）时猜错会把别人的包收走。

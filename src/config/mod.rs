@@ -329,7 +329,7 @@ pub struct TunConfig {
     #[serde(default)]
     pub strict_route: bool,
     /// 网卡的 MTU，1280 到 65535。大的 MTU 让系统少切分 TCP 段、少分片 UDP 包，
-    /// 系统发出去时还会按真实网络重新切分，所以桌面上默认用 9000（和 sing-box 一样）。
+    /// 系统发出去时还会按真实网络重新切分，所以桌面上默认用 9000。
     /// `None` 是没写：经过 [`Config`] 解析时已经按 [`Defaults::tun_mtu`] 补上，用的时候读 [`mtu()`](Self::mtu)。
     #[serde(default, deserialize_with = "present")]
     pub mtu: Option<u16>,
@@ -724,7 +724,7 @@ pub struct WsConfig {
     /// early data 最多放多少字节，0 是不用（docs/design/tls.md 第 4 节）。
     #[serde(default)]
     pub max_early_data: usize,
-    /// early data 放在哪个请求头里（Xray 是 `Sec-WebSocket-Protocol`）。不写就接在路径后面。
+    /// early data 放在哪个请求头里（常见的约定是 `Sec-WebSocket-Protocol`）。不写就接在路径后面。
     pub early_data_header_name: Option<String>,
 }
 
@@ -1113,7 +1113,7 @@ where
     if value.is_string() {
         return Err(D::Error::custom(
             "inline 要写成映射，比如 `inline: { domain: [+.a.com], ip-cidr: 10.0.0.0/8 }`\
-             （不再是名单原文；mihomo 的名单用 Worker 转换，docs/design/rule-set.md 第 10 节）",
+             （不再是名单原文；别的格式的名单用 Worker 转换，docs/design/rule-set.md 第 10 节）",
         ));
     }
     serde_yaml_ng::from_value(value)

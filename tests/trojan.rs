@@ -593,7 +593,7 @@ async fn ech_dns_inflight_merged() {
     );
 }
 
-/// ws early data（header 方式，同 Xray）：trojan 请求头和第一段数据进了 Upgrade 请求；
+/// ws early data（header 方式）：trojan 请求头和第一段数据进了 Upgrade 请求；
 /// 服务器先说话的协议 300ms 后照样通；UDP 也能用。
 #[tokio::test]
 async fn ws_early_data() {

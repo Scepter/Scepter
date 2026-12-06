@@ -84,7 +84,7 @@ async fn handle(
 
 /// UDP ASSOCIATE：给这个客户端开一个 UDP 端口，在上面收发带 socks5 包头的 UDP 包。
 /// TCP 控制连接一断，这个关联和它的所有 flow 就结束（RFC 1928 第 7 节）。
-/// 客户端 [`udp_timeout`](Tunnel::udp_timeout) 没发 UDP 包（包括一直不发第一个包，这一点和 sing-box 一样）
+/// 客户端 [`udp_timeout`](Tunnel::udp_timeout) 没发 UDP 包（包括一直不发第一个包）
 /// 也结束：这时它的映射都已经过期了，留着关联只是白占端口。只算客户端发的包，原因同映射。
 async fn associate(
     mut control: TcpStream,
@@ -92,7 +92,7 @@ async fn associate(
     tag: Arc<str>,
     tunnel: Arc<Tunnel>,
 ) -> anyhow::Result<()> {
-    // 绑在控制连接的本地 IP 上（和 sing-box 一样）：入站监听 0.0.0.0 时，
+    // 绑在控制连接的本地 IP 上：入站监听 0.0.0.0 时，
     // 回复给客户端的必须是一个它连得上的具体地址
     let local = control.local_addr()?;
     let socket = match UdpSocket::bind((local.ip(), 0)).await {

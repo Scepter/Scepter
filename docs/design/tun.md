@@ -17,16 +17,16 @@
 - 已实现：打开网卡（`tun-rs`，Windows 要 wintun.dll）→ TCP/UDP 交给 Tunnel；`system-dns` 是在所有路由规则前面隐含一条 `match: { inbound: 本入站, ip-cidr: 下一个地址, port: 53 }, action: hijack-dns`。
   发往这个地址的 UDP 查询不再建 UDP 映射、不路由，直接交给 DNS 模块（`UdpSession::submit_dns`，结果和那条隐含规则一样）：系统每个查询换一个源端口，
   按普通 UDP 走的话每个查询占一个映射十秒（改成这样之前的实测：每秒四十几个查询就把映射名额占满），之后 DNS 和其他 UDP 一起断。TCP 的查询照常经过隐含规则。
-- TCP 用系统协议栈（同 sing-box 的 system 栈）：网卡地址上开一个 TCP 监听，客户端的包改写成"下一个地址:转换端口 → 监听"写回网卡，系统回的包再改回去。只有 SYN 建转换，重传的 SYN 复用同一个端口。用户态协议栈以后可能自己写。
-- UDP 直接解析，回包自己构造。收到的分片先重组，超过 `mtu` 的回包分片写回；IPv6 扩展头跳过。ping（ICMP Echo Request）按路由规则处理（[icmp.md](icmp.md)）：交给 direct 用系统的 ping socket 真的发出去，只有远端回复了才回 Echo Reply；拒绝、出口不能 ping 时回主机不可达。sing-box 某些情况下会替目标回 ping，这里不做，免得把不通的地址显示成通的。其他 ICMP 丢掉。
+- TCP 用系统协议栈：网卡地址上开一个 TCP 监听，客户端的包改写成"下一个地址:转换端口 → 监听"写回网卡，系统回的包再改回去。只有 SYN 建转换，重传的 SYN 复用同一个端口。用户态协议栈以后可能自己写。
+- UDP 直接解析，回包自己构造。收到的分片先重组，超过 `mtu` 的回包分片写回；IPv6 扩展头跳过。ping（ICMP Echo Request）按路由规则处理（[icmp.md](icmp.md)）：交给 direct 用系统的 ping socket 真的发出去，只有远端回复了才回 Echo Reply；拒绝、出口不能 ping 时回主机不可达。不替目标回 ping，免得把不通的地址显示成通的。其他 ICMP 丢掉。
 - 写网卡在收包循环里就地等，网卡写满时收发一起停（Windows 的 tun-rs 最多重试约 5 秒）；写失败只记 debug 日志、丢掉这个包。
 - 网卡自己的网段只放行发往 `system-dns` 地址 53 端口的包，其他的（广播、发往下一个地址其他端口的）丢掉，否则 direct 出去会被路由回网卡。
-- Windows：加地址时要跳过重复地址检测（DAD），否则地址要等一两秒才能用，监听会失败（10049）。tun-rs 还没做，暂时用 fork（见 Cargo.toml 的 `[patch.crates-io]`）。TCP 监听要防火墙放行入站，否则系统直接丢掉改写后的 SYN：内核用 WFP 加一条放行本程序在 TUN 上接受连接的规则（同 sing-box），程序退出（包括崩溃）时系统自动删掉。
+- Windows：加地址时要跳过重复地址检测（DAD），否则地址要等一两秒才能用，监听会失败（10049）。tun-rs 还没做，暂时用 fork（见 Cargo.toml 的 `[patch.crates-io]`）。TCP 监听要防火墙放行入站，否则系统直接丢掉改写后的 SYN：内核用 WFP 加一条放行本程序在 TUN 上接受连接的规则，程序退出（包括崩溃）时系统自动删掉。
 - 网卡由 `platform::TunDevice` 抽象（收发 IP 包），移动端把 App 交来的 fd 包成它。
 - `auto-route`、`system-dns` 对系统的修改见第 4 节，退出时撤销。
 - `mtu` 最小 1280（IPv6 的最小 MTU）。没写时按宿主的默认值（`Defaults::tun_mtu`，见 [platform.md](platform.md)「宿主接口」）：
   桌面上 9000；Apple 的 Network Extension 里 4064（`ffi/src/lib.rs` 的 `ne_defaults`）：
-  超过 4064（4096 减 utun 的 32 字节头部空间）性能会下降，sing-box 在 NE 里默认也是 4064（protocol/tun/inbound.go）。
+  超过 4064（4096 减 utun 的 32 字节头部空间）性能会下降。
   iOS 上实测 4064 比 1500、9000 都省 CPU（macOS 上待验证），9000 时多流 UDP 丢包也明显变多（数字见 apple/bench/README.md）。`address` 不能是链路本地地址（169.254.0.0/16、fe80::/10）。
 - fake-ip（[README](README.md) 4.1）：地址池和网卡网段、`route-exclude` 重叠时报错；托管模式没开 `auto-route` 时，地址池（网卡有的那种 IP）加进网卡的路由，就是"只接管假 IP 段"；桌面上没有 TUN 开 `auto-route` 时警告。地址池有 IPv6、网卡却没有 IPv6 地址时警告。
 - 还没做：按规则接管（TUN 规则）。
@@ -84,10 +84,7 @@ DNS 模块收到查询后怎么回答（假 IP 还是真实 IP、问哪个上游
 
 TUN 网卡的系统 DNS 被设置成 TUN 网段里的一个地址（默认 `address` 的下一个，即 `172.19.0.2`）。操作系统自己会把查询发过来，算不上"劫持"。
 
-两个参考实现都是这样做的：
-
-- mihomo：把 TUN 网卡的 DNS 设成 TUN 地址的下一个地址（默认 `198.18.0.2`），发往它的查询直接交给 DNS（`listener/sing_tun/server.go`）。
-- sing-box 1.14：`dns_mode: native` 设置平台接口 DNS（Windows、Apple 的接口 DNS，Linux 的 systemd-resolved），发往 `dns_address` 的查询在 TUN 层按地址直接判定为 DNS（`protocol/tun/inbound.go` 的 `JudgeFlow`）。
+发往这个地址的查询在 TUN 层按地址直接交给 DNS 模块，不建 UDP 映射（第 1 节的 `UdpSession::submit_dns`）。系统 DNS 怎么设各平台不同（Windows 设网卡的 DNS，Linux 用 systemd-resolved，托管模式由 App 设），见 4.0。
 
 ### 3.3 `hijack-dns`：补漏
 
@@ -98,12 +95,7 @@ TUN 网卡的系统 DNS 被设置成 TUN 网段里的一个地址（默认 `addr
 
 它是路由动作，所以对所有入站都生效；某个入站不想被劫持，就在 `match` 里加 `inbound` 条件。
 
-| | mihomo | sing-box | 新设计 |
-|---|---|---|---|
-| 劫持写在哪 | TUN 的 `dns-hijack` 字段 | 路由动作 `hijack-dns` | 路由动作 `hijack-dns` |
-| 作用范围 | 只有 TUN | 所有入站 | 所有入站 |
-
-sing-box 在 TUN 层也会提前判定（`route/route.go` 的 `PreMatchHijackDNS`），这是性能优化，语义上仍然是路由动作。我们以后也可以这样优化，不影响配置。
+不做成 TUN 的字段：那样只管得到 TUN。以后可以在 TUN 层提前判定（首包就认出要劫持），这是性能优化，语义上仍然是路由动作，不影响配置。
 
 ### 3.4 TUN 一定要劫持 DNS 吗？
 
@@ -137,7 +129,7 @@ sing-box 在 TUN 层也会提前判定（`route/route.go` 的 `PreMatchHijackDNS
 
 不开 `auto-route` 时内核不改路由表，只有网卡自己的网段（和用户手动加的路由）进来。
 
-### 4.0 `auto-route` 和防回环（已实现，做法同 sing-box）
+### 4.0 `auto-route` 和防回环（已实现）
 
 开了 `auto-route`，`address` 里有的那种 IP 全部进网卡，本机网段（各网卡直连的网段）除外。
 内核自己的 socket（direct 出站、连代理节点、DNS 上游）必须绕开网卡，否则会被吸回来形成环路：
@@ -149,7 +141,7 @@ sing-box 在 TUN 层也会提前判定（`route/route.go` 的 `PreMatchHijackDNS
 | Linux | 单独的路由表 2022 + 策略路由规则（`ip rule`） | socket 打标记 0x2022，第一条规则让它跳过 TUN | systemd-resolved（`resolvectl`），没有时报错 |
 
 - 默认网卡跟着系统走（换 Wi-Fi、插网线）：有一个任务等系统的通知，网络变了就重新读（Linux 读 main 表的默认路由），之后建的 socket 绑新网卡。
-  **默认网卡换了时，已有的 TCP 连接和 UDP 映射全部关掉**（同 sing-box）：它们的 socket 还绑在旧网卡上，留着也通不了；客户端重连时走新网卡。只是地址、本机网段变了不关。
+  **默认网卡换了时，已有的 TCP 连接和 UDP 映射全部关掉**：它们的 socket 还绑在旧网卡上，留着也通不了；客户端重连时走新网卡。只是地址、本机网段变了不关。
 - UDP 共用通道（同一个出站的所有目标共用一个 socket，见架构文档的 EIM）发往很多目标，Windows、macOS 上只能绑默认网卡：发往其他网卡上本机网段的 UDP 也从默认网卡出去。被 `override` 改写过目标的 flow 用独占的通道，照常按目标挑网卡。
 - macOS 上一个 socket 只能绑一块网卡，不分 IP：双栈 socket 按要连的那种 IP 绑，IPv4、IPv6 的默认网卡不同时，另一种也跟着走这块。
 - Linux 的规则先查 main 表里非默认的路由（本机网段、别的 VPN 的具体路由照常用），只接管还没选源地址的、源地址在 TUN 网段里的本机包，以及转发的 IPv4 包；本机服务用物理网卡地址发出的回复不进 TUN。规则和路由都标了来源（协议号 233），启动时顺带清掉上次被强杀留下的。同一台机器（同一个网络命名空间）上同时只能有一个实例开 `auto-route`，第二个启动时报错，免得互相删规则。
@@ -159,7 +151,7 @@ sing-box 在 TUN 层也会提前判定（`route/route.go` 的 `PreMatchHijackDNS
 在本机网段之外，就照系统原来的路由走。
 
 注意：Windows、macOS 上排除的网段不要比本机网段更细。比如局域网是 192.168.1.0/24，只排除 192.168.1.1/32 的话，
-算出来的接管路由（比如 192.168.1.0/32、192.168.1.2/31……）比局域网的路由更具体，局域网其他地址反而进了网卡（sing-box 也是这样）。
+算出来的接管路由（比如 192.168.1.0/32、192.168.1.2/31……）比局域网的路由更具体，局域网其他地址反而进了网卡。
 要排除局域网就写整个网段。Linux 先查 main 表里的具体路由，不受影响。
 
 `strict-route`：网卡接不住的流量不让走（内核自己的 socket 不受影响）。
@@ -237,12 +229,12 @@ macOS 的 `system-dns`。收到 Ctrl+C、SIGTERM（Windows 上是关窗口、注
 1. **发往假 IP 的流量必须进入 TUN。** 现在靠 `auto-route`（全局接管）或者托管模式下自动加的地址池路由；以后由 TUN 规则保证。都没有时加载配置给出警告；`route-exclude` 切掉地址池时报错。
 2. **两者不能重叠。** 假 IP 如果恰好是 TUN 网卡的地址（或 `system-dns` 用的地址），系统会把它当成本机地址，流量不会进入 TUN 的处理流程。重叠时加载配置报错（已实现）。
 
-### 5.3 与 mihomo 对比
+### 5.3 为什么分开
 
-mihomo 把两者绑在一起：
+也可以把两者绑在一起：
 
-- TUN 地址由 fake-ip-range 推出：取第一个地址、前缀改成 `/30`，默认 `198.18.0.1/30`（`config/config.go` 的 `parseTun`）。
-- 地址池分配时跳过前 4 个，从 `198.18.0.4` 开始，正好避开 TUN 的 `/30`（`component/fakeip/pool.go`）。
+- TUN 地址由地址池推出：取第一个地址、前缀改成 `/30`（比如 `198.18.0.1/30`）。
+- 地址池分配时跳过前 4 个，从 `198.18.0.4` 开始，正好避开 TUN 的 `/30`。
 
 好处是一条路由覆盖两者、用户只配一个字段；代价是两个概念被捆死，靠"跳过前 4 个"的约定避免冲突。新设计把它们分开，默认值也错开（TUN `172.19.0.1/30`，地址池 `198.18.0.0/15`），冲突直接报错。
 
@@ -268,5 +260,5 @@ mihomo 把两者绑在一起：
 
 1. **TUN 规则的设计。** 语法是否复用 `route.rules` 的 `match`；动态接管的条目写在系统路由表还是 nftset 等（可能需要按平台选实现）。
 2. ~~全部接管时的防回环~~：已实现，见 4.0。
-3. **`system-dns` 是否需要更细的选项。** sing-box 区分了 `disabled / native / hijack`，还允许自定义 `dns_address`。我们目前只有开关，`hijack` 那部分已经移到路由规则里，自定义地址等确实需要时再加。
+3. **`system-dns` 是否需要更细的选项。** 比如分成关闭、设平台接口 DNS、劫持几种，或者允许自定义 DNS 地址。我们目前只有开关，`hijack` 那部分已经移到路由规则里，自定义地址等确实需要时再加。
 4. **`hijack-dns` 匹配 `port: 53` 还是 `protocol: dns`。** 后者要靠嗅探识别 DNS 报文，能抓到非 53 端口的 DNS，代价是需要先嗅探。第一版用端口就够了。

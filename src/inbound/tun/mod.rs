@@ -1,7 +1,7 @@
 //! TUN 入站：从网卡收原始 IP 包，变成 TCP 连接和 UDP 包交给 Tunnel / UdpSession。
 //! 原始包不进入 Tunnel（docs/architecture.md 第 1 节）。
 //!
-//! - TCP 交给系统自己的协议栈（和 sing-box 的 system 栈一样）：在网卡地址上开一个 TCP 监听，
+//! - TCP 交给系统自己的协议栈：在网卡地址上开一个 TCP 监听，
 //!   客户端的包改写成"网卡的下一个地址:转换端口 → 监听"写回网卡，系统回的包再改回去（见 [`nat`]）。
 //!   握手、重传、窗口都由系统处理。监听接受连接后按转换端口找回原来的目标，再去连目标，
 //!   所以目标连不上时，客户端看到的是"连上后马上断开"。
@@ -131,7 +131,7 @@ pub async fn adopt(
 
 /// 转发来的 TCP 连接的监听绑在哪块网卡上：Apple 系统上是 TUN 网卡的序号，其他系统不绑。
 ///
-/// Apple 系统上要绑（`IP_BOUND_IF`），和 sing-box 一样（sing-tun 的 `ForwarderBindInterface`）：
+/// Apple 系统上要绑（`IP_BOUND_IF`）：
 /// 不绑的话，iOS 的 Network Extension 里改写后写回网卡的 SYN 得不到回应（真机上只看到客户端不停重传 SYN）。
 #[cfg(target_vendor = "apple")]
 type BindTo = u32;

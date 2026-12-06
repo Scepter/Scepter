@@ -1,8 +1,7 @@
 # 出站分层：detour、TLS、传输层和协议解耦
 
 [trojan.md](trojan.md) 第一版把"连节点 → TLS → ws → trojan"写死在 `outbound/trojan.rs` 的 `open` 里：trojan 一定走 TLS，
-socks 不能加 TLS、不能加传输层，任何节点都只能从本机直接连。这篇把这几层拆开，在配置和代码里都正交（参考 sing-box 的
-`DialerOptions.detour`、`tls`、`transport`）：
+socks 不能加 TLS、不能加传输层，任何节点都只能从本机直接连。这篇把这几层拆开，在配置和代码里都正交：
 
 - 任何流式代理协议（socks、trojan，以后的 vless、vmess、http……）都能**选择**套不套 TLS、套不套传输层；
 - 有服务器的流式代理节点都能经过另一个出站（节点或分组）连到自己的服务器（`detour`，链式代理），也能不经过。
@@ -40,7 +39,7 @@ outbounds:
 | `tls.*` | 其余字段和原来一样（`server-name`、`alpn`、`insecure`、`certificate`、`client-fingerprint`、`ech`），见 [trojan.md](trojan.md)、[tls.md](tls.md) | |
 | `transport` | 不写就是协议直接跑在（TLS 或裸的）流上。现在只有 `ws`。明文 ws 直接做 HTTP Upgrade；有 TLS 时 ALPN 默认 `[http/1.1]`、也只能写它 | 传输层和 TLS 无关 |
 | `transport.host` | 默认：`tls.server-name`（开了 TLS 才有），再默认 server 的主机名 | 和原来一样 |
-| `detour` | 出站的 tag：节点或分组，可以写在后面。不写就从本机直接连服务器（不需要有叫 direct 的出站）。写 direct 节点等于直连，只是走它 | 同 sing-box |
+| `detour` | 出站的 tag：节点或分组，可以写在后面。不写就从本机直接连服务器（不需要有叫 direct 的出站）。写 direct 节点等于直连，只是走它 | |
 
 **破坏性变化：** 原来 trojan 不写 `tls` 是默认 TLS，现在是明文。旧配置要补 `tls: { enabled: true }`。不做兼容开关：
 加载时不认识的情况都报错，但"不写 tls"本身合法，所以这条变化只能靠文档和提交说明告诉用户。
@@ -66,8 +65,8 @@ Node(socks/trojan/…) ─ 协议：只管自己的握手、请求头、UDP 分�
 | `outbound/socks.rs` | 控制连接用 `Stack::open`；握手每轮写完、读应答前 flush（下面可能是 TLS、ws）。UDP 中继见第 4 节 |
 
 节点的域名**由节点自己解析**（`server-resolve`，或按分流表 `purpose=node` 选出的服务器），经 detour 时交给下一跳的是 IP：
-DNS 策略照常生效、ECH 能重连同一个地址、socks 中继地址是 `0.0.0.0` 时知道替换成哪个 IP。这和 sing-box 不同（它没配 resolver 时把
-节点域名交给 detour，由远端解析）。需要让节点域名的查询经某个出口发出时，`server-resolve` 可以指向一台写了 detour 的 DNS 服务器
+DNS 策略照常生效、ECH 能重连同一个地址、socks 中继地址是 `0.0.0.0` 时知道替换成哪个 IP。不把节点域名交给
+detour 由远端解析。需要让节点域名的查询经某个出口发出时，`server-resolve` 可以指向一台写了 detour 的 DNS 服务器
 （语义不同：还是本机解析，只是查询经过那个出口）。
 
 SNI、证书校验名、ws 的 Host 仍按本节点的配置，和经不经过 detour 无关。
@@ -151,7 +150,7 @@ SNI、证书校验名、ws 的 Host 仍按本节点的配置，和经不经过 d
   两跳都写域名、`dns-inflight: 1`、AAAA 晚到时照样拨通（`late_aaaa_frees_dns_slot`）。
 - 健康检查（tests/health.rs 的 `probe_path_keeps_switching`）：detour 是 load-balance、每次探测期间都轮转，
   重测两次后结算，回调恰好一次，别的分组照常能测。
-- 和 sing-box 互通：trojan 入站分别不开 TLS / TLS / ws / wss；两跳链（trojan 经 socks、socks 经 trojan）的 TCP 和 UDP，
+- 和一个独立实现的代理互通：trojan 入站分别不开 TLS / TLS / ws / wss；两跳链（trojan 经 socks、socks 经 trojan）的 TCP 和 UDP，
   停掉中间一跳确认失败（不偷偷直连）。
 
 ---

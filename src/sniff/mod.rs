@@ -17,7 +17,7 @@ use crate::session::Network;
 
 pub use self::quic::Quic;
 
-/// 首包默认最多等多久（和 sing-box 一样）。
+/// 首包默认最多等多久。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(300);
 /// `timeout` 最多能写多长。
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(2);

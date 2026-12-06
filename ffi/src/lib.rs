@@ -157,7 +157,7 @@ pub unsafe extern "C" fn scepter_logs(
 
 // ---------- 配置 ----------
 
-/// Apple 的 NE 里的默认值：utun 超过 4064（4096 减 utun 的 32 字节头部空间）会变慢，sing-box 在 NE 里也用它
+/// Apple 的 NE 里的默认值：utun 超过 4064（4096 减 utun 的 32 字节头部空间）会变慢
 /// （iOS 上实测，macOS 上待验证）。`memory_limited` 时用内存受限环境的 limits（iOS 的 NE 约 50 MB）。
 fn ne_defaults(memory_limited: bool) -> scepter::Defaults {
     let defaults = scepter::Defaults::default().with_tun_mtu(4064);

@@ -10,7 +10,7 @@
 - **规则集是一份具名的目标地址名单**：域名（五种写法）和 IP 网段。端口、网络类型、入站、动作都不在名单里，由引用它的规则写。同一份名单可以同时给路由和 DNS 分流表用。
 - 在顶层 `rule-sets` 里声明，`match` 里用 `rule-set: [tag, …]` 引用。
 - **名单是 scepter 自己的格式，写法和配置一样**（第 3 节）：字段名、值的写法都和 `match` 的地址字段相同。小名单直接在配置里写成映射（`inline`），大名单是一个 YAML 文件（`path`）。
-- **内核只读自己的格式。** mihomo 的 classical、sing-box 的 SRS/JSON 这些别家的名单，在内核外面转换（第 10 节：现在由 Cloudflare Worker 转换 MetaCubeX 的名单）。
+- **内核只读自己的格式。** `payload:` 格式的名单、逐行规则名单（`DOMAIN-SUFFIX,a.com` 这种）、JSON 或二进制的名单，都在内核外面转换（第 10 节：现在由 Cloudflare Worker 转换逐行规则名单）。
 - **规则集和代理订阅（provider）是两种"外部资源"**：来源的写法（`inline` / `path` / 以后的 `url`）、下载、缓存、刷新、原子替换共用一层（第 7 节），各自解释内容。
 - 第一版只有 `inline` 和 `path`；远程名单是第二阶段，代理订阅是第三阶段（第 8 节）。
 
@@ -109,7 +109,7 @@ inline: { domain: [vpn.example, +.office.example], ip-cidr: 192.0.2.0/24 }
 | 子集逐行读 | 约 11.5 ms，峰值 5.6 MiB | 约 14 ms，峰值 3.0 MiB |
 | 完整 YAML 解析（serde_yaml_ng）再建索引 | 约 40 ms，峰值 20.4 MiB | 约 38 ms，峰值 17.9 MiB |
 
-峰值是解析加建索引过程中多占的堆内存，不含读进来的原文（文件现在先整份读进内存，最多 8 MiB；`inline` 先由配置解析成映射）。完整解析先把整份文档变成十几万个字符串，索引建好前一直占着；iOS 的 Network Extension 只有 50 MB 左右。子集逐行读的峰值就是索引本身。YAML 文件也比 mihomo 的 classical 小（geosite cn 2.2 MiB 对 2.8 MiB）。
+峰值是解析加建索引过程中多占的堆内存，不含读进来的原文（文件现在先整份读进内存，最多 8 MiB；`inline` 先由配置解析成映射）。完整解析先把整份文档变成十几万个字符串，索引建好前一直占着；iOS 的 Network Extension 只有 50 MB 左右。子集逐行读的峰值就是索引本身。YAML 文件也比同一份名单的逐行规则版本小（geosite cn 2.2 MiB 对 2.8 MiB）。
 
 **配置里的 `inline` 走正常的配置解析**（它本来就是配置的一部分，YAML 的写法都能用，包括锚点和别名）：小名单没有内存问题，大名单应该放文件。YAML 写法的错误（比如没加引号的 `*.a.com`、数字）由配置解析报，带着配置文件的行列；值的检查、条目的上限和文件一样，每项最多 4 KiB。
 
@@ -122,7 +122,7 @@ inline: { domain: [vpn.example, +.office.example], ip-cidr: 192.0.2.0/24 }
 规则集 push: inline: domain-wildcard 第 2 项 "[ab].com": 不能有 '['：只能是字母、数字和 - _ . * ?
 ```
 
-- 第一个有效行不是 `rule-set-version: 1`、版本不认识：报错（以前的 `spectra-rule-set 1` 格式、mihomo 的 classical 名单都在这里被拦下，提示怎么转换）。
+- 第一个有效行不是 `rule-set-version: 1`、版本不认识：报错（以前的 `spectra-rule-set 1` 格式、`payload:` 格式的名单、逐行规则名单都在这里被拦下，提示怎么转换）。
 - `inline` 写成字符串：报错，提示改成映射。
 
 ## 4. 匹配语义
@@ -233,7 +233,7 @@ providers:
 | 缓存 | 放在宿主给的缓存目录（和资源目录分开），按 `(种类, tag, 完整 URL 的摘要)` 区分：同 tag 换了 URL 不会用错旧内容。记正文摘要、ETag、上次验证时间、上次的错误 |
 | 刷新 | 每个实例一个可取消的调度器，受限环境同时只下载一个。`If-None-Match`，304 只更新验证时间。失败从 1 分钟指数退避，最多 1 小时（不超过 `interval`），带抖动 |
 | 提交 | 先解析、建好候选的整份运行时对象并校验，全部成功才一次切换；任何一步失败都继续用上一个成功的版本。文件先写临时文件再 rename，崩溃后只认完整的那份 |
-| 宿主侧更新 | App 可以自己下载（或用户导入）后放进 App Group 的暂存区，通知扩展，扩展走同一个校验、提交入口（mihomo 的 `SideUpdate`）。写了 `detour` 的自动刷新还是由内核做：App 的 URLSession 保证不了走同一个节点 |
+| 宿主侧更新 | App 可以自己下载（或用户导入）后放进 App Group 的暂存区，通知扩展，扩展走同一个校验、提交入口。写了 `detour` 的自动刷新还是由内核做：App 的 URLSession 保证不了走同一个节点 |
 
 ### 7.2 两种资源的不同
 
@@ -251,7 +251,7 @@ providers:
 
 ### 7.4 第一版：远程规则集，下次启动生效
 
-参考 sing-box（`route/rule/rule_set_remote.go`、`rule_set_updater.go`）和 mihomo（`component/resource/fetcher.go`、`vehicle.go`）：两家都是**有能用的缓存就先用缓存启动，不等刷新**；没有缓存时 sing-box 在启动时下载、失败就启动失败，mihomo 记日志后照常启动、稍后重试。运行中按间隔刷新、ETag 做条件请求、缓存按 URL 区分、可以经代理下载，然后在线替换。我们没有缓存时**启动失败**（7.2：空的拒绝名单会让流量落到 `final`）；这一版刷新下来的名单**下次启动生效**，在线换代（7.3）留到下一步，重启之前新加的条目不生效。
+**有能用的缓存就先用缓存启动，不等刷新**。运行中按间隔刷新、ETag 做条件请求、缓存按 URL 区分、可以经代理下载，然后在线替换。没有缓存时**启动失败**，不照常启动再稍后重试（7.2：空的拒绝名单会让流量落到 `final`）；这一版刷新下来的名单**下次启动生效**，在线换代（7.3）留到下一步，重启之前新加的条目不生效。
 
 ```yaml
 rule-sets:
@@ -311,7 +311,7 @@ rule-sets:
 
 ### 7.5 资源管理：下载和启动分开
 
-7.4 第一版把"没有缓存就下载"放在启动里（`scepter_tun_settings` 里的准备）：隧道卡在"连接中"等下载，不开 VPN 就下不了，App 里也看不到名单的状态。改成和 mihomo 一样，名单是有自己生命周期的资源（mihomo 的 provider 有独立的更新周期，`PUT /providers/rules/{name}` 单独触发；sing-box 是在启动时下载，没有单独的入口）。和 mihomo 不同的是，缺名单时照旧**不启动**（7.2：空的拒绝名单会让流量落到 `final`）。
+7.4 第一版把"没有缓存就下载"放在启动里（`scepter_tun_settings` 里的准备）：隧道卡在"连接中"等下载，不开 VPN 就下不了，App 里也看不到名单的状态。改成名单是有自己生命周期的资源：有独立的更新周期，可以单独触发更新，不跟着启动走。缺名单时照旧**不启动**（7.2：空的拒绝名单会让流量落到 `final`）。
 
 **三件事分开，只有启动换版本：**
 
@@ -359,36 +359,34 @@ rule-sets:
 | 3 | 代理订阅：`providers`，作为资源层的第二个消费者 |
 | 以后 | `no-resolve`（写在引用名单的路由规则上：同一份名单，有的规则要解析、有的不要）、`exclude`（`rule-set-version: 2`，排除集合）、名单的说明信息（名称、来源、更新时间）、二进制索引（按真机测量）、iOS App 导入名单文件 |
 
-## 9. 和 sing-box、mihomo 的区别
+## 9. 几个取舍
 
-| | sing-box | mihomo | 这里 |
-|---|---|---|---|
-| 名单里能写什么 | headless rule：端口、网络、进程、逻辑与或、取反……；可合并的规则会和外层条件合并，拆成多条就可能改变结果 | `behavior` 三选一：domain / ipcidr / classical（逐条规则） | 只有目标地址：五种域名写法和网段，混写也能建索引 |
-| 格式 | JSON 源 + SRS 二进制 | yaml / text + MRS 二进制 | 和配置同样写法的 YAML（文件按子集逐行读），第一版没有二进制；别家的名单在内核外转换 |
-| 坏条目 | 整份失败 | classical 记警告、跳过解析不了的条目 | 整份失败，保留上一个成功的版本（转换时跳过的在转换那一步报告，第 10 节） |
-| 和订阅的关系 | 分开实现 | 共用 `resource.Fetcher` | 共用来源写法和资源层，各自解释内容 |
+| | 这里 | 为什么 |
+|---|---|---|
+| 名单里能写什么 | 只有目标地址：五种域名写法和网段 | 混写也能建索引。名单里要是能写端口、网络、进程、逻辑组合，可合并的条件会和外层规则合并，拆成多条就可能改变结果 |
+| 格式 | 和配置同样写法的 YAML（文件按子集逐行读），第一版没有二进制 | 只有一种格式；其他格式在内核外转换（第 10 节） |
+| 坏条目 | 整份失败，保留上一个成功的版本 | 跳过解析不了的条目会悄悄装进半份名单。转换时跳过的在转换那一步报告（第 10 节） |
+| 和订阅的关系 | 共用来源写法和资源层，各自解释内容 | 下载、缓存、刷新、原子替换只做一份（第 7 节） |
 
-源码位置：sing-box `route/rule/rule_set*.go`、`common/srs/`；mihomo `rules/provider/`、`component/resource/`。
+## 10. 其他格式名单的转换（Cloudflare Worker）
 
-## 10. 别家名单的转换（Cloudflare Worker）
-
-内核不读别家的格式，转换放在内核外面：现在是 `.tmp/_worker.js`（不在仓库里），一个代理 MetaCubeX/meta-rules-dat 的 Cloudflare Worker。把路径里的 `classical` 换成 `scepter`、扩展名换成 `.yaml`，就得到转换好的名单：
+内核只读自家格式，转换放在内核外面：现在是一个 Cloudflare Worker（代码不在仓库里），代理一个按目录存放逐行规则名单的上游（下面写成 `https://example.com/…`）。请求路径里的 `scepter` 对应上游的名单目录、扩展名换成 `.yaml`，就得到转换好的名单：
 
 | 请求 | 上游 |
 |---|---|
-| `/rules/{geo,geo-lite}/geosite/scepter/<名字>.yaml` | `…/geosite/classical/<名字>.list` |
-| `/rules/{geo,geo-lite}/geoip/scepter/<名字>.yaml` | `…/geoip/classical/<名字>.list` |
-| `/rules/asn/scepter/<名字>.yaml` | `asn/<名字>.list`（每行一个裸网段） |
+| `/rules/{geo,geo-lite}/geosite/scepter/<名字>.yaml` | `https://example.com/…/geosite/<名字>.list` |
+| `/rules/{geo,geo-lite}/geoip/scepter/<名字>.yaml` | `https://example.com/…/geoip/<名字>.list` |
+| `/rules/asn/scepter/<名字>.yaml` | `https://example.com/…/asn/<名字>.list`（每行一个裸网段） |
 
-**读上游**：拆行同 mihomo 的 `ParseRulePayload`：按逗号分开，每段去掉两端空格，类型不分大小写；`DOMAIN-REGEX` 的值是第一个逗号后面的所有段，其他类型只取第二段（`no-resolve`、`src` 不读）。空行、`#` 和 `//` 开头的行跳过。
+**读上游**：按逗号分开，每段去掉两端空格，类型不分大小写；`DOMAIN-REGEX` 的值是第一个逗号后面的所有段，其他类型只取第二段（`no-resolve`、`src` 不读）。空行、`#` 和 `//` 开头的行跳过。
 
 | 上游 | 转成 | 跳过（当成写错的） |
 |---|---|---|
-| `DOMAIN` | `domain` | 末尾或开头有点、空标签、有 `+.` `*` `?`、非 ASCII（mihomo 按字面比较，这里规范化后会多命中）。`DOMAIN,.` 转成根 `.` |
+| `DOMAIN` | `domain` | 末尾或开头有点、空标签、有 `+.` `*` `?`、非 ASCII（原名单按字面比较，这里规范化后会多命中）。`DOMAIN,.` 转成根 `.` |
 | `DOMAIN-SUFFIX` | `domain: +.…` | 同上 |
 | `DOMAIN-KEYWORD` | `domain-keyword` | 非 ASCII（末尾的点保留，关键字的点照样算） |
 | `DOMAIN-WILDCARD` | `domain-wildcard` | 末尾有点、有 `[a-z0-9-_.*?]` 以外的字符、非 ASCII |
-| `DOMAIN-REGEX` | `domain-regex` | 超过 2 KiB；Rust 正则不支持的写法（环视、反向引用、`\p{…}`、原子组）；字符类减法 `[a-z-[aeiou]]`（mihomo 的 .NET 正则里是减法，这里是并集） |
+| `DOMAIN-REGEX` | `domain-regex` | 超过 2 KiB；Rust 正则不支持的写法（环视、反向引用、`\p{…}`、原子组）；字符类减法 `[a-z-[aeiou]]`（.NET 风格的正则里是减法，Rust 正则里是并集） |
 | `IP-CIDR`、`IP-CIDR6` | `ip-cidr` | 地址、前缀长度不合法（同 3.1 的严格写法） |
 | 裸网段（ASN） | `ip-cidr` | 裸地址补 `/32`、`/128` |
 | 其他类型（`PROCESS-NAME`、`DST-PORT`、`AND`……） | — | 全部跳过，按类型计数 |
@@ -397,6 +395,6 @@ rule-sets:
 
 **要知道的后果**：
 
-- 转换后的名单比在 mihomo 里命中得少：跳过的类型（进程、端口、逻辑组合）在 mihomo 里能执行。Worker 跳过了条目照样返回 200，内核会成功加载这份缩小的名单，靠 Worker 输出的汇总发现。
+- 转换后的名单比原名单命中得少：跳过的类型（进程、端口、逻辑组合）在 scepter 的名单里写不了。Worker 跳过了条目照样返回 200，内核会成功加载这份缩小的名单，靠 Worker 输出的汇总发现。
 - `IP-CIDR,…,no-resolve` 在这里会为它惰性解析（scepter 的 `no-resolve` 以后写在路由规则上）；`IP-CIDR,…,src` 按**目标** IP 匹配（`SRC-IP-CIDR` 整行跳过）。
 - 内核照样完整检查转换结果：Worker 漏掉的问题在加载时整份报错，不会悄悄装进半份名单。

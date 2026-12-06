@@ -8,19 +8,12 @@ TLS ClientHello 的 SNI、HTTP/1 的 Host、QUIC Initial 里 ClientHello 的 SNI
 
 ---
 
-## 1. 别人怎么做
+## 1. 要点
 
-| | sing-box | mihomo |
-|---|---|---|
-| 写法 | 路由规则动作 `action: sniff`（`sniffer` 列表、`timeout`），不终止，命中后继续匹配 | 全局 `sniffer` 段：开关、每种协议的端口和 `override-destination`、`force-domain`、`skip-domain`、`skip-src/dst-address`、`parse-pure-ip`、`force-dns-mapping` |
-| 什么时候嗅 | 规则走到那一条时；嗅过一次就不再嗅 | 进路由之前；目标已经是域名时默认不嗅（`force-domain` 例外） |
-| 结果 | 写进 `metadata.Domain`，只给规则匹配，出站还是连原来的目标（旧的 `sniff_override_destination` 已经删了） | 默认改写目标（`override-destination: true`），否则只记 `SniffHost` 给规则用 |
-| TCP 读首包 | 读一次判一次，不够再读，共用一个时限（默认 300ms），缓冲 16 KiB | `bufio.Peek`，首字节最多等 1 秒，最多 64 KiB；失败的目标记进 LRU，多次失败后跳过 |
-| QUIC | CRYPTO 帧按偏移拼，不够就把碎片记在 metadata 上，等下一个包 | 包一层 sender 攒包，按偏移写进有界缓冲（位图记覆盖），最多等 3 秒 |
-| 跳过 | 服务器先说话的端口（SMTP、IMAP、POP3） | 端口白名单、`skip-domain`（看嗅出的名字） |
-
-sing-box 值得借的是**由规则顺序决定哪些连接值得读首包**；mihomo 值得借的是 `skip-domain`（ECH 的公共名）
-和"攒着的原始包"与"QUIC 明文重组"分开。
+- **由规则顺序决定哪些连接值得读首包**：嗅探是路由规则里的修饰，没走到那条规则的连接不等首包（第 2 节）。
+- 嗅出的名字只给后面的规则匹配，不改写拨号目标（第 3 节）。
+- `skip-domain` 按嗅出的名字排除，用来去掉 ECH 的公共名。
+- QUIC 的"攒着的原始包"和"明文重组"分开（4.3、第 5 节）。
 
 ## 2. 写法
 
@@ -99,7 +92,7 @@ route:
 代价（只有走到嗅探规则的连接才有）：
 - 续判出的拒绝发生在握手之后：`default` 发 RST（系统 TCP 零 linger 关闭，WireGuard 用户态栈 abort），`drop` 照常等。
 - TUN：续判出的 WireGuard 节点不能再直通（直通只能在 SYN 上决定），走用户态协议栈。
-- socks5：之后的拒绝、拨号失败只能断开，回复不了失败（sing-box 的 socks 入站也是要读首包时才提前回复）。
+- socks5：之后的拒绝、拨号失败只能断开，回复不了失败。
   不想要的，嗅探规则的 `match.inbound` 不列 socks 入站。
 - `CONNECT_TIMEOUT` 从路由开始算，包括等首包；等完首包已经到期的直接结束，不再续判。
 - 等首包时收到的关闭请求优先：不再续判、记拒绝、拨号。
@@ -115,7 +108,7 @@ route:
 - 每读到一段就把整个前缀重新解析一次。首包一般一两次就读全了，最多 16 KiB，不值得做增量解析。
 - 一个字节都没读到（服务器先说话）时不留着预留的缓冲。
 
-服务器先说话的协议（SMTP、MySQL）每条连接都要白等到超时，所以示例按端口限定。mihomo 记失败目标的 LRU 先不做。
+服务器先说话的协议（SMTP、MySQL）每条连接都要白等到超时，所以示例按端口限定。记住失败的目标、多次失败后跳过，先不做。
 
 ### 4.3 UDP（QUIC）
 
@@ -159,6 +152,6 @@ UDP 的路由在 NAT 映射的子任务里做（[udp/mapping.rs](../../src/tunne
 ## 7. 不做（以后再说）
 
 - 改写目标（`override-destination`）：见第 3 节第 2 条。
-- 失败目标的记忆（mihomo 的 LRU）。
-- 更多协议（DNS、BitTorrent、STUN、SSH……）、按协议匹配的条件（sing-box 的 `protocol: quic`）。
-- 按 ECH public name 自动排除（sing-box 记下客户端问过的 HTTPS 记录）。
+- 失败目标的记忆（多次失败后跳过）。
+- 更多协议（DNS、BitTorrent、STUN、SSH……）、按协议匹配的条件（比如 `protocol: quic`）。
+- 按 ECH public name 自动排除（记下客户端问过的 HTTPS 记录）。

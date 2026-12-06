@@ -370,7 +370,7 @@ where
 {
     let info = Arc::new(Mutex::new((String::new(), Vec::new())));
     let save = info.clone();
-    // early data（Xray 的约定）：Sec-WebSocket-Protocol 里是 base64url 的数据，原样回显这个头
+    // early data（常见约定）：Sec-WebSocket-Protocol 里是 base64url 的数据，原样回显这个头
     let early = Arc::new(Mutex::new(Vec::new()));
     let early_save = early.clone();
     let ws =

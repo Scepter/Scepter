@@ -1,6 +1,6 @@
 # trojan 出站（TLS、WebSocket）
 
-第一个正式的代理协议。配置的分块参考 sing-box（协议、`tls`、`transport` 三块），字段名按本仓库的习惯（kebab-case、`server: host:port`、`server-resolve`）。
+第一个正式的代理协议。配置分成协议、`tls`、`transport` 三块，字段名按本仓库的习惯（kebab-case、`server: host:port`、`server-resolve`）。
 
 > TLS、传输层和 `detour` 后来拆成了和协议无关的几层（[layers.md](layers.md)）：**`tls` 不写就是明文 trojan**，写了要写 `enabled`；
 > 可以只套 ws；可以经过别的出站。下面第 1 节的字段含义不变，第 2 节的分层以 layers.md 为准。
@@ -35,17 +35,17 @@ outbounds:
 | 字段 | 规则 | 理由 |
 |---|---|---|
 | `password` | 必填，非空，要写成字符串（不加引号的数字报错，错误里不带它的值：加载失败的错误会进日志）。build 时算好 key（SHA224 的十六进制），Debug、日志和错误里不出现 | 协议规定 |
-| `udp` | 默认 `true`。`false` 时 `packet_targets` 直接返回 `Unsupported`，不占通道名额、不握手 | 原生格式按"协议能做就做"（同 sing-box）；mihomo 默认 `false`，以后转换 mihomo 配置时要显式写出 |
+| `udp` | 默认 `true`。`false` 时 `packet_targets` 直接返回 `Unsupported`，不占通道名额、不握手 | 原生格式按"协议能做就做"；以后转换其他格式的配置时，那边默认关的要显式写出 `false` |
 | `tls.server-name` | 不写时：server 是域名就用它；是 IP 就按 IP 校验证书（IP SAN），不发 SNI（IP 不能放进 SNI） | CDN 节点常见写法是 `server` 写 IP、`sni` 写域名，必须能单独指定 |
-| `tls.alpn` | 每项 1 到 255 字节，一共最多 1024 字节。有 ws 时默认 `[http/1.1]`，也只能写 `http/1.1`（写了 h2 在 build 时报错），对方选了别的协议握手失败，对方不选 ALPN 可以。没有 ws 时按写的发 | ws 的 Upgrade 只能在 HTTP/1.1 上做（同 sing-box `v2raywebsocket/client.go`）；两种都支持的 CDN 看到 h2 会选 h2 |
+| `tls.alpn` | 每项 1 到 255 字节，一共最多 1024 字节。有 ws 时默认 `[http/1.1]`，也只能写 `http/1.1`（写了 h2 在 build 时报错），对方选了别的协议握手失败，对方不选 ALPN 可以。没有 ws 时按写的发 | ws 的 Upgrade 只能在 HTTP/1.1 上做；两种都支持的 CDN 看到 h2 会选 h2 |
 | `tls.insecure` | 默认 `false`。`insecure: true` 和 `certificate` 不能同时写 | 自签证书的节点优先用 `certificate` |
 | `tls.certificate` | PEM 文本（不是路径，内核不读文件），可以有多张。写了就只信任它们 | 自签节点不用关掉校验；测试也靠它 |
 | `transport.type` | 现在只有 `ws` | grpc、httpupgrade 以后各加一种 |
 | `transport.path` | 以 `/` 开头，可以带查询串，原样发出；不能有空格、控制字符、`#` | |
-| `transport.host` | `Host` 头，可以带端口（`name:8443`、`[::1]:8443`）。不写时用 `tls.server-name`，没有就用 server 的主机名（IPv6 加方括号）；默认值不带端口（443 以外的端口也不加，同 mihomo）| CDN 按 Host 分发；sing-box 的默认值是 `server` 的 `host:port`，写 IP 的节点会发错 |
+| `transport.host` | `Host` 头，可以带端口（`name:8443`、`[::1]:8443`）。不写时用 `tls.server-name`，没有就用 server 的主机名（IPv6 加方括号）；默认值不带端口（443 以外的端口也不加）| CDN 按 Host 分发；默认值要是用 `server` 的 `host:port`，写 IP 的节点会发错 |
 | `transport.headers` | 按书写顺序发出。配置和运行时的 Debug、build 的错误只打印头的名字，路径的查询串打印成 `?…`（可能放了令牌）；头的值写成不加引号的数字时，报错不带值（同 `password`）。不能写 `Host`（用 `host`）、WebSocket 自己的头（`Upgrade`、`Connection`、`Sec-WebSocket-*`）和 `Content-Length`、`Transfer-Encoding`；名字要是 token，值不能有换行等控制字符 | 避免两种写法、写坏握手 |
 
-**第一版不做：** ECH、TLS 指纹（uTLS）、证书 pin、客户端证书、TLS 0-RTT、ws early data（sing-box 的 `max-early-data`；原生配置里路径的 `?ed=2048` 按普通查询串原样发出，以后从 mihomo 转换时要报"early data 不支持"，不能当成转换成功）、mux、trojan 入站。写了不认识的字段一律报错（`deny_unknown_fields`），所以声明了 ECH 的节点不会静默退化成普通 ClientHello。
+**第一版不做：** ECH、TLS 指纹、证书 pin、客户端证书、TLS 0-RTT、ws early data（原生配置里路径的 `?ed=2048` 按普通查询串原样发出，以后从其他格式转换时要报"early data 不支持"，不能当成转换成功）、mux、trojan 入站。写了不认识的字段一律报错（`deny_unknown_fields`），所以声明了 ECH 的节点不会静默退化成普通 ClientHello。
 
 ---
 
@@ -84,7 +84,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolve → Happy Eyeballs，d
 
 `connect` 依次：连到节点 → TLS 握手 → ws 握手（有的话）→ 写 trojan 请求头（`CMD=1`，目标原样，域名由远端解析）并 flush，然后返回流。
 
-- **请求头不等第一段数据。** 服务器先说话的协议（SSH、SMTP）客户端一直不写，头就发不出去。代价是请求头单独成一个 TLS 记录（sing-box 等第一次写时合并，再用 300ms 计时器兜底，见 `route/conn.go` 的 `kickWriteHandshake`）。以后需要时再优化。
+- **请求头不等第一段数据。** 服务器先说话的协议（SSH、SMTP）客户端一直不写，头就发不出去。代价是请求头单独成一个 TLS 记录（也可以等第一次写时合并，再用 300ms 计时器兜底）。以后需要时再优化。
 - trojan 没有成功应答：`connect` 成功只说明连上了节点、握完了手。密码错误、目标连不上要到读写时才发现（服务器关连接或者回落到网站）。健康检查读状态行，能发现这种情况。
 - 整个过程在 Tunnel 的 10 秒拨号时限里。
 
@@ -126,7 +126,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolve → Happy Eyeballs，d
 | 问题 | 做法 |
 |---|---|
 | 请求头里的地址 | 建通道那个 flow 的目标（`Node::connect_packet` 多一个参数）。服务器按每个帧的地址发，但有的实现会看头里的地址，写 `0.0.0.0:0` 不保险 |
-| 帧 | `地址 Length(2) CRLF 数据`，一个 `send_to` 一个帧，超过 65535 字节的包丢掉（mihomo 会把大包拆成多个 8 KiB 的帧，那样就不是一个包了） |
+| 帧 | `地址 Length(2) CRLF 数据`，一个 `send_to` 一个帧，超过 65535 字节的包丢掉（不拆成多个帧：拆开就不是一个包了） |
 | 不等待的发送 | 发送端只有一个有界队列（64 个包）的发送端，`send_to` 加上帧头放进队列就返回，满了丢这个包、返回 `WouldBlock`。个数要接得住一阵突发：映射的任务一口气处理完一批包，才轮到收包任务去写 |
 | 预算 | 排队的包要算 `udp-buffer`。`Held`（数据 + 预算）挪到了 `dial`，`PacketSend::send_to` 按值接收它：direct、socks 发完就还，trojan 连同预算一起放进队列，写完才还。不在 send_to 里再申请一次：预算紧时第二次申请可能一直失败。客户端发来的包在复制时数据前面留出 64 字节的空位（`dial::HEADROOM`），trojan 的帧头、socks5 的 UDP 包头都原地加在前面（`Held::prepend`），数据不再复制，通道也不用留一块拼包的大缓冲。64 字节够放 IP 和 56 字节以内的域名目标（fake-ip 还原出的域名很常见），更长的域名挪一次数据；不预留到最长的 263 字节：空位不算预算，队列满时加起来不少。预算管到包被 TLS / ws 层接受为止，之后积压在它们的缓冲里算连接的成本（architecture.md 第 6 节） |
 | 谁来写 | **不另起写任务。** 接收端拥有整条流，`ready()` 同时推进"把队列里的帧写进流"和"读帧"（见下面的三条约定）。映射的收包任务在 `ready()` 和最多 32 次 `try_recv` 之间循环，写也就一直有人推进。写失败时 `ready()` 返回错误 → 映射删掉通道，即使对方一个字节都没回。不用登记任务、不用 abort，两端 drop 时一切跟着结束 |
@@ -161,4 +161,4 @@ Node(trojan) ─ server.rs: 连到节点（server-resolve → Happy Eyeballs，d
 
 还没有的：https 健康检查经过 trojan 的端到端测试（内层测试站要用内置根证书信任，本机测不了，需要时加一个测试用的注入口）。
 
-互操作测试（手动，不进 `cargo test`）：用 sing-box（`.tmp/sing-box` 源码编出来）的 trojan + ws + tls 和纯 trojan + tls 两个入站做对端，scepter 的 socks 入站接 trojan 出站，经过它们下载 20 MB 文件、TCP echo 双向 20 MB（校验内容），UDP 发 0、1、1200、8000、9000 字节的包。2026-11-30 在 macOS 本机全部通过（TCP 约 500–750 MB/s）。
+互操作测试（手动，不进 `cargo test`）：用一个独立实现的 trojan 服务端（trojan + ws + tls、纯 trojan + tls 两个入站）做对端，scepter 的 socks 入站接 trojan 出站，经过它们下载 20 MB 文件、TCP echo 双向 20 MB（校验内容），UDP 发 0、1、1200、8000、9000 字节的包。2026-11-30 在 macOS 本机全部通过（TCP 约 500–750 MB/s）。

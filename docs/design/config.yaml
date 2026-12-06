@@ -35,7 +35,7 @@ dns:
   #    解析也附带 inbound（连接或查询从哪个入站进来）；node 和健康检查是内核自己在问，没有入站
   rules:
     - match: { rule-set: geosite:private }
-      server: local             # 局域网域名要真实 IP（相当于 mihomo 的 fake-ip-filter）
+      server: local             # 局域网域名要真实 IP（不分配 fake-ip）
     - match: { purpose: node }  # 代理节点解析自己（没写 server-resolve 时）。要放在 geosite 这些宽规则前面：
       server: local             # 节点域名命中走代理的 remote 的话，remote 又要经过这个节点，加载时报环
     - match: { inbound: tun-in, purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
@@ -151,7 +151,7 @@ outbounds:
       reuse: same-upstream      # 连接上已经有 IP 时怎么办：
                                 #   same-upstream：之前那个 IP 和这次要问的是同一个服务器 → 直接用
                                 #   always：有 IP 就直接用
-                                #   never：总是重新解析（mihomo 目前的 TCP 行为）
+                                #   never：总是重新解析
 
   - tag: proxy-a
     type: vless
@@ -212,7 +212,7 @@ providers:
   - tag: sub1
     url: https://example.com/sub
     interval: 1h
-    format: auto                # 自家格式 / clash yaml / base64 链接，统一转成自家格式
+    format: auto                # 自家格式 / 其他 YAML 格式 / base64 链接，统一转成自家格式
     drop: { name: "剩余|过期|官网" }   # 加载时丢弃的条目（结构同 members 的查询）
   - tag: sub2
     url: https://example.com/sub2

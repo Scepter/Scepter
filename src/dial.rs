@@ -248,7 +248,7 @@ pub fn with_scratch<R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
     })
 }
 
-/// TCP keepalive：空闲多久开始探测、探测间隔（和 sing-box 的默认值一样）。
+/// TCP keepalive：空闲多久开始探测、探测间隔。
 /// 对方断电、NAT 表过期这类没有 FIN 的断开，靠它在十几分钟内发现，连接名额不会一直被占着。
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(5 * 60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(75);

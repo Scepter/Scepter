@@ -1,6 +1,6 @@
 //! Windows：用 IP Helper 改路由、监控默认网卡，用 IP_UNICAST_IF 绑网卡，用 WFP 放行和拦截（[`wfp`]）。
 //!
-//! 自动路由和 sing-box 一样：0.0.0.0/0、::/0 直接挂在 TUN 上（没有下一跳），路由和网卡的跃点数都是 0，
+//! 自动路由：0.0.0.0/0、::/0 直接挂在 TUN 上（没有下一跳），路由和网卡的跃点数都是 0，
 //! 比物理网卡的默认路由优先。本机网段的路由更具体，照常走物理网卡。网卡关掉时这些路由跟着消失。
 
 mod wfp;
@@ -244,7 +244,7 @@ unsafe extern "system" fn notified<T>(
     notify.notify_one();
 }
 
-/// 读当前的默认网卡和本机网段。默认网卡和 sing-box 一样挑：
+/// 读当前的默认网卡和本机网段。默认网卡这样挑：
 /// 有默认路由、已连接的网卡里，路由跃点数 + 网卡跃点数最小的那块。
 pub fn scan(tun: u32) -> io::Result<Interfaces> {
     let mut table = null_mut();
@@ -296,7 +296,7 @@ pub fn scan(tun: u32) -> io::Result<Interfaces> {
 
 /// 让 socket 发的每种 IP（true 是 IPv6）只从对应的网卡发出，None 是这种不绑。
 /// 每种 IP 各设各的，双栈 socket 上 IPv4 的选项管发往 IPv4 地址的包。网卡关了 IPv6 时，
-/// IPv6 的选项会设置失败（mihomo 也遇到过），调用方退回只有 IPv4 的 socket。
+/// IPv6 的选项会设置失败，调用方退回只有 IPv4 的 socket。
 pub fn bind(socket: &SockRef<'_>, binds: &[(bool, Option<u32>)]) -> io::Result<()> {
     for &(v6, index) in binds {
         let Some(index) = index else { continue };

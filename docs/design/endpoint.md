@@ -1,22 +1,23 @@
 # Endpoint（WireGuard 等三层端点）
 
-状态：B1a、B1b、B2 已实现（`outbound/wireguard.rs` 端点运行时、`inbound/tun/through.rs` TUN 的 TCP 包级直通、`outbound/wgstack.rs` 非 TUN 来源 TCP 的用户态栈（smoltcp）、`outbound/wgaccept.rs` 对端主动访问）。已和 sing-box 的 WireGuard 端点互通：出站 UDP、出站 TCP（1 MB 往返校验）、对端主动访问的 TCP / UDP。B2 这一版只接受发给端点自己内层地址的 flow（再用 `override` 转到本机、局域网服务）；拿端点当出口转发到别的地址还没做。内层 UDP 不分片（超过 MTU 丢）。隧道里回来的路径 MTU 错误（Fragmentation Needed、Packet Too Big）按引用的原包找到 TUN 直通的 TCP 连接，换回客户端的样子写回网卡；用户态栈（smoltcp）不做路径 MTU 发现，UDP 通道也不回传 ICMP 错误。
+状态：B1a、B1b、B2 已实现（`outbound/wireguard.rs` 端点运行时、`inbound/tun/through.rs` TUN 的 TCP 包级直通、`outbound/wgstack.rs` 非 TUN 来源 TCP 的用户态栈（smoltcp）、`outbound/wgaccept.rs` 对端主动访问）。已和一个独立实现的 WireGuard 端点互通：出站 UDP、出站 TCP（1 MB 往返校验）、对端主动访问的 TCP / UDP。B2 这一版只接受发给端点自己内层地址的 flow（再用 `override` 转到本机、局域网服务）；拿端点当出口转发到别的地址还没做。内层 UDP 不分片（超过 MTU 丢）。隧道里回来的路径 MTU 错误（Fragmentation Needed、Packet Too Big）按引用的原包找到 TUN 直通的 TCP 连接，换回客户端的样子写回网卡；用户态栈（smoltcp）不做路径 MTU 发现，UDP 通道也不回传 ICMP 错误。
 
 实现上和 boringtun device 一致的两点：所有握手包先过一个整个运行共用的限速器（每秒 100 个后要求 cookie），对端主动的握手按公钥认出对端（不挨个对端试）；发出的明文补零到 16 字节的倍数（不超过 MTU）。
 
 普通出站（socks、trojan）是**连接级**的：客户端发起一条连接或一个 UDP flow，出站替它连到目标，只有客户端能发起。WireGuard 这类是**三层的**：它收发的是任意 IP 包，自己有内层地址，对端也可以主动发流量过来。这篇定下这类东西在 scepter 里叫什么、怎么配、流量怎么走。
 
-术语：**endpoint**，可收发内层 IP 流量的网络端点。第一个是 WireGuard，以后可能有 Tailscale。
+术语：**endpoint**，可收发内层 IP 流量的网络端点。第一个是 WireGuard，以后可能还有别的。
 
 ---
 
-## 1. 别人怎么做
+## 1. 几种做法
 
-| | 做法 |
-|---|---|
-| sing-box | 顶层 `endpoints`，独立注册和生命周期。`Endpoint` 接口包含 `Outbound`：路由、分组都能用它的 tag 当出站；对端发来的连接打上它的 tag 当入站交给路由。WireGuard 的用户态栈是 `tun.Go`（`system: true` 时另建系统网卡）。新版加了包级路径：TUN 的首包判给 endpoint 后，IP 包经过地址转换直接交给 WireGuard（`JudgeFlow`、`WritePackets`，sing-tun 的 `Port` / `Return`），不经过用户态 TCP 栈 |
-| mihomo | WireGuard 只当出站：`DialContext` / `ListenPacketContext` 下面接用户态 IP 栈（gVisor 或 mips）。说明"只能出站"是一个完整可用的阶段 |
-| Rust 参考 | meow-rs：vendored BoringTun 的 Noise + smoltcp 栈（`meow-wgstack`），双向缓冲各 64 KiB（经代理时）到 4 MiB；concord：gotatun（Mullvad 维护的 Cloudflare BoringTun 分支）接自己的 netstack |
+- **只当出站**：拨号和 UDP 下面接一个用户态 IP 栈。这已经是一个完整可用的阶段。
+- **单独的一类配置**：顶层 `endpoints`，独立注册和生命周期。它同时是出站：路由、分组都能用它的 tag；对端发来的连接打上它的 tag 当入站交给路由。
+- **包级路径**：TUN 的首包判给 endpoint 后，IP 包经过地址转换直接交给 WireGuard，不经过用户态 TCP 栈。
+- **用户态栈的组成**：Noise 协议用 BoringTun，TCP 用 smoltcp，缓冲大小由调用方给。
+
+scepter 三样都要，分阶段做（第 8 节）。
 
 ## 2. "双向"拆成三件事
 
@@ -61,7 +62,7 @@ route:
   final: direct
 ```
 
-**命名。** `endpoints:` 和 sing-box 一致；`interfaces:` 会让人以为一定建系统网卡，`tunnels:` 和内核的 `Tunnel` 重名，`subnets:` 表达不了单主机对端。准入字段叫 `accept:`（第 6 节）：只约束对端**主动新建**的 flow，`ingress` 容易被理解成回包也要准入。
+**命名。** 叫 `endpoints:`；`interfaces:` 会让人以为一定建系统网卡，`tunnels:` 和内核的 `Tunnel` 重名，`subnets:` 表达不了单主机对端。准入字段叫 `accept:`（第 6 节）：只约束对端**主动新建**的 flow，`ingress` 容易被理解成回包也要准入。
 
 **三层决定互相独立：** scepter 的路由规则决定走不走 `office-wg`；endpoint 按**真实内层目标 IP** 最长前缀选对端（没有匹配的对端就报"没有路由"，不退到 direct；`allowed-ips: 0.0.0.0/0` 也只影响这一层）；系统决定加密后的 UDP 怎么到 `wg.example.net`。反方向：内层源地址按全部对端的 `allowed-ips` 做最长前缀匹配，**匹配到的对端必须就是认证的这个对端**（A 配 `/8`、B 配其中的 `/24` 时，A 发来的源地址落在那个 `/24` 里的包要丢掉，只查"属于 A 的某个前缀"会放过它）。这个检查在查回包、`accept` 之前。第一版只支持主配置里的静态对端，不同对端声明完全相同的前缀时报错。
 
@@ -132,4 +133,4 @@ route:
 | **B1a：TUN → WireGuard 直通**（iOS 主路径） | 顶层 `endpoints:`、单运行时、受保护的外层 UDP；TUN 的 TCP SYN、UDP 首包、Echo 判给它时走包级直通，含有界的 DNS 等待、双向转换、MTU、连接表；已有 flow 的回包可用，对端主动的新 flow 默认不收 | A1 的首包判决骨架（[icmp.md](icmp.md)）；WireGuard 设备本身可以并行开发。**不依赖用户态 TCP 栈** | 真机对比 footprint、CPU、吞吐、直通命中率，用现有的 fake-ip 范本；重传、半关闭（客户端发 FIN 后仍能收到完整响应）、端口冲突、PMTU（大响应、ICMP 错误归属）、关闭后迟到的包、`allowed-ips` 重叠时的源地址校验。**发布前必须有 fake-ip 的异步目标解析和 MTU 处理**。示例里 DNS 的 `detour: office-wg` 要到 B1b 才能用 |
 | **B1b：用户态栈** | 按需启动、小缓冲的用户态栈：socks / direct 入站、必须先读字节流的 TUN TCP、DNS detour、健康检查；和 B1a 共用设备、身份、端口分配 | B1a 的运行时 | 总缓冲有上限；DNS 引导不成环；包 / socket 回包分派正确。**对外宣称"WireGuard 可以当通用出站"要等 B1b**；只有 B1a 时，字节流来源选到它明确报错 |
 | **B2：受控双向** | `listen-port`、`accept`（路由前、不受模式影响）、以 tag / 对端身份进入路由、用户态 accept、回包原路返回 | B1a 的反向分派、B1b | 回包和主动新建分清；切模式不扩大准入；同 endpoint 回环；同地址不同对端不串；对端撤销、换网、停止都收干净 |
-| 以后 | Tailscale（控制面、ACL、子网发布 / exit node）、系统网卡模式、外层 detour、provider 热替换 | | 各自的生命周期和权限 |
+| 以后 | 带控制面的覆盖网络（ACL、子网发布 / exit node）、系统网卡模式、外层 detour、provider 热替换 | | 各自的生命周期和权限 |

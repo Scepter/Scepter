@@ -575,7 +575,7 @@ mod tests {
         );
     }
 
-    /// RFC 9369 附录 A.1 的 v2 密钥（和 v1 同一个目标连接 ID），数值取自 quic-go 的测试。
+    /// RFC 9369 附录 A.1 的 v2 密钥（和 v1 同一个目标连接 ID）。
     #[test]
     fn rfc9369_keys() {
         let dcid = unhex("8394c8f03e515708");

@@ -16,7 +16,7 @@
 
 ## 2. 为什么这样设计
 
-mihomo 的做法：provider 是一个独立概念，里面装着一批节点，分组用 `use:` 引用它。这样，出站就有了两种来源，引用方式也不一样，口径不统一。
+如果把 provider 做成一个独立概念（里面装着一批节点，分组用单独的字段引用它），出站就有了两种来源，引用方式也不一样，口径不统一。
 
 新设计：运行时只有**一份**出站列表、**一份**入站列表，provider 只是条目上的一个属性。
 
@@ -29,7 +29,7 @@ mihomo 的做法：provider 是一个独立概念，里面装着一批节点，�
                     └──────────────┘
 ```
 
-分组以前写的 `use: [sub1]`，现在只是一个查询条件 `{ from: sub1 }`，不再需要单独的概念。
+分组引用订阅只是一个查询条件 `{ from: sub1 }`，不需要单独的概念。
 
 ---
 
@@ -49,7 +49,7 @@ providers:
 | `tag` | provider 的名字。不能包含 `/`，也不能叫 `config`（保留名，见第 6 节） |
 | `url` / `path` | 远程地址或本地文件 |
 | `interval` | 刷新间隔 |
-| `format` | 片段的格式（自家格式 / clash yaml / base64 链接…），内核统一转换成自家格式 |
+| `format` | 片段的格式（自家格式 / 其他 YAML 格式 / base64 链接…），内核统一转换成自家格式 |
 | `drop` | 加载时直接丢弃的条目，结构与第 6 节的查询相同（不含 `from`） |
 
 provider 取回的片段（经过 `format` 转换后）就是主配置的一个子集：
@@ -198,22 +198,20 @@ members:
 members: [香港自动, 日本自动, direct]
 ```
 
-### 6.4 与 mihomo 对比
+### 6.4 常见需求的写法
 
-mihomo 一直在堆字段：`proxies`、`use`、`filter`、`exclude-filter`、`exclude-type`、`include-all`、`include-all-proxies`、`include-all-providers`，一共 8 个。
+所有需求都用 `members` 里的一项表达，不为每种需求单独加字段。
 
-| 需求 | mihomo | 新设计 |
-|---|---|---|
-| 点名 | `proxies: [...]` | `- my-vps` |
-| 引入订阅 | `use: [sub1]` | `- { from: sub1 }` |
-| 订阅 + 筛选 | `use` + `filter` | `- { from: sub1, name: ... }` |
-| 包含手写节点 | `include-all-proxies` | `- { from: config }` |
-| 全部 | `include-all` | `- {}` |
-| 排除 | `exclude-filter` / `exclude-type`（对所有成员生效，而 `filter` 只对 provider 节点生效，口径不一） | `not:`，只作用于本项，对所有来源统一 |
-| 不同订阅用不同条件 | 做不到，只能拆成多个分组 | 多写几项 |
-| 去掉订阅里的信息节点 | provider 上的 `exclude-filter` | provider 上的 `drop` |
-
-源码位置：`adapter/outboundgroup/parser.go` 第 84–115 行。
+| 需求 | 写法 |
+|---|---|
+| 点名 | `- my-vps` |
+| 引入订阅 | `- { from: sub1 }` |
+| 订阅 + 筛选 | `- { from: sub1, name: ... }` |
+| 包含手写节点 | `- { from: config }` |
+| 全部 | `- {}` |
+| 排除 | `not:`，只作用于本项，对所有来源统一 |
+| 不同订阅用不同条件 | 多写几项，不用拆成多个分组 |
+| 去掉订阅里的信息节点 | provider 上的 `drop` |
 
 ### 6.5 暂不加入：正则简写
 
@@ -229,17 +227,15 @@ members:
 
 ---
 
-## 7. 名字冲突：与 mihomo 的对比
+## 7. 名字冲突
 
-| 情况 | mihomo | 新设计 |
-|---|---|---|
-| 手写节点、分组之间重名 | 报错 | 报错 |
-| 配置中点名 provider 里的节点 | 不能（分组的 `proxies:` 查不到） | 不能 |
-| 同一个 provider 内重名 | 悄悄只保留第一个 | 拒绝这次更新并报错（第 8 节） |
-| 不同 provider 之间、provider 与手写之间重名 | 不检查；selector 按名字找，**后一个永远选不到** | 允许；id 不同，可以分别选中 |
-| 绕过重名的办法 | `override.additional-prefix` 给节点改名 | 不需要 |
-
-源码位置：`config/config.go`（手写重名检查）、`adapter/outboundgroup/parser.go`（`getProxies`）、`adapter/provider/provider.go`（provider 内去重）、`adapter/outboundgroup/selector.go`（`Set` 按名字匹配）。
+| 情况 | 处理 |
+|---|---|
+| 手写节点、分组之间重名 | 报错 |
+| 配置中点名 provider 里的节点 | 不能 |
+| 同一个 provider 内重名 | 拒绝这次更新并报错（第 8 节），不悄悄只保留第一个 |
+| 不同 provider 之间、provider 与手写之间重名 | 允许；id 不同，可以分别选中（只按名字找的话，后一个永远选不到） |
+| 绕过重名的办法 | 不需要给节点改名 |
 
 ---
 
@@ -291,4 +287,4 @@ provider 取回的数据不合法时，内核**不尝试修复**，而是**拒�
 1. **入站 provider。** 第一版不支持（第 3 节）。要支持时，先定清楚哪些入站变化能原子替换（监听地址不变时复用旧的监听？增删入站怎么办？TUN 不支持？）。粒度上，服务端真正需要的往往是"用户列表"（例如由面板下发），而不是整个入站。到时候可能要增加更细的粒度，比如只允许 provider 提供某个入站的 `users`。
 2. **本地覆盖规则的语法。** 也就是第 9 节第 3 条提到的统一调整。
 3. **查询字段是否需要扩展。** 目前只有 `from`、`name`、`type`、`not`。以后可能需要按地区、自定义标签等筛选。
-4. **保留名 `config` 是否合适。** mihomo 用的是 `default`。
+4. **保留名 `config` 是否合适。** 另一个候选是 `default`。

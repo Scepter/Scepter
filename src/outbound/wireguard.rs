@@ -851,7 +851,7 @@ impl Running {
         let to = peer.addr()?;
         let mut session = peer.session.lock().unwrap_or_else(|e| e.into_inner());
         let (tunn, buf, pad) = &mut *session;
-        // 明文补零到 16 字节的倍数（WireGuard 白皮书 5.4.6，Linux、wireguard-go 都这么做），不暴露内层包长。
+        // 明文补零到 16 字节的倍数（WireGuard 白皮书 5.4.6），不暴露内层包长。
         // 不超过 MTU；接收方按 IP 头里的长度截掉。超过 MTU 的（调用方该拦住的）原样发
         let n = packet.len();
         let padded = if n < self.mtu {

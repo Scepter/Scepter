@@ -43,7 +43,7 @@ xcrun devicectl device copy to --device '<UDID>' \
 
 ## 验证 IPv4 直连和系统 DNS
 
-1. iOS 同时只能连接一个 VPN。先断开 Shadowrocket 等其他 VPN，再在 Scepter 点「启动」。首次启动时允许系统添加 VPN 配置，等状态变为「已连接」。
+1. iOS 同时只能连接一个 VPN。先断开其他 VPN，再在 Scepter 点「启动」。首次启动时允许系统添加 VPN 配置，等状态变为「已连接」。
 2. 在真机上用 Safari 打开 `http://1.1.1.1/cdn-cgi/trace`，确认页面显示 `ip=` 等字段。再打开一个 DNS 尚未缓存的域名，触发系统 DNS 查询。
 3. 打开「日志」的「实时」，对照请求时间核对以下片段（隧道的启动、停止在「文件」里）。直连 TCP 行的目标应为 `1.1.1.1`。
    「连接」页里能看到同样的连接：命中的规则、出站链和字节数。
@@ -63,7 +63,7 @@ xcrun devicectl device copy from --device '<UDID>' \
   --source Library/Scepter/scepter.log --destination ./scepter.log
 ```
 
-真机已验证 iOS Network Extension 的 `system` 栈可用，转发用的 TCP 监听必须通过 `IP_BOUND_IF` 绑定到 utun（同 sing-tun 的 `ForwarderBindInterface`），否则改写后的 SYN 得不到回应。
+真机已验证 iOS Network Extension 的 `system` 栈可用，转发用的 TCP 监听必须通过 `IP_BOUND_IF` 绑定到 utun，否则改写后的 SYN 得不到回应。
 
 ## 已知缺陷：只配 IPv4 时 IPv6 绕过隧道
 

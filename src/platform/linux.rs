@@ -1,4 +1,4 @@
-//! Linux：策略路由（ip rule）+ 单独的路由表，做法和 sing-box 一样；系统 DNS 交给 systemd-resolved。
+//! Linux：策略路由（ip rule）+ 单独的路由表；系统 DNS 交给 systemd-resolved。
 //!
 //! 防回环不用挑网卡：内核自己的 socket 打上标记 [`MARK`]，第一条规则让带标记的包跳过 TUN 的规则，
 //! 照常查 main 表，新连接自然走新的默认网卡。监控（[`Network::watch`]）只为了在默认网卡换了时
@@ -46,9 +46,9 @@ use super::route_ranges;
 use crate::config::{TunConfig, tun_peer};
 use crate::dial::Protect;
 
-/// 内核自己的 socket 打的标记（同 sing-box 的默认值）。
+/// 内核自己的 socket 打的标记。
 const MARK: u32 = 0x2022;
-/// 指向 TUN 的路由放在这张表里（同 sing-box 的默认值）。
+/// 指向 TUN 的路由放在这张表里。
 const TABLE: u32 = 2022;
 /// 第一条规则的优先级。系统自带的规则是 0（local）、32766（main）、32767（default）。
 const PRIORITY: u32 = 9000;

@@ -415,7 +415,7 @@ pub(crate) fn parse_keyword(s: &str) -> anyhow::Result<String> {
     Ok(s.to_ascii_lowercase())
 }
 
-/// 通配符：`*` 匹配任意多个（包括零个）字符，`?` 匹配一个字符，都可以跨过点；要匹配整个域名（同 mihomo）。
+/// 通配符：`*` 匹配任意多个（包括零个）字符，`?` 匹配一个字符，都可以跨过点；要匹配整个域名。
 /// 所以 `*.example.com` 命中 `a.example.com`、`a.b.example.com`，不命中 `example.com`（模式里还有一个点）。
 pub(crate) struct Wildcard(Vec<u8>);
 

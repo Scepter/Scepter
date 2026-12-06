@@ -8,13 +8,13 @@ ICMP 只会从 TUN 进来：socks5 只有 CONNECT 和 UDP ASSOCIATE，direct 入
 
 ---
 
-## 1. 别人怎么做
+## 1. 取舍
 
-| | 做法 | 要注意的 |
-|---|---|---|
-| sing-box | 规则条件 `network: icmp`；TUN 的首包进 `PreMatch`，端口当成 0；选到能转发包的出口（direct 的 ping 端口、WireGuard、tailscale）就按 flow 转发 IP 包；`reject` 对 Echo 回主机/地址不可达，`drop` 静默，`reply` 在本地回 Echo Reply | 选到不支持 ICMP 的出口时可能落到底层栈**本地回答** Echo：ping 通不代表远端可达 |
-| sing-tun | direct 的 ping：Darwin / iOS 用非特权 `SOCK_DGRAM` + `IPPROTO_ICMP`；Linux 先试 raw，没权限再试 datagram；Windows 用 raw IP listener。flow 按（源 IP、目标 IP、Echo ID）记，处理系统改写 Echo ID。空闲 10 秒、最多 1024 个是 sing-box 传给 direct ping 端口的参数 | 选中包级出口时，fake-ip 若没有预先解析好的同族地址会直接拒绝（要用户另配 `resolve` 动作）；"自动补查目标再转发"是 scepter 的做法 |
-| mihomo | TUN 的 ICMP 不走代理规则：fake-ip、TUN 自己的网段、关了转发时本地假回答，其他直接从本机 ping | ping 结果和流量实际走哪里无关 |
+| 做法 | 问题 |
+|---|---|
+| 选到不支持 ICMP 的出口时，由底层协议栈在**本地回答** Echo | ping 通不代表远端可达 |
+| ICMP 不走路由规则：fake-ip、TUN 自己的网段本地假回答，其他直接从本机 ping | ping 结果和流量实际走哪里无关 |
+| 包级出口遇到 fake-ip 时，没有预先解析好的同族地址就直接拒绝 | 要用户另配 `resolve` 动作。scepter 改成自动补查目标再转发 |
 
 **scepter 的承诺：转发的 Echo，只有收到远端真实的回复才告诉客户端成功。** 不在本地假回答（以后真要，作为一个显式的动作加，比如 `reject: reply`）。
 
@@ -72,7 +72,7 @@ route:
 
 | 平台 | 做法 | 状态 |
 |---|---|---|
-| macOS / iOS | 非特权 `SOCK_DGRAM` + `IPPROTO_ICMP` / `IPPROTO_ICMPV6`（Apple 的 SimplePing 就是这样，也适用于 iOS）。sing-tun 记录过 macOS Network Extension 里 connected socket 写入可能 `EPIPE`，优先用不连接的收发 | 有可行的 API，**iOS NE 里待真机验收**：IPv4/IPv6、全隧道路由下请求不会绕回 `packetFlow`、Wi-Fi 换蜂窝 |
+| macOS / iOS | 非特权 `SOCK_DGRAM` + `IPPROTO_ICMP` / `IPPROTO_ICMPV6`（Apple 的 SimplePing 就是这样，也适用于 iOS）。macOS Network Extension 里 connected socket 写入可能 `EPIPE`，优先用不连接的收发 | 有可行的 API，**iOS NE 里待真机验收**：IPv4/IPv6、全隧道路由下请求不会绕回 `packetFlow`、Wi-Fi 换蜂窝 |
 | Linux | 同上，受 `ping_group_range` 和进程组限制；raw socket 要 `CAP_NET_RAW` | 运行时检查权限，不够就记明确原因、回不可达；不替用户改 sysctl |
 | Windows | IP Helper：`IcmpSendEcho2Ex`（IPv4，可指定源地址）、`Icmp6SendEcho2`（IPv6，异步） | 要从物理网卡发出（Wintun 默认路由下实测去向），等待、超时、取消期间原生缓冲由后端管 |
 
@@ -92,7 +92,7 @@ Echo 没有协议栈可以交，只能在包这一层处理：第一个包路由
 | 只缺 DNS（fake-ip 换回域名后遇到 `ip-cidr`；或者已经选定 WireGuard、只缺真实目标 IP） | **扣住首包，异步接着判**：保留规则位置、改过的 metadata、已有的解析结果。不能跳过还没判出来的 `ip-cidr` 去用后面的规则；已经选定出口、只缺目标 IP 的，只解析目标，不重新匹配、不重新选组 |
 | 确实要字节流（以后要读 TLS ClientHello 的规则） | TCP 交给系统栈，把模式快照和**续判状态**（规则位置、改过的 metadata）随转换表交给 accept，accept 读到数据后接着判、完成第一次 `pick`；系统栈回了 SYN-ACK，这条连接就固定走字节流路径 |
 
-fake-ip 下不能"缺 DNS 就回落到 accept"：iOS 范本默认给普通域名发假 IP，回落的话主路径恰好绕开了最常见的流量。sing-box 的 `PreMatch` 本身同步，但 sing-tun 会有界地暂存首包、合并同一 flow 的后续包，在单独的任务里判，再把结果交回来；不过它在 fake-ip 缺同族地址时是拒绝，不补查（见第 1 节）。
+fake-ip 下不能"缺 DNS 就回落到 accept"：iOS 范本默认给普通域名发假 IP，回落的话主路径恰好绕开了最常见的流量。所以要有界地暂存首包、合并同一 flow 的后续包，在单独的任务里接着判，再把结果交回来；fake-ip 缺同族地址时补查，不直接拒绝（见第 1 节）。
 
 **一致性约定：**
 

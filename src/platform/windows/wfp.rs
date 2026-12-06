@@ -1,4 +1,4 @@
-//! Windows 筛选平台（WFP，Windows 防火墙底下那一层）上的规则，做法和 sing-box 一样。
+//! Windows 筛选平台（WFP，Windows 防火墙底下那一层）上的规则。
 //!
 //! - 总是：放行本程序在 TUN 上接受连接。system 栈的 TCP 监听在网卡地址上，
 //!   Windows 防火墙默认会拦（或者弹窗问用户）。

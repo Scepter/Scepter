@@ -426,7 +426,7 @@ fn ws_request(config: &WsConfig, server_name: &str) -> anyhow::Result<ws::Reques
             }
             host.clone()
         }
-        // IPv6 要加方括号；不带端口（同 mihomo）。默认值也要检查：不开 TLS 时 server 的主机名没经过 TLS 名字的检查
+        // IPv6 要加方括号；不带端口。默认值也要检查：不开 TLS 时 server 的主机名没经过 TLS 名字的检查
         None => {
             let host = if server_name.contains(':') {
                 format!("[{server_name}]")
@@ -490,7 +490,7 @@ fn early_data(config: &WsConfig, path: &str, host: &str) -> anyhow::Result<Optio
             if name.is_empty() || !name.bytes().all(is_token) {
                 bail!("early-data-header-name `{name}` 不合法");
             }
-            // Sec-WebSocket-Protocol 是 Xray 的约定，可以；别的握手自己的头不行
+            // Sec-WebSocket-Protocol 是 early data 的常见约定，可以；别的握手自己的头不行
             let reserved = [
                 "host",
                 "upgrade",

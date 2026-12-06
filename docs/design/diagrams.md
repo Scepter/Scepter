@@ -1,4 +1,4 @@
-# 流程图：mihomo 与新设计的对比
+# 流程图：两套 DNS 配置与新设计的对比
 
 配套文档：[README.md](README.md)　配置：[config.yaml](config.yaml)
 
@@ -6,11 +6,11 @@
 
 以下所有图都以"应用访问 `a.com`"为例。图里省略了"解析代理节点自身域名"这一步，因为两种设计在这一步上没有区别。
 
-mihomo 的行为对照的是源码：`tunnel/tunnel.go`（`preHandleMetadata`、`resolveMetadata`）和 `adapter/outbound/direct.go`。
+图 1、2 画的是 README 第 2 节说的做法：路由用一套 DNS 配置（路由 DNS），直连出站另用一套（直连 DNS），直连拨号时只传域名。
 
 ---
 
-## 图 1：mihomo · fake-ip
+## 图 1：两套配置 · fake-ip
 
 ```mermaid
 sequenceDiagram
@@ -18,8 +18,8 @@ sequenceDiagram
     participant App as 应用
     participant In as DNS 入站
     participant R as 路由
-    participant NS as nameserver<br/>(+policy)
-    participant DNS2 as direct-nameserver
+    participant NS as 路由 DNS<br/>(按域名分流)
+    participant DNS2 as 直连 DNS
     participant D as direct 出站
     participant P as 代理出站
 
@@ -50,11 +50,11 @@ sequenceDiagram
 **要点**
 
 - 在遇到 IP 规则之前就命中的连接，不会在本地解析。这一点和新设计一样。
-- 一旦走到 IP 规则并且结果是 direct，就会再解析一次。如果配置了 `direct-nameserver`，这次会问另一台服务器，IP 可能不一致。没配置时问的是同一台服务器，会命中缓存，IP 也一致。
+- 一旦走到 IP 规则并且结果是 direct，就会再解析一次。如果单独配置了直连 DNS，这次会问另一台服务器，IP 可能不一致。没配置时问的是同一台服务器，会命中缓存，IP 也一致。
 
 ---
 
-## 图 2：mihomo · real-ip（redir-host）
+## 图 2：两套配置 · real-ip
 
 ```mermaid
 sequenceDiagram
@@ -62,8 +62,8 @@ sequenceDiagram
     participant App as 应用
     participant In as DNS 入站
     participant R as 路由
-    participant NS as nameserver<br/>(+policy)
-    participant DNS2 as direct-nameserver
+    participant NS as 路由 DNS<br/>(按域名分流)
+    participant DNS2 as 直连 DNS
     participant D as direct 出站
     participant P as 代理出站
 
@@ -90,9 +90,9 @@ sequenceDiagram
 
 **要点**
 
-- 每个域名都会先由 nameserver 解析一次（这是 real-ip 本身决定的）。
+- 每个域名都会先由路由 DNS 解析一次（这是 real-ip 本身决定的）。
 - 走 direct 时还会再解析一次，问题和图 1 相同。
-- 来源记录：mihomo 不知道 1.1.1.1 是由哪台服务器解析出来的，所以 direct 出站也无法判断能不能复用。
+- 来源记录：这种做法不记 1.1.1.1 是由哪台服务器解析出来的，所以 direct 出站也无法判断能不能复用。
 
 ---
 
@@ -187,10 +187,10 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    subgraph M["mihomo（TCP）"]
+    subgraph M["两套配置（TCP）"]
         direction TB
         M1[收到连接] --> M2{有域名?}
-        M2 -- 有 --> M3[用 direct-nameserver<br/>重新解析域名]
+        M2 -- 有 --> M3[用直连 DNS<br/>重新解析域名]
         M2 -- 没有 --> M4[直接连 IP]
     end
 
@@ -210,7 +210,7 @@ flowchart LR
     end
 ```
 
-mihomo 的 UDP 路径稍微聪明一点：只有"连接上没有 IP"或"direct-nameserver 与 nameserver 不是同一个"时才重新解析。不过它比较的是两台服务器整体，而不是这个 IP 实际出自哪台服务器。
+这种做法在 UDP 上可以稍微聪明一点：只有"连接上没有 IP"或"直连 DNS 与路由 DNS 不是同一套"时才重新解析。不过比较的是两套配置整体，而不是这个 IP 实际出自哪台服务器。
 
 ---
 
@@ -218,16 +218,16 @@ mihomo 的 UDP 路径稍微聪明一点：只有"连接上没有 IP"或"direct-n
 
 "次数"指本地发起的解析；"缓存"表示第二次是同一台服务器，不会产生网络请求。
 
-| 模式 | 场景 | mihomo | 新设计（默认 `same-upstream`） |
+| 模式 | 场景 | 两套配置 | 新设计（默认 `same-upstream`） |
 |---|---|---|---|
 | fake-ip | 域名规则命中 → direct | 1 | 1 |
 | fake-ip | 域名规则命中 → 代理 | 0 | 0 |
-| fake-ip | IP 规则后 → direct | 2（配了 direct-nameserver 时 IP **可能不一致**；没配时第二次走缓存） | 1；只有给直连单独指定了服务器时才是 2 |
+| fake-ip | IP 规则后 → direct | 2（配了直连 DNS 时 IP **可能不一致**；没配时第二次走缓存） | 1；只有给直连单独指定了服务器时才是 2 |
 | fake-ip | IP 规则后 → 代理 | 1（白做） | 1（白做，无法避免） |
 | real-ip | → direct | 2（同上） | 1；只有给直连单独指定了服务器时才是 2 |
 | real-ip | → 代理 | 1（real-ip 本身决定） | 1（同左） |
 
 两者的差别集中在**"→ direct"这几行**：
 
-- mihomo：有没有二次解析、IP 是否一致，取决于两份配置是否碰巧一致。
+- 两套配置：有没有二次解析、IP 是否一致，取决于两份配置是否碰巧一致。
 - 新设计：只有一份分流表，并且记录了 IP 的来源。默认会复用；只有你明确要求时才会重新解析；设置 `reuse: always` 可以保证 IP 永远一致。

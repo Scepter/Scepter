@@ -146,7 +146,7 @@ outbounds:
 #   没有缓存时启动前下载，下载失败就启动失败；有缓存就直接用；运行中每 interval（默认 24h，最少 1h）刷新一次，
 #   刷新下来的新版本下次启动生效。下载默认直连，detour 可以指定经哪个节点或分组（docs/design/rule-set.md 7.4）
 # 文件是 YAML：第一行 rule-set-version: 1，下面 entries: 写同样的字段（通配符、正则加单引号）
-# mihomo 的 classical 名单内核不读，用 Worker 转换（docs/design/rule-set.md 第 10 节）
+# 逐行规则名单（DOMAIN-SUFFIX,a.com 这种）内核不读，用 Worker 转换（docs/design/rule-set.md 第 10 节）
 rule-sets:
   - tag: private
     inline:

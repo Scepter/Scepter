@@ -69,7 +69,7 @@ impl Instance {
 
         let mut tasks = spawn(&tunnel, servers);
         if let Some(network) = network {
-            // 默认网卡换了时关掉所有连接和 UDP 映射（同 sing-box）。监控出错不影响别的，只是不再重置
+            // 默认网卡换了时关掉所有连接和 UDP 映射。监控出错不影响别的，只是不再重置
             let tunnel_ = tunnel.clone();
             tasks.spawn(tunnel.track(async move {
                 if let Err(e) = network.watch(|| tunnel_.reset()).await {

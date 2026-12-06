@@ -67,7 +67,7 @@ use crate::ruleset::{RuleSet, RuleSets};
 use crate::session::Address;
 use crate::transport::tls;
 
-/// 拨号前解析时，一种记录查到后再等另一种多久。mihomo 等 AAAA 100ms，RFC 8305 的 Resolution Delay 是 50ms。
+/// 拨号前解析时，一种记录查到后再等另一种多久。RFC 8305 的 Resolution Delay 是 50ms。
 pub const LATE_FAMILY_WAIT: Duration = Duration::from_millis(50);
 /// 一个查询从排队到收到应答最多多久。名额满了排队的时间也算在里面，
 /// 否则上游一直不回时，排在后面的查询会一直挂着。
@@ -1341,7 +1341,7 @@ where
     }
 }
 
-/// `client-subnet` 的写法：网段，或者 IP（IPv4 取 /24、IPv6 取 /56，和 sing-box 一样）。
+/// `client-subnet` 的写法：网段，或者 IP（IPv4 取 /24、IPv6 取 /56）。
 fn client_subnet(text: &str) -> anyhow::Result<ClientSubnet> {
     let net = match text.parse::<IpNet>() {
         Ok(net) => net,
