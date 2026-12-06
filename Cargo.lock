@@ -13,6 +13,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ahash"
+version = "0.8.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.4.3",
+ "once_cell",
+ "serde",
+ "version_check",
+ "zerocopy",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1235,6 +1249,18 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
  "memoffset",
 ]
 
@@ -2217,9 +2243,11 @@ dependencies = [
 
 [[package]]
 name = "tun-rs"
-version = "2.8.11"
-source = "git+https://github.com/Scepter/tun-rs.git?rev=2a08c00d5eba9e81b386ba5473018e94f57059bd#2a08c00d5eba9e81b386ba5473018e94f57059bd"
+version = "2.8.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "633810352a0700daad3d88e12c5bf54c115107d8d1af6c26aec7cdfd5bbf6ad4"
 dependencies = [
+ "ahash",
  "blocking",
  "bytes",
  "encoding_rs",
@@ -2229,7 +2257,7 @@ dependencies = [
  "libloading 0.9.0",
  "log",
  "netconfig-rs",
- "nix 0.31.3",
+ "nix 0.32.0",
  "route_manager",
  "scopeguard",
  "tokio",

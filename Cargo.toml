@@ -21,7 +21,7 @@ tokio-util = { version = "0.7.18", features = ["rt", "io"] }
 bytes = "1.12.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-tun-rs = { version = "2.8.11", features = ["async"] }
+tun-rs = { version = "2.8.20", features = ["async"] }
 # trojan 的 key（SHA224）
 sha2 = "0.10.9"
 # ws 握手：Sec-WebSocket-Accept（SHA1 + base64）；掩码和 nonce 用系统随机数
@@ -94,11 +94,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_System_Rpc",
 ] }
-
-
-[patch.crates-io]
-# Windows 上新加的地址不等重复地址检测（DAD），建好网卡就能监听；上游合并后删掉
-tun-rs = { git = "https://github.com/Scepter/tun-rs.git", rev = "2a08c00d5eba9e81b386ba5473018e94f57059bd" }
 
 [workspace]
 members = ["ffi"]
