@@ -174,7 +174,26 @@ QUIC 的其他参数：空闲超时 30 秒，保活 10 秒；包从 1200 字节�
 ## 7. 不做的
 
 - Brutal 下，被 pacing 挡住的那个包重发之前 quinn 不会生成下一个包，ACK 也要跟着等：上行限得很低、同时下载时下行会受影响。
-  要彻底解决得在 quinn-proto 组包之前做 pacing（改上游）。
+  ACK 会捎带在下一个包里，最多多等一个大包的发送时间（约 1.2KB ÷ `up`：10Mbps 约 1ms，1Mbps 约 10ms），只在上行占满时出现。
+  参考实现在组包之前判断 pacing，被挡住时仍单独发纯 ACK 包，没有这个问题。
+  quinn 自己也有同样的问题：0.11.19 里数据被 pacing 挡住时整轮发送停止，欠的 ACK 一起停；拥塞窗口满时 ACK 一直等到窗口打开。
+  RFC 9002 第 7 节规定纯 ACK 包不受拥塞控制。上游情况（2026-12 调研）：
+  - quinn-rs/quinn#3004（issue）和 #3013（PR，已批准未合并，基于 main）：拥塞窗口满时单独发纯 ACK 包，纯 ACK 包不受 pacing 限制。
+    只靠它不够：我们的令牌桶在 socket 里，拒掉的是 quinn 已组好的包，quinn 内部的豁免管不到。
+  - quinn 的 pacer 只按"窗口 / RTT"放行，控制器没法指定速率。内置 BBR 算了 `pacing_rate`，但只写进 qlog 的 `ControllerMetrics`，pacer 不用。
+  - #2543（开着，2026-04 起没动静）：`TransportConfig` 加三种 pacing 速率模式。维护者认为太多，建议只留一个"最低 pacing 速率"。
+    同一作者的 #2517、#2518、#2542 已关。
+  - #2556（已进 main）：`max_outgoing_bytes_per_second`，靠压窗口限速，不管节拍，对 Brutal 没用。
+  - #2286、#2323：低带宽下 pacer 突发太大。维护者愿意改，但更想要自动适应，不想加配置项。
+  - #2269：有人问能否内置 Brutal，维护者答复用控制器接口自己实现。
+  - main 已是 quinn-proto 0.12，新功能只进 0.12，0.11.x 只回移修复。
+
+  彻底解决需要两步：纯 ACK 豁免（#3013），再给 `Controller` 加一个默认返回 `None` 的 `pacing_rate()`，pacer 有值时按它放行。
+  然后把令牌桶从 socket 挪回 quinn 的 pacer。第二步要自己向上游提，动机写"让内置 BBR 的 pacing 速率生效"，带测试和测量数据。
+  不 fork 的原因：fork 要用 `[patch.crates-io]`，quinn 每次发版（尤其是安全修复）都得自己 rebase；quinn-proto 是 QUIC 状态机的核心，
+  落后于上游的风险比 tun-rs 大。另一个不改上游的办法：socket 收下包先排队，定时器按速率发，小包插队；
+  代价是 quinn 记的发送时间早于实际发出，RTT 偏大，而且 socket 要自己起一个任务。
+  计划：#3013 合并后向上游提 `pacing_rate()`，合并后升级到 0.12，删掉 socket 里的令牌桶。
 - 分片发送时每片复制一份，原包留到最后一片发出（积压时数据占两份内存，预算只算一份）。
 - FastOpen（不等 TCPResponse）、ECH、QUIC 的 Chrome 指纹、gecko 混淆、0-RTT、多条连接并发、半关闭时真发 FIN 的开关、`hop-interval` 的随机范围。
 - hysteria2 入站。
