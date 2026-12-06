@@ -382,6 +382,8 @@ pub enum OutboundConfig {
     Socks(Box<SocksOutboundConfig>),
     /// trojan，可以叠 WebSocket，见 docs/design/trojan.md。
     Trojan(Box<TrojanOutboundConfig>),
+    /// Hysteria 2（QUIC），见 docs/design/hysteria2.md。
+    Hysteria2(Box<Hysteria2OutboundConfig>),
     /// 手动选择的分组，见 docs/design/groups.md。
     Selector(SelectorConfig),
     /// 选延迟最低的成员。
@@ -463,6 +465,7 @@ impl OutboundConfig {
             OutboundConfig::Direct { tag, .. } => tag,
             OutboundConfig::Socks(c) => &c.tag,
             OutboundConfig::Trojan(c) => &c.tag,
+            OutboundConfig::Hysteria2(c) => &c.tag,
             OutboundConfig::Selector(c) => &c.tag,
             OutboundConfig::UrlTest(c)
             | OutboundConfig::Fallback(c)
@@ -477,6 +480,7 @@ impl OutboundConfig {
             OutboundConfig::Direct { .. } => "direct",
             OutboundConfig::Socks(_) => "socks",
             OutboundConfig::Trojan(_) => "trojan",
+            OutboundConfig::Hysteria2(_) => "hysteria2",
             OutboundConfig::Selector(_) => "selector",
             OutboundConfig::UrlTest(_) => "url-test",
             OutboundConfig::Fallback(_) => "fallback",
@@ -495,6 +499,7 @@ impl OutboundConfig {
             OutboundConfig::Direct { .. }
             | OutboundConfig::Socks(_)
             | OutboundConfig::Trojan(_)
+            | OutboundConfig::Hysteria2(_)
             | OutboundConfig::WireGuard(_) => None,
         }
     }
@@ -603,6 +608,89 @@ pub struct TrojanOutboundConfig {
     pub tls: Option<TlsConfig>,
     /// 不写就直接跑在（TLS 或裸的）流上。
     pub transport: Option<TransportConfig>,
+}
+
+/// hysteria2 出站，见 docs/design/hysteria2.md 第 1 节。
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Hysteria2OutboundConfig {
+    pub tag: String,
+    /// `host:port`。端口跳跃时这个端口也在跳跃的范围里。
+    pub server: String,
+    /// 同 trojan：`server` 是域名时用哪个 DNS 服务器解析它，不写时按分流表选。
+    pub server_resolve: Option<String>,
+    /// 认证用的密码（`Hysteria-Auth` 头）。
+    #[serde(deserialize_with = "secret")]
+    pub password: String,
+    /// 是否经过它转发 UDP。服务器不支持时也不能转发（认证时它会说）。
+    #[serde(default = "yes")]
+    pub udp: bool,
+    /// 上行带宽（`50 mbps`），写了且服务器同意时按它固定速率发（Brutal），不写用 BBR 自己探测。
+    #[serde(default, deserialize_with = "present_bandwidth")]
+    pub up: Option<u64>,
+    /// 下行带宽，告诉服务器按它发给我们；不写是 0（让服务器自己探测）。
+    #[serde(default, deserialize_with = "present_bandwidth")]
+    pub down: Option<u64>,
+    /// 端口跳跃：除了 `server` 的端口，还可以用哪些（`20000-50000`、`443,8443,9000-9100`）。
+    #[serde(default, deserialize_with = "present")]
+    pub hop_ports: Option<String>,
+    /// 多久换一次端口，默认 30s，最短 5s。只有写了 `hop-ports` 才能写。
+    #[serde(default, deserialize_with = "present_duration")]
+    pub hop_interval: Option<Duration>,
+    /// 混淆。不写就不混淆。
+    #[serde(default, deserialize_with = "present")]
+    pub obfs: Option<ObfsConfig>,
+    /// QUIC 的 TLS。不写用默认（内置根证书、校验 server 的主机名）。
+    #[serde(default, deserialize_with = "present")]
+    pub tls: Option<QuicTlsConfig>,
+}
+
+/// UDP 包的混淆。
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ObfsConfig {
+    /// 每个包加盐、异或（docs/design/hysteria2.md 第 1 节）。
+    Salamander {
+        #[serde(deserialize_with = "secret")]
+        password: String,
+    },
+}
+
+/// QUIC 的 TLS 设置：一定是 TLS 1.3、ALPN 一定是 h3，所以没有 `enabled`、`alpn`；
+/// 指纹、ECH 是 TCP 上的 ClientHello 才有的，这里也没有。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct QuicTlsConfig {
+    /// SNI 和证书校验用的名字，不写用 server 的主机名。
+    #[serde(default, deserialize_with = "present")]
+    pub server_name: Option<String>,
+    /// 不校验证书（写了 `pin-sha256` 时还是要对上它）。
+    #[serde(default, deserialize_with = "present")]
+    pub insecure: Option<bool>,
+    /// 只信任这些 CA（PEM 文本），代替内置的根证书。
+    #[serde(default, deserialize_with = "present")]
+    pub certificate: Option<String>,
+    /// 服务器证书（叶子，DER）的 SHA-256，十六进制，可以用 `:` 分隔。写了就必须对上。
+    #[serde(default, deserialize_with = "present")]
+    pub pin_sha256: Option<String>,
+}
+
+/// 不打印密码。
+impl fmt::Debug for Hysteria2OutboundConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hysteria2OutboundConfig")
+            .field("tag", &self.tag)
+            .field("server", &self.server)
+            .field("server_resolve", &self.server_resolve)
+            .field("udp", &self.udp)
+            .field("up", &self.up)
+            .field("down", &self.down)
+            .field("hop_ports", &self.hop_ports)
+            .field("hop_interval", &self.hop_interval)
+            .field("obfs", &self.obfs.is_some())
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
 }
 
 /// 不打印密码。
@@ -1173,6 +1261,9 @@ pub struct LimitsConfig {
     pub fake_ip: usize,
     /// real-ip 反查最多记多少个 IP，满了挤掉最早的。
     pub reverse_mapping: usize,
+    /// 每条 QUIC 连接（hysteria2）最多缓冲多少收到、应用还没读走的数据，发送方向还没确认的数据同样多；
+    /// 单个流是它的四分之一。也是吞吐的上限：窗口 / RTT。
+    pub quic_window: usize,
 }
 
 impl Default for LimitsConfig {
@@ -1189,6 +1280,7 @@ impl Default for LimitsConfig {
             probes: 4,
             fake_ip: 16384,
             reverse_mapping: 4096,
+            quic_window: 16 << 20,
         }
     }
 }
@@ -1216,6 +1308,8 @@ impl LimitsConfig {
             // 一条两三百字节；198.18.0.0/15 能放 31 轮，回收的旧地址很久后才会重发
             fake_ip: 4096,
             reverse_mapping: 1024,
+            // 100ms RTT 下约 300 Mbit/s；连接很少（一个节点一条），这是最坏情况的内存
+            quic_window: 4 << 20,
         }
     }
 }
@@ -1247,6 +1341,8 @@ struct LimitsInput {
     fake_ip: Option<usize>,
     #[serde(default, deserialize_with = "present")]
     reverse_mapping: Option<usize>,
+    #[serde(default, deserialize_with = "present_size")]
+    quic_window: Option<usize>,
 }
 
 impl From<LimitsInput> for LimitsConfig {
@@ -1271,6 +1367,7 @@ impl LimitsInput {
             probes: self.probes.unwrap_or(defaults.probes),
             fake_ip: self.fake_ip.unwrap_or(defaults.fake_ip),
             reverse_mapping: self.reverse_mapping.unwrap_or(defaults.reverse_mapping),
+            quic_window: self.quic_window.unwrap_or(defaults.quic_window),
         }
     }
 }
@@ -1311,6 +1408,46 @@ fn optional_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>
 
 fn optional_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     secret(d).map(Some)
+}
+
+fn present_bandwidth<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    // 不加单位的数字也读进来，报出和写错单位一样的错误（而不是"要字符串"）
+    let text = match serde_yaml_ng::Value::deserialize(d)? {
+        serde_yaml_ng::Value::String(text) => text,
+        serde_yaml_ng::Value::Number(n) => n.to_string(),
+        _ => return Err(D::Error::custom("带宽要写成 50 mbps、1 gbps 这样")),
+    };
+    parse_bandwidth(&text).map(Some).map_err(D::Error::custom)
+}
+
+/// 带宽写成 `50 mbps`、`1gbps`（比特每秒，十进制：1 mbps = 1 000 000 bit/s，单位不分大小写，数字和单位之间可以有空格），
+/// 换算成字节每秒。不认没有单位的数字：分不清是比特还是字节。
+pub fn parse_bandwidth(text: &str) -> anyhow::Result<u64> {
+    let lower = text.trim().to_ascii_lowercase();
+    let split = lower
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(lower.len());
+    let (number, unit) = lower.split_at(split);
+    let scale: u64 = match unit.trim() {
+        "bps" => 1,
+        "kbps" => 1_000,
+        "mbps" => 1_000_000,
+        "gbps" => 1_000_000_000,
+        "tbps" => 1_000_000_000_000,
+        _ => anyhow::bail!(
+            "带宽 `{text}` 要写成 50 mbps、1 gbps 这样（bps、kbps、mbps、gbps、tbps，比特每秒）"
+        ),
+    };
+    let bits = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .with_context(|| format!("带宽 `{text}` 不是合法的数字"))?;
+    let bytes = bits / 8;
+    if bits > 0 && bytes == 0 {
+        anyhow::bail!("带宽 `{text}` 太小（不到 1 字节每秒）");
+    }
+    Ok(bytes)
 }
 
 /// 大小写成 `512KiB`、`8MiB`、`1GiB`。

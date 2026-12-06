@@ -1,6 +1,7 @@
 //! 集成测试共用的小服务器和工具。每个测试文件只用到其中一部分。
 #![allow(dead_code)]
 
+pub mod hysteria2;
 pub mod trojan;
 
 use std::net::{Ipv4Addr, SocketAddr};

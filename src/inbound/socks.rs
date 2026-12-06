@@ -157,7 +157,11 @@ async fn associate(
                 if reply.kind != ReplyKind::Data {
                     continue;
                 }
-                socks5::encode_udp(&mut packet, &reply.from, reply.data())?;
+                // 编不进 socks5 的回包（来源是超过 255 字节的域名）只丢这一个，关联照常
+                if let Err(e) = socks5::encode_udp(&mut packet, &reply.from, reply.data()) {
+                    tracing::debug!("回包编不成 socks5: {e}");
+                    continue;
+                }
                 // 不等 socket 可写：发送缓冲满了就丢，免得在这里卡住、处理不了控制连接和客户端的包
                 if let Err(e) = dial::udp_send_now(&socket, &packet, Some(reply.client)) {
                     tracing::debug!("发回 {} 失败: {e}", reply.client);

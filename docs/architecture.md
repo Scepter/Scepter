@@ -229,6 +229,8 @@ ping 走路由规则已经实现（[design/icmp.md](design/icmp.md)，`tunnel/ec
 | UDP 经过上游 socks5 时，每个会话、每个来源、每个出站单独做一次 UDP ASSOCIATE（多一条 TCP 控制连接） | 不打算跨来源共用：普通 socks5 的 UDP 回包不带客户端标识，没联系过的地址发来的包（EIF）分不出该给谁 |
 | UDP 的映射名额、缓冲预算全内核共用，不分客户端：一个客户端用很多源端口就能占满所有映射 | 有了用户/客户端的概念再按它分额度 |
 | ws 不传半关闭：本地关了写方向后，远端看不到 EOF。ws 自己给这之后的下行加了 120 秒空闲期限（[design/trojan.md](design/trojan.md) 3.1），要静默算两分钟以上才回复的服务会被断开 | 需要时做成可配置 |
+| hysteria2 的 TCP 本地关了写方向时不发 FIN（协议的参考实现的服务器收到 FIN 会把两个方向都关掉），做法同 ws（[design/hysteria2.md](design/hysteria2.md) 第 3 节） | 需要时加一个真发 FIN 的开关 |
+| hysteria2 还不能写 `detour`（外层 UDP 是本机的 socket，同 WireGuard 端点），见 [design/hysteria2.md](design/hysteria2.md) 第 7 节 | socket 层已经是自定义的，换成桥接下一跳的报文通道 |
 | 远端已经关了（direct 的 FIN、ws 的 close），本地客户端却一直不关也不写时，`copy_bidirectional` 的上行一直等在客户端的读上，连接占着名额。所有出站都一样 | 和上面的 TCP 空闲超时一起做 |
 | trojan 的请求头在连接时就单独发出（不等第一段数据合成一个 TLS 记录），多一个小记录 | 需要时等第一次写、再用计时器兜底 |
 | TLS 只信任内置的 Mozilla 根证书（或者节点配置的 `certificate`），不跟随系统的信任设置（企业 CA） | 需要时接各平台的系统验证（Apple 的 SecTrust、Android 要宿主配合），见 [design/tls.md](design/tls.md) 1.1 |

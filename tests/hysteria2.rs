@@ -1,0 +1,451 @@
+//! hysteria2 出站的端到端测试：socks 客户端 → 内核（socks 入站 → hysteria2 出站）→ 本机的 hysteria2 服务端 → 目标。
+//! 服务端见 tests/common/hysteria2.rs（quinn + rustls，协议独立实现）。
+#![cfg(desktop)]
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use scepter::Instance;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use common::hysteria2::{self, CERT_NAME, Hy2Server, Options, PASSWORD};
+use common::{Client, TIMEOUT, echo, free_port, ip_addr, server, start};
+
+/// 起一个内核，所有流量走 hysteria2 节点。`extra` 是出站里额外的字段（YAML 流式映射的内容，以逗号结尾），
+/// `server` 是节点地址（默认服务端自己的）。
+async fn client(hy: &Hy2Server, extra: &str) -> (u16, Instance) {
+    client_at(hy, &hy.addr.to_string(), extra).await
+}
+
+async fn client_at(hy: &Hy2Server, server: &str, extra: &str) -> (u16, Instance) {
+    let port = free_port().await;
+    let cert = hy.cert_pem.replace('\n', "\\n");
+    let instance = start(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:9' }}], final: d }}
+inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
+outbounds:
+  - {{ tag: proxy, type: hysteria2, server: '{server}', password: {PASSWORD}, {extra}
+       tls: {{ server-name: {CERT_NAME}, certificate: \"{cert}\" }} }}
+route: {{ final: proxy }}"
+    ))
+    .await;
+    (port, instance)
+}
+
+async fn echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (mut r, mut w) = stream.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    addr
+}
+
+/// 经过 socks5 代理连到 `dst`：成功是连接，代理回复了失败是错误码。
+async fn connect(proxy: u16, dst: SocketAddr) -> Result<TcpStream, u8> {
+    let attempt = async {
+        let mut stream = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
+        stream.write_all(&[5, 1, 0]).await.unwrap();
+        let mut resp = [0u8; 2];
+        stream.read_exact(&mut resp).await.unwrap();
+        let mut req = vec![5, 1, 0];
+        req.extend_from_slice(&ip_addr(dst));
+        stream.write_all(&req).await.unwrap();
+        let mut reply = [0u8; 10];
+        match stream.read_exact(&mut reply).await {
+            Ok(_) if reply[1] == 0 => Ok(stream),
+            Ok(_) => Err(reply[1]),
+            Err(_) => Err(0xff),
+        }
+    };
+    tokio::time::timeout(TIMEOUT * 2, attempt)
+        .await
+        .unwrap_or(Err(0xfe))
+}
+
+async fn roundtrip(proxy: u16, dst: SocketAddr, size: usize) {
+    let mut stream = connect(proxy, dst).await.expect("CONNECT 失败");
+    let data: Vec<u8> = (0..size).map(|i| (i * 7) as u8).collect();
+    let (mut r, mut w) = stream.split();
+    let send = async { w.write_all(&data).await.unwrap() };
+    let recv = async {
+        let mut got = vec![0u8; data.len()];
+        r.read_exact(&mut got).await.unwrap();
+        got
+    };
+    let ((), got) = tokio::time::timeout(TIMEOUT * 2, async { tokio::join!(send, recv) })
+        .await
+        .expect("来回数据超时");
+    assert!(got == data, "数据不对");
+}
+
+/// TCP：多条连接共用一条 QUIC 连接、只认证一次；认证请求带着 down。
+#[tokio::test]
+async fn tcp_shares_one_connection() {
+    let hy = hysteria2::start(Options::default()).await;
+    let (port, _instance) = client(&hy, "down: 80 mbps,").await;
+    let echo = echo_server().await;
+    for _ in 0..3 {
+        roundtrip(port, echo, 300_000).await;
+    }
+    let (a, b) = tokio::join!(roundtrip(port, echo, 50_000), roundtrip(port, echo, 50_000));
+    let _ = (a, b);
+    assert_eq!(hy.connections.load(Ordering::Relaxed), 1);
+    let auths = hy.auths.lock().unwrap().clone();
+    assert_eq!(auths, vec![(PASSWORD.to_owned(), "10000000".to_owned())]);
+    assert_eq!(hy.targets.lock().unwrap()[0], echo.to_string());
+}
+
+/// 服务器先说话（目标连上就发数据）：回答和数据一起到也不丢。
+#[tokio::test]
+async fn server_speaks_first() {
+    let hy = hysteria2::start(Options::default()).await;
+    let (port, _instance) = client(&hy, "").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+        let _ = s.read(&mut [0; 1]).await;
+    });
+    let mut stream = connect(port, addr).await.unwrap();
+    let mut banner = [0u8; 14];
+    tokio::time::timeout(TIMEOUT, stream.read_exact(&mut banner))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&banner, b"SSH-2.0-test\r\n");
+}
+
+/// 服务器连不上目标：socks 回复"连接被拒绝"（5）。
+#[tokio::test]
+async fn target_refused() {
+    let hy = hysteria2::start(Options::default()).await;
+    let (port, _instance) = client(&hy, "").await;
+    let closed = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap()
+    };
+    assert_eq!(connect(port, closed).await.err(), Some(5));
+}
+
+/// 密码不对：认证失败，连接失败（不是成功后再断开）。
+#[tokio::test]
+async fn wrong_password() {
+    let hy = hysteria2::start(Options {
+        password: "other".into(),
+        ..Options::default()
+    })
+    .await;
+    let (port, _instance) = client(&hy, "").await;
+    let echo = echo_server().await;
+    assert!(connect(port, echo).await.is_err());
+    assert_eq!(hy.targets.lock().unwrap().len(), 0);
+}
+
+/// UDP：小包、要分片的大包（两个方向），同一个通道发往两个目标用同一个会话。
+#[tokio::test]
+async fn udp() {
+    let hy = hysteria2::start(Options::default()).await;
+    let (port, _instance) = client(&hy, "").await;
+    let a = server(echo).await;
+    let b = server(echo).await;
+    let client = Client::associate(port).await;
+    let (from, data) = client.exchange(&ip_addr(a), b"hello").await;
+    assert_eq!((from, data), (ip_addr(a), b"hello".to_vec()));
+    let big: Vec<u8> = (0..4000).map(|i| i as u8).collect();
+    let (from, data) = client.exchange(&ip_addr(b), &big).await;
+    assert_eq!(from, ip_addr(b));
+    assert!(data == big, "大包不对");
+    let seen = hy.datagrams.lock().unwrap().clone();
+    let sessions: std::collections::HashSet<u32> = seen.iter().map(|d| d.0).collect();
+    assert_eq!(sessions.len(), 1, "{seen:?}");
+    assert!(seen.iter().any(|d| d.2 > 1), "大包要分片：{seen:?}");
+}
+
+/// 服务器不支持 UDP：UDP 不通，TCP 照常。
+#[tokio::test]
+async fn udp_disabled_by_server() {
+    let hy = hysteria2::start(Options {
+        udp: false,
+        ..Options::default()
+    })
+    .await;
+    let (port, _instance) = client(&hy, "").await;
+    let a = server(echo).await;
+    let client = Client::associate(port).await;
+    client.send(&ip_addr(a), b"x").await;
+    assert!(client.try_recv(Duration::from_secs(1)).await.is_none());
+    roundtrip(port, echo_server().await, 1000).await;
+}
+
+/// 起一个内核，所有流量走 `outbound`（YAML 流式映射，tag 是 proxy）。
+async fn client_raw(outbound: &str) -> (u16, Instance) {
+    let port = free_port().await;
+    let instance = start(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:9' }}], final: d }}
+inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
+outbounds: [{outbound}]
+route: {{ final: proxy }}"
+    ))
+    .await;
+    (port, instance)
+}
+
+/// 证书 pin：对得上能连（insecure 时只看 pin），对不上连不上、也不发密码。
+#[tokio::test]
+async fn pin_sha256() {
+    let hy = hysteria2::start(Options::default()).await;
+    let digest = boring::hash::hash(boring::hash::MessageDigest::sha256(), &hy.cert_der).unwrap();
+    let pin: Vec<String> = digest.iter().map(|b| format!("{b:02X}")).collect();
+    let echo = echo_server().await;
+    let node = |pin: &str| {
+        format!(
+            "{{ tag: proxy, type: hysteria2, server: '{}', password: {PASSWORD},
+               tls: {{ server-name: {CERT_NAME}, insecure: true, pin-sha256: '{pin}' }} }}",
+            hy.addr
+        )
+    };
+    let (port, _ok) = client_raw(&node(&pin.join(":"))).await;
+    roundtrip(port, echo, 1000).await;
+    let (port, _bad) = client_raw(&node(&"00".repeat(32))).await;
+    assert!(connect(port, echo).await.is_err());
+    assert_eq!(hy.auths.lock().unwrap().len(), 1, "pin 对不上时不能发密码");
+}
+
+/// 不信任服务器的证书：握手失败。
+#[tokio::test]
+async fn untrusted_certificate() {
+    let hy = hysteria2::start(Options::default()).await;
+    let (port, _instance) = client_raw(&format!(
+        "{{ tag: proxy, type: hysteria2, server: '{}', password: {PASSWORD}, tls: {{ server-name: {CERT_NAME} }} }}",
+        hy.addr
+    ))
+    .await;
+    assert!(connect(port, echo_server().await).await.is_err());
+    assert_eq!(hy.auths.lock().unwrap().len(), 0);
+}
+
+/// Salamander 混淆：中转解开混淆再交给服务端，TCP、UDP 都通。
+#[tokio::test]
+async fn salamander() {
+    let hy = hysteria2::start(Options::default()).await;
+    let relay = hysteria2::relay(hy.addr, 1, Some("obfs-key")).await;
+    let server = format!("127.0.0.1:{}", relay.ports[0]);
+    let (port, _instance) = client_at(
+        &hy,
+        &server,
+        "obfs: { type: salamander, password: obfs-key },",
+    )
+    .await;
+    roundtrip(port, echo_server().await, 200_000).await;
+    let a = common::server(echo).await;
+    let client = Client::associate(port).await;
+    let big: Vec<u8> = (0..3000).map(|i| i as u8).collect();
+    let (_, data) = client.exchange(&ip_addr(a), &big).await;
+    assert!(data == big);
+}
+
+/// 端口跳跃：过了间隔换端口（新的本地 socket），连接不断、不重新认证。
+#[tokio::test]
+async fn port_hopping() {
+    let hy = hysteria2::start(Options::default()).await;
+    let relay = hysteria2::relay(hy.addr, 3, None).await;
+    let server = format!("127.0.0.1:{}", relay.ports[0]);
+    let ports = format!("{},{}", relay.ports[1], relay.ports[2]);
+    let (port, _instance) = client_at(
+        &hy,
+        &server,
+        &format!("hop-ports: '{ports}', hop-interval: 5s,"),
+    )
+    .await;
+    let echo = echo_server().await;
+    let mut stream = connect(port, echo).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(16);
+    let mut buf = [0u8; 4];
+    while Instant::now() < deadline {
+        stream.write_all(b"ping").await.unwrap();
+        tokio::time::timeout(TIMEOUT, stream.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if relay.hits.lock().unwrap().len() == 3 {
+            break;
+        }
+    }
+    let hits = relay.hits.lock().unwrap().clone();
+    assert!(hits.len() >= 2, "没有跳到别的端口：{hits:?}");
+    assert_eq!(hy.auths.lock().unwrap().len(), 1);
+}
+
+/// 写了 up、服务器不限速：按 up 固定速率发（Brutal），上传速度接近 up。
+#[tokio::test]
+async fn brutal_paces_upload() {
+    let hy = hysteria2::start(Options::default()).await;
+    // 16 mbps = 2 MB/s
+    let (port, _instance) = client(&hy, "up: 16 mbps,").await;
+    let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    let received = tokio::spawn(async move {
+        let (mut s, _) = sink.accept().await.unwrap();
+        let mut buf = vec![0u8; 65536];
+        let mut total = 0usize;
+        let start = Instant::now();
+        while total < 6_000_000 {
+            let n = s.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        (total, start.elapsed())
+    });
+    let mut stream = connect(port, sink_addr).await.unwrap();
+    let data = vec![0u8; 6_000_000];
+    let writer = tokio::spawn(async move {
+        let _ = stream.write_all(&data).await;
+        stream
+    });
+    let (total, elapsed) = tokio::time::timeout(Duration::from_secs(20), received)
+        .await
+        .unwrap()
+        .unwrap();
+    writer.abort();
+    let rate = total as f64 / elapsed.as_secs_f64();
+    // 开头有一个突发，允许偏差
+    assert!(
+        (1_500_000.0..2_600_000.0).contains(&rate),
+        "速率 {rate:.0} B/s（{total} 字节，{elapsed:?}）"
+    );
+}
+
+/// 服务器说 auto：不按 up 发（自己探测），本机回环上远快于 up。
+#[tokio::test]
+async fn server_rx_auto_ignores_up() {
+    let hy = hysteria2::start(Options {
+        rx: "auto".into(),
+        ..Options::default()
+    })
+    .await;
+    let (port, _instance) = client(&hy, "up: 8 mbps,").await;
+    let echo = echo_server().await;
+    let start = Instant::now();
+    roundtrip(port, echo, 3_000_000).await;
+    // 8 mbps 下 3 MB 要 3 秒
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// 配置检查。
+#[tokio::test]
+async fn config_errors() {
+    let bad = [
+        ("password: ''", "password"),
+        ("password: x, up: 50", "带宽"),
+        ("password: x, up: 50 MBs", "带宽"),
+        ("password: x, hop-interval: 10s", "hop-ports"),
+        ("password: x, hop-ports: '1-2', hop-interval: 1s", "5s"),
+        (
+            "password: x, obfs: { type: salamander, password: abc }",
+            "obfs",
+        ),
+        (
+            "password: x, tls: { insecure: true, certificate: x }",
+            "insecure",
+        ),
+        ("password: x, tls: { pin-sha256: abc }", "pin-sha256"),
+        ("password: x, tls: { enabled: true }", "enabled"),
+        ("password: x, detour: other", "detour"),
+    ];
+    for (fields, want) in bad {
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:9' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: proxy, type: hysteria2, server: '127.0.0.1:443', {fields} }}]
+route: {{ final: proxy }}"
+        );
+        let err = match scepter::Config::parse(&text) {
+            Err(e) => format!("{e:#}"),
+            Ok(config) => match Instance::start(config).await {
+                Err(e) => format!("{e:#}"),
+                Ok(_) => panic!("{fields} 应该报错"),
+            },
+        };
+        assert!(err.contains(want), "{fields}: {err}");
+    }
+}
+
+/// 换网：关掉旧连接，下一次用时重建、重新认证。
+#[tokio::test]
+async fn network_change_reconnects() {
+    let hy = hysteria2::start(Options::default()).await;
+    let (port, instance) = client(&hy, "").await;
+    let echo = echo_server().await;
+    roundtrip(port, echo, 1000).await;
+    instance.control().network_changed();
+    roundtrip(port, echo, 1000).await;
+    assert_eq!(hy.auths.lock().unwrap().len(), 2);
+    instance.stop().await;
+}
+
+/// 本地关了写方向：不发 FIN（服务器不会因此关掉下行），之后到的回复照样收到。
+#[tokio::test]
+async fn half_close_keeps_downstream() {
+    let hy = hysteria2::start(Options::default()).await;
+    let (port, _instance) = client(&hy, "").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut req = [0u8; 3];
+        s.read_exact(&mut req).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        s.write_all(b"late reply").await.unwrap();
+    });
+    let mut stream = connect(port, addr).await.unwrap();
+    stream.write_all(b"req").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut got = [0u8; 10];
+    tokio::time::timeout(TIMEOUT, stream.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, b"late reply");
+}
+
+/// 在运行时外面直接 drop 实例（宿主用 block_on 启动、回到普通线程释放）：不 panic，连接关掉。
+#[test]
+fn drop_outside_runtime() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (hy, instance) = rt.block_on(async {
+        let hy = hysteria2::start(Options::default()).await;
+        let (port, instance) = client(&hy, "").await;
+        roundtrip(port, echo_server().await, 1000).await;
+        (hy, instance)
+    });
+    drop(instance);
+    rt.block_on(async {
+        // 服务端看到连接被关（不是等 30 秒空闲超时）
+        tokio::time::timeout(TIMEOUT, async {
+            while hy.closed.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("连接没有关");
+    });
+}

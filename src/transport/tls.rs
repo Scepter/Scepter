@@ -394,7 +394,7 @@ impl Connector {
         }
         let insecure = matches!(trust, Trust::Insecure);
         let builtin = matches!(trust, Trust::Builtin);
-        let ctx = context(trust, &alpn, fingerprint)?;
+        let ctx = context(trust, &alpn, fingerprint, false)?;
         Ok(Connector {
             ctx,
             name,
@@ -421,6 +421,45 @@ impl Connector {
         let stream = handshake(ssl, stream).await?;
         self.check_alpn(&stream)?;
         Ok(stream)
+    }
+}
+
+impl Connector {
+    /// QUIC 连接的 TLS 设置（只有 TLS 1.3，不定制指纹：QUIC 的 ClientHello 本来就和 TCP 上的不一样）。
+    /// 证书的信任方式、校验名的规则和 TCP 上的 TLS 一样。`alpn` 不能为空（QUIC 必须协商应用协议）。
+    pub fn quic(trust: Trust, name: &str, alpn: &[&str]) -> anyhow::Result<Self> {
+        let name = Name::parse(name)?;
+        let alpn: Vec<&[u8]> = alpn.iter().map(|p| p.as_bytes()).collect();
+        let insecure = matches!(trust, Trust::Insecure);
+        let builtin = matches!(trust, Trust::Builtin);
+        let ctx = context(trust, &alpn, Fingerprint::None, true)?;
+        Ok(Connector {
+            ctx,
+            name,
+            insecure,
+            fingerprint: Fingerprint::None,
+            builtin,
+            http1_only: false,
+        })
+    }
+
+    /// 给一条 QUIC 连接建 `SSL`：SNI、校验名已经设好，握手由 QUIC 层驱动（transport/quic/crypto.rs）。
+    pub fn quic_ssl(&self) -> Result<Ssl, boring::error::ErrorStack> {
+        new_ssl(
+            &self.ctx,
+            &self.name,
+            !self.insecure,
+            self.fingerprint,
+            self.builtin,
+        )
+    }
+}
+
+/// 握手失败时证书校验的原因（过期、不受信任、名字不对），没有就是空串。
+pub fn verify_reason(ssl: &boring::ssl::SslRef) -> String {
+    match ssl.verify_result() {
+        Err(r) => format!("（证书：{}）", r.error_string()),
+        Ok(()) => String::new(),
     }
 }
 
@@ -565,7 +604,7 @@ where
     static CTX: OnceLock<SslContext> = OnceLock::new();
     // 只用内置的设置，不会失败；放在 get_or_init 里，并发冷启动时也只建一次
     let ctx = CTX.get_or_init(|| {
-        context(Trust::Builtin, &[b"http/1.1"], Fingerprint::None)
+        context(Trust::Builtin, &[b"http/1.1"], Fingerprint::None, false)
             .expect("内置根证书的 TLS 设置不会失败")
     });
     let name = Name::parse(host)
@@ -582,10 +621,21 @@ const TLS12_CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-
 
 /// 建一份设置：TLS 1.2 和 1.3。从空白的 `SSL_CTX` 开始（不用 `SslConnector::builder`：
 /// 它会加载系统默认的证书路径，内核不信系统的根）。
-fn context(trust: Trust, alpn: &[&[u8]], fingerprint: Fingerprint) -> anyhow::Result<SslContext> {
+/// `quic`：给 QUIC 用（RFC 9001 4.2：只能是 TLS 1.3）。
+fn context(
+    trust: Trust,
+    alpn: &[&[u8]],
+    fingerprint: Fingerprint,
+    quic: bool,
+) -> anyhow::Result<SslContext> {
     let mut builder = SslContextBuilder::new(SslMethod::tls()).context("TLS 设置")?;
+    let min = if quic {
+        SslVersion::TLS1_3
+    } else {
+        SslVersion::TLS1_2
+    };
     builder
-        .set_min_proto_version(Some(SslVersion::TLS1_2))
+        .set_min_proto_version(Some(min))
         .context("TLS 设置")?;
     builder
         .set_max_proto_version(Some(SslVersion::TLS1_3))

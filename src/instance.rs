@@ -161,6 +161,13 @@ impl Instance {
     }
 }
 
+impl Drop for Instance {
+    /// 直接 drop 时任务随 JoinSet 中止；有自己连接的出站（hysteria2）另外关掉，见 [`Tunnel::close_runtimes`]。
+    fn drop(&mut self) {
+        self.tunnel.close_runtimes();
+    }
+}
+
 /// 入站都监听好之后才开始健康检查和远程规则集的刷新：`build` 不起任务（预检也会 build）。
 /// 没有分组时不起健康检查（也就没有可测的），没有远程规则集时不起刷新。
 fn start_scheduler(tunnel: &Arc<Tunnel>) -> JoinSet<()> {

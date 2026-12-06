@@ -117,12 +117,25 @@ fn build_with(
     )?);
 
     let checker = Arc::new(Checker::default());
-    let (outbounds, groups) =
-        build_outbounds(&config.outbounds, &dns, dialer, selections, &checker)?;
+    let (outbounds, groups) = build_outbounds(
+        &config.outbounds,
+        &dns,
+        dialer,
+        &config.limits,
+        selections,
+        &checker,
+    )?;
     let endpoints: Vec<Arc<crate::outbound::WireGuard>> = outbounds
         .values()
         .filter_map(|o| match o {
             Outbound::Node(node) => node.wireguard().cloned(),
+            Outbound::Group(_) => None,
+        })
+        .collect();
+    let runtimes: Vec<Arc<dyn crate::outbound::Runtime>> = outbounds
+        .values()
+        .filter_map(|o| match o {
+            Outbound::Node(node) => node.runtime(),
             Outbound::Group(_) => None,
         })
         .collect();
@@ -211,7 +224,12 @@ fn build_with(
                 tag: plan::IMPLICIT_DIRECT.to_string(),
                 resolve: Default::default(),
             };
-            Outbound::Node(Arc::new(Node::new(&implicit, &dns, dialer)?))
+            Outbound::Node(Arc::new(Node::new(
+                &implicit,
+                &dns,
+                dialer,
+                &config.limits,
+            )?))
         }
     };
     // 远程名单的下载出站：detour，没写就是直连模式的目标（包括隐式的直连）
@@ -248,6 +266,9 @@ fn build_with(
     // 端点的运行时（socket、会话、任务）随换网 reset、随停止回收，不管有没有被 ping 过
     for endpoint in endpoints {
         tunnel.register_endpoint(endpoint);
+    }
+    for runtime in runtimes {
+        tunnel.register_outbound_runtime(runtime);
     }
     Ok(tunnel)
 }
@@ -452,6 +473,7 @@ fn build_outbounds(
     configs: &[OutboundConfig],
     dns: &Dns,
     dialer: &Dialer,
+    limits: &crate::config::LimitsConfig,
     selections: &Selections,
     checker: &Arc<Checker>,
 ) -> anyhow::Result<Outbounds> {
@@ -459,7 +481,7 @@ fn build_outbounds(
 
     let mut built = HashMap::new();
     for c in configs.iter().filter(|c| c.members().is_none()) {
-        let node = Node::new(c, dns, dialer)?;
+        let node = Node::new(c, dns, dialer, limits)?;
         built.insert(c.tag().to_string(), Outbound::Node(Arc::new(node)));
     }
     // selector 手动测试用的默认测试条件，所有 selector 共用一份
@@ -522,6 +544,10 @@ pub(super) fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
     }
     if limits.udp_buffer < dial::MAX_PACKET {
         bail!("limits.udp-buffer 至少要 64KiB，否则大的 UDP 包永远排不进去");
+    }
+    // 单个流是它的四分之一，再小一个往返只能传几个包
+    if limits.quic_window < 256 << 10 {
+        bail!("limits.quic-window 至少要 256KiB");
     }
     Ok(())
 }

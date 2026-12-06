@@ -101,6 +101,8 @@ pub struct Tunnel {
     /// 用过的 ping 出口（tunnel/echo.rs）：换网时统一 reset 一次（多块 TUN 共用一个出口，不能各 reset 各的），
     /// 停止时取消它们的收包任务并等退出。
     echo_backends: std::sync::Mutex<Vec<Arc<dyn crate::outbound::EchoBackend>>>,
+    /// 别的有运行状态的出站（hysteria2 的 QUIC 连接）：随换网 reset、随停止回收。
+    runtimes: std::sync::Mutex<Vec<Arc<dyn crate::outbound::Runtime>>>,
     /// 所有 WireGuard 端点（要接受对端主动访问的，实例启动时起它们的接受任务）。
     endpoints: std::sync::Mutex<Vec<Arc<crate::outbound::WireGuard>>>,
     /// 远程规则集的下载绑定（`build` 时定好出站），运行中的刷新用（docs/design/rule-set.md 7.4）。
@@ -241,6 +243,7 @@ impl Tunnel {
             resets: watch::Sender::new(()),
             connections: Arc::default(),
             echo_backends: Default::default(),
+            runtimes: Default::default(),
             endpoints: Default::default(),
             remotes: None,
             #[cfg(test)]
@@ -256,6 +259,9 @@ impl Tunnel {
         self.dns.network_changed();
         for backend in self.echo_backends.lock().unwrap().iter() {
             backend.reset();
+        }
+        for runtime in self.runtimes.lock().unwrap().iter() {
+            runtime.reset();
         }
         self.resets.send_replace(());
     }
@@ -277,6 +283,20 @@ impl Tunnel {
         if !runtimes.iter().any(|r| Arc::ptr_eq(r, &runtime)) {
             runtimes.push(runtime);
         }
+    }
+
+    /// 实例被直接 drop（没有 stop）时：关掉有运行状态的出站的连接。宿主可能还拿着 `Control`（它持有 Tunnel），
+    /// 不关的话 hysteria2 的连接会一直保活、跳端口。
+    pub(crate) fn close_runtimes(&self) {
+        // 当作停止：之后（入站任务还没完全结束时）也不再建新连接。可能不在运行时里：只做同步的关闭
+        for runtime in self.runtimes.lock().unwrap().iter() {
+            runtime.stop_now();
+        }
+    }
+
+    /// 登记一个有运行状态的出站（hysteria2）。
+    pub(crate) fn register_outbound_runtime(&self, runtime: Arc<dyn crate::outbound::Runtime>) {
+        self.runtimes.lock().unwrap().push(runtime);
     }
 
     /// `build` 里设置远程规则集的绑定。
@@ -318,9 +338,11 @@ impl Tunnel {
         self.tasks.wait().await;
         let backends = std::mem::take(&mut *self.echo_backends.lock().unwrap());
         // 先全部停掉、收齐句柄再等：等的途中被取消时，后面的后端也已经停了（端口还回去了）
+        let runtimes = std::mem::take(&mut *self.runtimes.lock().unwrap());
         let readers: Vec<_> = backends
             .iter()
             .flat_map(|backend| backend.shutdown())
+            .chain(runtimes.iter().flat_map(|runtime| runtime.shutdown()))
             .collect();
         for reader in readers {
             let _ = reader.await;

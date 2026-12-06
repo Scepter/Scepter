@@ -11,6 +11,7 @@
 
 mod direct;
 mod group;
+mod hysteria2;
 pub mod ping;
 mod server;
 mod socks;
@@ -26,13 +27,14 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use anyhow::Context;
 
-use crate::config::OutboundConfig;
+use crate::config::{LimitsConfig, OutboundConfig};
 use crate::dial::{Budget, Dialer, Packet, Stream};
 use crate::dns::Dns;
 use crate::session::{Address, Dial};
 
 pub use direct::Direct;
 pub use group::{Group, GroupInfo, GroupSpec, Kind as GroupKind, MemberInfo, Picked};
+pub use hysteria2::Hysteria2;
 pub use ping::EchoBackend;
 pub use server::Via;
 pub use socks::Socks;
@@ -61,6 +63,7 @@ impl Outbound {
                 Kind::Direct(_) => "direct",
                 Kind::Socks(_) => "socks",
                 Kind::Trojan(_) => "trojan",
+                Kind::Hysteria2(_) => "hysteria2",
                 Kind::WireGuard(_) => "wireguard",
             },
             Outbound::Group(group) => group.kind(),
@@ -162,12 +165,30 @@ enum Kind {
     Direct(Direct),
     Socks(Socks),
     Trojan(Trojan),
+    Hysteria2(Arc<Hysteria2>),
     WireGuard(Arc<WireGuard>),
+}
+
+/// 有运行状态（socket、连接、后台任务）的出站：换网时丢掉状态，停止时回收。
+pub trait Runtime: Send + Sync {
+    /// 网络变了：丢掉连接和 socket，下一次用时重建。
+    fn reset(&self);
+
+    /// 实例被直接 drop：同步地关掉一切、之后不再建（可能不在 tokio 运行时里，不能起任务）。
+    fn stop_now(&self);
+
+    /// 停止：同 [`reset`](Self::reset)，返回要等它退出的任务。
+    fn shutdown(&self) -> Vec<tokio::task::JoinHandle<()>>;
 }
 
 impl Node {
     /// `config` 不能是分组，分组在 config::build 里单独建。
-    pub fn new(config: &OutboundConfig, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
+    pub fn new(
+        config: &OutboundConfig,
+        dns: &Dns,
+        dialer: &Dialer,
+        limits: &LimitsConfig,
+    ) -> anyhow::Result<Self> {
         let (tag, kind, detour) = match config {
             OutboundConfig::Direct { tag, resolve } => {
                 let direct = Direct::new(resolve, dns, dialer);
@@ -182,6 +203,11 @@ impl Node {
                 &config.tag,
                 Trojan::new(config, dns, dialer).map(Kind::Trojan),
                 config.detour.clone(),
+            ),
+            OutboundConfig::Hysteria2(config) => (
+                &config.tag,
+                Hysteria2::new(config, dns, dialer, limits).map(|h| Kind::Hysteria2(Arc::new(h))),
+                None,
             ),
             OutboundConfig::WireGuard(config) => (
                 &config.tag,
@@ -239,6 +265,7 @@ impl Node {
             Kind::Direct(o) => Ok(Box::new(o.connect(&self.tag, dial, dns).await?)),
             Kind::Socks(o) => o.connect(via, dial.dst, dns).await,
             Kind::Trojan(o) => o.connect(via, dial.dst, dns).await,
+            Kind::Hysteria2(o) => o.connect(dial.dst, dns).await,
             // 字节流来源（socks、direct 入站、DNS、健康检查）走用户态协议栈；TUN 的 TCP 走包级直通
             Kind::WireGuard(o) => Ok(Box::new(o.connect_tcp(dial, dns).await?)),
         }
@@ -250,7 +277,15 @@ impl Node {
         match &self.kind {
             Kind::Direct(o) => o.pinger(),
             Kind::WireGuard(o) => Ok(o.clone()),
-            Kind::Socks(_) | Kind::Trojan(_) => Err("代理协议不能承载 ICMP"),
+            Kind::Socks(_) | Kind::Trojan(_) | Kind::Hysteria2(_) => Err("代理协议不能承载 ICMP"),
+        }
+    }
+
+    /// 有运行状态的话是它（WireGuard 端点另外登记）：随换网 reset、随停止回收。
+    pub fn runtime(&self) -> Option<Arc<dyn Runtime>> {
+        match &self.kind {
+            Kind::Hysteria2(o) => Some(o.clone()),
+            _ => None,
         }
     }
 
@@ -276,7 +311,7 @@ impl Node {
                 o.prepare(dns).await?;
                 o.echo_target(dial, dns, v6).await
             }
-            Kind::Socks(_) | Kind::Trojan(_) => Err(io::Error::new(
+            Kind::Socks(_) | Kind::Trojan(_) | Kind::Hysteria2(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("出站 {} 不支持 ICMP", self.tag),
             )),
@@ -290,6 +325,7 @@ impl Node {
             Kind::Direct(_) => Vec::new(),
             Kind::Socks(o) => o.dns_deps(),
             Kind::Trojan(o) => o.dns_deps(),
+            Kind::Hysteria2(o) => o.dns_deps(),
             Kind::WireGuard(o) => o.dns_deps(),
         }
     }
@@ -312,6 +348,8 @@ impl Node {
             // 关掉了 UDP 的节点：DNS 的 detour 直接建通道，不经过 packet_targets，这里也要拒绝
             Kind::Trojan(o) if !o.udp() => Err(udp_disabled(&self.tag)),
             Kind::Trojan(o) => o.connect_packet(via, dns, first, budget).await,
+            Kind::Hysteria2(o) if !o.udp() => Err(udp_disabled(&self.tag)),
+            Kind::Hysteria2(o) => o.connect_packet(dns, budget).await,
             Kind::WireGuard(o) => o.connect_packet(dns).await,
         }
     }
@@ -325,6 +363,8 @@ impl Node {
             // 关掉了 UDP 的节点在这里就拒绝，不占通道名额、不握手
             Kind::Trojan(o) if !o.udp() => Err(udp_disabled(&self.tag)),
             Kind::Trojan(_) => Ok(vec![dial.dst.clone()]),
+            Kind::Hysteria2(o) if !o.udp() => Err(udp_disabled(&self.tag)),
+            Kind::Hysteria2(_) => Ok(vec![dial.dst.clone()]),
             Kind::WireGuard(o) => {
                 let ip = o.resolve_target(dial, dns, None).await?;
                 Ok(vec![Address::from_ip(ip, dial.dst.port())])
