@@ -24,7 +24,7 @@ dns:
   # 分流表：从上往下匹配，命中第一条就停止
   # 可以按 inbound（从哪个入站进来）、domain、purpose（谁在问）、outbound（哪个出站在拨号时问）匹配
   #   purpose：client = 客户端发来的 DNS 查询，route = 路由规则需要 IP，dial = 出站准备连接，
-  #            node = 代理节点解析自己的域名（没写 server-resolve 时）、查 ECH（tls.ech.resolve、server-resolve 都没写时）
+  #            node = 代理节点解析自己的域名（没写 server-resolver 时）、查 ECH（tls.ech.resolver、server-resolver 都没写时）
   #   outbound 写节点的 tag（不能写分组），只匹配 dial、node 的查询
   #   qtype：客户端查询的记录类型（A、AAAA、HTTPS、SVCB、MX……），要和 purpose: client 一起写
   rules:
@@ -109,11 +109,11 @@ outbounds:
   #   idle: 30m
 
   # server 写成域名时，按 DNS 分流表选服务器解析它（purpose=node，上面那条规则）；
-  # 也可以用 server-resolve 直接指定，不查分流表
+  # 也可以用 server-resolver 直接指定，不查分流表
   # - tag: proxy-b
   #   type: socks
   #   server: proxy.example.com:1080
-  #   server-resolve: local
+  #   server-resolver: local
 
 # 端点（docs/design/endpoint.md）：可收发内层 IP 流量的网络端点，出站侧和普通节点一样能被路由、分组、DNS detour 引用。
 # 现在只有 WireGuard：TUN 的 TCP 包级直通隧道，UDP、ping 由端点自己构造内层包；socks、direct 入站的 TCP 用用户态协议栈
@@ -123,7 +123,7 @@ outbounds:
 #     address: [10.77.0.2/32, "fd77::2/128"]   # 本端的内层地址，IPv4、IPv6 各最多一个
 #     private-key: "<本端私钥 base64>"
 #     # mtu: 1420                              # 内层包最大多大
-#     # server-resolve: local                  # 对端 server 是域名时用哪个 DNS 服务器解析
+#     # server-resolver: local                  # 对端 server 是域名时用哪个 DNS 服务器解析
 #     peers:
 #       - server: wg.example.net:51820
 #         public-key: "<对端公钥 base64>"

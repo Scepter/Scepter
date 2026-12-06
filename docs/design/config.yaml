@@ -36,7 +36,7 @@ dns:
   rules:
     - match: { rule-set: geosite:private }
       server: local             # 局域网域名要真实 IP（不分配 fake-ip）
-    - match: { purpose: node }  # 代理节点解析自己（没写 server-resolve 时）。要放在 geosite 这些宽规则前面：
+    - match: { purpose: node }  # 代理节点解析自己（没写 server-resolver 时）。要放在 geosite 这些宽规则前面：
       server: local             # 节点域名命中走代理的 remote 的话，remote 又要经过这个节点，加载时报环
     - match: { inbound: tun-in, purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
       server: fake              # tun-in 进来的查询用假 IP；lan-dns 进来的不命中，拿真实 IP
@@ -156,7 +156,7 @@ outbounds:
   - tag: proxy-a
     type: vless
     server: a.example.com
-    server-resolve: local       # 节点自己的域名用哪个 DNS 解析。可以不写：按分流表选（purpose=node）
+    server-resolver: local       # 节点自己的域名用哪个 DNS 解析。可以不写：按分流表选（purpose=node）
                                 # 加载时检查 DNS 和出站之间的拨号依赖有没有环（README 4.6）
     target: remote              # remote：把目标域名原样发给远端，由远端解析
                                 # local：本地解析后把 IP 发给远端
@@ -164,7 +164,7 @@ outbounds:
   - tag: proxy-b
     type: socks
     server: proxy.example.com:1080
-    server-resolve: local
+    server-resolver: local
     username: user              # 用户名密码认证（RFC 1929），两个要么都写，要么都不写
     password: pass
 

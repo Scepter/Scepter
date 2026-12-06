@@ -17,6 +17,7 @@ use super::server::{Server, Via};
 use crate::config::{EchConfig, TlsConfig, TransportConfig, WsConfig};
 use crate::dial::Stream;
 use crate::dns::{Dns, Purpose, Query};
+use crate::transport::tls_config::{self, Scene};
 use crate::transport::{tls, ws};
 
 /// 一个节点的 TLS 和传输层设置，build 时建好。
@@ -50,33 +51,21 @@ enum EchSource {
 pub struct StackConfig<'a> {
     pub tls: Option<&'a TlsConfig>,
     pub transport: Option<&'a TransportConfig>,
-    pub server_resolve: Option<&'a str>,
+    pub server_resolver: Option<&'a str>,
     /// 节点自己的 tag（按分流表选 ECH 的 DNS 服务器时用）。
     pub node: &'a str,
 }
 
 impl Stack {
     pub fn new(config: StackConfig<'_>, server: &Server, dns: &Dns) -> anyhow::Result<Self> {
-        let tls_config = match config.tls {
+        let has_ws = matches!(config.transport, Some(TransportConfig::Ws(_)));
+        let settings = match config.tls {
             None => None,
-            Some(tls) if tls.enabled => Some(tls),
-            Some(tls) => {
-                if tls.server_name.is_some()
-                    || tls.alpn.is_some()
-                    || tls.insecure.is_some()
-                    || tls.certificate.is_some()
-                    || tls.client_fingerprint.is_some()
-                    || tls.ech.is_some()
-                {
-                    bail!("tls.enabled 是 false，不能再写别的 TLS 设置");
-                }
-                None
-            }
+            Some(tls) => tls_config::settings(tls, Scene::Stream { ws: has_ws }).context("tls")?,
         };
         // SNI 和证书校验用的名字；ws 的 Host 默认也用它。不开 TLS 时就是 server 的主机名
-        let server_name = match tls_config.and_then(|t| t.server_name.as_ref()) {
-            Some(name) if name.is_empty() => bail!("tls.server-name 不能为空"),
-            Some(name) => name.clone(),
+        let server_name = match settings.as_ref().and_then(|t| t.server_name) {
+            Some(name) => name.to_owned(),
             None => server.host(),
         };
         let ws = match config.transport {
@@ -85,11 +74,11 @@ impl Stack {
                 Some(Arc::new(ws_request(ws, &server_name).context("transport")?))
             }
         };
-        let tls = match tls_config {
+        let tls = match settings {
             None => None,
-            Some(tls_config) => Some(
-                node_tls(tls_config, &server_name, ws.is_some(), &config, dns).context("tls")?,
-            ),
+            Some(settings) => {
+                Some(node_tls(settings, &server_name, ws.is_some(), &config, dns).context("tls")?)
+            }
         };
         Ok(Stack { tls, ws })
     }
@@ -178,50 +167,30 @@ async fn connect_ech(
     }
 }
 
-/// 建节点的 TLS（trojan.md 第 1 节、tls.md）。
+/// 建节点的 TLS（trojan.md 第 1 节、tls.md）。`settings` 已经按场景检查过（tls_config.rs）：
+/// ws 时 ALPN 只有 http/1.1，ECH 不和 insecure、指纹一起。
 fn node_tls(
-    tls_config: &TlsConfig,
+    settings: tls_config::Settings<'_>,
     server_name: &str,
     has_ws: bool,
     config: &StackConfig<'_>,
     dns: &Dns,
 ) -> anyhow::Result<NodeTls> {
-    let insecure = tls_config.insecure.unwrap_or(false);
-    let alpn: &[String] = tls_config.alpn.as_deref().unwrap_or_default();
-    let trust = match (&tls_config.certificate, insecure) {
-        (Some(_), true) => bail!("certificate 和 insecure 不能同时写"),
-        (Some(pem), false) => tls::Trust::Pem(pem.clone()),
-        (None, true) => tls::Trust::Insecure,
-        (None, false) => tls::Trust::Builtin,
-    };
-    // ws 只能跑在 HTTP/1.1 上：写了 h2 的话，两种都支持的 CDN 会选 h2，握手就失败了
-    if has_ws && let Some(other) = alpn.iter().find(|p| *p != "http/1.1") {
-        bail!("alpn 里的 `{other}` 用不了：WebSocket 只能跑在 http/1.1 上");
-    }
-    let ech = match &tls_config.ech {
-        Some(ech) if ech.enabled => Some(
-            ech_source(
-                ech,
-                insecure,
-                server_name,
-                config.server_resolve,
-                config.node,
-                dns,
-            )
-            .context("ech")?,
+    let alpn = settings.alpn;
+    let ech = match settings.ech {
+        Some(ech) => Some(
+            ech_source(ech, server_name, config.server_resolver, config.node, dns)
+                .context("ech")?,
         ),
-        Some(ech)
-            if ech.config.is_some() || ech.query_server_name.is_some() || ech.resolve.is_some() =>
-        {
-            bail!("ech 写了设置但没有 enabled: true");
-        }
-        _ => None,
+        None => None,
     };
-    let fingerprint = match &tls_config.client_fingerprint {
-        Some(name) => tls::Fingerprint::parse(name)?,
-        None => tls::Fingerprint::None,
-    };
-    let connector = tls::Connector::new(trust, server_name, alpn, has_ws, fingerprint)?;
+    let connector = tls::Connector::new(
+        settings.trust,
+        server_name,
+        alpn,
+        has_ws,
+        settings.fingerprint,
+    )?;
     // 写死的配置让 BoringSSL 实际解析一遍：外形对、内容坏的在加载时就报出来
     if let Some(EchSource::Static(list)) = &ech {
         connector.check_ech_config(list).context("ech.config")?;
@@ -324,21 +293,16 @@ async fn ech_configs(
 /// 检查 ECH 的设置（tls.md 第 3 节）。
 fn ech_source(
     config: &EchConfig,
-    insecure: bool,
     server_name: &str,
-    server_resolve: Option<&str>,
+    server_resolver: Option<&str>,
     node: &str,
     dns: &Dns,
 ) -> anyhow::Result<EchSource> {
     use base64::Engine;
-    // 被拒绝时要靠验证外层证书才能信服务器给的新配置
-    if insecure {
-        bail!("ECH 不能和 tls.insecure 一起用");
-    }
     match &config.config {
         Some(text) => {
-            if config.query_server_name.is_some() || config.resolve.is_some() {
-                bail!("写了 config 就不查 DNS，query-server-name 和 resolve 不能一起写");
+            if config.query_name.is_some() || config.resolver.is_some() {
+                bail!("写了 config 就不查 DNS，query-name 和 resolver 不能一起写");
             }
             // 先限长度再解码：8 KiB 的 base64 最多解出 6 KiB
             if text.len() > 8 * 1024 {
@@ -351,9 +315,9 @@ fn ech_source(
             Ok(EchSource::Static(list.into()))
         }
         None => {
-            // 查谁：query-server-name，默认 server-name。只决定查谁，ECH 保护的还是 server-name。
+            // 查谁：query-name，默认 server-name。只决定查谁，ECH 保护的还是 server-name。
             // 可以是 _8443._https.example.com 这样的服务名；最多一个末尾的点
-            let raw = config.query_server_name.as_deref().unwrap_or(server_name);
+            let raw = config.query_name.as_deref().unwrap_or(server_name);
             let name = raw.strip_suffix('.').unwrap_or(raw).to_ascii_lowercase();
             let valid = !name.is_empty()
                 && name.len() <= 253
@@ -368,20 +332,20 @@ fn ech_source(
                             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
                 });
             if !valid {
-                bail!("query-server-name `{raw}` 不是合法的域名");
+                bail!("query-name `{raw}` 不是合法的域名");
             }
-            // 用哪个 DNS 服务器查：resolve，其次是写出来的 server-resolve，都没写就按分流表选。
+            // 用哪个 DNS 服务器查：resolver，其次是写出来的 server-resolver，都没写就按分流表选。
             // 不能用节点地址按分流表选出的那台：节点域名和 ECH 的查询名可能命中不同的规则
-            let (resolver, how) = match (config.resolve.as_deref(), server_resolve) {
+            let (resolver, how) = match (config.resolver.as_deref(), server_resolver) {
                 (Some(tag), _) => (
                     dns.server(tag)
-                        .with_context(|| format!("resolve `{tag}`"))?,
-                    "tls.ech.resolve".to_owned(),
+                        .with_context(|| format!("resolver `{tag}`"))?,
+                    "tls.ech.resolver".to_owned(),
                 ),
                 (None, Some(tag)) => (
                     dns.server(tag)
-                        .with_context(|| format!("server-resolve `{tag}`"))?,
-                    "server-resolve（查 ECH）".to_owned(),
+                        .with_context(|| format!("server-resolver `{tag}`"))?,
+                    "server-resolver（查 ECH）".to_owned(),
                 ),
                 (None, None) => {
                     let (resolver, why) = dns.pick_why(&Query {
@@ -612,7 +576,7 @@ route: { final: x }";
         for header in ["", ", early-data-header-name: Sec-WebSocket-Protocol"] {
             let build = |pad: usize| {
                 let yaml = format!(
-                    "{{ tag: t, server: 'a.example.com:443', server-resolve: d, password: p, \
+                    "{{ tag: t, server: 'a.example.com:443', server-resolver: d, password: p, \
                      transport: {{ type: ws, path: /ws, max-early-data: 4096{header}, headers: {{ X-Pad: '{}' }} }} }}",
                     "a".repeat(pad)
                 );
@@ -647,7 +611,7 @@ route: { final: x }";
         let dns = Dns::new(&config.dns, &config.limits, &Dialer::default()).unwrap();
         let build = |yaml: &str| -> anyhow::Result<Trojan> {
             let yaml = format!(
-                "{{ tag: t, server: 'a.example.com:443', server-resolve: d, password: p, {yaml} }}"
+                "{{ tag: t, server: 'a.example.com:443', server-resolver: d, password: p, {yaml} }}"
             );
             let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&yaml)?;
             Trojan::new(&config, &dns, &Dialer::default())
@@ -665,17 +629,20 @@ route: { final: x }";
                 .contains("h2")
         );
         assert!(
-            error("tls: { enabled: true, insecure: true, certificate: x }").contains("insecure")
+            error("tls: { enabled: true, insecure: true, trusted-certificate: x }")
+                .contains("insecure")
         );
-        assert!(error("tls: { enabled: true, certificate: 'not pem' }").contains("certificate"));
+        assert!(
+            error("tls: { enabled: true, trusted-certificate: 'not pem' }").contains("certificate")
+        );
         assert!(error("tls: { enabled: true, server-name: '' }").contains("server-name"));
         assert!(
-            error("tls: { enabled: true, ech: true }").contains("ech"),
-            "不认识的字段要报错"
+            error("tls: { enabled: true, ech: true }").contains("映射"),
+            "ech 只能写成映射"
         );
         assert!(error("transport: { type: grpc }").contains("grpc"));
         build("tls: { enabled: true, client-fingerprint: chrome }").unwrap();
-        build("tls: { enabled: true, client-fingerprint: none }").unwrap();
+        build("tls: { enabled: true, client-fingerprint: default }").unwrap();
         assert!(error("tls: { enabled: true, client-fingerprint: firefox }").contains("firefox"));
         // early data 的设置
         build("transport: { type: ws, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol }").unwrap();
@@ -721,8 +688,9 @@ route: { final: x }";
             ))
             .contains("ECH 配置不合法")
         );
-        build("tls: { enabled: true, ech: { enabled: true } }").unwrap(); // 用节点的 server-resolve 查
-        build("tls: { enabled: true, ech: { enabled: true, resolve: d, query-server-name: x.example } }").unwrap();
+        build("tls: { enabled: true, ech: { enabled: true } }").unwrap(); // 用节点的 server-resolver 查
+        build("tls: { enabled: true, ech: { enabled: true, resolver: d, query-name: x.example } }")
+            .unwrap();
         assert!(
             error("tls: { enabled: true, insecure: true, ech: { enabled: true } }")
                 .contains("insecure")
@@ -738,33 +706,36 @@ route: { final: x }";
         );
         assert!(
             error(&format!(
-                "tls: {{ enabled: true, ech: {{ enabled: true, config: '{list}', resolve: d }} }}"
+                "tls: {{ enabled: true, ech: {{ enabled: true, config: '{list}', resolver: d }} }}"
             ))
-            .contains("resolve")
+            .contains("resolver")
         );
         assert!(
-            error("tls: { enabled: true, ech: { enabled: true, resolve: nope } }").contains("nope")
+            error("tls: { enabled: true, ech: { enabled: true, resolver: nope } }")
+                .contains("nope")
         );
         assert!(
-            error("tls: { enabled: true, ech: { enabled: true, query-server-name: 1.2.3.4 } }")
+            error("tls: { enabled: true, ech: { enabled: true, query-name: 1.2.3.4 } }")
                 .contains("域名")
         );
         for bad in ["a..b", "a b.example", "-", ".", "a.example.."] {
             assert!(
                 error(&format!(
-                    "tls: {{ enabled: true, ech: {{ enabled: true, query-server-name: '{bad}' }} }}"
+                    "tls: {{ enabled: true, ech: {{ enabled: true, query-name: '{bad}' }} }}"
                 ))
-                .contains("query-server-name"),
+                .contains("query-name"),
                 "{bad}"
             );
         }
-        build("tls: { enabled: true, ech: { enabled: true, query-server-name: _8443._https.a.example. } }")
-            .unwrap();
+        build(
+            "tls: { enabled: true, ech: { enabled: true, query-name: _8443._https.a.example. } }",
+        )
+        .unwrap();
         assert!(
             error("tls: { enabled: true, server-name: 1.2.3.4, ech: { enabled: true } }")
                 .contains("域名")
         );
-        // server 是 IP、没有 server-resolve 也没写 resolve：按分流表选（这里落到 dns.final）
+        // server 是 IP、没有 server-resolver 也没写 resolver：按分流表选（这里落到 dns.final）
         let config: TrojanOutboundConfig = serde_yaml_ng::from_str(
             "{ tag: t, server: '1.2.3.4:443', password: p, tls: { enabled: true, server-name: a.example, ech: { enabled: true } } }",
         )
@@ -793,7 +764,7 @@ route: { final: x }";
             .unwrap()
         );
         assert!(e.contains("password"), "{e}");
-        // server 是域名可以不写 server-resolve（按分流表选）；端口不能是 0
+        // server 是域名可以不写 server-resolver（按分流表选）；端口不能是 0
         let bare = |server: &str| {
             let config: TrojanOutboundConfig =
                 serde_yaml_ng::from_str(&format!("{{ tag: t, server: '{server}', password: p }}"))
@@ -822,14 +793,14 @@ route: { final: x }";
         let dns = Dns::new(&config.dns, &config.limits, &Dialer::default()).unwrap();
         let trojan = |fields: &str| -> anyhow::Result<Trojan> {
             let yaml = format!(
-                "{{ tag: t, server: 'a.example.com:443', server-resolve: d, password: p, {fields} }}"
+                "{{ tag: t, server: 'a.example.com:443', server-resolver: d, password: p, {fields} }}"
             );
             let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&yaml)?;
             Trojan::new(&config, &dns, &Dialer::default())
         };
         let socks = |fields: &str| -> anyhow::Result<crate::outbound::Socks> {
             let yaml =
-                format!("{{ tag: s, server: 'a.example.com:1080', server-resolve: d, {fields} }}");
+                format!("{{ tag: s, server: 'a.example.com:1080', server-resolver: d, {fields} }}");
             let config: crate::config::SocksOutboundConfig = serde_yaml_ng::from_str(&yaml)?;
             crate::outbound::Socks::new(&config, &dns, &Dialer::default())
         };
@@ -842,11 +813,15 @@ route: { final: x }";
                 ("tls: {}", "enabled"),
                 ("tls: { server-name: a.example }", "enabled"),
                 ("tls: null", "null"),
+                // 按位置的序列不算：不然 tls: [false] 会被当成 enabled: false
+                ("tls: [false]", "映射"),
+                ("tls: { enabled: true, ech: [true] }", "映射"),
                 (
                     "tls: { enabled: false, insecure: false }",
                     "enabled 是 false",
                 ),
-                ("tls: { enabled: false, alpn: [] }", "enabled 是 false"),
+                ("tls: { enabled: false, alpn: [h2] }", "enabled 是 false"),
+                ("tls: { enabled: true, alpn: [] }", "空列表"),
                 (
                     "tls: { enabled: false, server-name: a.example }",
                     "enabled 是 false",
@@ -866,11 +841,11 @@ route: { final: x }";
         for fields in [
             "tls: { enabled: false, ech: null }",
             "tls: { enabled: false, server-name: null }",
-            "tls: { enabled: false, certificate: null }",
+            "tls: { enabled: false, trusted-certificate: null }",
             "tls: { enabled: true, server-name: ~ }",
             "tls: { enabled: true, ech: { enabled: true, config: null } }",
-            "tls: { enabled: true, ech: { enabled: true, query-server-name: null } }",
-            "tls: { enabled: true, ech: { enabled: true, resolve: null } }",
+            "tls: { enabled: true, ech: { enabled: true, query-name: null } }",
+            "tls: { enabled: true, ech: { enabled: true, resolver: null } }",
             "transport: { type: ws, host: null }",
         ] {
             assert!(trojan(fields).is_err(), "{fields}");
@@ -899,18 +874,18 @@ route: { final: x }";
         let ignored = trojan("tls: { enabled: false }, transport: { type: ws }").unwrap();
         assert_eq!(ignored.stack().ws().unwrap().host, "a.example.com");
         // socks 的动态 ECH 也要算进 DNS 依赖（检查环用）
-        let s = socks("tls: { enabled: true, ech: { enabled: true, resolve: d } }").unwrap();
+        let s = socks("tls: { enabled: true, ech: { enabled: true, resolver: d } }").unwrap();
         assert_eq!(
             s.dns_deps(),
             [
-                ("server-resolve".to_owned(), "d".to_owned()),
-                ("tls.ech.resolve".to_owned(), "d".to_owned())
+                ("server-resolver".to_owned(), "d".to_owned()),
+                ("tls.ech.resolver".to_owned(), "d".to_owned())
             ]
         );
     }
 
-    /// 没写 server-resolve、tls.ech.resolve 时按分流表选（purpose=node）：节点地址和 ECH 的查询名各选各的，
-    /// ECH 只继承写出来的 server-resolve，不继承按节点地址选出的那台。
+    /// 没写 server-resolver、tls.ech.resolver 时按分流表选（purpose=node）：节点地址和 ECH 的查询名各选各的，
+    /// ECH 只继承写出来的 server-resolver，不继承按节点地址选出的那台。
     #[test]
     fn resolver_from_rules() {
         let text = "dns:
@@ -938,7 +913,7 @@ route: { final: x }";
         let deps = |tag: &str, extra: &str| {
             let yaml = format!(
                 "{{ tag: {tag}, server: 'node.example:443', password: p, {extra} \
-                 tls: {{ enabled: true, ech: {{ enabled: true, query-server-name: ech.example }} }} }}"
+                 tls: {{ enabled: true, ech: {{ enabled: true, query-name: ech.example }} }} }}"
             );
             let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&yaml).unwrap();
             Trojan::new(&config, &dns, &Dialer::default())
@@ -956,15 +931,15 @@ route: { final: x }";
                 "查 ech.example 的 ECH（dns.rules 第 4 条） -> e",
             ]
         );
-        // 写了 server-resolve：节点地址和 ECH 都问它
+        // 写了 server-resolver：节点地址和 ECH 都问它
         assert_eq!(
-            deps("t", "server-resolve: x,"),
-            ["server-resolve -> x", "server-resolve（查 ECH） -> x"]
+            deps("t", "server-resolver: x,"),
+            ["server-resolver -> x", "server-resolver（查 ECH） -> x"]
         );
-        // tls.ech.resolve 优先于 server-resolve
+        // tls.ech.resolver 优先于 server-resolver
         let config: TrojanOutboundConfig = serde_yaml_ng::from_str(
-            "{ tag: t, server: 'node.example:443', server-resolve: n, password: p, \
-             tls: { enabled: true, ech: { enabled: true, resolve: e } } }",
+            "{ tag: t, server: 'node.example:443', server-resolver: n, password: p, \
+             tls: { enabled: true, ech: { enabled: true, resolver: e } } }",
         )
         .unwrap();
         let picked: Vec<_> = Trojan::new(&config, &dns, &Dialer::default())
@@ -973,7 +948,7 @@ route: { final: x }";
             .into_iter()
             .map(|(how, tag)| format!("{how} -> {tag}"))
             .collect();
-        assert_eq!(picked, ["server-resolve -> n", "tls.ech.resolve -> e"]);
+        assert_eq!(picked, ["server-resolver -> n", "tls.ech.resolver -> e"]);
         // outbound 条件点名节点
         assert_eq!(
             deps("only", ""),

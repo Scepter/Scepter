@@ -50,7 +50,7 @@ impl Socks {
         };
         let server = Server::new(
             &config.server,
-            config.server_resolve.as_deref(),
+            config.server_resolver.as_deref(),
             &config.tag,
             dns,
             dialer,
@@ -59,7 +59,7 @@ impl Socks {
             StackConfig {
                 tls: config.tls.as_ref(),
                 transport: config.transport.as_ref(),
-                server_resolve: config.server_resolve.as_deref(),
+                server_resolver: config.server_resolver.as_deref(),
                 node: &config.tag,
             },
             &server,
@@ -461,7 +461,7 @@ route: { final: x }";
             let config = SocksOutboundConfig {
                 tag: "s".into(),
                 server: "127.0.0.1:1080".into(),
-                server_resolve: None,
+                server_resolver: None,
                 username: u.map(Into::into),
                 password: p.map(Into::into),
                 detour: None,

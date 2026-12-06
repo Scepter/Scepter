@@ -48,7 +48,7 @@ impl Trojan {
         }
         let server = Server::new(
             &config.server,
-            config.server_resolve.as_deref(),
+            config.server_resolver.as_deref(),
             &config.tag,
             dns,
             dialer,
@@ -57,7 +57,7 @@ impl Trojan {
             StackConfig {
                 tls: config.tls.as_ref(),
                 transport: config.transport.as_ref(),
-                server_resolve: config.server_resolve.as_deref(),
+                server_resolver: config.server_resolver.as_deref(),
                 node: &config.tag,
             },
             &server,

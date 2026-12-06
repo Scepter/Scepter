@@ -158,7 +158,7 @@ selector、url-test、fallback、load-balance 和健康检查（`health/`）已�
 | 和路由的关系 | detour **直接调用指定的出站**，不再走一遍路由（DNS 也不绕回流量路由） |
 | DNS 的 detour | DNS 上游通过注入的拨号能力发查询，DNS 模块本身不依赖出站列表 |
 | 内部拨号 | 已经做了：出站拿的是 `session::Dial`（目标 + 可选的入站 + 可选的路由解析结果），正常流量从 `Metadata::dial` 来，健康检查的入站为空。DNS detour 照这个用 |
-| 成环 | 节点解析（`server-resolve`，或按分流表选出的服务器）、DNS detour、分组成员、节点的 detour 合成一张依赖图在 `build` 里检查（dns-detour.md 第 3 节、[design/layers.md](design/layers.md) 第 5 节） |
+| 成环 | 节点解析（`server-resolver`，或按分流表选出的服务器）、DNS detour、分组成员、节点的 detour 合成一张依赖图在 `build` 里检查（dns-detour.md 第 3 节、[design/layers.md](design/layers.md) 第 5 节） |
 
 DNS 和出站互相依赖（解析节点要 DNS，DNS 走 detour 要出站），排不成严格的上下层；靠这张图保证不成环。
 
@@ -233,11 +233,11 @@ ping 走路由规则已经实现（[design/icmp.md](design/icmp.md)，`tunnel/ec
 | hysteria2 还不能写 `detour`（外层 UDP 是本机的 socket，同 WireGuard 端点），见 [design/hysteria2.md](design/hysteria2.md) 第 7 节 | socket 层已经是自定义的，换成桥接下一跳的报文通道 |
 | 远端已经关了（direct 的 FIN、ws 的 close），本地客户端却一直不关也不写时，`copy_bidirectional` 的上行一直等在客户端的读上，连接占着名额。所有出站都一样 | 和上面的 TCP 空闲超时一起做 |
 | trojan 的请求头在连接时就单独发出（不等第一段数据合成一个 TLS 记录），多一个小记录 | 需要时等第一次写、再用计时器兜底 |
-| TLS 只信任内置的 Mozilla 根证书（或者节点配置的 `certificate`），不跟随系统的信任设置（企业 CA） | 需要时接各平台的系统验证（Apple 的 SecTrust、Android 要宿主配合），见 [design/tls.md](design/tls.md) 1.1 |
+| TLS 只信任内置的 Mozilla 根证书（或者配置的 `trusted-certificate`、指纹），不跟随系统的信任设置（企业 CA） | 需要时接各平台的系统验证（Apple 的 SecTrust、Android 要宿主配合），见 [design/tls.md](design/tls.md) 1.1 |
 | `udp-buffer` 只管排队中的包。收包缓冲每个线程一块（`dial::with_scratch`）：报文通道先 `PacketRecv::ready` 等到可读，再 `try_recv` 收进这块缓冲、马上复制进排队的包，等待时不占缓冲。所以通道、socks5 关联、在途的 DNS 查询都不再各带一块 64 KiB（一个映射加一个 direct 独占通道约 8 KB；socks 通道还多一条控制连接）。trojan 通道读了一半的大帧（超过 2 KiB）先申请 `udp-buffer` 额度；TLS（rustls 的收发缓冲）、ws 的写缓冲（最多约 16 KiB，发完缩回 4 KiB）算连接本身的成本，不进预算：排队的包写进 TLS 层就还了额度，底层发不出去时积压在 TLS 库里 | trojan 通道的实际内存要在真机上测，必要时调小 `udp-channels` |
 | 内核自己的解析（路由、拨号）里相同的并发查询已经合并（`dns/flight.rs`），要上游回答的客户端查询（`Dns::exchange`）还是每个都原样转发，各占一个 `dns-inflight` 名额（fake-ip 在本地回答，不占） | 需要时按问题合并客户端查询（应答的 ID 要换回各自的） |
 | TUN 的 TCP 转换记录在连接结束后还要留 5 分钟（防止旧连接迟到的包被当成新连接的），个数只受端口空间（约 5.5 万）限制，不受 `tcp-connections` 限制 | 内存紧时再加上限 |
-| 上游 socks5 回复的 UDP 中继地址是域名时不支持 | 用 `server-resolve` 解析 |
+| 上游 socks5 回复的 UDP 中继地址是域名时不支持 | 用 `server-resolver` 解析 |
 | direct 入站监听 `0.0.0.0` 时，UDP 拿不到客户端实际发往的 IP，目标记成 `0.0.0.0:端口`，回包从系统选的地址发出 | 需要时用 IP_PKTINFO 拿目标地址、按它回包 |
 | TUN 写网卡在收包循环里就地等，没有单独的写任务：网卡写满时（Windows 的 tun-rs 会重试最多约 5 秒）两个方向一起停；写失败（包太大等）只记 debug 日志，丢掉这个包 | 真遇到写阻塞拖慢收包时再拆出写任务 |
 | Windows 上 direct 还不能 ping（回不可达） | 用 IP Helper 的 `IcmpSendEcho2Ex` / `Icmp6SendEcho2`，要能取消、限制在途数，见 [design/icmp.md](design/icmp.md) 第 5 节 |

@@ -55,8 +55,8 @@ dns:
 |---|---|
 | DNS 服务器 | `detour` 指向的出站 |
 | 分组 | 所有直接成员（包括没选中的） |
-| socks、trojan 节点 | `server` 是域名时解析它的 DNS 服务器：`server-resolve`，没写时按分流表选出的那台 |
-| trojan 节点，ECH 要查 DNS | `tls.ech.resolve`，没写时用写出来的 `server-resolve`，都没写时按分流表选出的那台。节点地址是 IP 时这条边也在 |
+| socks、trojan 节点 | `server` 是域名时解析它的 DNS 服务器：`server-resolver`，没写时按分流表选出的那台 |
+| trojan 节点，ECH 要查 DNS | `tls.ech.resolver`，没写时用写出来的 `server-resolver`，都没写时按分流表选出的那台。节点地址是 IP 时这条边也在 |
 
   direct 节点没有边：经过它发 DNS 查询时，目标就是上游的 IP，不用解析。
 - 按分流表选的那两种边，查询是（节点域名或 ECH 查询名，`purpose=node`，`outbound=节点`，没有入站，没有 qtype）。
@@ -67,11 +67,11 @@ dns:
 - 有环时报出整条路径：
 
 ```text
-DNS 拨号依赖成环：DNS `remote` -detour-> 分组 `proxy` -成员-> 节点 `hk` -server-resolve-> DNS `remote`
+DNS 拨号依赖成环：DNS `remote` -detour-> 分组 `proxy` -成员-> 节点 `hk` -server-resolver-> DNS `remote`
 DNS 拨号依赖成环：DNS `remote` -detour-> `proxy` -成员-> `hk` -解析 hk.example（dns.final）-> DNS `remote`
 ```
 
-  第二种是节点没写 `server-resolve`、分流表落到了走代理的 `final`。常见的修法是在前面加一条
+  第二种是节点没写 `server-resolver`、分流表落到了走代理的 `final`。常见的修法是在前面加一条
   `{ match: { purpose: node }, server: local }`，让节点都问一台直连的 DNS。不自动挑一台直连的：
   那样会把节点域名发给用户没选的服务器，有多台直连 DNS 时也没有唯一答案。
 
@@ -100,7 +100,7 @@ DNS 拨号依赖成环：DNS `remote` -detour-> `proxy` -成员-> `hk` -解析 h
 | 上游 | 做法 |
 |---|---|
 | `tcp://` | `Node::connect` 拿到流，用 2 字节长度分帧 |
-| `tls://` | 在这个流上做 **DNS 服务器自己的** TLS（`tls.server-name`、`certificate`、ALPN `dot`）。经 trojan 时外层验代理、内层验 DNS 服务器 |
+| `tls://` | 在这个流上做 **DNS 服务器自己的** TLS（`tls.server-name`、`trusted-certificate` 或指纹、ALPN `dot`）。经 trojan 时外层验代理、内层验 DNS 服务器 |
 | `https://` | 同上，再走 HTTP/1.1 |
 | `udp://` | **每次交换独占一个报文通道**（`connect_packet`），两次发送共用它。回包的来源要是上游的 IP 和端口，再做原来的 ID、问题、ECS 检查。截断后用同一个节点建 TCP 重查 |
 
@@ -138,7 +138,7 @@ DNS 拨号依赖成环：DNS `remote` -detour-> `proxy` -成员-> `hk` -解析 h
 
 - 构建：不存在的 detour、fake-ip 写 detour、经过没选中的成员成环、两台 DNS 互相成环、IP 节点的动态 ECH 继承成环，都报完整路径；
   静态 ECH、direct 指回同一台 DNS、两跳都合法的能加载。只被 detour 引用的节点能用，停止后能释放（`Weak` 升级失败）。
-- 自锁：`dns-inflight: 1`、冷缓存，detour 是一个 `server` 写域名的 socks 节点（`server-resolve` 指向另一台 DNS），在总时限内答对。
+- 自锁：`dns-inflight: 1`、冷缓存，detour 是一个 `server` 写域名的 socks 节点（`server-resolver` 指向另一台 DNS），在总时限内答对。
 - 走对出口：两个 socks 测试服务端把同一个上游地址转到不同的假 DNS（回答不同的 IP），selector 切换后新查询拿到另一个答案；
   trojan 测试服务端核对 CONNECT、UDP 的目标是上游的 IP:端口。覆盖 tcp、DoT（两层 TLS、内层的 SNI）、DoH、udp。
 - UDP：来源端口不对的包丢掉（内存里的报文通道）；预算不够马上失败；截断后用同一个节点 TCP 重查

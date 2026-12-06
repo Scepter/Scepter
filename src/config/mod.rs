@@ -418,7 +418,7 @@ pub struct WireGuardConfig {
     /// 内层 IP 包最大多大，不写是 1420（WireGuard 的常用值）。
     pub mtu: Option<u16>,
     /// 对端的 `server` 是域名时用哪个 DNS 服务器解析，不写时按分流表选（purpose=node）。
-    pub server_resolve: Option<String>,
+    pub server_resolver: Option<String>,
     pub peers: Vec<WireGuardPeerConfig>,
     /// 外层 UDP 监听的端口：写了才能让对端主动握手（对端可以不写 `server`，从它发来的包认地址）。
     pub listen_port: Option<u16>,
@@ -572,7 +572,7 @@ pub struct SocksOutboundConfig {
     pub tag: String,
     pub server: String,
     /// `server` 是域名时用哪个 DNS 服务器解析它。不写时按分流表选（purpose=node）。
-    pub server_resolve: Option<String>,
+    pub server_resolver: Option<String>,
     /// 用户名密码认证（RFC 1929），两个要么都写，要么都不写。
     pub username: Option<String>,
     pub password: Option<String>,
@@ -582,7 +582,7 @@ pub struct SocksOutboundConfig {
     pub detour: Option<String>,
     /// 不写就不套 TLS。
     /// 写成 `null` 报错（不当成没写）。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_map")]
     pub tls: Option<TlsConfig>,
     /// 不写就直接跑在（TLS 或裸的）流上。
     pub transport: Option<TransportConfig>,
@@ -595,8 +595,8 @@ pub struct TrojanOutboundConfig {
     pub tag: String,
     pub server: String,
     /// 同 socks：`server` 是域名时用哪个 DNS 服务器解析它，不写时按分流表选。
-    /// 动态 ECH 没写 `tls.ech.resolve` 时只继承这里写出来的；两个都没写时按 ECH 的查询名另外查分流表。
-    pub server_resolve: Option<String>,
+    /// 动态 ECH 没写 `tls.ech.resolver` 时只继承这里写出来的；两个都没写时按 ECH 的查询名另外查分流表。
+    pub server_resolver: Option<String>,
     #[serde(deserialize_with = "secret")]
     pub password: String,
     /// 是否经过它转发 UDP。
@@ -608,7 +608,7 @@ pub struct TrojanOutboundConfig {
     pub detour: Option<String>,
     /// 不写就不套 TLS（明文 trojan）。
     /// 写成 `null` 报错（不当成没写）。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_map")]
     pub tls: Option<TlsConfig>,
     /// 不写就直接跑在（TLS 或裸的）流上。
     pub transport: Option<TransportConfig>,
@@ -622,7 +622,7 @@ pub struct Hysteria2OutboundConfig {
     /// `host:port`。端口跳跃时这个端口也在跳跃的范围里。
     pub server: String,
     /// 同 trojan：`server` 是域名时用哪个 DNS 服务器解析它，不写时按分流表选。
-    pub server_resolve: Option<String>,
+    pub server_resolver: Option<String>,
     /// 认证用的密码（`Hysteria-Auth` 头）。
     #[serde(deserialize_with = "secret")]
     pub password: String,
@@ -644,9 +644,9 @@ pub struct Hysteria2OutboundConfig {
     /// 混淆。不写就不混淆。
     #[serde(default, deserialize_with = "present")]
     pub obfs: Option<ObfsConfig>,
-    /// QUIC 的 TLS。不写用默认（内置根证书、校验 server 的主机名）。
-    #[serde(default, deserialize_with = "present")]
-    pub tls: Option<QuicTlsConfig>,
+    /// QUIC 的 TLS（docs/design/tls.md 第 6 节）。不写用默认（内置根证书、校验 server 的主机名）。
+    #[serde(default, deserialize_with = "present_map")]
+    pub tls: Option<TlsConfig>,
     /// QUIC 的 UDP 包经过哪个出站发出，不写是本机直接发。见 docs/design/layers.md 第 8 节。
     /// 写成 `null` 报错：不能悄悄变成直连。
     #[serde(default, deserialize_with = "present")]
@@ -664,32 +664,13 @@ pub enum ObfsConfig {
     },
 }
 
-/// QUIC 的 TLS 设置：一定是 TLS 1.3、ALPN 一定是 h3，所以没有 `enabled`、`alpn`；
-/// 指纹、ECH 是 TCP 上的 ClientHello 才有的，这里也没有。
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct QuicTlsConfig {
-    /// SNI 和证书校验用的名字，不写用 server 的主机名。
-    #[serde(default, deserialize_with = "present")]
-    pub server_name: Option<String>,
-    /// 不校验证书（写了 `pin-sha256` 时还是要对上它）。
-    #[serde(default, deserialize_with = "present")]
-    pub insecure: Option<bool>,
-    /// 只信任这些 CA（PEM 文本），代替内置的根证书。
-    #[serde(default, deserialize_with = "present")]
-    pub certificate: Option<String>,
-    /// 服务器证书（叶子，DER）的 SHA-256，十六进制，可以用 `:` 分隔。写了就必须对上。
-    #[serde(default, deserialize_with = "present")]
-    pub pin_sha256: Option<String>,
-}
-
 /// 不打印密码。
 impl fmt::Debug for Hysteria2OutboundConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Hysteria2OutboundConfig")
             .field("tag", &self.tag)
             .field("server", &self.server)
-            .field("server_resolve", &self.server_resolve)
+            .field("server_resolver", &self.server_resolver)
             .field("udp", &self.udp)
             .field("up", &self.up)
             .field("down", &self.down)
@@ -718,7 +699,7 @@ impl fmt::Debug for TrojanOutboundConfig {
         f.debug_struct("TrojanOutboundConfig")
             .field("tag", &self.tag)
             .field("server", &self.server)
-            .field("server_resolve", &self.server_resolve)
+            .field("server_resolver", &self.server_resolver)
             .field("udp", &self.udp)
             .field("detour", &self.detour)
             .field("tls", &self.tls)
@@ -752,49 +733,58 @@ fn secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
         .map_err(|_| serde::de::Error::custom("要写成字符串（数字等要加引号），这里不显示它的值"))
 }
 
-/// 代理节点外层的 TLS（docs/design/layers.md 第 1 节）。写了这块就要写 `enabled`：内核不替用户决定加不加密。
+/// TLS 客户端设置：TCP 上的节点、QUIC 上的节点、DNS 的加密上游共用这一个块，字段含义处处相同；
+/// 哪些字段在哪个场景能写由场景检查（`transport::tls_config`，docs/design/tls.md 第 6 节）。
+/// 所有字段写成 `null` 都报错（不当成没写）。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct TlsConfig {
-    /// 必须写。`false` 时不能再写别的字段（哪怕写的是默认值）。
-    pub enabled: bool,
-    /// SNI 和证书校验用的名字，不写用 server 的主机名。
-    /// 这一块的字段写成 `null` 都报错（不当成没写），`enabled: false` 时才查得出"写了别的字段"。
+    /// TLS 可选的场景（TCP 上的节点）必须写，`false` 时不能再写别的字段；QUIC、加密 DNS 只能是 `true`。
+    #[serde(default, deserialize_with = "present")]
+    pub enabled: Option<bool>,
+    /// SNI 和证书校验用的名字，不写由场景给（节点是 server 的主机名，DNS 是地址里的 IP）。
     #[serde(default, deserialize_with = "present")]
     pub server_name: Option<String>,
-    /// 不写时：有 WebSocket 就是 `[http/1.1]`，没有就不发。
-    #[serde(default, deserialize_with = "present")]
+    /// 按偏好排序的 ALPN，不写由场景定。
+    #[serde(default, deserialize_with = "present_list")]
     pub alpn: Option<Vec<String>>,
-    /// 不校验证书。
+    /// 服务器身份四选一（tls.md 6.2）：只信任这些证书（PEM 文本，CA 或自签的服务器证书）。
+    #[serde(default, deserialize_with = "present")]
+    pub trusted_certificate: Option<String>,
+    /// 只按服务器叶子证书（完整 DER）的 SHA-256 认，命中任一个就行。
+    #[serde(default, deserialize_with = "present_list")]
+    pub certificate_sha256: Option<Vec<String>>,
+    /// 只按服务器叶子证书里公钥（完整 DER 的 SubjectPublicKeyInfo）的 SHA-256 认，命中任一个就行。
+    #[serde(default, deserialize_with = "present_list")]
+    pub public_key_sha256: Option<Vec<String>>,
+    /// 不校验服务器身份。
     #[serde(default, deserialize_with = "present")]
     pub insecure: Option<bool>,
-    /// 只信任这些 CA（PEM 文本），代替内置的根证书。
-    #[serde(default, deserialize_with = "present")]
-    pub certificate: Option<String>,
-    /// ClientHello 照着谁的样子发：`none`（默认，BoringSSL 自己的）或 `chrome`。见 docs/design/tls.md 第 2 节。
+    /// ClientHello 照着谁的样子发：`default`（默认，BoringSSL 自己的）或 `chrome`。见 docs/design/tls.md 第 2 节。
     #[serde(default, deserialize_with = "present")]
     pub client_fingerprint: Option<String>,
     /// Encrypted Client Hello，见 docs/design/tls.md 第 3 节。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_map")]
     pub ech: Option<EchConfig>,
 }
 
-/// ECH 的设置。`enabled` 就是"必须用上真正的 ECH"，用不上连接就失败。
+/// ECH 的设置。`enabled: true` 就是"必须用上真正的 ECH"，用不上连接就失败。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct EchConfig {
-    #[serde(default)]
-    pub enabled: bool,
+    /// 写了 `ech` 就必须写（`ech: {}` 不能悄悄当成没开）；`false` 时不能再写别的。
+    #[serde(default, deserialize_with = "present")]
+    pub enabled: Option<bool>,
     /// 写死的 ECHConfigList（标准 base64，含 2 字节总长度）。不写就查 DNS 的 HTTPS 记录。
     #[serde(default, deserialize_with = "present")]
     pub config: Option<String>,
     /// 查谁的 HTTPS 记录，默认 `tls.server-name`。
     #[serde(default, deserialize_with = "present")]
-    pub query_server_name: Option<String>,
-    /// 用哪个 DNS 服务器查。不写时用节点写出来的 `server-resolve`，也没写时按查询名查分流表（purpose=node），
+    pub query_name: Option<String>,
+    /// 用哪个 DNS 服务器查。不写时用节点写出来的 `server-resolver`，也没写时按查询名查分流表（purpose=node），
     /// 不沿用按节点地址选出的那台。
     #[serde(default, deserialize_with = "present")]
-    pub resolve: Option<String>,
+    pub resolver: Option<String>,
 }
 
 /// 代理协议下面、TLS 上面的传输层。
@@ -938,9 +928,12 @@ pub struct DnsServerConfig {
     pub kind: Option<DnsServerKind>,
     /// 普通上游的地址：`udp://`、`tcp://`、`tls://`、`https://` 加 IP（docs/design/dns-transport.md 第 2 节）。
     pub address: Option<String>,
-    /// `tls://`、`https://` 的 TLS 设置。
-    pub tls: Option<DnsTlsConfig>,
+    /// `tls://`、`https://` 的 TLS 设置（和节点同一个块，docs/design/tls.md 第 6 节）。
+    #[serde(default, deserialize_with = "present_map")]
+    pub tls: Option<TlsConfig>,
     /// 查询本身从哪个出站（节点或分组）发出，不写时本机直接发。见 docs/design/dns-detour.md。
+    /// 写成 `null` 报错：不能悄悄变成直连。
+    #[serde(default, deserialize_with = "present")]
     pub detour: Option<String>,
     /// 发给这台上游的查询带上的客户端子网（ECS，RFC 7871）：网段，或者 IP（IPv4 取 /24、IPv6 取 /56）。
     /// 客户端查询里原有的 ECS 换成它。见 docs/design/dns-transport.md 第 7 节。
@@ -949,16 +942,6 @@ pub struct DnsServerConfig {
     pub inet4_range: Option<Ipv4Net>,
     /// fake-ip 的 IPv6 地址池。
     pub inet6_range: Option<Ipv6Net>,
-}
-
-/// DNS 上游的 TLS 设置，字段含义同节点的 [`TlsConfig`]。
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct DnsTlsConfig {
-    /// SNI、证书校验名（DoH 还是 HTTP 的 Host）。不写时按地址里的 IP 校验证书、不发 SNI。
-    pub server_name: Option<String>,
-    /// 只信任这些 CA（PEM 文本），代替内置的根证书。
-    pub certificate: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -1062,7 +1045,7 @@ pub enum PurposeConfig {
     Client,
     Route,
     Dial,
-    /// 代理节点解析自己的地址、动态 ECH 配置（没写 `server-resolve` / `tls.ech.resolve` 时）。
+    /// 代理节点解析自己的地址、动态 ECH 配置（没写 `server-resolver` / `tls.ech.resolver` 时）。
     Node,
 }
 
@@ -1516,6 +1499,38 @@ where
             .map(|one| vec![one])
             .map_err(D::Error::custom)
     }
+}
+
+/// 可以不写的设置块：只能写成映射。带 `type` 标签的出站按字段顺序也接受序列（`tls: [false]` 会被当成
+/// `enabled: false`），绕过"按名字写字段"的规则；写成 `null` 也报错。
+fn present_map<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Err(D::Error::custom("不能写成 null，不要这一项就别写"));
+    }
+    if !value.is_mapping() {
+        return Err(D::Error::custom("要写成映射（{ 字段: 值 }）"));
+    }
+    serde_yaml_ng::from_value(value)
+        .map(Some)
+        .map_err(D::Error::custom)
+}
+
+/// 可以不写的"一个值或非空列表"：写成 `null` 或 `[]` 都报错。
+fn present_list<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Err(D::Error::custom("不能写成 null，不要这一项就别写"));
+    }
+    one_or_more(value).map(Some).map_err(D::Error::custom)
 }
 
 /// 同 [`one_or_many`]，但写出来的列表不能是空的：准入里"没写"是不限制，`[]` 容易被当成"谁都不行"。

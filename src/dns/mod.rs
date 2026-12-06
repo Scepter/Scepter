@@ -57,8 +57,8 @@ use self::pool::Slot;
 use self::reverse::Reverse;
 use self::stream::Route;
 use crate::config::{
-    DnsConfig, DnsRuleConfig, DnsServerConfig, DnsServerKind, DnsTlsConfig, LimitsConfig, POLICY,
-    PurposeConfig, QtypeConfig,
+    DnsConfig, DnsRuleConfig, DnsServerConfig, DnsServerKind, LimitsConfig, POLICY, PurposeConfig,
+    QtypeConfig, TlsConfig,
 };
 use crate::dial::{Budget, Dialer};
 use crate::outbound::{Outbound, WeakOutbound};
@@ -66,6 +66,7 @@ use crate::rule::{Common, any_of};
 use crate::ruleset::{RuleSet, RuleSets};
 use crate::session::Address;
 use crate::transport::tls;
+use crate::transport::tls_config::{self, Scene};
 
 /// 拨号前解析时，一种记录查到后再等另一种多久。RFC 8305 的 Resolution Delay 是 50ms。
 pub const LATE_FAMILY_WAIT: Duration = Duration::from_millis(50);
@@ -106,7 +107,7 @@ pub enum Purpose<'a> {
     Route,
     /// 出站准备连接，需要 IP。带着是哪个出站在问。
     Dial(&'a str),
-    /// 代理节点解析自己：节点 `server` 的域名、动态 ECH 的 HTTPS 记录，没写 `server-resolve` / `tls.ech.resolve` 时
+    /// 代理节点解析自己：节点 `server` 的域名、动态 ECH 的 HTTPS 记录，没写 `server-resolver` / `tls.ech.resolver` 时
     /// 按分流表选（docs/design/README.md 4.6）。带着是哪个节点。
     Node(&'a str),
 }
@@ -584,7 +585,7 @@ impl Dns {
         stats.reverse_mapping = self.reverse.as_ref().map_or(0, |r| r.len());
     }
 
-    /// 按 tag 找真解析用的服务器（直连的 `resolve.server`、节点的 `server-resolve`）。
+    /// 按 tag 找真解析用的服务器（直连的 `resolve.server`、节点的 `server-resolver`）。
     /// 加载配置时用，找不到或者是 fake-ip 时报错。
     pub fn server(&self, tag: &str) -> anyhow::Result<Arc<Server>> {
         let server = find(&self.servers, tag)?;
@@ -638,7 +639,7 @@ impl Dns {
     }
 
     /// 和 [`pick`](Self::pick) 一样查分流表，再说明是哪一条选的（`dns.rules 第 N 条` / `dns.final`）。
-    /// 加载配置时给没写 `server-resolve` 的节点选服务器用，报 DNS 拨号依赖成环时要指出是哪条规则。
+    /// 加载配置时给没写 `server-resolver` 的节点选服务器用，报 DNS 拨号依赖成环时要指出是哪条规则。
     /// 域名不能编码成查询（空标签、太长）时报错，别等到第一次拨号。
     pub fn pick_why(&self, query: &Query) -> anyhow::Result<(Arc<Server>, String)> {
         message::check_name(query.domain)?;
@@ -1357,7 +1358,7 @@ fn client_subnet(text: &str) -> anyhow::Result<ClientSubnet> {
 /// 按地址和 `tls` 设置建上游（docs/design/dns-transport.md 第 2、5、6 节）。
 fn upstream(
     endpoint: &Endpoint,
-    config: Option<&DnsTlsConfig>,
+    config: Option<&TlsConfig>,
     dialer: &Dialer,
 ) -> anyhow::Result<Kind> {
     let addr = endpoint.addr;
@@ -1365,24 +1366,28 @@ fn upstream(
     if config.is_some() && !endpoint.scheme.encrypted() {
         bail!("只有 tls://、https:// 能写 tls");
     }
-    let default = DnsTlsConfig::default();
-    let config = config.unwrap_or(&default);
+    let default = TlsConfig::default();
+    let scheme = match endpoint.scheme {
+        Scheme::Https => "https",
+        _ => "tls",
+    };
+    // 明文的上游不会走到用 trust 的分支，按 tls:// 检查默认设置也不会出错
+    let settings = tls_config::settings(config.unwrap_or(&default), Scene::Dns { scheme })
+        .context("tls")?
+        .expect("加密 DNS 的 TLS 不能关");
     // 不写 server-name 时按 IP 校验证书、不发 SNI
-    let name = match &config.server_name {
-        Some(name) => name.clone(),
+    let name = match settings.server_name {
+        Some(name) => name.to_owned(),
         None => addr.ip().to_string(),
     };
-    let trust = match &config.certificate {
-        Some(pem) => tls::Trust::Pem(pem.clone()),
-        None => tls::Trust::Builtin,
-    };
+    let trust = settings.trust;
     let connector = |alpn: &str, http1_only| {
         tls::Connector::new(
             trust,
             &name,
             &[alpn.to_owned()],
             http1_only,
-            tls::Fingerprint::None,
+            tls::Fingerprint::Default,
         )
         .context("tls")
     };

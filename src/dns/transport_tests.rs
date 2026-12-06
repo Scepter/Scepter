@@ -254,6 +254,12 @@ async fn wrong_client_subnet_echo_rejected() {
 
 /// 一个 CA 和它签的服务器证书（`sans` 里能解析成 IP 的是 IP SAN）。
 fn issue(sans: &[&str], alpn: &[&[u8]]) -> (String, tokio_rustls::TlsAcceptor) {
+    let (ca, _, acceptor) = issue_leaf(sans, alpn);
+    (ca, acceptor)
+}
+
+/// 同 [`issue`]，另外给出服务器证书的 DER（算指纹用）。
+fn issue_leaf(sans: &[&str], alpn: &[&[u8]]) -> (String, Vec<u8>, tokio_rustls::TlsAcceptor) {
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -278,7 +284,11 @@ fn issue(sans: &[&str], alpn: &[&[u8]]) -> (String, tokio_rustls::TlsAcceptor) {
     )
     .unwrap();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    (ca.pem(), tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+    (
+        ca.pem(),
+        leaf.der().to_vec(),
+        tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+    )
 }
 
 /// 服务端看到的一条 TLS 连接：SNI、ALPN。
@@ -331,7 +341,7 @@ async fn dot_with_ip_san_and_server_name() {
     let (addr, seen, queries) = dot(acceptor).await;
     let ca = format!("{ca:?}");
     let ip_san = dns(&format!(
-        "dns:\n  servers:\n    - tag: d\n      address: 'tls://{addr}'\n      tls:\n        certificate: {ca}\n  final: d"
+        "dns:\n  servers:\n    - tag: d\n      address: 'tls://{addr}'\n      tls:\n        trusted-certificate: {ca}\n  final: d"
     ));
     assert_eq!(resolve_a(&ip_san, "a.test").await, ip("1.2.3.4"));
     assert_eq!(resolve_a(&ip_san, "b.test").await, ip("1.2.3.4"));
@@ -350,7 +360,7 @@ async fn dot_with_ip_san_and_server_name() {
     let ca = format!("{ca:?}");
     let config = |name: &str| {
         format!(
-            "dns:\n  servers:\n    - tag: d\n      address: 'tls://{addr}'\n      tls:\n        server-name: {name}\n        certificate: {ca}\n  final: d"
+            "dns:\n  servers:\n    - tag: d\n      address: 'tls://{addr}'\n      tls:\n        server-name: {name}\n        trusted-certificate: {ca}\n  final: d"
         )
     };
     let good = dns(&config("dns.test"));
@@ -358,6 +368,44 @@ async fn dot_with_ip_san_and_server_name() {
     assert_eq!(seen.lock().unwrap()[0].sni.as_deref(), Some("dns.test"));
     let bad = dns(&config("other.test"));
     assert!(resolve_a(&bad, "a.test").await.is_empty());
+}
+
+/// 证书指纹（tls.md 6.2）：只按指纹认，名字对不上也行；对不上时握手失败，一条查询都不发。
+#[tokio::test]
+async fn dot_and_doh_certificate_sha256() {
+    let (_, leaf, acceptor) = issue_leaf(&["dns.test"], &[b"dot"]);
+    let (addr, _, queries) = dot(acceptor).await;
+    let digest = boring::hash::hash(boring::hash::MessageDigest::sha256(), &leaf).unwrap();
+    let pin: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let config = |scheme: &str, addr: SocketAddr, pin: &str| {
+        format!(
+            "dns:\n  servers:\n    - tag: d\n      address: '{scheme}://{addr}'\n      tls:\n        server-name: other.test\n        certificate-sha256: '{pin}'\n  final: d"
+        )
+    };
+    let good = dns(&config("tls", addr, &pin));
+    assert_eq!(resolve_a(&good, "a.test").await, ip("1.2.3.4"));
+    assert_eq!(queries.lock().unwrap().len(), 1);
+    let (_, _, acceptor) = issue_leaf(&["dns.test"], &[b"dot"]);
+    let (addr, _, queries) = dot(acceptor).await;
+    let bad = dns(&config("tls", addr, &pin));
+    assert!(resolve_a(&bad, "a.test").await.is_empty());
+    assert!(queries.lock().unwrap().is_empty(), "指纹对不上时不能发查询");
+
+    let (_, leaf, acceptor) = issue_leaf(&["dns.test"], &[b"http/1.1"]);
+    let (addr, _, requests) = doh(acceptor, None, false).await;
+    let digest = boring::hash::hash(boring::hash::MessageDigest::sha256(), &leaf).unwrap();
+    let pin: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let good = dns(&config("https", addr, &pin));
+    assert_eq!(resolve_a(&good, "a.test").await, ip("1.2.3.4"));
+    let (_, _, acceptor) = issue_leaf(&["dns.test"], &[b"http/1.1"]);
+    let (addr, _, requests_bad) = doh(acceptor, None, false).await;
+    let bad = dns(&config("https", addr, &pin));
+    assert!(resolve_a(&bad, "a.test").await.is_empty());
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(
+        requests_bad.lock().unwrap().is_empty(),
+        "指纹对不上时不能发查询"
+    );
 }
 
 /// DoH 服务端看到的一个请求。
@@ -439,7 +487,7 @@ async fn doh(
 fn doh_config(addr: SocketAddr, path: &str, ca: &str) -> String {
     let ca = format!("{ca:?}");
     format!(
-        "dns:\n  servers:\n    - tag: d\n      address: 'https://{addr}{path}'\n      tls:\n        server-name: dns.test\n        certificate: {ca}\n  final: d"
+        "dns:\n  servers:\n    - tag: d\n      address: 'https://{addr}{path}'\n      tls:\n        server-name: dns.test\n        trusted-certificate: {ca}\n  final: d"
     )
 }
 
@@ -826,7 +874,7 @@ async fn dot_via_socks() {
     let ca = format!("{ca:?}");
     let t = tunnel(
         &format!(
-            "dns:\n  servers:\n    - tag: d\n      address: 'tls://192.0.2.53'\n      detour: a\n      tls:\n        server-name: dns.test\n        certificate: {ca}\n  final: d"
+            "dns:\n  servers:\n    - tag: d\n      address: 'tls://192.0.2.53'\n      detour: a\n      tls:\n        server-name: dns.test\n        trusted-certificate: {ca}\n  final: d"
         ),
         &format!("{{ tag: a, type: socks, server: '{proxy}' }}"),
     );

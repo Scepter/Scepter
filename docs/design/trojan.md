@@ -1,6 +1,6 @@
 # trojan 出站（TLS、WebSocket）
 
-第一个正式的代理协议。配置分成协议、`tls`、`transport` 三块，字段名按本仓库的习惯（kebab-case、`server: host:port`、`server-resolve`）。
+第一个正式的代理协议。配置分成协议、`tls`、`transport` 三块，字段名按本仓库的习惯（kebab-case、`server: host:port`、`server-resolver`）。
 
 > TLS、传输层和 `detour` 后来拆成了和协议无关的几层（[layers.md](layers.md)）：**`tls` 不写就是明文 trojan**，写了要写 `enabled`；
 > 可以只套 ws；可以经过别的出站。下面第 1 节的字段含义不变，第 2 节的分层以 layers.md 为准。
@@ -14,15 +14,14 @@ outbounds:
   - tag: hk
     type: trojan
     server: edge.example.net:443   # host:port，IPv6 写成 [::1]:443
-    server-resolve: local          # server 是域名时用哪个 DNS 解析，不写按分流表选（purpose=node，README 4.6）
+    server-resolver: local          # server 是域名时用哪个 DNS 解析，不写按分流表选（purpose=node，README 4.6）
     password: secret
     udp: true                      # 默认 true
     tls:                           # 不写就是明文 trojan（layers.md 第 1 节）
       enabled: true                # 写了 tls 就要写
       server-name: cert.example.org  # SNI 和证书校验用的名字，默认 server 的主机名
       alpn: [http/1.1]             # 默认：有 ws 时 [http/1.1]，没有时不发
-      insecure: false              # 不校验证书
-      certificate: |               # 只信任这些 CA（PEM），代替内置的根证书
+      trusted-certificate: |       # 只信任这些（PEM）；和指纹、insecure 四选一，见 tls.md 6.2
         -----BEGIN CERTIFICATE-----
         ...
     transport:                     # 不写 = trojan 直接跑在（TLS 或裸的）流上
@@ -38,8 +37,7 @@ outbounds:
 | `udp` | 默认 `true`。`false` 时 `packet_targets` 直接返回 `Unsupported`，不占通道名额、不握手 | 原生格式按"协议能做就做"；以后转换其他格式的配置时，那边默认关的要显式写出 `false` |
 | `tls.server-name` | 不写时：server 是域名就用它；是 IP 就按 IP 校验证书（IP SAN），不发 SNI（IP 不能放进 SNI） | CDN 节点常见写法是 `server` 写 IP、`sni` 写域名，必须能单独指定 |
 | `tls.alpn` | 每项 1 到 255 字节，一共最多 1024 字节。有 ws 时默认 `[http/1.1]`，也只能写 `http/1.1`（写了 h2 在 build 时报错），对方选了别的协议握手失败，对方不选 ALPN 可以。没有 ws 时按写的发 | ws 的 Upgrade 只能在 HTTP/1.1 上做；两种都支持的 CDN 看到 h2 会选 h2 |
-| `tls.insecure` | 默认 `false`。`insecure: true` 和 `certificate` 不能同时写 | 自签证书的节点优先用 `certificate` |
-| `tls.certificate` | PEM 文本（不是路径，内核不读文件），可以有多张。写了就只信任它们 | 自签节点不用关掉校验；测试也靠它 |
+| `tls.trusted-certificate`、`tls.certificate-sha256`、`tls.public-key-sha256`、`tls.insecure` | 服务器身份四选一，见 [tls.md](tls.md) 6.2。`trusted-certificate` 是 PEM 文本（不是路径），可以有多张 | 自签节点用它的证书或指纹，不用关掉校验；测试也靠它 |
 | `transport.type` | 现在只有 `ws` | grpc、httpupgrade 以后各加一种 |
 | `transport.path` | 以 `/` 开头，可以带查询串，原样发出；不能有空格、控制字符、`#` | |
 | `transport.host` | `Host` 头，可以带端口（`name:8443`、`[::1]:8443`）。不写时用 `tls.server-name`，没有就用 server 的主机名（IPv6 加方括号）；默认值不带端口（443 以外的端口也不加）| CDN 按 Host 分发；默认值要是用 `server` 的 `host:port`，写 IP 的节点会发错 |
@@ -52,7 +50,7 @@ outbounds:
 ## 2. 分层
 
 ```
-Node(trojan) ─ server.rs: 连到节点（server-resolve → Happy Eyeballs，dial::Dialer）
+Node(trojan) ─ server.rs: 连到节点（server-resolver → Happy Eyeballs，dial::Dialer）
              ─ transport/tls.rs: TLS 客户端（BoringSSL），叠在任意流上
              ─ transport/ws.rs:  WebSocket 客户端，叠在任意流上，二进制帧 ↔ 字节流
              ─ protocol/trojan.rs: 请求头、UDP 帧的编解码
@@ -60,7 +58,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolve → Happy Eyeballs，d
 
 | 位置 | 做什么 |
 |---|---|
-| `outbound/server.rs` | 从 socks 抽出来的"连到配置里的节点"：`ServerAddr`（IP，或域名 + `server-resolve` / 按分流表选出的服务器）、build 时的检查、`connect`。socks、trojan 共用；以后 detour 换掉的是这里的 TCP |
+| `outbound/server.rs` | 从 socks 抽出来的"连到配置里的节点"：`ServerAddr`（IP，或域名 + `server-resolver` / 按分流表选出的服务器）、build 时的检查、`connect`。socks、trojan 共用；以后 detour 换掉的是这里的 TCP |
 | `transport/tls.rs` | build 时建好 `SSL_CTX`（按信任方式和 ALPN），连接时 `connect(stream)`。健康检查的 https 也用它，见 [tls.md](tls.md) |
 | `transport/ws.rs` | 自己写的最小客户端（见 3.2） |
 | `protocol/trojan.rs` | 只编解码，不碰网络 |
@@ -71,7 +69,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolve → Happy Eyeballs，d
 | 选择 | 理由 | 没选的 |
 |---|---|---|
 | **BoringSSL**（boring / tokio-boring 5.6） | 第一版用的是 rustls + aws-lc-rs；为了 ECH 和 `client-fingerprint` 换成了 BoringSSL（rustls 的 ClientHello 定制不了），理由和实测见 [tls.md](tls.md) 第 1 节 | rustls：做不了指纹 |
-| **webpki-root-certs**（内置 Mozilla 根证书，完整 DER） | 五个平台一样，Android 不用接 JNI；节点和测试站基本都是公共 CA | 系统根：跟随系统信任（企业 CA），要各平台的宿主配合。需要时再加，用户可以先用 `certificate` |
+| **webpki-root-certs**（内置 Mozilla 根证书，完整 DER） | 五个平台一样，Android 不用接 JNI；节点和测试站基本都是公共 CA | 系统根：跟随系统信任（企业 CA），要各平台的宿主配合。需要时再加，用户可以先用 `trusted-certificate` |
 | **自己写 WebSocket** | 见 3.2 | tokio-tungstenite：按消息收发，默认每连接预分配 128 KiB 读缓冲（iOS 768 个 UDP 通道就是 96 MiB 的名义容量），还要再包一层才能当流用 |
 | sha2（SHA224）、sha1 + base64（ws 握手）、getrandom（掩码种子） | 都很小 | |
 | rcgen（只在测试里） | 测试时现签证书，不用维护过期的固定证书 | |
@@ -150,7 +148,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolve → Happy Eyeballs，d
 
 ## 4. 测试
 
-`cargo test` 里起本机的 TLS + ws 服务端（`tests/common/trojan.rs`：rcgen 现签证书，通过 `tls.certificate` 信任它；ws 用 tungstenite），服务端自己解析 trojan 字节，**握手和帧也用独立的实现**（不和客户端共用常量和编码，免得错到一起还是绿的：最初写错的 ws GUID 就是靠 tungstenite 发现的；`ws.rs` 里另有 RFC 6455 1.3 的固定向量）。经过真实的配置、socks 入站、Tunnel、映射：
+`cargo test` 里起本机的 TLS + ws 服务端（`tests/common/trojan.rs`：rcgen 现签证书，通过 `tls.trusted-certificate` 信任它；ws 用 tungstenite），服务端自己解析 trojan 字节，**握手和帧也用独立的实现**（不和客户端共用常量和编码，免得错到一起还是绿的：最初写错的 ws GUID 就是靠 tungstenite 发现的；`ws.rs` 里另有 RFC 6455 1.3 的固定向量）。经过真实的配置、socks 入站、Tunnel、映射：
 
 | 场景 | 看什么 |
 |---|---|

@@ -33,7 +33,7 @@
 | ① | 客户端程序 | 分流表，`purpose: client` |
 | ② | 路由规则（需要 IP 才能判断） | 分流表，`purpose: route` |
 | ③ | 直连出站（要知道连哪个 IP） | 分流表，`purpose: dial` |
-| ④ | 代理出站（要知道代理服务器在哪） | 分流表，`purpose: node`；或者代理出站上的 `server-resolve` 直接指定 |
+| ④ | 代理出站（要知道代理服务器在哪） | 分流表，`purpose: node`；或者代理出站上的 `server-resolver` 直接指定 |
 
 **不是每个时刻都会发生。** 比如在 fake-ip 模式下，① 返回的是假 IP，并没有真正解析；路由如果在遇到 IP 规则之前就命中了，② 也不会发生；走代理时，目标域名由远端解析，③ 也不会发生。
 
@@ -73,7 +73,7 @@
 
 所有 DNS 服务器都写在 `dns.servers` 里，"哪个域名该问哪个服务器"只在 `dns.rules` 里写**一次**。不再存在两套可能互相冲突的配置。
 
-（时刻 ④ 可以在节点上用 `server-resolve` 直接指定，不写时同样查这张表，见 4.6 节。）
+（时刻 ④ 可以在节点上用 `server-resolver` 直接指定，不写时同样查这张表，见 4.6 节。）
 
 ### 想法二：每次解析都带上"是谁在问"
 
@@ -115,7 +115,7 @@ resolved_by = remote      ← 这个 IP 是问 remote 得到的
 ```
 
 - `tag`：服务器的名字，供其他地方引用
-- `address`：服务器地址。已实现 `udp://`、`tcp://`、`tls://`（DoT）、`https://`（DoH），加密的可以写 `tls.server-name`、`tls.certificate`；
+- `address`：服务器地址。已实现 `udp://`、`tcp://`、`tls://`（DoT）、`https://`（DoH），加密的可以写 `tls.server-name`、`tls.trusted-certificate`、证书指纹（tls.md 第 6 节）；
   `client-subnet` 给查询带上 ECS。见 [dns-transport.md](dns-transport.md)
 - `detour`：**这条 DNS 查询本身**从哪个出站（节点或分组）发出。国外 DoH 一般走 `proxy`，否则可能被干扰。见 [dns-detour.md](dns-detour.md)
 
@@ -133,7 +133,7 @@ resolved_by = remote      ← 这个 IP 是问 remote 得到的
 它不真正解析，而是从地址池里挑一个假 IP 返回，并记下 `198.18.0.5 ↔ a.com`。客户端连接 `198.18.0.5` 时，代理软件就知道它其实想访问 `a.com`。
 
 - 地址池和映射表**全局只有一份**（最多一个 fake-ip 服务器）。连接不管从哪个入站进来，只要目标落在地址池里就去反查（`Tunnel::route`，在路由之前）。反查到域名后，连接的目标就换成这个域名，和客户端直接给出域名一样处理；落在池里却查不到映射（已经回收、内核重启过）时拒绝连接，不能猜。
-- **fake 只回答 `purpose=client` 的查询。** 路由和直连拨号要的是真实 IP，如果拿到假 IP 就全乱了。所以指向 fake 的规则必须显式写上 `purpose: client`（只写它一个），漏写时加载配置报错；`route` / `dial` 的查询自然不会命中它。`dns.final`、直连出站的 `resolve.server`、节点的 `server-resolve` 也不能是 fake。没有"自动跳过"这条隐式规则，"命中第一条就停止"始终成立。
+- **fake 只回答 `purpose=client` 的查询。** 路由和直连拨号要的是真实 IP，如果拿到假 IP 就全乱了。所以指向 fake 的规则必须显式写上 `purpose: client`（只写它一个），漏写时加载配置报错；`route` / `dial` 的查询自然不会命中它。`dns.final`、直连出站的 `resolve.server`、节点的 `server-resolver` 也不能是 fake。没有"自动跳过"这条隐式规则，"命中第一条就停止"始终成立。
 - **指向 fake 的规则还必须写 `qtype`**，只能是 `A`、`AAAA`、`HTTPS`、`SVCB`（见第 7 节第 5、9 条）。A / AAAA 拿假 IP（这种地址族没配地址池时回答空结果）；HTTPS / SVCB 回答空结果：它们的 `ipv4hint` / `ipv6hint` 带着真实 IP，转发给上游的话应用可能直接连真实 IP，绕过假 IP。代价是这类记录带来的 ECH 配置和首次连接就用 HTTP/3 的提示没有了。有 fake 规则、却没有一条覆盖 HTTPS 或 SVCB 时，加载配置给出警告。
 - 应答的 TTL 是 30 秒。映射表的回收、上限见第 7 节第 8 条。
 
@@ -304,7 +304,7 @@ resolve:
 
 ```yaml
 server: a.example.com:443
-server-resolve: local     # 节点自己的域名用哪个 DNS 解析，可以不写
+server-resolver: local     # 节点自己的域名用哪个 DNS 解析，可以不写
 ```
 
 目标域名原样交给远端解析。
@@ -312,7 +312,7 @@ server-resolve: local     # 节点自己的域名用哪个 DNS 解析，可以�
 代理节点（socks、trojan）的 `tls`（不写就是明文）、`transport`（WebSocket）、`detour`（经过别的出站连到节点，链式代理）
 见 [layers.md](layers.md)；hysteria2 和 WireGuard 端点也能写 `detour`（外层 UDP 经它的报文通道发出，layers.md 第 8 节），trojan 的字段见 [trojan.md](trojan.md)。经过 detour 时节点的域名仍按下面的方式在本机解析，交给下一跳的是 IP。
 
-时刻 ④：代理节点经常写成域名，连接它之前得先查出它的 IP。写了 `server-resolve` 就问这台；没写时查分流表，
+时刻 ④：代理节点经常写成域名，连接它之前得先查出它的 IP。写了 `server-resolver` 就问这台；没写时查分流表，
 查询是（节点的域名，`purpose=node`，`outbound=节点的 tag`，没有入站）。trojan 动态 ECH 的 HTTPS 记录同理
 （tls.md 第 3 节）。分流表加载后不变，所以建节点时就选好了，和直接写 tag 没有区别。
 
@@ -335,12 +335,12 @@ server-resolve: local     # 节点自己的域名用哪个 DNS 解析，可以�
     → 要连 proxy-a → 需要 a.example.com 的 IP → ……（死循环）
 ```
 
-节点没写 `server-resolve`、分流表又落到走代理的 `final` 时就是这样。加载配置时把 DNS 服务器的 `detour`、分组成员（包括没选中的）、
+节点没写 `server-resolver`、分流表又落到走代理的 `final` 时就是这样。加载配置时把 DNS 服务器的 `detour`、分组成员（包括没选中的）、
 节点解析自己要问的服务器合成一张图，有环就报出整条路径，指出是哪条规则选出的（[dns-detour.md](dns-detour.md) 第 3 节）。
 不成环的都允许（依赖链最多经过 8 台 DNS 服务器），比如节点 B 的域名借一个地址是 IP 的节点 A 去解析。没有"必须直连"这种一刀切的规定，
 也不自动挑一台直连的 DNS：那会把节点域名发给用户没选的服务器。
 
-节点的域名不另设一套 DNS 配置：不写 `server-resolve` 时用的是同一张分流表，靠 `purpose: node` 区分。
+节点的域名不另设一套 DNS 配置：不写 `server-resolver` 时用的是同一张分流表，靠 `purpose: node` 区分。
 
 ### 4.7 `limits` —— 资源上限
 
@@ -491,7 +491,7 @@ outbounds:
 1. **`purpose` 是否值得保留？**（倾向保留）用户手写时，实际只用到 `dial + outbound` 这一种组合，也许可以简化成 `match: { outbound: direct }`（隐含"拨号时"）。但内核内部必须区分 `client` 和其他 purpose，因为 fake 只回答 `client`（4.1）。所以这个概念要保留，只是用户很少需要手写。
 2. **`reuse` 的默认值应该是 `same-upstream` 还是 `always`？** `always` 最符合直觉，但直连有可能连到不是最优、甚至被污染的 IP。
 3. **real-ip 模式下，回答客户端之前要不要先跑一遍路由，预测这个域名会走哪个出站？** 对纯域名规则可以预测准确，遇到 IP 规则就又会变成"先有鸡还是先有蛋"的问题。
-4. **DNS 服务器地址允许写域名吗？** 允许的话，需要再加一个类似 `server-resolve` 的设置来解析它。
+4. **DNS 服务器地址允许写域名吗？** 允许的话，需要再加一个类似 `server-resolver` 的设置来解析它。
 5. ~~fake 应答查询 A/AAAA 以外的类型怎么办？~~ 已定（4.1）：指向 fake 的规则必须写 `qtype`，只能是 A、AAAA、HTTPS、SVCB，漏写或写了别的类型时加载配置报错。`qtype` 条件只有客户端的查询才有，所以写了它就要写 `purpose: client`。
 6. **路由规则的结果形式。** 目前是 `outbound:` 与 `action:` 二选一。以后还会有 `reject` 等动作，是否统一写成 `action:`（`outbound` 也算一种 action），等路由规则设计时再定。
 7. **路由时解析失败怎么办？** 现在解析失败时，后面所有 IP 规则都按"没命中"处理，继续往下匹配。这可能改变结果：比如某条 IP 规则本该让连接走代理，`final` 是 direct，路由用的 DNS 刚好超时，这个连接就直连了。可选做法：

@@ -37,9 +37,12 @@ impl Default for Options {
 
 pub struct Hy2Server {
     pub addr: SocketAddr,
-    /// 信任它的证书（自签，PEM）和它的 DER（算 pin 用）。
+    /// 信任它的证书（自签，PEM）和它的 DER（算指纹用），以及证书里的公钥（SubjectPublicKeyInfo 的 DER）。
     pub cert_pem: String,
     pub cert_der: Vec<u8>,
+    pub spki_der: Vec<u8>,
+    /// 握手没完成就被对方关掉的连接：对方给的 QUIC 错误码（`CRYPTO_ERROR` 是 0x100 + TLS alert）。
+    pub handshake_closes: Arc<Mutex<Vec<u64>>>,
     /// 认证请求：（密码，Hysteria-CC-RX）。
     pub auths: Arc<Mutex<Vec<(String, String)>>>,
     /// 接受过几条 QUIC 连接、其中几条已经关了。
@@ -52,6 +55,7 @@ pub struct Hy2Server {
 }
 
 pub async fn start(options: Options) -> Hy2Server {
+    use rcgen::PublicKeyData;
     let key = rcgen::KeyPair::generate().unwrap();
     let params = rcgen::CertificateParams::new(vec![CERT_NAME.to_owned()]).unwrap();
     let cert = params.self_signed(&key).unwrap();
@@ -78,6 +82,8 @@ pub async fn start(options: Options) -> Hy2Server {
         addr: endpoint.local_addr().unwrap(),
         cert_pem: cert.pem(),
         cert_der: cert.der().to_vec(),
+        spki_der: key.subject_public_key_info(),
+        handshake_closes: Arc::default(),
         auths: Arc::default(),
         connections: Arc::default(),
         closed: Arc::default(),
@@ -92,13 +98,26 @@ pub async fn start(options: Options) -> Hy2Server {
     };
     let connections = server.connections.clone();
     let closed = server.closed.clone();
+    let handshake_closes = server.handshake_closes.clone();
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             connections.fetch_add(1, Ordering::Relaxed);
             let state = state.clone();
             let closed = closed.clone();
+            let handshake_closes = handshake_closes.clone();
             tokio::spawn(async move {
-                if let Ok(conn) = incoming.await {
+                let conn = match incoming.await {
+                    Ok(conn) => Ok(conn),
+                    Err(quinn::ConnectionError::ConnectionClosed(close)) => {
+                        handshake_closes
+                            .lock()
+                            .unwrap()
+                            .push(u64::from(close.error_code));
+                        Err(())
+                    }
+                    Err(_) => Err(()),
+                };
+                if let Ok(conn) = conn {
                     let watch = conn.clone();
                     tokio::spawn(async move {
                         watch.closed().await;

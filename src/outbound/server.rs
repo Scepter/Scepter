@@ -1,6 +1,6 @@
 //! 连到配置里的代理节点：所有代理出站（socks、trojan……）共用。
 //!
-//! 节点地址是 IP，或者域名加上用哪个 DNS 服务器解析它：`server-resolve`，不写时按分流表选
+//! 节点地址是 IP，或者域名加上用哪个 DNS 服务器解析它：`server-resolver`，不写时按分流表选
 //! （`purpose: node`，README 4.6，时刻 ④）。连到节点本身可以是本机直接连，也可以经过 detour 选出的路径
 //! （[`Via`]，docs/design/layers.md 第 2、3 节）。经过 detour 时域名还是由节点自己解析，交给下一跳的是 IP。
 
@@ -36,25 +36,25 @@ enum ServerAddr {
         name: String,
         port: u16,
         resolve: Arc<DnsServer>,
-        /// 这台服务器是怎么来的，报 DNS 拨号依赖成环时用：`server-resolve`，或者按分流表选的哪一条。
+        /// 这台服务器是怎么来的，报 DNS 拨号依赖成环时用：`server-resolver`，或者按分流表选的哪一条。
         how: String,
     },
 }
 
 impl Server {
-    /// `server` 是配置里的 `host:port`，`server_resolve` 是 DNS 服务器的 tag，`node` 是节点自己的 tag。
-    /// `server` 是域名又没写 `server_resolve` 时，现在就按分流表选好（purpose=node，没有入站）：
+    /// `server` 是配置里的 `host:port`，`server_resolver` 是 DNS 服务器的 tag，`node` 是节点自己的 tag。
+    /// `server` 是域名又没写 `server_resolver` 时，现在就按分流表选好（purpose=node，没有入站）：
     /// 分流表加载后不变，选的结果和每次拨号时再选一样。
     pub fn new(
         server: &str,
-        server_resolve: Option<&str>,
+        server_resolver: Option<&str>,
         node: &str,
         dns: &Dns,
         dialer: &Dialer,
     ) -> anyhow::Result<Self> {
-        // server 是 IP 时用不到 server-resolve，但写错了（不存在、是 fake-ip）也要报出来
-        let resolve = server_resolve
-            .map(|tag| dns.server(tag).context("server-resolve"))
+        // server 是 IP 时用不到 server-resolver，但写错了（不存在、是 fake-ip）也要报出来
+        let resolve = server_resolver
+            .map(|tag| dns.server(tag).context("server-resolver"))
             .transpose()?;
         let parsed = Address::parse(server).with_context(|| format!("server `{server}` 不合法"))?;
         if parsed.port() == 0 {
@@ -66,7 +66,7 @@ impl Server {
                 let (resolve, how) = match resolve {
                     Some(resolve) => {
                         Dns::check_name(&name).with_context(|| format!("server `{server}`"))?;
-                        (resolve, "server-resolve".to_owned())
+                        (resolve, "server-resolver".to_owned())
                     }
                     None => {
                         let (resolve, why) = dns
@@ -119,7 +119,7 @@ impl Server {
     }
 
     /// 建一条到节点的连接，返回连上的地址（ECH 重试时重连它；socks 的中继地址是 0.0.0.0 时换成它的 IP）。
-    /// - 本机：域名先用 `server-resolve` 解析，再 Happy Eyeballs；
+    /// - 本机：域名先用 `server-resolver` 解析，再 Happy Eyeballs；
     /// - 经 detour：解析出的地址依次试，第一个成功的就用。不竞速：经过 trojan 这类没有应答的协议时，
     ///   "连上"不代表通了，竞速就是在几条路上重复发同一个连接。只有下一跳明确报告连这个地址失败
     ///   （[`TargetFailed`]）才换下一个。
@@ -217,7 +217,7 @@ impl Server {
     }
 
     /// 解析出要发往的地址（WireGuard 这类走 UDP 的节点用：只发往一个地址，没有 TCP 那样的竞速）。
-    /// 域名用 `server-resolve`（或分流表选出的服务器）解析，取第一个地址。
+    /// 域名用 `server-resolver`（或分流表选出的服务器）解析，取第一个地址。
     pub async fn resolve(&self, dns: &Dns) -> io::Result<SocketAddr> {
         match &self.addr {
             ServerAddr::Ip(addr) => Ok(*addr),

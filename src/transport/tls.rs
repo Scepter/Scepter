@@ -3,8 +3,8 @@
 //! 用 BoringSSL 而不是 rustls：要定制 ClientHello（`client-fingerprint`）和做 ECH，
 //! rustls 的 ClientHello 是固定的。见 docs/design/tls.md 第 1 节。
 //!
-//! 信任：默认是内置的 Mozilla 根证书（webpki-root-certs），各平台一样，不用系统的；
-//! 可以换成配置给的 CA（`certificate`），或者不校验（`insecure`）。
+//! 信任（docs/design/tls.md 6.2，四选一）：默认是内置的 Mozilla 根证书（webpki-root-certs），各平台一样，不用系统的；
+//! 可以换成配置给的证书（`trusted-certificate`）、只按指纹认（`certificate-sha256` / `public-key-sha256`），或者不校验（`insecure`）。
 
 use std::io;
 use std::net::IpAddr;
@@ -84,7 +84,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
 pub enum Fingerprint {
     /// BoringSSL 自己的。
     #[default]
-    None,
+    Default,
     /// Chrome（照着 Chrome 158 在 macOS 上的 wss ClientHello，见 `chrome` 模块）。
     Chrome,
 }
@@ -92,10 +92,10 @@ pub enum Fingerprint {
 impl Fingerprint {
     pub fn parse(name: &str) -> anyhow::Result<Self> {
         match name {
-            "none" => Ok(Fingerprint::None),
+            "default" => Ok(Fingerprint::Default),
             "chrome" => Ok(Fingerprint::Chrome),
             other => bail!(
-                "不支持的 client-fingerprint `{other}`（现在只有 none 和 chrome；firefox、safari 用的不是 BoringSSL，模仿不像）"
+                "不支持的 client-fingerprint `{other}`（现在只有 default 和 chrome；firefox、safari 用的不是 BoringSSL，模仿不像）"
             ),
         }
     }
@@ -318,14 +318,135 @@ mod chrome {
     }
 }
 
-/// 怎么校验服务器的证书。
+/// 怎么认服务器（docs/design/tls.md 6.2，四选一）。
 pub enum Trust {
     /// 内置的根证书。
     Builtin,
-    /// 只信任这些 CA（PEM 文本，可以有多张）。
+    /// 只信任这些证书（PEM 文本，可以有多张）：CA，或者自签的服务器证书。
     Pem(String),
+    /// 只按指纹认：链、名字、有效期都不看。
+    Pins(Pins),
     /// 不校验（证书链、名字都不看；握手签名还是要对）。
     Insecure,
+}
+
+impl Trust {
+    /// （校验名字、不校验、只按指纹、内置根）
+    fn flags(&self) -> (bool, bool, bool, bool) {
+        match self {
+            Trust::Builtin => (true, false, false, true),
+            Trust::Pem(_) => (true, false, false, false),
+            Trust::Pins(_) => (false, false, true, false),
+            Trust::Insecure => (false, true, false, false),
+        }
+    }
+}
+
+/// 服务器叶子证书的指纹（SHA-256），命中任一个就认。
+#[derive(Clone, Debug)]
+pub enum Pins {
+    /// 整张证书（DER）的。
+    Certificate(Vec<[u8; 32]>),
+    /// 证书里公钥（DER 编码的 SubjectPublicKeyInfo，含算法标识）的。
+    PublicKey(Vec<[u8; 32]>),
+}
+
+impl Pins {
+    /// 解析一个指纹：64 个十六进制字符（字节之间可以用 `:`、`-`、空格中的一个分隔，不能放在开头、结尾或半个字节中间），
+    /// 或者 44 个字符的标准 base64。两种长度不重叠。
+    pub fn parse(text: &str) -> anyhow::Result<[u8; 32]> {
+        use base64::Engine;
+        let hex = || -> Option<[u8; 32]> {
+            let mut digest = [0u8; 32];
+            let mut rest = text.as_bytes();
+            for (i, byte) in digest.iter_mut().enumerate() {
+                if i > 0
+                    && let [b':' | b'-' | b' ', tail @ ..] = rest
+                {
+                    rest = tail;
+                }
+                let [hi, lo, tail @ ..] = rest else {
+                    return None;
+                };
+                // from_str_radix 认 `+f` 这种带符号的写法，先确认两个都是十六进制数字
+                if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() {
+                    return None;
+                }
+                *byte = u8::from_str_radix(std::str::from_utf8(&[*hi, *lo]).ok()?, 16).ok()?;
+                rest = tail;
+            }
+            rest.is_empty().then_some(digest)
+        };
+        let base64 = || -> Option<[u8; 32]> {
+            if text.len() != 44 {
+                return None;
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .ok()?;
+            bytes.try_into().ok()
+        };
+        match hex().or_else(base64) {
+            Some(digest) => Ok(digest),
+            None => bail!(
+                "`{text}` 不是 SHA-256：要 64 个十六进制字符（字节之间可以用 : - 空格分隔），或者 44 个字符的标准 base64"
+            ),
+        }
+    }
+
+    /// 握手里对方的叶子证书对不对得上（自定义验证回调，见 [`context`]）。对不上时返回原因。
+    fn check(&self, ssl: &boring::ssl::SslRef) -> Result<(), &'static str> {
+        let Some(cert) = ssl.peer_certificate() else {
+            return Err("服务器没有给证书");
+        };
+        let (der, list) = match self {
+            Pins::Certificate(list) => (cert.to_der().ok(), list),
+            Pins::PublicKey(list) => (spki_der(&cert), list),
+        };
+        let Some(der) = der else {
+            return Err("读不出服务器的证书");
+        };
+        let Ok(digest) = boring::hash::hash(boring::hash::MessageDigest::sha256(), &der) else {
+            return Err("算不出证书的 SHA-256");
+        };
+        // 逐个比完，不提前退出
+        let hit = list
+            .iter()
+            .fold(false, |hit, pin| boring::memcmp::eq(pin, &digest) | hit);
+        match (hit, self) {
+            (true, _) => Ok(()),
+            (false, Pins::Certificate(_)) => Err("服务器证书的 SHA-256 不在 certificate-sha256 里"),
+            (false, Pins::PublicKey(_)) => Err("服务器公钥的 SHA-256 不在 public-key-sha256 里"),
+        }
+    }
+}
+
+/// 证书里原样的 SubjectPublicKeyInfo（DER）。不能用 `public_key()?.public_key_to_der()`：那是从解析出的公钥
+/// 重新编码，压缩形式的 EC 点会变成非压缩的，摘要就和证书里的对不上了。`X509_PUBKEY` 存着原来的算法标识和公钥位串，
+/// 编码它得到的是证书里的那一段。
+fn spki_der(cert: &X509) -> Option<Vec<u8>> {
+    let ptr = foreign_types::ForeignType::as_ptr(cert);
+    // SAFETY: 有效的 X509*；X509_get_X509_PUBKEY 返回证书内部的指针，不转移所有权。
+    // i2d 先传空指针问长度，再写进足够大的缓冲区
+    unsafe {
+        let key = boring_sys::X509_get_X509_PUBKEY(ptr);
+        if key.is_null() {
+            return None;
+        }
+        let len = boring_sys::i2d_X509_PUBKEY(key, std::ptr::null_mut());
+        let len = usize::try_from(len).ok().filter(|&len| len > 0)?;
+        let mut der = vec![0u8; len];
+        let mut out = der.as_mut_ptr();
+        let written = boring_sys::i2d_X509_PUBKEY(key, &mut out);
+        (usize::try_from(written).ok() == Some(len)).then_some(der)
+    }
+}
+
+/// 指纹对不上的原因，挂在那条连接的 `SSL` 上，握手失败时带进错误（自定义验证的失败在 verify_result 里只是
+/// "application verification failure"）。
+fn pin_reason_index() -> boring::ex_data::Index<Ssl, &'static str> {
+    static INDEX: OnceLock<boring::ex_data::Index<Ssl, &'static str>> = OnceLock::new();
+    *INDEX.get_or_init(|| Ssl::new_ex_index().expect("SSL ex_data 索引"))
 }
 
 /// SNI 和证书校验用的名字。
@@ -361,7 +482,12 @@ impl Name {
 pub struct Connector {
     ctx: SslContext,
     name: Name,
+    /// 按证书链认服务器（内置根或 `trusted-certificate`）：要校验名字。指纹、不校验时都不看名字。
+    verify_name: bool,
+    /// 不校验服务器身份（`insecure`）。
     insecure: bool,
+    /// 只按指纹认。
+    pinned: bool,
     fingerprint: Fingerprint,
     /// 用的是内置根证书：chrome 指纹才发 Trust Anchor IDs（见 `chrome::ssl`）。
     builtin: bool,
@@ -392,13 +518,14 @@ impl Connector {
         if http1_only && alpn.is_empty() {
             alpn.push(b"http/1.1");
         }
-        let insecure = matches!(trust, Trust::Insecure);
-        let builtin = matches!(trust, Trust::Builtin);
+        let (verify_name, insecure, pinned, builtin) = trust.flags();
         let ctx = context(trust, &alpn, fingerprint, false)?;
         Ok(Connector {
             ctx,
             name,
+            verify_name,
             insecure,
+            pinned,
             fingerprint,
             builtin,
             http1_only,
@@ -413,7 +540,7 @@ impl Connector {
         let ssl = new_ssl(
             &self.ctx,
             &self.name,
-            !self.insecure,
+            self.verify_name,
             self.fingerprint,
             self.builtin,
         )
@@ -430,14 +557,21 @@ impl Connector {
     pub fn quic(trust: Trust, name: &str, alpn: &[&str]) -> anyhow::Result<Self> {
         let name = Name::parse(name)?;
         let alpn: Vec<&[u8]> = alpn.iter().map(|p| p.as_bytes()).collect();
-        let insecure = matches!(trust, Trust::Insecure);
-        let builtin = matches!(trust, Trust::Builtin);
-        let ctx = context(trust, &alpn, Fingerprint::None, true)?;
+        if alpn.is_empty() || alpn.iter().any(|p| p.is_empty() || p.len() > 255) {
+            bail!("QUIC 的 alpn 不能为空，每一项要在 1 到 255 字节之间");
+        }
+        if alpn.iter().map(|p| p.len() + 1).sum::<usize>() > 1024 {
+            bail!("alpn 太长（一共最多 1024 字节）");
+        }
+        let (verify_name, insecure, pinned, builtin) = trust.flags();
+        let ctx = context(trust, &alpn, Fingerprint::Default, true)?;
         Ok(Connector {
             ctx,
             name,
+            verify_name,
             insecure,
-            fingerprint: Fingerprint::None,
+            pinned,
+            fingerprint: Fingerprint::Default,
             builtin,
             http1_only: false,
         })
@@ -448,7 +582,7 @@ impl Connector {
         new_ssl(
             &self.ctx,
             &self.name,
-            !self.insecure,
+            self.verify_name,
             self.fingerprint,
             self.builtin,
         )
@@ -457,6 +591,9 @@ impl Connector {
 
 /// 握手失败时证书校验的原因（过期、不受信任、名字不对），没有就是空串。
 pub fn verify_reason(ssl: &boring::ssl::SslRef) -> String {
+    if let Some(reason) = ssl.ex_data(pin_reason_index()) {
+        return format!("（证书：{reason}）");
+    }
     match ssl.verify_result() {
         Err(r) => format!("（证书：{}）", r.error_string()),
         Ok(()) => String::new(),
@@ -496,16 +633,22 @@ impl Connector {
                 "ECH 要求 server-name 是域名",
             )));
         };
-        // 被拒绝时要靠验证外层证书才能信服务器给的新配置；不校验证书的设置不能用 ECH
+        // 被拒绝时要靠验证外层证书才能信服务器给的新配置；不校验证书的设置不能用 ECH。
+        // 指纹认的是内层的服务器，拿去比外层 public_name 的证书不对，外层另用什么认还没做（tls.md 6.3）
         if self.insecure {
             return Err(EchError::Fatal(io::Error::other(
                 "不校验证书（insecure）时不能用 ECH",
             )));
         }
+        if self.pinned {
+            return Err(EchError::Fatal(io::Error::other(
+                "只按指纹认服务器时还不支持 ECH",
+            )));
+        }
         let mut ssl = new_ssl(
             &self.ctx,
             &self.name,
-            !self.insecure,
+            self.verify_name,
             self.fingerprint,
             self.builtin,
         )
@@ -604,12 +747,12 @@ where
     static CTX: OnceLock<SslContext> = OnceLock::new();
     // 只用内置的设置，不会失败；放在 get_or_init 里，并发冷启动时也只建一次
     let ctx = CTX.get_or_init(|| {
-        context(Trust::Builtin, &[b"http/1.1"], Fingerprint::None, false)
+        context(Trust::Builtin, &[b"http/1.1"], Fingerprint::Default, false)
             .expect("内置根证书的 TLS 设置不会失败")
     });
     let name = Name::parse(host)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    let ssl = new_ssl(ctx, &name, true, Fingerprint::None, true).map_err(io::Error::other)?;
+    let ssl = new_ssl(ctx, &name, true, Fingerprint::Default, true).map_err(io::Error::other)?;
     handshake(ssl, stream).await
 }
 
@@ -641,7 +784,7 @@ fn context(
         .set_max_proto_version(Some(SslVersion::TLS1_3))
         .context("TLS 设置")?;
     match fingerprint {
-        Fingerprint::None => {
+        Fingerprint::Default => {
             builder.set_cipher_list(TLS12_CIPHERS).context("TLS 设置")?;
             // 握手签名：和第一版 rustls 一样，没有 SHA-1，有 Ed25519、P-521（BoringSSL 默认相反）
             builder
@@ -656,10 +799,10 @@ fn context(
             builder.set_verify_callback(SslVerifyMode::PEER, check_policy);
         }
         Trust::Pem(pem) => {
-            let certs =
-                X509::stack_from_pem(pem.as_bytes()).context("certificate 不是合法的 PEM")?;
+            let certs = X509::stack_from_pem(pem.as_bytes())
+                .context("trusted-certificate 不是合法的 PEM")?;
             if certs.is_empty() {
-                bail!("certificate 里没有证书（要 PEM 格式，-----BEGIN CERTIFICATE-----）");
+                bail!("trusted-certificate 里没有证书（要 PEM 格式，-----BEGIN CERTIFICATE-----）");
             }
             let mut store = X509StoreBuilder::new().context("TLS 设置")?;
             // 自签的服务器证书（不是 CA）：不进证书库，只认一模一样的那张（见 pinned_leaf）
@@ -668,14 +811,14 @@ fn context(
                 if is_ca(&cert) {
                     store
                         .add_cert(cert)
-                        .context("certificate 里的证书不能用作 CA")?;
+                        .context("trusted-certificate 里的证书不能用作 CA")?;
                 } else if self_signed(&cert) {
-                    pinned.push(cert.to_der().context("certificate")?);
+                    pinned.push(cert.to_der().context("trusted-certificate")?);
                 } else {
                     // 普通的服务器证书不行：证书库开了 PARTIAL_CHAIN，放进去的叶子会被直接信任，
                     // 绕过本该有的那条链
                     bail!(
-                        "certificate 里要放 CA 证书或者自签的证书，不能是别人签的服务器证书（{:?}）",
+                        "trusted-certificate 里要放 CA 证书或者自签的证书，不能是别人签的服务器证书（{:?}）；只想认这一张证书就用 certificate-sha256",
                         cert.subject_name()
                     );
                 }
@@ -686,6 +829,16 @@ fn context(
             builder.set_verify_callback(SslVerifyMode::PEER, move |ok, ctx| {
                 let ok = ok || pinned_leaf(ctx, &pinned);
                 check_policy(ok, ctx)
+            });
+        }
+        Trust::Pins(pins) => {
+            // 整个证书验证换成比指纹：在握手里做，对不上就发 alert、握手失败，
+            // TCP、QUIC 都走这里，协议不用握手之后自己再查
+            builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
+                pins.check(ssl).map_err(|reason| {
+                    ssl.set_ex_data(pin_reason_index(), reason);
+                    boring::ssl::SslVerifyError::Invalid(boring::ssl::SslAlert::BAD_CERTIFICATE)
+                })
             });
         }
         Trust::Insecure => builder.set_verify(SslVerifyMode::NONE),
@@ -869,10 +1022,7 @@ where
 
 /// 握手失败的错误。证书校验失败时把原因带上（过期、不受信任、名字不对）。
 fn handshake_error<S>(e: &tokio_boring::HandshakeError<S>) -> io::Error {
-    let verify = match e.ssl().map(|ssl| ssl.verify_result()) {
-        Some(Err(r)) => format!("（证书：{}）", r.error_string()),
-        _ => String::new(),
-    };
+    let verify = e.ssl().map(verify_reason).unwrap_or_default();
     // 底层的 I/O 错误（对方 reset、超时）保留原来的类别，协议、证书错误是 InvalidData
     let kind = e
         .as_io_error()
@@ -1036,8 +1186,14 @@ mod tests {
         tokio::spawn(async move {
             let _ = acceptor.accept(srv).await;
         });
-        let connector =
-            Connector::new(Trust::Pem(ca.into()), name, &[], false, Fingerprint::None).unwrap();
+        let connector = Connector::new(
+            Trust::Pem(ca.into()),
+            name,
+            &[],
+            false,
+            Fingerprint::Default,
+        )
+        .unwrap();
         connector.connect(client).await.is_ok()
     }
 
@@ -1076,6 +1232,116 @@ mod tests {
         assert!(!handshake_ok(&other_ca, server, "a.test").await, "CA 不对");
     }
 
+    /// 自签的服务器证书：（证书 DER、公钥 SPKI DER、服务端设置）。
+    fn self_signed(name: &str) -> (Vec<u8>, Vec<u8>, rustls::ServerConfig) {
+        use rcgen::PublicKeyData;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec![name.to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap();
+        (cert.der().to_vec(), key.subject_public_key_info(), config)
+    }
+
+    async fn connect_pinned(
+        pins: Pins,
+        server: rustls::ServerConfig,
+        name: &str,
+    ) -> io::Result<()> {
+        let (client, srv) = tokio::io::duplex(64 * 1024);
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server));
+        tokio::spawn(async move {
+            let _ = acceptor.accept(srv).await;
+        });
+        let connector =
+            Connector::new(Trust::Pins(pins), name, &[], false, Fingerprint::Default).unwrap();
+        connector.connect(client).await.map(drop)
+    }
+
+    fn sha256(der: &[u8]) -> [u8; 32] {
+        boring::hash::hash(boring::hash::MessageDigest::sha256(), der)
+            .unwrap()
+            .as_ref()
+            .try_into()
+            .unwrap()
+    }
+
+    /// 只按指纹认（tls.md 6.2）：命中任一个就行，名字不看；对不上时握手失败，错误里有原因。
+    #[tokio::test]
+    async fn pinned() {
+        let (cert, spki, server) = self_signed("a.test");
+        let other = [0x11; 32];
+        // 名字对不上也认：只看指纹
+        connect_pinned(
+            Pins::Certificate(vec![other, sha256(&cert)]),
+            server.clone(),
+            "b.test",
+        )
+        .await
+        .unwrap();
+        connect_pinned(
+            Pins::PublicKey(vec![sha256(&spki)]),
+            server.clone(),
+            "127.0.0.1",
+        )
+        .await
+        .unwrap();
+        let e = connect_pinned(Pins::Certificate(vec![other]), server.clone(), "a.test")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("certificate-sha256"), "{e}");
+        // 整张证书的指纹不能当公钥的用
+        let e = connect_pinned(Pins::PublicKey(vec![sha256(&cert)]), server, "a.test")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("public-key-sha256"), "{e}");
+    }
+
+    /// 公钥指纹算的是证书里原样的 SubjectPublicKeyInfo：压缩形式的 EC 点不能被重新编码成非压缩的。
+    #[test]
+    fn spki_is_taken_verbatim() {
+        let cert = X509::from_pem(include_bytes!("testdata/compressed-ec.pem")).unwrap();
+        let der = cert.to_der().unwrap();
+        // 用 openssl asn1parse 看过：SubjectPublicKeyInfo 在 136，头 2 字节、内容 57 字节（压缩点 33 字节）
+        let verbatim = &der[136..136 + 2 + 57];
+        assert_eq!(spki_der(&cert).unwrap(), verbatim);
+        let reencoded = cert.public_key().unwrap().public_key_to_der().unwrap();
+        assert_ne!(reencoded, verbatim, "重新编码会变成非压缩的点");
+    }
+
+    #[test]
+    fn pin_parse_is_strict() {
+        let hex = "ab".repeat(32);
+        assert_eq!(Pins::parse(&hex).unwrap(), [0xab; 32]);
+        assert_eq!(Pins::parse(&vec!["AB"; 32].join(":")).unwrap(), [0xab; 32]);
+        // 分隔符只能在字节之间、只能一个
+        for bad in [
+            format!(":{hex}"),
+            format!("{hex}:"),
+            format!("a:b{}", &hex[2..]),
+            vec!["ab"; 32].join("::"),
+            "+f".repeat(32),
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "zz".repeat(32),
+        ] {
+            assert!(Pins::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
     /// 纯 TLS 关了写方向之后还能读（半关闭，trojan.md 3.1）。
     #[tokio::test]
     async fn read_after_shutdown() {
@@ -1091,7 +1357,7 @@ mod tests {
             s.shutdown().await.unwrap();
         });
         let connector =
-            Connector::new(Trust::Pem(ca), "a.test", &[], false, Fingerprint::None).unwrap();
+            Connector::new(Trust::Pem(ca), "a.test", &[], false, Fingerprint::Default).unwrap();
         let mut s = connector.connect(client).await.unwrap();
         s.write_all(b"ping").await.unwrap();
         s.shutdown().await.unwrap();
@@ -1115,7 +1381,7 @@ mod tests {
             drop(s);
         });
         let connector =
-            Connector::new(Trust::Pem(ca), "a.test", &[], false, Fingerprint::None).unwrap();
+            Connector::new(Trust::Pem(ca), "a.test", &[], false, Fingerprint::Default).unwrap();
         let mut s = connector.connect(client).await.unwrap();
         let mut buf = [0u8; 7];
         s.read_exact(&mut buf).await.unwrap();
@@ -1230,7 +1496,7 @@ mod tests {
                 .map(|c| String::from_utf8(c.to_pem().unwrap()).unwrap())
                 .collect();
             let connector =
-                Connector::new(Trust::Pem(pem), name, &[], false, Fingerprint::None).unwrap();
+                Connector::new(Trust::Pem(pem), name, &[], false, Fingerprint::Default).unwrap();
             connector.connect(client).await.is_ok()
         }
     }
@@ -1401,7 +1667,7 @@ mod tests {
                 "a.test",
                 &[],
                 false,
-                Fingerprint::None
+                Fingerprint::Default
             )
             .is_ok()
         );
@@ -1411,7 +1677,7 @@ mod tests {
                 "a.test",
                 &[],
                 false,
-                Fingerprint::None
+                Fingerprint::Default
             )
             .is_ok(),
             "自签的叶子"
@@ -1421,7 +1687,7 @@ mod tests {
             "a.test",
             &[],
             false,
-            Fingerprint::None,
+            Fingerprint::Default,
         )
         .err()
         .unwrap();
@@ -1723,8 +1989,14 @@ pub(crate) mod ech_tests {
             inner: client,
             written: written.clone(),
         };
-        let connector =
-            Connector::new(Trust::Pem(ca.into()), INNER, &[], false, Fingerprint::None).unwrap();
+        let connector = Connector::new(
+            Trust::Pem(ca.into()),
+            INNER,
+            &[],
+            false,
+            Fingerprint::Default,
+        )
+        .unwrap();
         let result = connector.connect_ech(tee, configs).await;
         let seen = server.await.unwrap();
         let written = written.lock().unwrap().clone();
@@ -1804,7 +2076,7 @@ pub(crate) mod ech_tests {
             written: written.clone(),
         };
         let connector =
-            Connector::new(Trust::Insecure, INNER, &[], false, Fingerprint::None).unwrap();
+            Connector::new(Trust::Insecure, INNER, &[], false, Fingerprint::Default).unwrap();
         let result = connector.connect_ech(tee, &list(&[&key.config])).await;
         assert!(matches!(result, Err(EchError::Fatal(_))));
         assert!(written.lock().unwrap().is_empty());
@@ -2206,7 +2478,7 @@ mod fingerprint_tests {
                 .unwrap();
             b.build()
         };
-        for (fingerprint, ok) in [(Fingerprint::Chrome, true), (Fingerprint::None, false)] {
+        for (fingerprint, ok) in [(Fingerprint::Chrome, true), (Fingerprint::Default, false)] {
             let acceptor = server();
             let (client, srv) = tokio::io::duplex(64 * 1024);
             tokio::spawn(async move {
@@ -2246,8 +2518,14 @@ mod fingerprint_tests {
             server.read_exact(&mut body).await.unwrap();
             [head.to_vec(), body].concat()
         });
-        let connector =
-            Connector::new(Trust::Builtin, "probe.test", &[], true, Fingerprint::None).unwrap();
+        let connector = Connector::new(
+            Trust::Builtin,
+            "probe.test",
+            &[],
+            true,
+            Fingerprint::Default,
+        )
+        .unwrap();
         let _ = connector.connect(client).await;
         let ours = parse(&reader.await.unwrap());
         assert!(!ours.order.contains(&0x0a0a));

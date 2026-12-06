@@ -95,7 +95,7 @@ impl Outbound {
 
 impl Outbound {
     /// 弱引用：DNS 服务器指向它的 detour 用（docs/design/dns-detour.md 第 3 节）。出站里有强引用指回 DNS 服务器
-    /// （`server-resolve`、direct 的 `resolve.server`），强引用回去会成环，停止后释放不掉。
+    /// （`server-resolver`、direct 的 `resolve.server`），强引用回去会成环，停止后释放不掉。
     pub fn downgrade(&self) -> WeakOutbound {
         match self {
             Outbound::Node(node) => WeakOutbound::Node(Arc::downgrade(node)),

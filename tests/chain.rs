@@ -180,7 +180,7 @@ async fn wrapped(target: SocketAddr, tls: bool, ws: bool) -> (SocketAddr, String
 fn trojan_outbound(tag: &str, server: &TrojanServer, tls: bool, extra: &str) -> String {
     let tls = if tls {
         format!(
-            ", tls: {{ enabled: true, server-name: trojan.test, certificate: \"{}\" }}",
+            ", tls: {{ enabled: true, server-name: trojan.test, trusted-certificate: \"{}\" }}",
             server.ca.replace('\n', "\\n")
         )
     } else {
@@ -257,7 +257,7 @@ async fn socks_over_tls_and_ws() {
         let mut fields = String::new();
         if tls {
             fields += &format!(
-                ", tls: {{ enabled: true, server-name: trojan.test, certificate: \"{ca}\" }}"
+                ", tls: {{ enabled: true, server-name: trojan.test, trusted-certificate: \"{ca}\" }}"
             );
         }
         if ws {
@@ -435,8 +435,8 @@ async fn late_aaaa_frees_dns_slot() {
         "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds:
-  - {{ tag: exit, type: socks, server: 'exit.test:{exit}', server-resolve: d, detour: hop }}
-  - {{ tag: hop, type: socks, server: 'hop.test:{hop}', server-resolve: d }}
+  - {{ tag: exit, type: socks, server: 'exit.test:{exit}', server-resolver: d, detour: hop }}
+  - {{ tag: hop, type: socks, server: 'hop.test:{hop}', server-resolver: d }}
 route: {{ final: exit }}
 limits: {{ dns-inflight: 1 }}"
     ))

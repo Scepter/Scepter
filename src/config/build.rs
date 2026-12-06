@@ -150,7 +150,7 @@ fn build_with(
     };
     // DNS 分流表里的出站、入站只是用来比较的名字，但写错了同样要报出来。
     // 出站条件比较的是实际拨号的节点，写分组永远不会命中（docs/design/groups.md 第 5 节）。
-    // 要在检查环之前：没写 server-resolve 的节点按分流表选服务器，规则写错时先报规则，不报由它引出的环
+    // 要在检查环之前：没写 server-resolver 的节点按分流表选服务器，规则写错时先报规则，不报由它引出的环
     for tag in dns.outbound_tags() {
         match outbound(tag).context("DNS 规则引用了不存在的出站")? {
             Outbound::Node(_) => {}
@@ -327,7 +327,7 @@ struct Frame {
 }
 
 /// 检查拨号依赖有没有环（docs/design/dns-detour.md 第 3 节、layers.md 第 5 节）：DNS 服务器 -detour-> 出站，
-/// 分组 -成员-> 出站，节点 -detour-> 出站，节点 -server-resolve / tls.ech.resolve-> DNS 服务器。
+/// 分组 -成员-> 出站，节点 -detour-> 出站，节点 -server-resolver / tls.ech.resolver-> DNS 服务器。
 /// 有环的话拨号时会绕回自己：经过 detour 发查询时节点要解析自己又绕回这台服务器，或者节点经过的 detour 又经过自己。
 /// 出站之间的引用都检查过存在；DNS detour 的 tag 不存在由 [`Dns::bind`] 报。
 ///
@@ -436,7 +436,7 @@ fn check_dial_cycles(
                     if !through_dns {
                         bail!("拨号依赖成环：{path}");
                     }
-                    // 环上有按分流表选出的边（节点没写 server-resolve / tls.ech.resolve）时，告诉用户怎么改。
+                    // 环上有按分流表选出的边（节点没写 server-resolver / tls.ech.resolver）时，告诉用户怎么改。
                     // 看边的名字，不看整段路径：tag 里可能有任何字
                     let labels: Vec<&str> = stack[at + 1..]
                         .iter()
@@ -446,9 +446,9 @@ fn check_dial_cycles(
                     let address = labels.iter().any(|l| l.starts_with(PICKED_ADDRESS));
                     let ech = labels.iter().any(|l| l.starts_with(PICKED_ECH));
                     let fields = match (address, ech) {
-                        (true, true) => "server-resolve 或 tls.ech.resolve",
-                        (true, false) => "server-resolve",
-                        (false, true) => "tls.ech.resolve",
+                        (true, true) => "server-resolver 或 tls.ech.resolver",
+                        (true, false) => "server-resolver",
+                        (false, true) => "tls.ech.resolver",
                         (false, false) => "",
                     };
                     let hint = if fields.is_empty() {
@@ -1168,7 +1168,7 @@ route: {{ final: direct }}"
 
     const LOCAL: &str = "{ tag: l, address: 'udp://1.1.1.1' }";
 
-    /// 没写 server-resolve 的节点按分流表选服务器（purpose=node），选出的依赖照样检查环，报错指出是哪条规则。
+    /// 没写 server-resolver 的节点按分流表选服务器（purpose=node），选出的依赖照样检查环，报错指出是哪条规则。
     #[test]
     fn resolver_from_rules() {
         let with_rules = |rules: &str| {
@@ -1189,7 +1189,7 @@ route: {{ final: direct }}"
             );
             build(&Config::parse(&text)?, &Dialer::default())
         };
-        // 常见写法：final 走代理，节点没写 server-resolve。没选中的 hk 也会绕回 remote
+        // 常见写法：final 走代理，节点没写 server-resolver。没选中的 hk 也会绕回 remote
         let e = error(with_rules(""));
         assert!(
             e.contains(
@@ -1225,17 +1225,17 @@ route: { final: direct }";
             e.contains("DNS `r` -detour-> `t` -查 t.test 的 ECH（dns.final）-> DNS `r`"),
             "{e}"
         );
-        assert!(e.contains("给节点写上 tls.ech.resolve"), "{e}");
-        // 显式 server-resolve 成环：不给加规则的提示，节点名里有什么字也一样
+        assert!(e.contains("给节点写上 tls.ech.resolver"), "{e}");
+        // 显式 server-resolver 成环：不给加规则的提示，节点名里有什么字也一样
         let e = error(build_detour(
             &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: '（dns.final）' }}"),
             "{ tag: direct, type: direct }, \
-             { tag: '（dns.final）', type: socks, server: 'x.test:1080', server-resolve: r }",
+             { tag: '（dns.final）', type: socks, server: 'x.test:1080', server-resolver: r }",
         ));
-        assert!(e.contains("-server-resolve-> DNS `r`"), "{e}");
+        assert!(e.contains("-server-resolver-> DNS `r`"), "{e}");
         assert!(!e.contains("purpose: node"), "{e}");
         // 节点的域名不能编码成查询：加载时就报
-        for resolve in ["", ", server-resolve: l"] {
+        for resolve in ["", ", server-resolver: l"] {
             let text = format!(
                 "dns: {{ servers: [{{ tag: l, address: 'udp://1.1.1.1' }}], final: l }}
 inbounds: []
@@ -1254,15 +1254,15 @@ route: {{ final: direct }}"
     #[test]
     fn detour_cycles() {
         let direct = "{ tag: direct, type: direct }";
-        // DNS -detour-> 节点 -server-resolve-> 同一台 DNS
+        // DNS -detour-> 节点 -server-resolver-> 同一台 DNS
         let e = error(build_detour(
             &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: a }}"),
             &format!(
-                "{direct}, {{ tag: a, type: socks, server: 'x.test:1080', server-resolve: r }}"
+                "{direct}, {{ tag: a, type: socks, server: 'x.test:1080', server-resolver: r }}"
             ),
         ));
         assert!(
-            e.contains("DNS 拨号依赖成环：DNS `r` -detour-> `a` -server-resolve-> DNS `r`"),
+            e.contains("DNS 拨号依赖成环：DNS `r` -detour-> `a` -server-resolver-> DNS `r`"),
             "{e}"
         );
         // 经过分组里没选中的成员
@@ -1270,11 +1270,11 @@ route: {{ final: direct }}"
             &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: g }}"),
             &format!(
                 "{direct}, {{ tag: g, type: selector, members: [direct, a] }}, \
-                 {{ tag: a, type: socks, server: 'x.test:1080', server-resolve: r }}"
+                 {{ tag: a, type: socks, server: 'x.test:1080', server-resolver: r }}"
             ),
         ));
         assert!(
-            e.contains("DNS `r` -detour-> `g` -成员-> `a` -server-resolve-> DNS `r`"),
+            e.contains("DNS `r` -detour-> `g` -成员-> `a` -server-resolver-> DNS `r`"),
             "{e}"
         );
         // 两台 DNS 互相
@@ -1284,23 +1284,26 @@ route: {{ final: direct }}"
                  {{ tag: r2, address: 'udp://8.8.4.4', detour: b }}"
             ),
             &format!(
-                "{direct}, {{ tag: a, type: socks, server: 'x.test:1080', server-resolve: r2 }}, \
-                 {{ tag: b, type: socks, server: 'y.test:1080', server-resolve: r1 }}"
+                "{direct}, {{ tag: a, type: socks, server: 'x.test:1080', server-resolver: r2 }}, \
+                 {{ tag: b, type: socks, server: 'y.test:1080', server-resolver: r1 }}"
             ),
         ));
         assert!(
-            e.contains("-server-resolve-> DNS `r2` -detour-> `b`"),
+            e.contains("-server-resolver-> DNS `r2` -detour-> `b`"),
             "{e}"
         );
-        // 节点地址是 IP，但 ECH 要问这台 DNS（继承写出来的 server-resolve）
+        // 节点地址是 IP，但 ECH 要问这台 DNS（继承写出来的 server-resolver）
         let e = error(build_detour(
             &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: t }}"),
             &format!(
-                "{direct}, {{ tag: t, type: trojan, server: '1.2.3.4:443', server-resolve: r, password: p, \
+                "{direct}, {{ tag: t, type: trojan, server: '1.2.3.4:443', server-resolver: r, password: p, \
                  tls: {{ enabled: true, server-name: t.test, ech: {{ enabled: true }} }} }}"
             ),
         ));
-        assert!(e.contains("`t` -server-resolve（查 ECH）-> DNS `r`"), "{e}");
+        assert!(
+            e.contains("`t` -server-resolver（查 ECH）-> DNS `r`"),
+            "{e}"
+        );
     }
 
     /// 节点的 detour（docs/design/layers.md 第 5 节）：引用要存在，不能成环（包括经过分组、经过 DNS），不能太深。
@@ -1375,23 +1378,23 @@ route: {{ final: direct }}"
             &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: s }}"),
             &format!(
                 "{direct}, {{ tag: s, type: socks, server: '1.2.3.4:1080', \
-                 tls: {{ enabled: true, server-name: s.test, ech: {{ enabled: true, resolve: r }} }} }}"
+                 tls: {{ enabled: true, server-name: s.test, ech: {{ enabled: true, resolver: r }} }} }}"
             ),
         ));
         assert!(
-            e.contains("DNS `r` -detour-> `s` -tls.ech.resolve-> DNS `r`"),
+            e.contains("DNS `r` -detour-> `s` -tls.ech.resolver-> DNS `r`"),
             "{e}"
         );
         // DNS 经过 a，a 经过 b，b 的地址要问 r
         let e = error(build_detour(
             &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: a }}"),
             &format!(
-                "{direct}, {}, {{ tag: b, type: socks, server: 'b.example:1080', server-resolve: r }}",
+                "{direct}, {}, {{ tag: b, type: socks, server: 'b.example:1080', server-resolver: r }}",
                 socks("a", "b")
             ),
         ));
         assert!(
-            e.contains("DNS `r` -detour-> `a` -detour-> `b` -server-resolve-> DNS `r`"),
+            e.contains("DNS `r` -detour-> `a` -detour-> `b` -server-resolver-> DNS `r`"),
             "{e}"
         );
         // 深度：一条链最多 8 个 detour
@@ -1459,18 +1462,18 @@ route: {{ final: direct }}"
             "{ tag: direct, type: direct, resolve: { server: r } }",
         )
         .unwrap();
-        // 节点地址是 IP：写了 server-resolve 也用不到
+        // 节点地址是 IP：写了 server-resolver 也用不到
         build_detour(
             &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: a }}"),
             "{ tag: direct, type: direct }, \
-             { tag: a, type: socks, server: '1.2.3.4:1080', server-resolve: r }",
+             { tag: a, type: socks, server: '1.2.3.4:1080', server-resolver: r }",
         )
         .unwrap();
         // 两跳：r 经过 a，a 的域名问 l（直连）
         build_detour(
             &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: a }}"),
             "{ tag: direct, type: direct }, \
-             { tag: a, type: socks, server: 'x.test:1080', server-resolve: l }",
+             { tag: a, type: socks, server: 'x.test:1080', server-resolver: l }",
         )
         .unwrap();
         // 不存在的出站、fake-ip 写 detour
@@ -1507,7 +1510,7 @@ route: {{ final: direct }}"
                     "{{ tag: d{i}, address: 'udp://8.8.8.8', detour: n{i} }}"
                 ));
                 outbounds.push(format!(
-                    "{{ tag: n{i}, type: socks, server: 'x{i}.test:1080', server-resolve: {next} }}"
+                    "{{ tag: n{i}, type: socks, server: 'x{i}.test:1080', server-resolver: {next} }}"
                 ));
             }
             build_detour(&servers.join(", "), &outbounds.join(", "))

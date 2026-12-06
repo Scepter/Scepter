@@ -36,7 +36,7 @@ outbounds:
 | 字段 | 规则 | 理由 |
 |---|---|---|
 | `tls` | **不写就是不套 TLS**，所有协议一样（trojan 也不例外）。写了就必须写 `enabled`。`enabled: false` 时不能再写别的 TLS 字段（证书、ECH、指纹、ALPN……），写了报错 | 内核不替用户决定加不加密；`enabled` 显式写出，避免"写了 server-name 以为开了" |
-| `tls.*` | 其余字段和原来一样（`server-name`、`alpn`、`insecure`、`certificate`、`client-fingerprint`、`ech`），见 [trojan.md](trojan.md)、[tls.md](tls.md) | |
+| `tls.*` | 其余字段见 [tls.md](tls.md) 第 6 节（所有场景共用） | |
 | `transport` | 不写就是协议直接跑在（TLS 或裸的）流上。现在只有 `ws`。明文 ws 直接做 HTTP Upgrade；有 TLS 时 ALPN 默认 `[http/1.1]`、也只能写它 | 传输层和 TLS 无关 |
 | `transport.host` | 默认：`tls.server-name`（开了 TLS 才有），再默认 server 的主机名 | 和原来一样 |
 | `detour` | 出站的 tag：节点或分组，可以写在后面。不写就从本机直接连服务器（不需要有叫 direct 的出站）。写 direct 节点等于直连，只是走它 | |
@@ -64,9 +64,9 @@ Node(socks/trojan/…) ─ 协议：只管自己的握手、请求头、UDP 分�
 | `outbound/trojan.rs` | 只剩 key、请求头、流上的 UDP 帧 |
 | `outbound/socks.rs` | 控制连接用 `Stack::open`；握手每轮写完、读应答前 flush（下面可能是 TLS、ws）。UDP 中继见第 4 节 |
 
-节点的域名**由节点自己解析**（`server-resolve`，或按分流表 `purpose=node` 选出的服务器），经 detour 时交给下一跳的是 IP：
+节点的域名**由节点自己解析**（`server-resolver`，或按分流表 `purpose=node` 选出的服务器），经 detour 时交给下一跳的是 IP：
 DNS 策略照常生效、ECH 能重连同一个地址、socks 中继地址是 `0.0.0.0` 时知道替换成哪个 IP。不把节点域名交给
-detour 由远端解析。需要让节点域名的查询经某个出口发出时，`server-resolve` 可以指向一台写了 detour 的 DNS 服务器
+detour 由远端解析。需要让节点域名的查询经某个出口发出时，`server-resolver` 可以指向一台写了 detour 的 DNS 服务器
 （语义不同：还是本机解析，只是查询经过那个出口）。
 
 SNI、证书校验名、ws 的 Host 仍按本节点的配置，和经不经过 detour 无关。
@@ -131,7 +131,7 @@ SNI、证书校验名、ws 的 Host 仍按本节点的配置，和经不经过 d
 - 节点的 detour 是 `OnceLock<WeakOutbound>`，建完所有出站后绑定（可以引用后面的分组）。`Tunnel` 强持有所有被 detour 引用的出站
   （和 DNS detour 一起去重）：只被 detour 引用的节点也要活着；弱引用避免 `Arc` 成环。
 - 依赖图在原来 DNS 图（dns-detour.md 第 3 节）上加一种边：**节点 -detour-> 出站**。从所有节点、分组、写了 detour 的 DNS 服务器出发找环，
-  包括没被路由引用的节点和没选中的成员。例：`exit -detour-> uplink -成员-> exit`、`DNS r -detour-> a -detour-> b -server-resolve-> DNS r`。
+  包括没被路由引用的节点和没选中的成员。例：`exit -detour-> uplink -成员-> exit`、`DNS r -detour-> a -detour-> b -server-resolver-> DNS r`。
 - detour 也能跨 DNS 制造很深的调用（每一层都在同一个任务里轮询）：沿用 DNS 深度上限 8；另加**一条路径上最多 8 个 detour**
   （`exit -detour-> … `），超过报错。
 - WireGuard 端点的"入站送回自己"检查（endpoint.md）对 detour 路径同样适用：路径上不能有端点自己。

@@ -177,7 +177,7 @@ async fn no_self_lock() {
 inbounds: [{{ tag: dns-in, type: direct, listen: '127.0.0.1:{port}' }}]
 outbounds:
   - {{ tag: direct, type: direct }}
-  - {{ tag: a, type: socks, server: 'a.test:{port_a}', server-resolve: local }}
+  - {{ tag: a, type: socks, server: 'a.test:{port_a}', server-resolver: local }}
 route:
   rules: [{{ match: {{ inbound: dns-in }}, action: hijack-dns }}]
   final: direct
@@ -358,7 +358,7 @@ route:
 }
 
 /// 不自锁（UDP 上游、冷缓存）：同 [`no_self_lock`]，但第一个查询就是经过节点的 `udp://`，节点的域名还没解析过。
-/// 节点没写 `server-resolve`，由 `purpose: node` 的规则选出 local。
+/// 节点没写 `server-resolver`，由 `purpose: node` 的规则选出 local。
 #[tokio::test]
 async fn no_self_lock_udp_cold() {
     let (port_a, _a) = node(dns_server(answer_a).await).await;

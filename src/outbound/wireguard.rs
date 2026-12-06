@@ -290,7 +290,7 @@ impl WireGuard {
                     .map(|server| {
                         Server::new(
                             server,
-                            config.server_resolve.as_deref(),
+                            config.server_resolver.as_deref(),
                             &config.tag,
                             dns,
                             dialer,

@@ -34,7 +34,7 @@ async fn client_with(hy: &Hy2Server, server: &str, extra: &str, more: &str) -> (
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds:
   - {{ tag: proxy, type: hysteria2, server: '{server}', password: {PASSWORD}, {extra}
-       tls: {{ server-name: {CERT_NAME}, certificate: \"{cert}\" }} }}
+       tls: {{ server-name: {CERT_NAME}, trusted-certificate: \"{cert}\" }} }}
 {more}
 route: {{ final: proxy }}"
     ))
@@ -208,25 +208,61 @@ route: {{ final: proxy }}"
     (port, instance)
 }
 
-/// 证书 pin：对得上能连（insecure 时只看 pin），对不上连不上、也不发密码。
+/// 证书指纹（docs/design/tls.md 6.2）：只写指纹就只按指纹认（自签证书不用 insecure）；
+/// 对不上时在 QUIC 握手里就失败（客户端发 bad_certificate），密码不会发出去。
 #[tokio::test]
-async fn pin_sha256() {
+async fn certificate_sha256() {
     let hy = hysteria2::start(Options::default()).await;
-    let digest = boring::hash::hash(boring::hash::MessageDigest::sha256(), &hy.cert_der).unwrap();
-    let pin: Vec<String> = digest.iter().map(|b| format!("{b:02X}")).collect();
+    let sha256 =
+        |der: &[u8]| boring::hash::hash(boring::hash::MessageDigest::sha256(), der).unwrap();
+    let hex = |digest: &[u8]| {
+        digest
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(":")
+    };
     let echo = echo_server().await;
-    let node = |pin: &str| {
+    let node = |field: &str, pin: &str| {
         format!(
             "{{ tag: proxy, type: hysteria2, server: '{}', password: {PASSWORD},
-               tls: {{ server-name: {CERT_NAME}, insecure: true, pin-sha256: '{pin}' }} }}",
+               tls: {{ server-name: {CERT_NAME}, {field}: '{pin}' }} }}",
             hy.addr
         )
     };
-    let (port, _ok) = client_raw(&node(&pin.join(":"))).await;
+    // 名字对不上也照样认：只看指纹
+    let other_name = |field: &str, pin: &str| node(field, pin).replace(CERT_NAME, "other.test");
+    let (port, _ok) = client_raw(&other_name(
+        "certificate-sha256",
+        &hex(&sha256(&hy.cert_der)),
+    ))
+    .await;
     roundtrip(port, echo, 1000).await;
-    let (port, _bad) = client_raw(&node(&"00".repeat(32))).await;
-    assert!(connect(port, echo).await.is_err());
-    assert_eq!(hy.auths.lock().unwrap().len(), 1, "pin 对不上时不能发密码");
+    use base64::Engine;
+    let spki = base64::engine::general_purpose::STANDARD.encode(sha256(&hy.spki_der));
+    let (port, _ok) = client_raw(&node("public-key-sha256", &spki)).await;
+    roundtrip(port, echo, 1000).await;
+    assert!(hy.handshake_closes.lock().unwrap().is_empty());
+
+    // 每种指纹各自确认：0x100 + 42（bad_certificate），是握手里的证书校验拒绝的，不是握手之后才断开
+    for field in ["certificate-sha256", "public-key-sha256"] {
+        let before = hy.handshake_closes.lock().unwrap().len();
+        let (port, _bad) = client_raw(&node(field, &"00".repeat(32))).await;
+        assert!(connect(port, echo).await.is_err());
+        // 服务端记录是异步的，等它记下这一次
+        let code = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(&code) = hy.handshake_closes.lock().unwrap().get(before) {
+                    return code;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{field}: 服务端没看到握手被关"));
+        assert_eq!(code, 0x12a, "{field}");
+    }
+    assert_eq!(hy.auths.lock().unwrap().len(), 2, "指纹对不上时不能发密码");
 }
 
 /// 不信任服务器的证书：握手失败。
@@ -370,11 +406,15 @@ async fn config_errors() {
             "obfs",
         ),
         (
-            "password: x, tls: { insecure: true, certificate: x }",
+            "password: x, tls: { insecure: true, trusted-certificate: x }",
             "insecure",
         ),
         ("password: x, tls: { pin-sha256: abc }", "pin-sha256"),
-        ("password: x, tls: { enabled: true }", "enabled"),
+        ("password: x, tls: { certificate-sha256: abc }", "SHA-256"),
+        ("password: x, tls: { enabled: false }", "协议限制"),
+        ("password: x, tls: [true]", "映射"),
+        ("password: x, tls: { alpn: [h3] }", "alpn"),
+        ("password: x, tls: { ech: { enabled: true } }", "暂不支持"),
         ("password: x, detour: other", "detour"),
     ];
     for (fields, want) in bad {
@@ -566,7 +606,7 @@ async fn via_hysteria2() {
         "detour: outer,",
         &format!(
             "  - {{ tag: outer, type: hysteria2, server: '{}', password: {PASSWORD},
-       tls: {{ server-name: {CERT_NAME}, certificate: \"{cert}\" }} }}",
+       tls: {{ server-name: {CERT_NAME}, trusted-certificate: \"{cert}\" }} }}",
             outer.addr
         ),
     )

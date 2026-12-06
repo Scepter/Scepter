@@ -35,7 +35,7 @@ endpoints:
     type: wireguard
     address: [10.77.0.2/32, "fd77::2/128"]   # 本端的内层地址
     private-key: "<本端私钥>"
-    server-resolve: bootstrap                  # 解析对端外层域名用（purpose=node）
+    server-resolver: bootstrap                  # 解析对端外层域名用（purpose=node）
     mtu: 1420
     peers:
       - server: "wg.example.net:51820"         # 握手的外层 UDP 地址
@@ -73,7 +73,7 @@ route:
 - endpoint 的 tag 同时占入站和出站两个名字空间，加载时检查和已有的入站、节点、分组重名。
 - 可以引用它的地方：`outbound`、`final`、`route.global`、分组的 `members`、DNS 的 `detour`。`route.direct` 仍只接受 `type: direct` 的节点。
 - 健康检查照旧经过节点实际拨 TCP：握手成功不代表目标服务可达。
-- 解析**对端外层域名**是 `purpose=node`，用 `server-resolve` 或分流表；"DNS 经过它 → 它又靠这个 DNS 解析对端"加入现有的依赖图判环（[dns-detour.md](dns-detour.md) 第 3 节）。
+- 解析**对端外层域名**是 `purpose=node`，用 `server-resolver` 或分流表；"DNS 经过它 → 它又靠这个 DNS 解析对端"加入现有的依赖图判环（[dns-detour.md](dns-detour.md) 第 3 节）。
 - 外层 UDP 默认从受保护的物理网卡直接发出（像 direct 一样经 `Protect`）；写了 `detour` 时经那个出站的报文通道发出，
   路径一次运行选一次，和 `listen-port` 不能同时写（[layers.md](layers.md) 第 8.3 节）。
 

@@ -14,7 +14,7 @@ outbounds:
   - tag: hy
     type: hysteria2
     server: hy.example.net:443       # host:port，IPv6 写成 [::1]:443
-    server-resolve: local            # 同 trojan
+    server-resolver: local            # 同 trojan
     password: secret                 # 认证用的密码（Hysteria-Auth）
     udp: true                        # 默认 true
     up: 50 mbps                      # 上行带宽，不写 = 自己探测（BBR）
@@ -24,11 +24,10 @@ outbounds:
     obfs: { type: salamander, password: obfs-secret }
     tls:                             # 可以不写
       server-name: cert.example.org  # 默认 server 的主机名
-      insecure: false
-      certificate: |                 # 只信任这些 CA（PEM）
+      trusted-certificate: |         # 只信任这些（PEM）；和指纹、insecure 四选一
         -----BEGIN CERTIFICATE-----
         ...
-      pin-sha256: "ab:cd:..."        # 服务器叶子证书（DER）的 SHA-256
+      # certificate-sha256: "ab:cd:..."  # 或者只按服务器叶子证书（DER）的 SHA-256 认
 ```
 
 | 字段 | 规则 | 理由 |
@@ -37,8 +36,8 @@ outbounds:
 | `up`、`down` | 写成 `数字 单位`，单位 `bps`、`kbps`、`mbps`、`gbps`、`tbps`（比特每秒，十进制，不分大小写，可以不加空格）。没有单位的数字报错 | 分不清是比特还是字节的写法一律不收 |
 | `hop-ports` | 逗号分隔的端口和闭区间（`a-b`），和 `server` 的端口取并集。`hop-interval` 只有写了它才能写 | `server` 仍是一个合法的 `host:port`，DNS、SNI、DNS 依赖检查都不用改 |
 | `obfs` | 现在只有 `salamander`，密码至少 4 字节 | 和协议的参考实现一样 |
-| `tls` | 专用的块：QUIC 一定是 TLS 1.3、ALPN 一定是 `h3`，所以没有 `enabled`、`alpn`；`client-fingerprint`、`ech` 是 TCP 上的 ClientHello 才有的，这里也没有（写了按未知字段报错）。`insecure` 和 `certificate` 不能同时写 | 不让用户以为能关掉 TLS 或换 ALPN |
-| `tls.pin-sha256` | 64 个十六进制字符，可以用 `:`、`-`、空格分隔。写了就必须对上（`insecure: true` 时只看它，常见的自签部署），在发密码之前检查 | 对不上时不能把密码发给冒充的服务器 |
+| `tls` | 和别的节点同一个块（[tls.md](tls.md) 第 6 节）。`enabled` 可以不写，写 `false` 报错，`alpn` 不能写（都是协议限制：QUIC 只能跑在 TLS 1.3 上，认证是 HTTP/3 请求，ALPN 只能是 `h3`）；`client-fingerprint`、`ech` 暂不支持 | 不让用户以为能关掉 TLS 或换 ALPN |
+| `tls.certificate-sha256` 等 | 服务器身份四选一（tls.md 6.2）。指纹在握手里校验，对不上握手就失败，密码不会发出去 | 不能把密码发给冒充的服务器 |
 | `detour` | 出站的 tag（节点或分组）：QUIC 的包经它的报文通道发出，见 [layers.md](layers.md) 第 8 节。不写是本机直接发 | 下一跳只要能转发 UDP |
 
 `limits` 多一项 `quic-window`（README 4.7），见第 5 节。
@@ -80,8 +79,8 @@ Node(hysteria2) ─ outbound/hysteria2.rs：连接管理、认证、TCP 流、UD
 用的是之前的连接、开流时发现它刚断了（手机休眠后 NAT 过期）就换一条新的重试一次：请求没被处理，不会让目标收到两次。
 只有"连接断了"算这一种；单个流被服务器 STOP_SENDING 只是这个流失败，不动整条连接。
 
-**建连：** 解析 `server`（`server-resolve`，取第一个地址；跳端口时随机挑一个端口）→ 受保护的 UDP socket（`Dialer::udp`）→ QUIC 握手 →
-检查 ALPN 是 `h3`、证书 pin → 认证 → 选拥塞控制。整个过程在调用方的时限里（Tunnel 的 10 秒拨号时限、健康检查的时限）。
+**建连：** 解析 `server`（`server-resolver`，取第一个地址；跳端口时随机挑一个端口）→ 受保护的 UDP socket（`Dialer::udp`）→ QUIC 握手 →
+检查 ALPN 是 `h3`（证书指纹在握手里已经校验过）→ 认证 → 选拥塞控制。整个过程在调用方的时限里（Tunnel 的 10 秒拨号时限、健康检查的时限）。
 
 **认证：** 控制流（单向流类型 0）发 SETTINGS（QPACK 动态表容量 0、阻塞流 0），一直开着；第一个双向流发 `POST /auth`
 （`:authority hysteria`，`hysteria-auth`、`hysteria-cc-rx: down 的字节/秒`、256 到 2048 字节的随机 `hysteria-padding`），然后 FIN。
@@ -188,7 +187,7 @@ QUIC 的其他参数：空闲超时 30 秒，保活 10 秒；包从 1200 字节�
   QPACK（RFC 7541 的 Huffman 向量、前缀整数、静态表引用、动态表引用报错）、加密后端（RFC 9001 附录 A）、Brutal（确认率、窗口）、令牌桶、端口跳跃和混淆的 socket。
 - **集成（tests/hysteria2.rs）：** 测试服务端是 quinn + rustls，认证、TCP 请求、UDP 消息都独立解析和编码（tests/common/hysteria2.rs）。
   多条 TCP 共用一条连接、只认证一次；服务器先说话；目标被拒（socks 回复 5）；密码错；UDP 小包、两个方向的分片、同一会话多个目标；服务器不支持 UDP；
-  pin 对上（insecure）、对不上（不发密码）；不信任的证书；Salamander（前置中转解开混淆）；端口跳跃（中转在几个端口上转给同一个服务端，连接不断、只认证一次）；
+  指纹对上、对不上（握手失败，不发密码）；不信任的证书；Salamander（前置中转解开混淆）；端口跳跃（中转在几个端口上转给同一个服务端，连接不断、只认证一次）；
   Brutal 的上传速率接近 `up`；服务器说 `auto` 时不限速；换网后重连、重新认证；关了写方向之后的回复照样收到；配置错误。
 - **互通：** 用协议的参考实现编出的服务端（自签证书，回环）：TCP 5 MB 来回、目标被拒、UDP 1 到 4000 字节（含分片），密码错，Salamander + `up`（实测上行约等于 `up`），
   服务端 `ignoreClientBandwidth`（回 `auto`，客户端改用 BBR）。端口跳跃要服务器上的 DNAT，没在互通里测。

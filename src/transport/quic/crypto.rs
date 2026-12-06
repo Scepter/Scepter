@@ -569,11 +569,14 @@ impl Session {
         }
         let reason = boring::error::ErrorStack::get();
         let verify = tls::verify_reason(&self.ssl);
-        let alert = self.state().alert;
+        let alert = self.state().alert.unwrap_or(ALERT_INTERNAL_ERROR);
+        // `reason` 会写进发给对方的 CONNECTION_CLOSE：只放 alert，不把本地的校验细节
+        // （用的是哪种指纹、证书为什么不认）告诉一个还没认过的对端。细节记在本地日志里
+        tracing::debug!("QUIC 的 TLS 握手失败（alert {alert}）: {reason}{verify}");
         Err(TransportError {
-            code: TransportErrorCode::crypto(alert.unwrap_or(ALERT_INTERNAL_ERROR)),
+            code: TransportErrorCode::crypto(alert),
             frame: None,
-            reason: format!("TLS 握手失败: {reason}{verify}"),
+            reason: format!("TLS 握手失败（alert {alert}）"),
         })
     }
 }
@@ -605,7 +608,7 @@ impl crypto::Session for Session {
         }))
     }
 
-    /// 服务器的证书（叶子，DER），`pin-sha256` 用。
+    /// 服务器的证书（叶子，DER），现在没有用到（证书指纹在握手里由自定义验证回调查）。
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
         let der = self.ssl.peer_certificate()?.to_der().ok()?;
         Some(Box::new(der))

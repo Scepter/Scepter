@@ -4,7 +4,7 @@
 //! - 连接第一次用时才建（`build` 不起任务），断了（空闲超时、对方关闭、换网）下一次用时重建；
 //!   同时来的几个请求只建一条（`connecting` 锁）。
 //! - 建连：解析服务器 → 受保护的 UDP socket（可以跳端口、混淆）→ QUIC 握手（BoringSSL，ALPN h3）→
-//!   检查证书 pin → HTTP/3 认证（`POST /auth`，233 是成功）→ 按服务器的回答选拥塞控制。
+//!   检查 ALPN（证书在握手里已经按 `tls` 认过）→ HTTP/3 认证（`POST /auth`，233 是成功）→ 按服务器的回答选拥塞控制。
 //! - 换网（[`Runtime::reset`]）时关掉连接，下一次用时重建。
 //! - 写了 detour 时 QUIC 的包经下一跳的报文通道发出（docs/design/layers.md 第 8 节）。连接记着自己的 detour 路径，
 //!   每个操作按它选出的路径找连接：路径一样的复用，没有就在这条路径上建一条。
@@ -29,7 +29,7 @@ use tokio::time::{Instant, Sleep};
 
 use super::server::{Server, Via, outer_path, packet_picked, target_error};
 use super::{Picked, Runtime};
-use crate::config::{Hysteria2OutboundConfig, LimitsConfig, ObfsConfig};
+use crate::config::{Hysteria2OutboundConfig, LimitsConfig, ObfsConfig, TlsConfig};
 use crate::dial::{
     self, Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Stream,
 };
@@ -40,7 +40,8 @@ use crate::protocol::hysteria2::{
 };
 use crate::session::Address;
 use crate::transport::quic::{cc, crypto, socket};
-use crate::transport::tls::{Connector, Trust};
+use crate::transport::tls::Connector;
+use crate::transport::tls_config::{self, Scene};
 
 /// ALPN：hysteria2 的服务器是一个 HTTP/3 服务器。
 const ALPN: &str = "h3";
@@ -68,9 +69,6 @@ const HOP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTTP/3 的 GOAWAY 帧：服务器不再接受新请求，新的流要换连接。
 const FRAME_GOAWAY: u64 = 0x07;
 
-/// 证书 pin：服务器叶子证书的 DER 的 SHA-256。
-type Pin32 = [u8; 32];
-
 pub struct Hysteria2 {
     tag: String,
     server: Server,
@@ -84,7 +82,6 @@ pub struct Hysteria2 {
     obfs: Option<Vec<u8>>,
     udp: bool,
     tls: Arc<Connector>,
-    pin: Option<Pin32>,
     window: u64,
     /// `limits.udp-buffer`：经 detour 时外层的每个 QUIC 包按它复制（纯 TCP 的业务也要用）。
     budget: Budget,
@@ -183,7 +180,7 @@ impl Hysteria2 {
         }
         let server = Server::new(
             &config.server,
-            config.server_resolve.as_deref(),
+            config.server_resolver.as_deref(),
             &config.tag,
             dns,
             dialer,
@@ -212,24 +209,21 @@ impl Hysteria2 {
                 Some(password.as_bytes().to_vec())
             }
         };
-        let tls = config.tls.as_ref();
-        let insecure = tls.and_then(|t| t.insecure).unwrap_or(false);
-        let certificate = tls.and_then(|t| t.certificate.clone());
-        let trust = match (insecure, certificate) {
-            (true, Some(_)) => bail!("tls.insecure 和 tls.certificate 不能同时写"),
-            (true, None) => Trust::Insecure,
-            (false, Some(pem)) => Trust::Pem(pem),
-            (false, None) => Trust::Builtin,
-        };
-        let name = match tls.and_then(|t| t.server_name.clone()) {
-            Some(name) => name,
+        let default = TlsConfig::default();
+        let settings = tls_config::settings(
+            config.tls.as_ref().unwrap_or(&default),
+            Scene::Quic {
+                protocol: "hysteria2",
+                alpn: ALPN,
+            },
+        )
+        .context("tls")?
+        .expect("QUIC 的 TLS 不能关");
+        let name = match settings.server_name {
+            Some(name) => name.to_owned(),
             None => server.host(),
         };
-        let connector = Connector::quic(trust, &name, &[ALPN]).context("tls")?;
-        let pin = tls
-            .and_then(|t| t.pin_sha256.as_deref())
-            .map(parse_pin)
-            .transpose()?;
+        let connector = Connector::quic(settings.trust, &name, &[ALPN]).context("tls")?;
         Ok(Hysteria2 {
             tag: config.tag.clone(),
             server,
@@ -241,7 +235,6 @@ impl Hysteria2 {
             obfs,
             udp: config.udp,
             tls: Arc::new(connector),
-            pin,
             window: limits.quic_window as u64,
             budget: budget.clone(),
             dns: Arc::downgrade(dns),
@@ -573,7 +566,7 @@ impl Hysteria2 {
             }
         };
         let conn = Conn::new(endpoint, quic, path);
-        // 握手完成以后、发密码之前，检查 ALPN 和 pin
+        // 握手完成以后、发密码之前，检查 ALPN（证书在握手里已经认过）
         if let Err(e) = self.check_peer(&conn.quic) {
             conn.close();
             return Err(e);
@@ -674,7 +667,7 @@ impl Hysteria2 {
         config
     }
 
-    /// 握手完成后检查：服务器选的 ALPN 是 h3，证书对得上 pin。
+    /// 握手完成后检查：服务器选的 ALPN 是 h3。
     fn check_peer(&self, quic: &Connection) -> io::Result<()> {
         let alpn = quic
             .handshake_data()
@@ -685,20 +678,6 @@ impl Hysteria2 {
                 "hysteria2 {} 的服务器没有选 ALPN h3",
                 self.tag
             )));
-        }
-        if let Some(pin) = &self.pin {
-            let der = quic
-                .peer_identity()
-                .and_then(|id| id.downcast::<Vec<u8>>().ok())
-                .ok_or_else(|| invalid_peer(format!("hysteria2 {} 的服务器没有证书", self.tag)))?;
-            let digest = boring::hash::hash(boring::hash::MessageDigest::sha256(), &der)
-                .map_err(io::Error::other)?;
-            if !boring::memcmp::eq(&digest, pin) {
-                return Err(invalid_peer(format!(
-                    "hysteria2 {} 的服务器证书对不上 pin-sha256",
-                    self.tag
-                )));
-            }
         }
         Ok(())
     }
@@ -928,22 +907,6 @@ fn parse_ports(text: &str) -> anyhow::Result<Vec<u16>> {
         bail!("hop-ports 是空的");
     }
     Ok(ports)
-}
-
-/// `pin-sha256`：64 个十六进制字符，可以用 `:` 或 `-` 分隔。
-fn parse_pin(text: &str) -> anyhow::Result<Pin32> {
-    let hex: String = text
-        .chars()
-        .filter(|c| !matches!(c, ':' | '-' | ' '))
-        .collect();
-    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        bail!("tls.pin-sha256 要是 SHA-256（64 个十六进制字符，可以用 : 分隔）");
-    }
-    let mut pin = [0u8; 32];
-    for (i, byte) in pin.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("检查过是十六进制");
-    }
-    Ok(pin)
 }
 
 // ---- 连接 ----
@@ -1740,15 +1703,5 @@ mod tests {
             r.feed(&head(5, 1), &a, &[7; 3], &budget).unwrap().0.len(),
             3
         );
-    }
-
-    #[test]
-    fn pin() {
-        let hex = "aa".repeat(32);
-        assert_eq!(parse_pin(&hex).unwrap(), [0xaa; 32]);
-        let colon = vec!["AB"; 32].join(":");
-        assert_eq!(parse_pin(&colon).unwrap(), [0xab; 32]);
-        assert!(parse_pin("abcd").is_err());
-        assert!(parse_pin(&"zz".repeat(32)).is_err());
     }
 }
