@@ -45,6 +45,9 @@ targets:
         # 和生成的合并。只放生成不了的键：CADisableMinimumFrameDurationOnPhone 让 iPhone 的 ProMotion 屏上
         # Core Animation 也能跑到 120 Hz（策略页的面板动画，docs/design/policy-ui.md）
         INFOPLIST_FILE: Scepter/Info.plist
+        # Scepter/AppIcon.icon：Icon Composer 的液态玻璃图标（浅色、深色由 icon.json 定义，着色、透明由系统推导）。
+        # 平面版 SVG 导出在 docs/brand/
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
