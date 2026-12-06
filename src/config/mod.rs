@@ -168,18 +168,19 @@ pub struct HostedTun {
 }
 
 impl Config {
-    /// 各分组启动时的状态（内层在前），不需要实例，也不建任何运行时对象：给 App 在隧道没运行时显示、预选
+    /// 各分组启动时的状态（按配置里的书写顺序），不需要实例，也不建任何运行时对象：给 App 在隧道没运行时显示、预选
     /// （docs/design/groups.md 7.1）。规则和启动时完全相同（同一份代码），但只检查分组，
     /// 路由、DNS、TUN 的错误要到启动时才报。`selections` 和启动时传入的一样。
     pub fn preview_groups(
         &self,
         selections: &crate::Selections,
     ) -> anyhow::Result<Vec<GroupPreview>> {
-        let planned = plan::plan(&self.outbounds, selections)?;
+        let plan = plan::plan(&self.outbounds, selections)?;
         let kinds = self.outbounds.iter().map(|c| (c.tag(), c.kind())).collect();
-        Ok(planned
+        Ok(plan
+            .listing
             .iter()
-            .map(|g| GroupPreview::new(g, &kinds))
+            .map(|&i| GroupPreview::new(&plan.groups[i], &kinds))
             .collect())
     }
 
@@ -517,6 +518,17 @@ pub struct SelectorConfig {
     pub members: Vec<String>,
     /// 没有保存过选择时用哪个，必须是直接成员。不写就是第一个。
     pub default: Option<String>,
+    #[serde(default, deserialize_with = "present_map")]
+    pub ui: Option<GroupUi>,
+}
+
+/// 分组给界面用的设置（docs/design/groups.md 2.1）。内核只解析、原样交给 App，不影响路由和选择。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct GroupUi {
+    /// 策略页不单独列出这个分组。它照样能被路由、被别的分组当成员选。
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 /// url-test、fallback 和 load-balance：按健康检查的结果自动选（docs/design/groups.md 第 4、6 节）。
@@ -543,6 +555,8 @@ pub struct AutoGroupConfig {
     /// url-test：新的最快成员要比现在用的快这么多才换。默认 50ms。
     #[serde(default, deserialize_with = "opt_duration_ms")]
     pub tolerance: Option<Duration>,
+    #[serde(default, deserialize_with = "present_map")]
+    pub ui: Option<GroupUi>,
 }
 
 pub fn default_test_url() -> String {

@@ -119,9 +119,9 @@ impl Control {
         self.tunnel.traffic(since)
     }
 
-    /// 所有分组的状态，内层的在前。只读，不改变任何状态。
+    /// 所有分组的状态，按配置里的书写顺序。只读，不改变任何状态。
     pub fn groups(&self) -> Vec<GroupInfo> {
-        self.tunnel.groups().iter().map(|g| g.info()).collect()
+        self.tunnel.listing().iter().map(|g| g.info()).collect()
     }
 
     /// 立即测一个分组：按它的测试条件（selector 用默认的）测它每个直接成员现在的叶节点。

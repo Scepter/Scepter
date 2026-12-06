@@ -12,20 +12,21 @@ struct PolicyPage: View {
     @State private var cardGrid = PolicyCardGrid()
     @AppStorage("policyLayout") private var layout: PolicyLayout = .list
     @AppStorage("policyPanelGlass") private var panelUsesGlass = true
+    /// 也列出配置里设置了 ui.hidden 的分组。
+    @AppStorage("policyShowHidden") private var showsHiddenGroups = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var groups: [PolicyGroup] {
-        guard let policy = vpn.displayedPolicy else { return [] }
-        return PolicyGroup.groups(from: policy.groups, origin: policy.origin, probing: vpn.probing)
-    }
-
     var body: some View {
-        let groups = groups
+        let policy = vpn.displayedPolicy
+        let states = policy?.groups ?? []
+        let groups = policy.map {
+            PolicyGroup.groups(from: $0.groups, origin: $0.origin, probing: vpn.probing, includeHidden: showsHiddenGroups)
+        } ?? []
 
         NavigationStack {
             Group {
                 if groups.isEmpty {
-                    emptyView
+                    emptyView(groupCount: states.count)
                 } else {
                     switch layout {
                     case .list: listView(groups)
@@ -53,6 +54,13 @@ struct PolicyPage: View {
                             ForEach(PolicyLayout.allCases) { layout in
                                 Label(layout.title, systemImage: layout.symbol)
                                     .tag(layout)
+                            }
+                        }
+
+                        // 配置里有隐藏的分组才有这个开关
+                        if states.contains(where: \.isHidden) {
+                            Section {
+                                Toggle("显示隐藏的分组", systemImage: "eye", isOn: $showsHiddenGroups)
                             }
                         }
 
@@ -84,8 +92,8 @@ struct PolicyPage: View {
         .allowsHitTesting(presentedGroupID == nil)
         .accessibilityHidden(presentedGroupID != nil)
         .overlay { presentedPanel(groups) }
-        // 打开的分组不在了（另一个窗口换了配置）：收掉面板，否则页面一直不能点；顺便丢掉不在了的分组的状态
-        .onChange(of: groups.map(\.id)) { _, ids in closePanels(keeping: ids) }
+        // 列出的分组变了（另一个窗口换了配置、显示或隐藏了分组）：让面板、展开、标签的状态跟上
+        .onChange(of: groups.map(\.id), initial: true) { _, ids in reconcile(with: ids) }
         // 另一个窗口换了布局：新布局里没有这张卡片
         .onChange(of: layout) {
             presentedGroupID = nil
@@ -100,7 +108,8 @@ struct PolicyPage: View {
         vpn.importedWhileRunning ? "新配置下次启动时使用" : ""
     }
 
-    private var emptyView: some View {
+    /// `groupCount` 是快照里的分组数，包括隐藏的。
+    private func emptyView(groupCount: Int) -> some View {
         VStack(spacing: 0) {
             // 有快照（只是没有分组）时，提示照常显示在上面；没同步上时给个重试（这里没有可以下拉的列表）
             if vpn.policy != nil {
@@ -112,15 +121,15 @@ struct PolicyPage: View {
                         .padding(.top, 4)
                 }
             }
-            emptyContent
+            emptyContent(groupCount: groupCount)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemGroupedBackground))
     }
 
-    /// 手上什么都没有时才整页显示读取失败；有快照、只是没有分组时显示"没有分组"。
+    /// 手上什么都没有时才整页显示读取失败；有快照、分组都隐藏了时显示"分组都已隐藏"，没有分组时显示"没有分组"。
     @ViewBuilder
-    private var emptyContent: some View {
+    private func emptyContent(groupCount: Int) -> some View {
         Group {
             if vpn.policy == nil, let error = vpn.syncFailure {
                 ContentUnavailableView {
@@ -129,6 +138,16 @@ struct PolicyPage: View {
                     Text(error)
                 } actions: {
                     Button("重试") { Task { await vpn.refresh() } }
+                }
+            } else if groupCount > 0 {
+                // 快照里有分组，只是都设置了 ui.hidden。放在「尚未导入配置」前面：
+                // 回到前台时配置一时读不出来（config 是 nil）、预览保留旧快照，不能说成没导入
+                ContentUnavailableView {
+                    Label("分组都已隐藏", systemImage: "eye.slash")
+                } description: {
+                    Text("配置里的 \(groupCount) 个分组都设置了隐藏")
+                } actions: {
+                    Button("显示隐藏的分组") { showsHiddenGroups = true }
                 }
             } else if vpn.config == nil && (vpn.policy.map { !$0.origin.isLive } ?? vpn.confirmedOffline) {
                 // 显示的是预览，或者还没有快照但确认没在运行：运行中的隧道可能用着已经不在磁盘上的配置，分组马上就到
@@ -318,11 +337,15 @@ struct PolicyPage: View {
         if !reduceMotion { dismissingGroupIDs.append(groupID) }
     }
 
-    private func closePanels(keeping ids: [PolicyGroup.ID]) {
-        if let id = presentedGroupID, !ids.contains(id) { presentedGroupID = nil }
-        dismissingGroupIDs.removeAll { !ids.contains($0) }
-        expandedGroupIDs.formIntersection(ids)
-        cardGrid.frames = cardGrid.frames.filter { ids.contains($0.key) }
+    private func reconcile(with ids: [PolicyGroup.ID]) {
+        let listed = Set(ids)
+        // 打开的分组不在了：收掉面板，否则页面一直不能点
+        if let id = presentedGroupID, !listed.contains(id) { presentedGroupID = nil }
+        dismissingGroupIDs.removeAll { !listed.contains($0) }
+        expandedGroupIDs.formIntersection(listed)
+        cardGrid.frames = cardGrid.frames.filter { listed.contains($0.key) }
+        // 标签总是记着一个列出的分组：列表变了（比如显示隐藏的分组）也停在原来那个，不跳到新的第一个
+        if !(selectedTabGroupID.map(listed.contains) ?? false) { selectedTabGroupID = ids.first }
     }
 
     // MARK: 操作

@@ -94,6 +94,8 @@ outbounds:
     type: selector
     members: [proxy, direct]
     default: proxy              # 不写就是第一个成员
+    # ui:                       # 给 App 界面用，不影响路由；四种分组都能写
+    #   hidden: true            # 策略页不单独列出（仍是别的分组的成员）
 
   # url-test 选延迟最低的，fallback 按顺序用第一个可用的，load-balance 每条新连接轮流用可用的
   # （字段相同，tolerance 只有 url-test 有）。它们的成员不能经过 load-balance
@@ -101,7 +103,7 @@ outbounds:
   # - tag: auto
   #   type: url-test
   #   members: [proxy, proxy-b]
-  #   url: http://www.gstatic.com/generate_204   # 以下都是默认值；现在只支持 http://
+  #   url: http://www.gstatic.com/generate_204   # 以下都是默认值
   #   expect: 204
   #   interval: 5m
   #   timeout: 5s

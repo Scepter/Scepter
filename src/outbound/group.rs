@@ -16,6 +16,7 @@ use anyhow::{Context, bail};
 use tokio::time::Instant;
 
 use super::{Node, Outbound};
+use crate::config::GroupUi;
 use crate::health::{Checker, Condition, Record, State};
 
 pub struct Group {
@@ -36,6 +37,8 @@ pub struct Group {
     /// （它和它经过的子组都不忙，见 [`publish`](Self::publish)）整份换掉，快照只读它：测到一半时看到的还是上一轮，
     /// 不会一半新一半旧。路由、自动选择仍按健康表实时算。
     published: RwLock<Arc<[Option<Record>]>>,
+    /// 给界面用的设置，只进快照。
+    ui: Option<GroupUi>,
 }
 
 /// 分组的种类和它的参数。
@@ -104,6 +107,7 @@ pub struct GroupSpec {
     pub condition: Arc<Condition>,
     pub interval: Duration,
     pub checker: Arc<Checker>,
+    pub ui: Option<GroupUi>,
 }
 
 impl Group {
@@ -136,6 +140,7 @@ impl Group {
             condition: spec.condition,
             interval: spec.interval,
             checker: spec.checker,
+            ui: spec.ui,
         }
     }
 
@@ -370,6 +375,7 @@ impl Group {
             kind: self.kind(),
             members,
             selected: self.peek().tag().to_string(),
+            ui: self.ui.clone(),
         }
     }
 }
@@ -434,6 +440,9 @@ pub struct GroupInfo {
     pub members: Vec<MemberInfo>,
     /// 现在用的直接成员。
     pub selected: String,
+    /// 配置里写了 `ui` 才有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui: Option<GroupUi>,
 }
 
 /// 一个直接成员在分组看来的健康状态（按这个分组的测试条件）。

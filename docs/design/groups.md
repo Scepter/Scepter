@@ -59,6 +59,24 @@ outbounds:
 
 `expect` 默认 204：`generate_204` 这类地址正常只回 204，被认证页（captive portal）劫持时会回 200 或 302，按"任何 2xx/3xx 都算成功"会把认证页当成可用。换了 `url` 的话，`expect` 要跟着改成那个地址正常返回的状态码。
 
+### 2.1 给界面用的设置：`ui`
+
+四种分组都可以写 `ui`，内核只解析、原样放进快照（`scepter_groups`）和预览（`scepter_config_groups`），不影响路由、选择和健康检查。
+
+```yaml
+  - tag: lb
+    type: load-balance
+    members: [hk, jp]
+    ui:
+      hidden: true          # 策略页不单独列出，默认 false
+```
+
+| 规则 | 说明 |
+|---|---|
+| 只有分组能写 | 节点写 `ui` 报"不认识的字段"。`ui` 只能写成映射（不能是 `null`、序列），里面写不认识的键也报错，拼错不会被悄悄忽略 |
+| JSON | 写了 `ui` 的分组对象上多一个 `ui`，没写的字段是默认值；没写 `ui` 就没有。成员（`members[i]`）不带 `ui` |
+| `hidden` | 只是不在策略页单独列出。它照样能被路由规则、`route.final`、出站模式引用，在父分组里照常作为成员显示、能被选中；隐藏的 selector 照常按保存的 → `default` → 第一个恢复选择。过滤在 App 里做，内核输出全部分组：父分组里嵌套的 load-balance 显示「N 可用」要按 tag 找到它（[policy-ui.md](policy-ui.md) 2.2） |
+
 ---
 
 ## 3. 运行时结构
@@ -285,20 +303,20 @@ Rust：`Instance::control()` 返回一个可以 clone 的 `Control`，在 `Insta
 
 | Rust | C | 说明 |
 |---|---|---|
-| `Control::groups()` | `scepter_groups(instance, err) -> char*` | JSON 快照：每个分组的类型、成员（按顺序，带配置里的 `type`）、当前选中、每个成员的健康状态和延迟（还没测过是 `null`；是最近一次发布的整轮结果，见 6.3"结果"）。只读内存，不发包、不推进 load-balance、不算"用到"分组 |
+| `Control::groups()` | `scepter_groups(instance, err) -> char*` | JSON 快照，按配置里的书写顺序（界面照这个顺序列；内部建分组、重新计算用的依赖顺序不对外）：每个分组的类型、成员（按顺序，带配置里的 `type`）、当前选中、每个成员的健康状态和延迟（还没测过是 `null`；是最近一次发布的整轮结果，见 6.3"结果"）。只读内存，不发包、不推进 load-balance、不算"用到"分组 |
 | `Control::select(group, member)` | `scepter_select(instance, group, member, err) -> int32_t` | 只对 selector；只能选直接成员。返回后新连接就用新选择 |
 | `Control::probe(group, done)` | `scepter_probe(instance, group, done, ctx, err) -> int32_t` | 立即测一个分组，见 6.3 的"手动"。放进队列就返回 0；之后 `done(ctx, ok)` 正好调一次：`ok` 为 1 是这一轮测完、选择已经按新结果算过，为 0 是中断。在内核的线程上调，最晚在 `scepter_stop` 返回前；回调里只能投递，不能调本实例的其他函数。返回 -1（分组不存在、已停止）时不调 `done`。`done` 不能为 NULL。单独测一个节点没有测试条件可用，不提供 |
 | `Instance::start_hosted(…, selections)` | `scepter_start(config, selections, …)` | 启动时恢复选中项，`selections` 是 JSON 对象，可以是 NULL。直接改 `scepter_start` 的签名，不留旧的：静态库和 App 在同一个仓库里一起编译，没有别的调用方 |
-| `Config::preview_groups(selections)` | `scepter_config_groups(config, selections, err) -> char*` | 不需要实例：只从配置和保存的选择算出各分组启动时的状态（7.1）。JSON 数组，内层在前：`[{"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],"selected":"auto"}]`，没有健康字段，成员只有 tag 和配置里的 `type`，自动分组的 `selected` 是 `null`。没有分组时是 `[]`。配置反序列化失败或分组检查失败返回 NULL，错误写进 `err`。配置按和 `scepter_start` 一样的平台默认值解析；`selections` 是 JSON 对象（不是文件里的数组，见第 7 节），NULL、格式不对和 `scepter_start` 一样处理（共用同一个函数）。返回值和错误串都用 `scepter_string_free` 释放。不起任务、不需要 tokio 运行时 |
+| `Config::preview_groups(selections)` | `scepter_config_groups(config, selections, err) -> char*` | 不需要实例：只从配置和保存的选择算出各分组启动时的状态（7.1）。JSON 数组，按配置里的书写顺序：`[{"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],"selected":"auto"}]`，没有健康字段，成员只有 tag 和配置里的 `type`，自动分组的 `selected` 是 `null`。没有分组时是 `[]`。配置反序列化失败或分组检查失败返回 NULL，错误写进 `err`。配置按和 `scepter_start` 一样的平台默认值解析；`selections` 是 JSON 对象（不是文件里的数组，见第 7 节），NULL、格式不对和 `scepter_start` 一样处理（共用同一个函数）。返回值和错误串都用 `scepter_string_free` 释放。不起任务、不需要 tokio 运行时 |
 
-**预览和启动共用一份分组规则。** 从 `build_outbounds` / `GroupBuilder` 里抽出不依赖 `Node`、`Dns` 的前半段，叫 `GroupPlan`：所有出站 tag 的唯一性、`/` 和 NUL 检查、点名展开（前向引用、按第一次出现去重、不能为空、引用不存在）、全图判环、最多 16 层、自动分组不能经过 load-balance、各策略参数的检查、selector 的初始选择（`initial_selection` 改成接收有序的成员 tag：先检查 `default`，写错了就报配置错，保存的选择有效也一样；再按保存的 → `default` → 第一个）。结果按依赖顺序（内层在前）列出每个分组的 tag、种类、直接成员 tag、初始选中下标和检查过的参数。
+**预览和启动共用一份分组规则。** 分组规划（`config::plan`）只做不依赖 `Node`、`Dns` 的部分：所有出站 tag 的唯一性、`/` 和 NUL 检查、点名展开（前向引用、按第一次出现去重、不能为空、引用不存在）、全图判环、最多 16 层、自动分组不能经过 load-balance、各策略参数的检查、selector 的初始选择（先检查 `default`，写错了就报配置错，保存的选择有效也一样；再按保存的 → `default` → 第一个）。结果是按依赖顺序（内层在前）排的分组（tag、种类、直接成员 tag、初始选中下标、检查过的参数、`ui`），加上书写顺序（`listing`，前者的下标）。
 
-- 启动：`build_outbounds` 先算 `GroupPlan`，再建节点，再按 `GroupPlan` 把成员 tag 换成 `Outbound`、建 `Group`。分组的顺序、校验规则、报错的上下文都不变；只是有几处同时写错时，先报出来的可能换成分组的那一条（以前先建节点）。
-- 预览：直接把 `GroupPlan` 投影成上面的 JSON，不建 `Dns`、TLS、`Tunnel`。
+- 启动：`build_outbounds` 先规划，再建节点，再把成员 tag 换成 `Outbound`、按依赖顺序建 `Group`；`Tunnel` 另按 `listing` 留一份书写顺序的列表，`Control::groups` 照它输出。几处同时写错时先报分组的错。
+- 预览：按 `listing` 把规划结果投影成上面的 JSON，不建 `Dns`、TLS、`Tunnel`。
 
 用户主动切换（`Group::select`）的校验仍然是"只对 selector、只能选直接成员"；离线预选在 App 里按预览做同样的检查（7.1），不另加 FFI。
 
-**App 也链接 `libscepter_ffi.a`**，不拆 crate、不加 feature：App 只调用预览入口 `scepter_config_groups`（和释放用的 `scepter_string_free`），链接时（dead strip）只留下 YAML 解析、`GroupPlan` 和 JSON（实测 Release 的 App 可执行文件从约 0.6 MB 到 2.1 MB，扩展不变）。验收看 Release 主 App 的 link map 里最终留下的代码：出现 BoringSSL、tokio 运行时、TUN 就说明预览的调用链带进了不该带的东西，要先改调用链；改不动再考虑把配置类型和 `GroupPlan` 拆到单独的 crate。不能用 `-all_load` / `-force_load`。Xcode 里由一个 `RustBuild` aggregate target 调 `build-rust.sh`，App 和扩展都依赖它，一次构建只跑一次 cargo。
+**App 也链接 `libscepter_ffi.a`**，不拆 crate、不加 feature：App 只调用预览入口 `scepter_config_groups`（和释放用的 `scepter_string_free`），链接时（dead strip）只留下 YAML 解析、分组规划和 JSON（实测 Release 的 App 可执行文件从约 0.6 MB 到 2.1 MB，扩展不变）。验收看 Release 主 App 的 link map 里最终留下的代码：出现 BoringSSL、tokio 运行时、TUN 就说明预览的调用链带进了不该带的东西，要先改调用链；改不动再考虑把配置类型和分组规划拆到单独的 crate。不能用 `-all_load` / `-force_load`。Xcode 里由一个 `RustBuild` aggregate target 调 `build-rust.sh`，App 和扩展都依赖它，一次构建只跑一次 cargo。
 
 **句柄的生命周期。** C 的 `scepter_instance *` 是裸指针：同一个句柄上的 `scepter_groups` / `scepter_select` / `scepter_probe` 和 `scepter_stop` 必须由调用方串行，`scepter_stop` 之后指针失效。内核自己出错停下（`on_exit`）后，句柄在 `scepter_stop` 之前仍然可以调用，只是切换已经没有意义。
 
@@ -324,7 +342,7 @@ iOS：App 通过 `NETunnelProviderSession.sendProviderMessage` 发命令，扩�
 | 2 | 拆出拨号参数；HTTP 健康检查；调度器（去重、并发、取消）；健康表；`probe` | 只经 socks 可达的测试站能测通；拨号失败、超时、状态码不对分得清；读 `groups` 不发包；测试进行中 stop 能及时结束 |
 | 3 | url-test、fallback；空闲；被动触发 | 用虚拟时间覆盖：冷启动、抖动在容差内不换、全部失败、恢复要连续两次、空闲后再用 |
 | 4 | UDP 通道总数上限；load-balance（轮询） | 读状态不前进；同一个 flow 多次发包只选一次 |
-| 5 | `GroupPlan`；`preview_groups` / `scepter_config_groups`；App 链接静态库；离线显示和预选；选择文件的跨进程锁（7、7.1） | Rust：合法配置下，预览和真实 `build_hosted` 的分组顺序、种类、成员、初始选中逐项相同（无保存、成员删了、分组删了、嵌套、重复成员、16 层、NFC/NFD 两个不同 tag）；不合法的（`default` 写错加有效保存、没选中的成员成环、17 层、自动分组经过 load-balance）两条路径都拒绝；连续预览两次 load-balance 结果相同。跨进程：用同步点固定"App 提交在先""NE 取快照在先"两种顺序；两个进程改不同分组都保留；点击后配置被替换时放弃；在线切换后断开，预览显示新选择。App 的 link map 里没有 BoringSSL、tokio 运行时、TUN |
+| 5 | 分组规划；`preview_groups` / `scepter_config_groups`；App 链接静态库；离线显示和预选；选择文件的跨进程锁（7、7.1） | Rust：合法配置下，预览（`scepter_config_groups`）和运行时快照（`Control::groups`）的分组顺序（书写顺序）、种类、成员、初始选中、`ui` 逐项相同（无保存、成员删了、分组删了、嵌套、重复成员、16 层、NFC/NFD 两个不同 tag）；不合法的（`default` 写错加有效保存、没选中的成员成环、17 层、自动分组经过 load-balance）两条路径都拒绝；连续预览两次 load-balance 结果相同。跨进程：用同步点固定"App 提交在先""NE 取快照在先"两种顺序；两个进程改不同分组都保留；点击后配置被替换时放弃；在线切换后断开，预览显示新选择。App 的 link map 里没有 BoringSSL、tokio 运行时、TUN |
 
 以后：provider 查询成员、热更新时带过选中项、https 测试、UDP 探测、按网络（TCP/UDP）分别选、切换时中断已有连接、一致性哈希。
 

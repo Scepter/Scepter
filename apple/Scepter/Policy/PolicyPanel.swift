@@ -114,41 +114,37 @@ private struct PolicyPanelContents: View {
     let select: (String) -> Void
 
     private var isExpanded: Bool { phase == .expanded }
-    @State private var isScrolledUnderHeader = false
     @State private var scrollPosition = ScrollPosition(edge: .top)
     @State private var hasPlacedCurrentNode = false
     private var titleFade: Animation? { isCompact ? animation : animation?.speed(1.12) }
 
     var body: some View {
-        ScrollView {
-            PolicyNodeGrid(group: group, select: select)
-                .padding(.horizontal, PanelScrollMetrics.margin)
-                .padding(.bottom, PanelScrollMetrics.margin)
-                .opacity(isExpanded ? 1 : 0)
-        }
-        .scrollPosition($scrollPosition)
-        // 节点滚到标题下面时逐渐模糊，和导航栏一样
-        .safeAreaBar(edge: .top, spacing: 0) { panelHeader }
-        .scrollEdgeEffectStyle(.soft, for: .top)
-        // 没滚动时不模糊第一行；关闭时也不要，节点只是淡出
-        .scrollEdgeEffectHidden(!(isExpanded && isScrolledUnderHeader), for: .top)
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            geometry.contentOffset.y + geometry.contentInsets.top > 0.5
-        } action: { _, isScrolled in
-            isScrolledUnderHeader = isScrolled
-        }
-        // 托管的面板先按零尺寸布局，这时任何偏移都会被夹到顶部。等视口有了真实尺寸再把当前节点放到中间，
-        // 那时网格还是透明的
-        .onScrollGeometryChange(for: PanelScrollMetrics.self) { geometry in
-            PanelScrollMetrics(geometry)
-        } action: { _, metrics in
-            guard !hasPlacedCurrentNode, let offset = metrics.rowAlignedOffset(centering: currentNodeIndex, of: group.nodes.count) else { return }
-            hasPlacedCurrentNode = true
-            if offset > 0 {
-                scrollPosition.scrollTo(y: offset)
+        // 标题栏不在滚动视图里：节点只在标题下面滚动，越过标题下沿的部分直接裁掉，不从标题区透出来
+        // （玻璃开不开都一样）。标题栏本身透明，后面是面板的底色或玻璃
+        VStack(spacing: 0) {
+            panelHeader
+
+            ScrollView {
+                PolicyNodeGrid(group: group, select: select)
+                    .padding(.horizontal, PanelScrollMetrics.margin)
+                    .padding(.bottom, PanelScrollMetrics.margin)
+                    .opacity(isExpanded ? 1 : 0)
             }
+            .scrollPosition($scrollPosition)
+            // 托管的面板先按零尺寸布局，这时任何偏移都会被夹到顶部。等视口有了真实尺寸再把当前节点放到中间，
+            // 那时网格还是透明的
+            .onScrollGeometryChange(for: PanelScrollMetrics.self) { geometry in
+                PanelScrollMetrics(geometry)
+            } action: { _, metrics in
+                guard !hasPlacedCurrentNode, let offset = metrics.rowAlignedOffset(centering: currentNodeIndex, of: group.nodes.count) else { return }
+                hasPlacedCurrentNode = true
+                if offset > 0 {
+                    scrollPosition.scrollTo(y: offset)
+                }
+            }
+            .clipped()
         }
-        // 卡片复制品比标题栏高。把它和移动中的图标、标题画在整个滚动视图上面，不被边缘模糊盖住
+        // 卡片复制品比标题栏高。把它和移动中的图标、标题画在整个面板上面，只裁剪下面的滚动视图
         .overlay(alignment: .topLeading) { cardReplica }
         .overlayPreferenceValue(PolicyHeaderAnchors.self) { anchors in
             sharedHeader(anchors: anchors)

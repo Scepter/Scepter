@@ -1,6 +1,6 @@
 # iOS 策略页
 
-单独的策略组页面，换掉隧道页里临时的分组区。数据是 `TunnelController` 里真实的分组（[groups.md](groups.md) 7.1）。
+单独的策略组页面。数据是 `TunnelController` 里真实的分组（[groups.md](groups.md) 7.1）。
 
 ## 1. 范围
 
@@ -12,6 +12,7 @@
   （落点视图在滚动内容里，滚动中也对齐）。关键帧按 120 Hz 采样，请求 80–120 Hz；`Scepter/Info.plist` 的
   `CADisableMinimumFrameDurationOnPhone` 让 iPhone 的 ProMotion 屏也能跑到 120 Hz，实际刷新率由系统决定。
 - 「液态玻璃面板」开关：面板飞出时卡片底色溶解成玻璃。
+- 面板的标题（图标、名称、种类）固定在上面，不在滚动视图里：节点只在标题下面滚动，越过标题下沿的部分直接裁掉，不从标题区透出来。
 - 打开面板时把当前节点滚到中间，只在第一次有了视口尺寸时定位一次，之后的刷新不抢滚动位置。
 - 降低动态效果时不做动画。
 
@@ -21,10 +22,10 @@ App 不自己算当前节点和嵌套分组的延迟，这些都由内核给出�
 
 ### 2.1 内核：成员的出站类型
 
-节点卡片第二行显示协议（Trojan、SOCKS5……）或分组种类（手动选择……）。内核的两份 JSON 都加上成员的 `type`：
+节点卡片第二行显示协议（Trojan、SOCKS5……）或分组种类（手动选择……）。内核的两份 JSON 里成员都带 `type`：
 
-- `scepter_groups`：`MemberInfo` 加 `type`，节点是配置里的 `type`（`direct`、`socks`、`trojan`），分组是分组种类。
-- `scepter_config_groups`：`members` 从 tag 数组改成 `[{"tag": "auto", "type": "url-test"}]`。
+- `scepter_groups`：`MemberInfo.type`，节点是配置里的 `type`（`direct`、`socks`、`trojan`），分组是分组种类。
+- `scepter_config_groups`：`members` 是 `[{"tag": "auto", "type": "url-test"}]`。
 
 两边是同一个字段，App 解码到同一个 `MemberState.type`。
 
@@ -38,9 +39,10 @@ App 不自己算当前节点和嵌套分组的延迟，这些都由内核给出�
 | 分组种类 | `type` 字符串映射：selector 手动选择、url-test 自动测速、fallback 自动回退、load-balance 负载均衡 |
 | 当前节点 | `selected`；load-balance 没有当前节点（`selected` 只是下一个轮询候选），显示可用数；离线预览里自动分组没有 `selected`（没有测试结果，不算选择），都显示成没有选中 |
 | 延迟 | `state` unknown 不显示 / down「失败」（红）/ up 毫秒，按阈值着色 |
-| 嵌套分组成员的延迟 | 父分组按自己的测试条件测出的（`members[i]`），不再从子分组镜像 |
+| 嵌套分组成员的延迟 | 父分组按自己的测试条件测出的（`members[i]`），不从子分组镜像 |
 | 嵌套 load-balance 成员 | 显示「N 可用」：在分组列表里按 tag 找到那个分组，数它自己 up 的直接成员 |
 | 可用数 | up 的成员数；没有任何健康结果（全是 unknown，比如离线预览）也不显示，不说「0 可用」 |
+| 列出哪些分组 | `ui.hidden` 的不列（[groups.md](groups.md) 2.1）；右上角菜单的「显示隐藏的分组」（`@AppStorage`，配置里有隐藏的分组时才出现）打开后照常列出。先按全部分组算好可用数再过滤，隐藏的 load-balance 作为成员时照样显示「N 可用」 |
 
 ### 2.3 操作
 
@@ -76,7 +78,7 @@ App 不自己算当前节点和嵌套分组的延迟，这些都由内核给出�
 
 - 导航栏副标题（`navigationSubtitle`）：只写持续的状态——运行中导入了新配置时显示「新配置下次启动时使用」
   （运行配置的摘要和磁盘上的不一样）。连接中、断开中、同步中这些过渡状态不写，一闪而过只会打扰（见 app-ipc.md 5.4「页面不闪」）。
-- 没有分组时显示 `ContentUnavailableView`：没导入配置、配置里没有分组，或者读取失败（显示错误和「重试」）；
+- 没有分组时显示 `ContentUnavailableView`：没导入配置、配置里没有分组、分组都设置了隐藏（「分组都已隐藏」，带个数和「显示隐藏的分组」按钮），或者读取失败（显示错误和「重试」）；
   第一次还没读到时什么都不显示，读到了直接出内容。
 - 分组的提示（`policyNotices(.groups)`，`PolicyNoticeList`）放在列表最上面；网格、标签模式同样在内容最上面。
   归属和清除见 [app-ipc.md](app-ipc.md) 5.6：分组的切换失败（红）；「本轮已切换，但没能保存」（橙，读取成功也不清掉）；
@@ -98,5 +100,5 @@ apple/Scepter/Policy/
 
 图标用系统的 SF Symbols，不带图标资源。分组图标仍是按名字着色的首字。
 
-`ScepterApp` 的 TabView 加「策略」，隧道页删掉分组区，只留配置和 VPN。部署目标升到 iOS 26（液态玻璃、`safeAreaBar`、
+`ScepterApp` 的 TabView 里有「策略」，隧道页只有配置和 VPN。部署目标 iOS 26（液态玻璃、
 `scrollEdgeEffectStyle`）。

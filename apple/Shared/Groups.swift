@@ -17,6 +17,16 @@ struct GroupState: Codable, Equatable, Sendable {
     let members: [MemberState]
     /// 选中的直接成员。离线预览里自动分组没有（没有测试结果，不算选择）。
     var selected: String?
+    /// 配置里给界面用的设置，配置里没写就是 nil。
+    let ui: GroupUI?
+
+    /// 策略页不单独列出这个分组（它照样是别的分组的成员）。
+    var isHidden: Bool { ui?.hidden ?? false }
+}
+
+/// 分组的 `ui`（docs/design/groups.md 2.1）。
+struct GroupUI: Codable, Equatable, Sendable {
+    let hidden: Bool
 }
 
 /// 分组的一个直接成员，健康状态按这个分组的测试条件。

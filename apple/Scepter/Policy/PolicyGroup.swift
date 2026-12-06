@@ -18,13 +18,17 @@ struct PolicyGroup: Identifiable {
 
     var status: PolicyStatus { currentNode?.status ?? availability }
 
-    /// 按显示顺序算出所有分组。`probing` 是正在手动测速的分组（只影响测速按钮，成员照旧显示内核发布的上一轮结果）。
-    static func groups(from states: [GroupState], origin: PolicySnapshot.Origin, probing: [Data: Int]) -> [PolicyGroup] {
+    /// 按显示顺序算出要列出的分组。`includeHidden` 为 false 时 `ui.hidden` 的不列（它们在父分组里照常作为成员显示）。
+    /// `probing` 是正在手动测速的分组（只影响测速按钮，成员照旧显示内核发布的上一轮结果）。
+    static func groups(
+        from states: [GroupState], origin: PolicySnapshot.Origin, probing: [Data: Int], includeHidden: Bool
+    ) -> [PolicyGroup] {
+        // 可用数按全部分组算：隐藏的 load-balance 作为成员时也要显示它的可用数
         let availability = Dictionary(
             states.map { (Data($0.tag.utf8), PolicyStatus.availability(of: $0.members)) },
             uniquingKeysWith: { first, _ in first }
         )
-        return states.map { state in
+        return states.filter { includeHidden || !$0.isHidden }.map { state in
             let id = Data(state.tag.utf8)
             let type = PolicyGroupType(rawValue: state.type) ?? .select
             let nodes = state.members.map { member in

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 
-use super::{AutoGroupConfig, OutboundConfig};
+use super::{AutoGroupConfig, GroupUi, OutboundConfig};
 use crate::control::Selections;
 use crate::health::{Condition, TestUrl};
 use crate::outbound::GroupKind;
@@ -29,10 +29,18 @@ pub(crate) struct PlannedGroup<'a> {
     /// 自动分组的测试条件。selector 是 `None`：手动测试用所有 selector 共用的默认条件。
     pub condition: Option<Condition>,
     pub interval: Duration,
+    /// 给界面用的设置，原样传给快照和预览。
+    pub ui: Option<&'a GroupUi>,
 }
 
-/// 检查所有出站的 tag，按依赖顺序（内层在前）规划所有分组，没被路由引用的也在。
-/// 成员图成环时报错，给出整条环。`selections` 是宿主保存的选择（见 [`Selections`]）。
+/// 规划的结果。
+pub(crate) struct Plan<'a> {
+    /// 所有分组，依赖顺序（内层在前）：按这个顺序建、重新计算选择。
+    pub groups: Vec<PlannedGroup<'a>>,
+    /// 配置里的书写顺序，`groups` 的下标：快照、预览按这个顺序列出。
+    pub listing: Vec<usize>,
+}
+
 /// 检查所有出站的 tag，按 tag 索引。
 fn index(configs: &[OutboundConfig]) -> anyhow::Result<HashMap<&str, &OutboundConfig>> {
     let mut by_tag = HashMap::new();
@@ -53,35 +61,52 @@ fn index(configs: &[OutboundConfig]) -> anyhow::Result<HashMap<&str, &OutboundCo
     Ok(by_tag)
 }
 
+/// 检查所有出站的 tag，按依赖顺序（内层在前）规划所有分组，没被路由引用的也在。
+/// 成员图成环时报错，给出整条环。`selections` 是宿主保存的选择（见 [`Selections`]）。
 pub(crate) fn plan<'a>(
     configs: &'a [OutboundConfig],
     selections: &Selections,
-) -> anyhow::Result<Vec<PlannedGroup<'a>>> {
+) -> anyhow::Result<Plan<'a>> {
     let mut planner = Planner {
         by_tag: index(configs)?,
-        depths: HashMap::new(),
+        planned: HashMap::new(),
         groups: Vec::new(),
         path: Vec::new(),
         selections,
         reaches_lb: HashMap::new(),
     };
-    for c in configs.iter().filter(|c| c.members().is_some()) {
-        planner.visit(c.tag())?;
-    }
+    let listing = configs
+        .iter()
+        .filter(|c| c.members().is_some())
+        .map(|c| {
+            planner.visit(c.tag())?;
+            Ok(planner.planned[c.tag()].index)
+        })
+        .collect::<anyhow::Result<_>>()?;
     for group in selections.keys() {
         if !planner.groups.iter().any(|g| g.tag == group) {
             tracing::debug!("保存的选择里的分组 `{group}` 已经不在配置里，忽略");
         }
     }
-    Ok(planner.groups)
+    Ok(Plan {
+        groups: planner.groups,
+        listing,
+    })
+}
+
+/// 规划好的一个分组在规划过程中的记录。
+struct Planned {
+    /// 有几层（见 [`MAX_GROUP_DEPTH`]）。按层数检查，结果和分组的书写顺序无关。
+    depth: usize,
+    /// 在 `Planner::groups` 里的下标。
+    index: usize,
 }
 
 /// 深度优先规划分组：成员是还没规划的分组时先规划它。
 struct Planner<'a, 's> {
     by_tag: HashMap<&'a str, &'a OutboundConfig>,
-    /// 规划好的分组有几层（见 [`MAX_GROUP_DEPTH`]）。按层数检查，结果和分组的书写顺序无关。
-    /// 也用来判断一个分组是否已经规划好。
-    depths: HashMap<&'a str, usize>,
+    /// 规划好的分组，也用来判断一个分组是否已经规划好。
+    planned: HashMap<&'a str, Planned>,
     /// 规划好的分组，内层在前。
     groups: Vec<PlannedGroup<'a>>,
     /// 正在规划的分组，从外到内。再次遇到其中一个就是成环。
@@ -98,7 +123,7 @@ impl<'a> Planner<'a, '_> {
         let Some(names) = config.members() else {
             return Ok(());
         };
-        if self.depths.contains_key(tag) {
+        if self.planned.contains_key(tag) {
             return Ok(());
         }
         if let Some(start) = self.path.iter().position(|&t| t == tag) {
@@ -128,8 +153,8 @@ impl<'a> Planner<'a, '_> {
             }
             self.visit(name)?;
             members.push(name);
-            if let Some(d) = self.depths.get(name) {
-                depth = depth.max(d + 1);
+            if let Some(p) = self.planned.get(name) {
+                depth = depth.max(p.depth + 1);
             }
         }
         self.path.pop();
@@ -139,7 +164,6 @@ impl<'a> Planner<'a, '_> {
         if members.is_empty() {
             bail!("分组 {tag} 的 members 不能为空");
         }
-        self.depths.insert(tag, depth);
         // 自动分组按成员"现在的叶节点"评分，load-balance 没有固定的叶节点（下一次就轮到别的了），
         // 所以自动分组经任何路径点名到 load-balance 都不行；selector → load-balance 可以
         let lb_member = members
@@ -159,7 +183,9 @@ impl<'a> Planner<'a, '_> {
         let group = self
             .group(tag, config, members)
             .with_context(|| format!("分组 {tag}"))?;
+        let index = self.groups.len();
         self.groups.push(group);
+        self.planned.insert(tag, Planned { depth, index });
         Ok(())
     }
 
@@ -167,15 +193,15 @@ impl<'a> Planner<'a, '_> {
     fn group(
         &self,
         tag: &'a str,
-        config: &OutboundConfig,
+        config: &'a OutboundConfig,
         members: Vec<&'a str>,
     ) -> anyhow::Result<PlannedGroup<'a>> {
-        let (selected, kind, condition, interval) = match config {
+        let (selected, kind, condition, interval, ui) = match config {
             OutboundConfig::Selector(c) => {
                 let saved = self.selections.get(tag).map(String::as_str);
                 let selected = initial_selection(tag, &members, c.default.as_deref(), saved)?;
                 let interval = super::default_interval();
-                (selected, GroupKind::Selector, None, interval)
+                (selected, GroupKind::Selector, None, interval, c.ui.as_ref())
             }
             OutboundConfig::UrlTest(c) => {
                 let tolerance = c.tolerance.unwrap_or(Duration::from_millis(50));
@@ -183,21 +209,21 @@ impl<'a> Planner<'a, '_> {
                     idle: c.idle,
                     tolerance,
                 };
-                (0, kind, Some(auto_condition(c)?), c.interval)
+                (0, kind, Some(auto_condition(c)?), c.interval, c.ui.as_ref())
             }
             OutboundConfig::Fallback(c) => {
                 if c.tolerance.is_some() {
                     bail!("tolerance 只有 url-test 能写");
                 }
                 let kind = GroupKind::Fallback { idle: c.idle };
-                (0, kind, Some(auto_condition(c)?), c.interval)
+                (0, kind, Some(auto_condition(c)?), c.interval, c.ui.as_ref())
             }
             OutboundConfig::LoadBalance(c) => {
                 if c.tolerance.is_some() {
                     bail!("tolerance 只有 url-test 能写");
                 }
                 let kind = GroupKind::LoadBalance { idle: c.idle };
-                (0, kind, Some(auto_condition(c)?), c.interval)
+                (0, kind, Some(auto_condition(c)?), c.interval, c.ui.as_ref())
             }
             OutboundConfig::Direct { .. }
             | OutboundConfig::Socks(_)
@@ -212,6 +238,7 @@ impl<'a> Planner<'a, '_> {
             kind,
             condition,
             interval,
+            ui,
         })
     }
 }
@@ -286,6 +313,9 @@ pub struct GroupPreview {
     /// 启动时选中的直接成员，只有 selector 有：按保存的 → `default` → 第一个。自动分组是 `None`：
     /// 还没有测试结果，启动时暂用的第一个成员不算选择（选择不持久化，见 docs/design/groups.md 7.1）。
     pub selected: Option<String>,
+    /// 配置里写了 `ui` 才有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui: Option<GroupUi>,
 }
 
 /// 预览里的一个直接成员。
@@ -313,6 +343,7 @@ impl GroupPreview {
                 .collect(),
             selected: matches!(g.kind, GroupKind::Selector)
                 .then(|| g.members[g.selected].to_string()),
+            ui: g.ui.cloned(),
         }
     }
 }

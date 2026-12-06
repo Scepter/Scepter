@@ -54,6 +54,14 @@ pub const DROP_WAIT: Duration = Duration::from_secs(30);
 /// 写应答也用这个限时。
 const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 所有分组，两种顺序。
+pub struct Groups {
+    /// 依赖顺序（内层在前）：健康检查的调度器按它重新计算选择，下标就是 `Group` 的 id。
+    pub ordered: Vec<Arc<Group>>,
+    /// 配置里的书写顺序：[`Control`](crate::Control) 按它列给界面。
+    pub listing: Vec<Arc<Group>>,
+}
+
 pub struct Tunnel {
     router: Router,
     dns: Arc<Dns>,
@@ -61,8 +69,7 @@ pub struct Tunnel {
     /// 只被 detour 引用的节点也要活着（docs/design/dns-detour.md 第 3 节）。
     #[allow(dead_code)]
     detours: Vec<Outbound>,
-    /// 所有分组，内层的在前（依赖顺序）。给 [`Control`](crate::Control) 和健康检查的调度器用。
-    groups: Vec<Arc<Group>>,
+    groups: Groups,
     /// 健康表，和分组交给调度器的请求。
     checker: Arc<Checker>,
     /// 同时最多几个健康检查（`limits.probes`）。
@@ -226,7 +233,7 @@ impl Tunnel {
         router: Router,
         dns: Arc<Dns>,
         detours: Vec<Outbound>,
-        groups: Vec<Arc<Group>>,
+        groups: Groups,
         checker: Arc<Checker>,
         limits: &LimitsConfig,
         buffer: UdpBuffer,
@@ -424,8 +431,14 @@ impl Tunnel {
         }
     }
 
+    /// 所有分组，依赖顺序（内层在前）。
     pub fn groups(&self) -> &[Arc<Group>] {
-        &self.groups
+        &self.groups.ordered
+    }
+
+    /// 所有分组，按配置里的书写顺序。
+    pub fn listing(&self) -> &[Arc<Group>] {
+        &self.groups.listing
     }
 
     pub fn router(&self) -> &Router {

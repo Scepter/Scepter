@@ -570,7 +570,7 @@ mod instance {
         unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
     }
 
-    /// 所有分组的状态，JSON 数组，内层的分组在前。只读内存，不等网络。格式见 `include/scepter.h`。
+    /// 所有分组的状态，JSON 数组。只读内存，不等网络。格式和顺序见 `include/scepter.h`。
     ///
     /// # Safety
     /// `instance` 是 [`scepter_start`] 返回的、还没 stop 过的句柄。同一个句柄上的这些函数（`scepter_groups`、
@@ -1093,7 +1093,7 @@ route: { final: direct }";
 inbounds: []
 outbounds:
   - { tag: proxy, type: selector, members: [auto, direct] }
-  - { tag: auto, type: url-test, members: [direct] }
+  - { tag: auto, type: url-test, members: [direct], ui: { hidden: true } }
   - { tag: direct, type: direct }
 route: { final: proxy }";
         let config = CString::new(text).unwrap();
@@ -1106,21 +1106,24 @@ route: { final: proxy }";
             serde_json::from_str::<serde_json::Value>(&take(json)).unwrap()
         };
         let direct = serde_json::json!({ "tag": "direct", "type": "direct" });
-        let auto = serde_json::json!({ "tag": "auto", "type": "url-test", "members": [direct], "selected": null });
+        let auto = serde_json::json!({
+            "tag": "auto", "type": "url-test", "members": [direct], "selected": null, "ui": { "hidden": true },
+        });
+        // 按书写顺序：proxy 点名了写在后面的 auto，仍排在前面。成员不带 ui
         assert_eq!(
             preview(Some(r#"{"proxy": "direct"}"#)),
-            serde_json::json!([auto, {
+            serde_json::json!([{
                 "tag": "proxy", "type": "selector",
                 "members": [{ "tag": "auto", "type": "url-test" }, direct],
                 "selected": "direct",
-            }])
+            }, auto])
         );
         for selections in [
             None,
             Some("not json"),
             Some(r#"[{"group":"proxy","member":"direct"}]"#),
         ] {
-            assert_eq!(preview(selections)[1]["selected"], "auto", "{selections:?}");
+            assert_eq!(preview(selections)[0]["selected"], "auto", "{selections:?}");
         }
 
         let bad = CString::new(text.replace("[auto, direct]", "[auto, nowhere]")).unwrap();

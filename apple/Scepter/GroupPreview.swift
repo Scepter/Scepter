@@ -83,6 +83,7 @@ enum GroupPreview {
         let type: String
         let members: [Member]
         let selected: String?
+        let ui: GroupUI?
     }
 
     private struct Member: Decodable {
@@ -114,7 +115,8 @@ enum GroupPreview {
             GroupState(
                 tag: item.tag, type: item.type,
                 members: item.members.map { MemberState(tag: $0.tag, type: $0.type, state: "unknown", delayMs: nil, error: nil) },
-                selected: item.selected
+                selected: item.selected,
+                ui: item.ui
             )
         }
         return Snapshot(groups: groups, mode: mode, digest: digest(data), problems: saved.problems)

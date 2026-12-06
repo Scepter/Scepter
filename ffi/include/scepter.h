@@ -112,12 +112,14 @@ void scepter_cancel_free(scepter_cancel *cancel);
 // 规则和 scepter_start 完全相同（default、保存的成员不在了回到 default、嵌套……），但只检查分组：
 // 路由、DNS、TUN 的错误要到 scepter_start 才报。不起线程、不碰网络，可以在任何线程上调用（内核的回调里除外）。
 // `selections` 和 scepter_start 的一样：JSON 对象 {"分组 tag": "成员 tag"}，可以是 NULL，格式不对时整个忽略。
-// 成功返回 JSON 数组（内层的分组在前，没有分组时是 []），配置或分组有错返回 NULL，错误写进 *err：
-// [{"tag":"auto","type":"url-test","members":[{"tag":"hk","type":"trojan"}],"selected":null},
-//  {"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],
-//   "selected":"auto"}]
+// 成功返回 JSON 数组（按配置里的书写顺序，没有分组时是 []），配置或分组有错返回 NULL，错误写进 *err：
+// [{"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],
+//   "selected":"auto"},
+//  {"tag":"auto","type":"url-test","members":[{"tag":"hk","type":"trojan"}],"selected":null}]
 // members 是直接成员，按配置顺序（去掉重复），type 是成员在配置里的 type；selected 是启动时选中的直接成员，只有 selector 有：
 // 按保存的 → default → 第一个。url-test、fallback、load-balance 是 null：还没有测试结果，不算选择。
+// 配置里写了 ui 的分组多一个 "ui"，没写的字段是默认值，比如 "ui":{"hidden":true}；没写 ui 就没有这一项，成员不带 ui。
+// 隐藏的分组照样在数组里，界面自己决定列不列（docs/design/groups.md 2.1）。和 scepter_groups 相同。
 char *scepter_config_groups(const char *config, const char *selections, char **err);
 
 // 不需要实例：启动时的出站模式和它的两个目标（docs/design/mode.md），给 App 在隧道没运行时显示、预选。
@@ -156,7 +158,7 @@ scepter_instance *scepter_start(const char *config, const char *resource_dir, co
 // 在 scepter_stop 之前仍然可以调用。它们只读写内存，不等网络（耗时和分组的成员数成正比，还会写日志），
 // 可以在任何线程上调用（内核的回调里除外）。
 
-// 所有分组的状态，JSON 数组，内层的分组在前。失败返回 NULL，错误写进 *err。
+// 所有分组的状态，JSON 数组，按配置里的书写顺序。失败返回 NULL，错误写进 *err。
 // [{"tag":"auto","type":"url-test","selected":"hk",
 //   "members":[{"tag":"hk","type":"trojan","state":"up","delay_ms":120,"error":null},
 //              {"tag":"jp","type":"socks","state":"down","delay_ms":null,"error":"超时"}]}]
@@ -165,6 +167,7 @@ scepter_instance *scepter_start(const char *config, const char *resource_dir, co
 // 直接成员（load-balance 每条新连接换一个，是读取时下一条连接会用的那个）。只有 selector 能用 scepter_select 切换。
 // state 按这个分组的测试条件（selector 用默认的）：up（delay_ms 是延迟）、down（error 是原因）、
 // unknown（没测过，或者结果过期了）。成员是分组时，看它现在选中的节点。
+// 分组上可能有 "ui"（配置里给界面用的设置），规则同 scepter_config_groups。
 char *scepter_groups(const scepter_instance *instance, char **err);
 
 // 把 selector 分组 `group` 切换到它的直接成员 `member`。成功返回 0，失败返回 -1，错误写进 *err。

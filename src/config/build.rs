@@ -27,7 +27,7 @@ use crate::route::{Action, Modes, Router, Rule};
 use crate::ruleset::{Overrides, RuleSets, Sources};
 use crate::session::Address;
 use crate::session::Network;
-use crate::tunnel::{Tunnel, UdpBuffer};
+use crate::tunnel::{Groups, Tunnel, UdpBuffer};
 
 /// `dialer` 是内核建向外 socket 的地方，交给 DNS 和出站。
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -476,11 +476,11 @@ fn check_dial_cycles(
     Ok(())
 }
 
-/// 所有出站（按 tag），和其中的分组（依赖顺序）。
-type Outbounds = (HashMap<String, Outbound>, Vec<Arc<Group>>);
+/// 所有出站（按 tag），和其中的分组。
+type Outbounds = (HashMap<String, Outbound>, Groups);
 
 /// 建出所有出站。分组的成员、顺序、初始选择和参数都来自 [`plan`]（和 App 的离线预览共用），
-/// 这里只把成员 tag 换成对象。返回的分组列表是依赖顺序（内层在前）。
+/// 这里只把成员 tag 换成对象。
 fn build_outbounds(
     configs: &[OutboundConfig],
     dns: &Arc<Dns>,
@@ -490,7 +490,7 @@ fn build_outbounds(
     selections: &Selections,
     checker: &Arc<Checker>,
 ) -> anyhow::Result<Outbounds> {
-    let planned = plan::plan(configs, selections)?;
+    let plan = plan::plan(configs, selections)?;
 
     let mut built = HashMap::new();
     for c in configs.iter().filter(|c| c.members().is_none()) {
@@ -499,8 +499,8 @@ fn build_outbounds(
     }
     // selector 手动测试用的默认测试条件，所有 selector 共用一份
     let manual = Arc::new(Condition::default_for_manual());
-    let mut groups = Vec::with_capacity(planned.len());
-    for (id, p) in planned.into_iter().enumerate() {
+    let mut groups = Vec::with_capacity(plan.groups.len());
+    for (id, p) in plan.groups.into_iter().enumerate() {
         let members = p
             .members
             .iter()
@@ -515,11 +515,19 @@ fn build_outbounds(
             condition: p.condition.map_or_else(|| manual.clone(), Arc::new),
             interval: p.interval,
             checker: checker.clone(),
+            ui: p.ui.cloned(),
         }));
         built.insert(p.tag.to_string(), Outbound::Group(group.clone()));
         groups.push(group);
     }
-    Ok((built, groups))
+    let listing = plan.listing.iter().map(|&i| groups[i].clone()).collect();
+    Ok((
+        built,
+        Groups {
+            ordered: groups,
+            listing,
+        },
+    ))
 }
 
 pub(super) fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
@@ -1054,10 +1062,10 @@ route: {{ final: direct }}"
         built
     }
 
-    /// 运行中的分组投影成预览的样子。
+    /// 运行中的分组（`Control::groups` 列出的那份）投影成预览的样子。
     fn snapshot(tunnel: &Tunnel) -> Vec<crate::config::GroupPreview> {
         tunnel
-            .groups()
+            .listing()
             .iter()
             .map(|g| {
                 let info = g.info();
@@ -1073,6 +1081,7 @@ route: {{ final: direct }}"
                         })
                         .collect(),
                     selected: (info.kind == "selector").then_some(info.selected),
+                    ui: info.ui,
                 }
             })
             .collect()
@@ -1098,11 +1107,12 @@ route: {{ final: direct }}"
             .collect();
         assert_eq!(
             selected,
+            // 按书写顺序，不是依赖顺序：proxy 点名了写在后面的 auto、lb，仍排在最前
             [
-                ("auto", "url-test", None),
-                ("lb", "load-balance", None),
                 ("proxy", "selector", Some("auto")),
+                ("auto", "url-test", None),
                 ("fb", "fallback", None),
+                ("lb", "load-balance", None),
                 ("\u{e9}", "selector", Some("b")),
                 ("e\u{301}", "selector", Some("a")),
             ]
@@ -1138,6 +1148,72 @@ route: { final: nowhere }",
         .unwrap();
         assert_eq!(config.preview_groups(&Selections::new()).unwrap(), []);
         assert!(build(&config, &Dialer::default()).is_err());
+    }
+
+    /// 分组的 `ui` 原样进快照和预览（`build_groups` 对照两边）：写了才有，没写的字段是默认值。
+    /// 隐藏的分组照样能当成员、被选中。节点不能写 `ui`，`ui` 只能是字段名写对的映射。
+    #[test]
+    fn group_ui() {
+        let tunnel = build_groups(
+            "[{ tag: proxy, type: selector, members: [lb, a], default: lb, ui: {} },
+              { tag: lb, type: load-balance, members: [a, b], ui: { hidden: true } },
+              { tag: fb, type: fallback, members: [a] },
+              { tag: a, type: direct }, { tag: b, type: direct }, { tag: direct, type: direct }]",
+            &[],
+        )
+        .unwrap();
+        let json: Vec<_> = tunnel
+            .listing()
+            .iter()
+            .map(|g| {
+                let info = serde_json::to_value(g.info()).unwrap();
+                (info["tag"].clone(), info.get("ui").cloned())
+            })
+            .collect();
+        assert_eq!(
+            json,
+            [
+                ("proxy".into(), Some(serde_json::json!({ "hidden": false }))),
+                ("lb".into(), Some(serde_json::json!({ "hidden": true }))),
+                ("fb".into(), None),
+            ]
+        );
+        assert_eq!(tunnel.listing()[0].info().selected, "lb");
+
+        for bad in [
+            (
+                "[{ tag: direct, type: direct, ui: { hidden: true } }]",
+                "unknown field `ui`",
+            ),
+            (
+                "[{ tag: p, type: selector, members: [direct], ui: { hiden: true } }, { tag: direct, type: direct }]",
+                "unknown field `hiden`",
+            ),
+            (
+                "[{ tag: p, type: url-test, members: [direct], ui: { icon: x } }, { tag: direct, type: direct }]",
+                "unknown field `icon`",
+            ),
+            // 按字段顺序写的序列、数字键都不能当成 hidden: true
+            (
+                "[{ tag: p, type: selector, members: [direct], ui: [true] }, { tag: direct, type: direct }]",
+                "要写成映射",
+            ),
+            (
+                "[{ tag: p, type: selector, members: [direct], ui: null }, { tag: direct, type: direct }]",
+                "不能写成 null",
+            ),
+            (
+                "[{ tag: p, type: selector, members: [direct], ui: { 0: true } }, { tag: direct, type: direct }]",
+                "invalid type",
+            ),
+            (
+                "[{ tag: p, type: selector, members: [direct], ui: { hidden: false, hidden: true } }, { tag: direct, type: direct }]",
+                "duplicate",
+            ),
+        ] {
+            let e = format!("{:#}", build_groups(bad.0, &[]).err().expect(bad.0));
+            assert!(e.contains(bad.1), "{e}");
+        }
     }
 
     fn selected(tunnel: &Tunnel) -> Vec<(String, String)> {
