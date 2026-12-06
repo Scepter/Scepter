@@ -20,10 +20,12 @@ struct TunnelSettings: Decodable {
     let mtu: Int
     let dns: [String]
 
-    static func parse(_ config: String) throws -> TunnelSettings {
+    /// 会阻塞一会儿：配置里有远程规则集时，内核先做本地准备（不联网，docs/design/rule-set.md 7.5），在后台队列上调用。
+    static func parse(_ config: String, selections: String) throws -> TunnelSettings {
         var error: UnsafeMutablePointer<CChar>?
         let resources = try AppGroup.directory().path
-        guard let json = scepter_tun_settings(config, resources, &error) else {
+        let cache = try AppGroup.cacheDirectory().path
+        guard let json = scepter_tun_settings(config, resources, cache, selections, &error) else {
             throw rustFailure("解析配置", error)
         }
         defer { scepter_string_free(json) }

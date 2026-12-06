@@ -53,6 +53,8 @@ void scepter_set_logger(scepter_log_fn log, void *ctx, const char *filter, int32
 // more：还没读完，马上再读一次。since 比最后一条还大（比如别的进程的游标）时当成 0。可以在任何线程上调用。
 char *scepter_logs(uint64_t since, uint32_t limit, char **err);
 
+typedef struct scepter_cancel scepter_cancel;
+
 // 配置里没写的项用这个平台的默认值，scepter_tun_settings 和 scepter_start 一样：tun 的 mtu 默认 4064；
 // iOS 上 limits 默认是内存受限环境的取值（docs/design/README.md 第 4.7 节），macOS 上和桌面一样。
 
@@ -70,7 +72,41 @@ char *scepter_logs(uint64_t since, uint32_t limit, char **err);
 // dns 只有开了 system-dns 时才有（网卡地址的下一个），否则是空数组。
 // `resource_dir` 是资源目录（规则集的 path 相对它，docs/design/rule-set.md 第 6 节），可以是 NULL（只能用 inline）。
 // 要和 scepter_start 传同一个。调用期间调用方要保证没有别人改这个目录（内核检查路径不越界和打开文件之间不加锁）。
-char *scepter_tun_settings(const char *config, const char *resource_dir, char **err);
+// `cache_dir` 是缓存目录（url 的规则集下载到这里，7.4 节），可以是 NULL（不能用 url），要和 scepter_start 传同一个。
+// 配置里有 url 的规则集时，先做启动前的本地准备（不联网，docs/design/rule-set.md 7.5）：把下载好的新版本和其余名单
+// 整份检查后换上；有名单还没下载就返回 NULL（错误是"规则集 x 还没下载"），下载用 scepter_update_resources。
+// 要整份检查几次（每次几十毫秒），在 GCD 的后台队列上调用。`selections` 同 scepter_start，可以是 NULL。
+char *scepter_tun_settings(const char *config, const char *resource_dir, const char *cache_dir,
+                           const char *selections, char **err);
+
+// 远程规则集（url）的状态，磁盘上的版本（不是隧道正在用的）。不联网、不需要实例，可以在任何线程上调用。
+// 失败返回 NULL，错误写进 *err。时间都是 Unix 秒，size 是字节：
+// [{"tag":"geosite:cn","url":"https://…/cn.yaml","interval":86400,"detour":null,
+//   "current":{"size":2495067,"fetched-at":1796530000,"validated-at":1796530000},
+//   "candidate":null,"checked-at":1796530000,"error":null,"due":1796616400}]
+// current / candidate：正文不在或对不上时是 null。error：上次下载失败的原因，成功时清掉。
+// due：预计下次检查（validated-at + interval），只是预计。
+char *scepter_resources(const char *config, const char *resource_dir, const char *cache_dir, char **err);
+
+// 更新远程规则集：联网下载，只写成候选版本，下次启动时 scepter_tun_settings 换上。不需要实例，不开隧道也行。
+// 会阻塞，在普通线程上调用；可以和运行中的扩展同时进行（缓存目录有跨进程锁）。
+// `selections` 同 scepter_start（detour 是分组时按它选）；`tags` 是 JSON 字符串数组，NULL 是全部；
+// `all` 为 0 时只下还没有可用版本的，非 0 时全部（有版本的带 If-None-Match）；`cancel` 可以是 NULL。
+// 配置不对、缓存目录打不开时返回 NULL；每份的下载失败写在报告里：
+// {"items":[{"tag":"geosite:cn","ok":true,"changed":true,"error":null}],
+//  "ready":true,"missing":[],"check-error":null,"rejected":[]}
+// ready：下次启动的本地准备会成功；missing：还没有可用版本的；check-error：没有能启动的组合的原因；
+// rejected：下载了、但和其余名单合起来检查不过的新版本（下次启动丢掉，照旧用当前版本）。
+char *scepter_update_resources(const char *config, const char *resource_dir, const char *cache_dir,
+                               const char *selections, const char *tags, int32_t all,
+                               const scepter_cancel *cancel, char **err);
+
+// 一次更新的取消句柄，见 scepter_update_resources。触发后尽快返回（已经下完的照样保留），
+// 触发在调用之前也算数。用 scepter_cancel_free 释放（不能还有调用在用它）。
+// scepter_cancel_fire 可以在任何线程上调用，可以重复调用。
+scepter_cancel *scepter_cancel_new(void);
+void scepter_cancel_fire(const scepter_cancel *cancel);
+void scepter_cancel_free(scepter_cancel *cancel);
 
 // 不需要实例：从配置和保存的分组选择算出各分组启动时的状态，给 App 在隧道没运行时显示、预选（不测速）。
 // 规则和 scepter_start 完全相同（default、保存的成员不在了回到 default、嵌套……），但只检查分组：
@@ -108,10 +144,11 @@ typedef struct scepter_instance scepter_instance;
 // 格式不对时整个忽略，都只记一条警告，不会让启动失败。只应当保存用户自己切换过的分组，见 scepter_select。
 // `mode` 是上次保存的出站模式（rule、global、direct），可以是 NULL（用配置的 route.default-mode）；
 // 认不出来时记一条警告，用配置的。只应当保存用户自己切换过的模式，见 scepter_set_mode。
-// `resource_dir` 同 scepter_tun_settings。
-scepter_instance *scepter_start(const char *config, const char *resource_dir, const char *selections,
-                                const char *mode, int32_t tun_fd, scepter_exit_fn on_exit, void *exit_ctx,
-                                char **err);
+// `resource_dir`、`cache_dir` 同 scepter_tun_settings（这里只读缓存，不下载；运行中按 interval 在后台刷新，
+// 刷新下来的新版本下次启动时由 scepter_tun_settings 换上）。
+scepter_instance *scepter_start(const char *config, const char *resource_dir, const char *cache_dir,
+                                const char *selections, const char *mode, int32_t tun_fd,
+                                scepter_exit_fn on_exit, void *exit_ctx, char **err);
 
 // 同一个 instance 上的 scepter_groups、scepter_select、scepter_mode、scepter_set_mode、scepter_probe、scepter_network_changed、scepter_stats、
 // scepter_connections、scepter_close_connection、scepter_close_all_connections、scepter_stop 必须由调用方串行

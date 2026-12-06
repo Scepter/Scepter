@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 设置页：配置文件、日志。
+/// 设置页：配置文件、规则集、日志。
 struct SettingsPage: View {
     @ObservedObject var vpn: TunnelController
     let logs: LogFeed
@@ -17,6 +17,12 @@ struct SettingsPage: View {
                         } label: {
                             Label("配置文件", systemImage: "doc.text")
                         }
+                    }
+
+                    NavigationLink {
+                        ResourcesPage(vpn: vpn, store: vpn.resources)
+                    } label: {
+                        Label("规则集", systemImage: "list.bullet.rectangle")
                     }
 
                     NavigationLink {

@@ -1595,7 +1595,7 @@ dns:
     fn try_dns(yaml: &str) -> anyhow::Result<Dns> {
         let text = format!("{yaml}\ninbounds: []\noutbounds: []\nroute: {{ final: x }}");
         let config = Config::parse(&text).unwrap();
-        let sets = RuleSets::load(&config.rule_sets, None)?;
+        let sets = RuleSets::load(&config.rule_sets, crate::ruleset::Sources::default())?;
         Dns::with_rule_sets(&config.dns, &config.limits, &Dialer::default(), &sets)
     }
 

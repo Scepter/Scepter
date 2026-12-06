@@ -138,6 +138,12 @@ final class TunnelController: ObservableObject {
     @Published private(set) var disconnectError: String?
     /// 导入的配置文件（所有窗口共用一份）。
     @Published private(set) var config: ConfigurationFile?
+    /// 远程规则集（docs/design/rule-set.md 7.5）：资源管理页和启动前补齐用。
+    let resources = ResourceStore()
+    /// 启动前正在下载缺的规则集（可以取消，见 `cancelPreparing`）。
+    @Published private(set) var preparingResources = false
+    /// 这次启动前的下载被取消了。
+    private var preparingCancelled = false
     @Published private(set) var configError: String?
 
     // MARK: 策略
@@ -507,6 +513,14 @@ final class TunnelController: ObservableObject {
                 bind(profile)
                 return .alreadyRunning
             }
+            // 远程规则集：确认隧道没在运行后，缺的先下载（启动本身不联网，docs/design/rule-set.md 7.5）。
+            // 用的就是这一份配置；下载期间换了配置（别的窗口导入）就不启动
+            if let config {
+                if let problem = await prepareResources(config.text) { return .failed(problem) }
+                guard self.config?.digest == config.digest else {
+                    return .failed("下载规则集期间配置换了，这次没有启动；再按一次用新配置启动")
+                }
+            }
             let proto = (profile.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
             proto.providerBundleIdentifier = AppGroup.providerID
             proto.serverAddress = "Scepter"
@@ -564,6 +578,38 @@ final class TunnelController: ObservableObject {
         } catch {
             return .failed(error.localizedDescription)
         }
+    }
+
+    /// 启动前看有没有缺的规则集，有就先下载。返回没法启动的原因，能启动时是 nil。
+    /// 不缺时只读状态，不等网络；下载期间 `preparingResources`，可以取消。
+    private func prepareResources(_ text: String) async -> String? {
+        let status = await Task.detached { Result { try ResourceService.status(config: text) } }.value
+        let missing: [String]
+        switch status {
+        case .failure(let error): return "读取规则集状态失败：\(error.localizedDescription)"
+        case .success(let items): missing = items.filter(\.isMissing).map(\.tag)
+        }
+        guard !missing.isEmpty else { return nil }
+        preparingResources = true
+        preparingCancelled = false
+        defer { preparingResources = false }
+        let outcome = await resources.update(tags: missing, all: false, config: text)
+        // 按了取消：哪怕最后一份已经下完、检查也过了，这次也不启动
+        if preparingCancelled { return "已取消" }
+        switch outcome {
+        case nil:
+            return "规则集正在更新，等它完成后再启动"
+        case .failure(let error)?:
+            return "下载规则集失败，没有启动：\(error.localizedDescription)"
+        case .success(let report)?:
+            return report.ready ? nil : "规则集没准备好，没有启动：\n\(report.problem)"
+        }
+    }
+
+    /// 取消启动前的规则集下载（这次启动随之失败）。
+    func cancelPreparing() {
+        preparingCancelled = true
+        resources.cancelUpdate()
     }
 
     func stop() {

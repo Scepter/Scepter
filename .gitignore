@@ -1,2 +1,4 @@
 /target
 .DS_Store
+# 远程规则集的缓存（CLI 放在配置文件旁边，docs/design/rule-set.md 7.4）
+.scepter-cache/

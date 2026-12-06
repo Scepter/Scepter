@@ -47,3 +47,4 @@ pub use crate::instance::Instance;
 pub use crate::mode::{Mode, ModeInfo};
 #[cfg(target_vendor = "apple")]
 pub use crate::platform::find_utun;
+pub use crate::resource::{ItemResult, SetStatus, UpdateReport, UpdateRequest, VersionStatus};

@@ -337,6 +337,11 @@ enum Name {
     Ip(IpAddr),
 }
 
+/// 检查一个名字能不能当 SNI / 证书校验名（[`connect_https`] 用的同一套写法）。
+pub(crate) fn check_server_name(name: &str) -> anyhow::Result<()> {
+    Name::parse(name).map(drop)
+}
+
 impl Name {
     /// 写法的检查和第一版（rustls 的 `ServerName`）一样：可以带末尾的点；IPv6 不加方括号。
     fn parse(name: &str) -> anyhow::Result<Self> {

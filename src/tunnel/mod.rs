@@ -102,6 +102,8 @@ pub struct Tunnel {
     echo_backends: std::sync::Mutex<Vec<Arc<dyn crate::outbound::EchoBackend>>>,
     /// 所有 WireGuard 端点（要接受对端主动访问的，实例启动时起它们的接受任务）。
     endpoints: std::sync::Mutex<Vec<Arc<crate::outbound::WireGuard>>>,
+    /// 远程规则集的下载绑定（`build` 时定好出站），运行中的刷新用（docs/design/rule-set.md 7.4）。
+    remotes: Option<crate::resource::Remotes>,
     /// 测试用：能 ping 的节点都换成这个后端（tunnel/echo.rs）。
     #[cfg(test)]
     echo_override: std::sync::Mutex<Option<Arc<dyn crate::outbound::EchoBackend>>>,
@@ -239,6 +241,7 @@ impl Tunnel {
             connections: Arc::default(),
             echo_backends: Default::default(),
             endpoints: Default::default(),
+            remotes: None,
             #[cfg(test)]
             echo_override: Default::default(),
         }
@@ -273,6 +276,19 @@ impl Tunnel {
         if !runtimes.iter().any(|r| Arc::ptr_eq(r, &runtime)) {
             runtimes.push(runtime);
         }
+    }
+
+    /// `build` 里设置远程规则集的绑定。
+    pub(crate) fn set_remotes(&mut self, remotes: crate::resource::Remotes) {
+        self.remotes = Some(remotes);
+    }
+
+    pub(crate) fn remotes(&self) -> Option<&crate::resource::Remotes> {
+        self.remotes.as_ref()
+    }
+
+    pub(crate) fn remote_sets(&self) -> &[crate::resource::RemoteSet] {
+        self.remotes.as_ref().map_or(&[], |r| &r.sets)
     }
 
     /// 订阅 [`reset`](Self::reset)：收包循环里的会话用它同步检查是不是换了网。

@@ -16,17 +16,17 @@ use ipnet::IpNet;
 
 use crate::config::{RuleSetConfig, RuleSetEntries};
 use crate::domain::{self, DomainPattern, DomainSet, DomainSetBuilder, Wildcard};
-use crate::resource::ResourceSource;
+use crate::resource::{self, ResourceSource};
 
 /// 文件的第一个键：格式的版本。
 const VERSION_KEY: &str = "rule-set-version";
 /// 认得的版本。
 const VERSION: &str = "1";
 
-/// 一份名单原文最多多少字节。
-const SOURCE_LIMIT: usize = 8 * 1024 * 1024;
+/// 一份名单原文最多多少字节。远程名单下载时也按它限正文。
+pub(crate) const SOURCE_LIMIT: usize = 8 * 1024 * 1024;
 /// 所有名单的原文合计。
-const TOTAL_SOURCE_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const TOTAL_SOURCE_LIMIT: usize = 16 * 1024 * 1024;
 /// 所有名单的条目合计（去重前）。
 const ENTRY_LIMIT: usize = 250_000;
 /// 所有名单的正则合计：每个正则编译后几十 KB（docs/design/domain-match.md 第 4 节）。
@@ -61,18 +61,39 @@ impl Budget {
     }
 }
 
+/// 准备阶段（docs/design/rule-set.md 7.4）对远程名单的替换：用候选版本的原文，或者当作"待下载"。
+pub enum Override {
+    /// 原文共享（准备时几次检查用同一份，不复制几 MiB 的字符串）。
+    Text(Arc<str>),
+    Pending,
+}
+
+/// tag → 替换。
+pub type Overrides = HashMap<String, Override>;
+
+/// 名单从哪读。
+#[derive(Clone, Copy, Default)]
+pub struct Sources<'a> {
+    /// 宿主给的资源目录，`path` 相对它。
+    pub resource_dir: Option<&'a Path>,
+    /// 宿主给的缓存目录，`url` 的名单从这里读当前版本。
+    pub cache_dir: Option<&'a Path>,
+    /// 准备阶段的替换，平时是 None。
+    pub overrides: Option<&'a Overrides>,
+}
+
 /// 加载好的所有规则集，按 tag 找。
 #[derive(Default)]
 pub struct RuleSets(HashMap<String, Arc<RuleSet>>);
 
 impl RuleSets {
-    /// 读取、解析所有声明的规则集（没被引用的也检查）。`root` 是宿主给的资源目录，`path` 相对它。
-    pub fn load(configs: &[RuleSetConfig], root: Option<&Path>) -> anyhow::Result<Self> {
+    /// 读取、解析所有声明的规则集（没被引用的也检查）。
+    pub fn load(configs: &[RuleSetConfig], sources: Sources<'_>) -> anyhow::Result<Self> {
         let mut budget = Budget::default();
         let mut sets = HashMap::new();
         for c in configs {
             let set =
-                load_one(c, root, &mut budget).with_context(|| format!("规则集 {}", c.tag))?;
+                load_one(c, sources, &mut budget).with_context(|| format!("规则集 {}", c.tag))?;
             if sets.insert(c.tag.clone(), Arc::new(set)).is_some() {
                 bail!("规则集 tag `{}` 重复", c.tag);
             }
@@ -94,35 +115,55 @@ impl RuleSets {
     }
 }
 
+/// 这次最多还能读多少字节，和超出时怎么说明。
+fn source_limit(budget: &Budget) -> (usize, String) {
+    let remaining = TOTAL_SOURCE_LIMIT - budget.source;
+    let note = if remaining < SOURCE_LIMIT {
+        format!("所有规则集的原文合计最多 {TOTAL_SOURCE_LIMIT} 字节")
+    } else {
+        format!("一份最多 {SOURCE_LIMIT} 字节")
+    };
+    (SOURCE_LIMIT.min(remaining), note)
+}
+
+/// 计入原文额度后解析。
+fn parse_text(tag: &str, text: &str, budget: &mut Budget) -> anyhow::Result<RuleSet> {
+    let (limit, note) = source_limit(budget);
+    if text.len() > limit {
+        bail!("太大：{note}（这次最多还能有 {limit} 字节）");
+    }
+    budget.source += text.len();
+    RuleSet::parse(tag, text, budget)
+}
+
 fn load_one(
     c: &RuleSetConfig,
-    root: Option<&Path>,
+    sources: Sources<'_>,
     budget: &mut Budget,
 ) -> anyhow::Result<RuleSet> {
     check_tag(&c.tag)?;
-    let set = match (&c.inline, &c.path) {
-        (Some(entries), None) => {
+    if c.url.is_none() && (c.interval.is_some() || c.detour.is_some()) {
+        bail!("interval、detour 只能和 url 一起写");
+    }
+    let set = match (&c.inline, &c.path, &c.url) {
+        (Some(entries), None, None) => {
             RuleSet::from_entries(&c.tag, entries, budget).context("inline")?
         }
-        (None, Some(path)) => {
+        (None, Some(path), None) => {
             let source = ResourceSource::Path(path);
             // 按剩下的合计额度读：读到超出就停，不先整份读进来再算
-            let remaining = TOTAL_SOURCE_LIMIT - budget.source;
-            let note = if remaining < SOURCE_LIMIT {
-                format!("所有规则集的原文合计最多 {TOTAL_SOURCE_LIMIT} 字节")
-            } else {
-                format!("一份最多 {SOURCE_LIMIT} 字节")
-            };
+            let (limit, note) = source_limit(budget);
             source
-                .read(root, SOURCE_LIMIT.min(remaining), &note)
+                .read(sources.resource_dir, limit, &note)
                 .and_then(|text| {
                     budget.source += text.len();
                     RuleSet::parse(&c.tag, &text, budget)
                 })
                 .with_context(|| source.origin())?
         }
-        (None, None) => bail!("要写 inline 或 path"),
-        (Some(_), Some(_)) => bail!("inline 和 path 只能写一个"),
+        (None, None, Some(url)) => load_remote(c, url, sources, budget)?,
+        (None, None, None) => bail!("要写 inline、path 或 url"),
+        _ => bail!("inline、path、url 只能写一个"),
     };
     let (names, keywords, wildcards, regexes) = set.domains.counts();
     tracing::debug!(
@@ -132,6 +173,53 @@ fn load_one(
         set.v6.len(),
     );
     Ok(set)
+}
+
+/// `url` 的名单：准备阶段的替换，或者缓存里的当前版本。
+fn load_remote(
+    c: &RuleSetConfig,
+    url: &str,
+    sources: Sources<'_>,
+    budget: &mut Budget,
+) -> anyhow::Result<RuleSet> {
+    let remote = resource::RemoteUrl::parse(url).context("url")?;
+    resource::check_interval(c.interval).context("interval")?;
+    match sources.overrides.and_then(|o| o.get(&c.tag)) {
+        Some(Override::Pending) => return Ok(RuleSet::pending(&c.tag)),
+        Some(Override::Text(text)) => {
+            return parse_text(&c.tag, text, budget)
+                .with_context(|| format!("{} 的候选版本", remote.display()));
+        }
+        None => {}
+    }
+    let Some(dir) = sources.cache_dir else {
+        bail!("没有缓存目录（宿主没给），不能用 url");
+    };
+    let cache = resource::Cache::open(dir)?;
+    let manifest = cache.manifest(&c.tag, url)?;
+    let (limit, note) = source_limit(budget);
+    let Some(version) = manifest.current.as_ref() else {
+        bail!(
+            "{} 还没下载（启动前要先准备，见 rule-set.md 7.4）",
+            remote.display()
+        );
+    };
+    let text = match cache.read(version, limit)? {
+        Some(text) => text,
+        // 读不到：是比剩下的额度大，还是没了、坏了
+        None if limit < SOURCE_LIMIT && cache.intact(version, SOURCE_LIMIT) => {
+            bail!(
+                "{}：太大：{note}（这次最多还能有 {limit} 字节）",
+                remote.display()
+            )
+        }
+        None => bail!(
+            "{} 的缓存没了或坏了（启动前的准备会重新下载，见 rule-set.md 7.4）",
+            remote.display()
+        ),
+    };
+    let text = String::from_utf8(text).context("缓存的原文不是 UTF-8")?;
+    parse_text(&c.tag, &text, budget).with_context(|| remote.display())
 }
 
 /// tag 不能是空的，不能有空白、控制字符和 `/`（`/` 留给以后的 id，同 providers.md 5.2）。
@@ -156,9 +244,27 @@ pub struct RuleSet {
     /// 合并过、按起点排序的闭区间。
     v4: Vec<(u32, u32)>,
     v6: Vec<(u128, u128)>,
+    /// 准备阶段临时构建里还没下载的远程名单：永远不匹配（docs/design/rule-set.md 7.4）。
+    pending: bool,
 }
 
 impl RuleSet {
+    /// "待下载"：没有条目、永远不匹配，但不按"零条""DNS 规则引用的名单要有域名"检查。
+    fn pending(tag: &str) -> Self {
+        RuleSet {
+            tag: tag.to_string(),
+            domains: DomainSet::default(),
+            v4: Vec::new(),
+            v6: Vec::new(),
+            pending: true,
+        }
+    }
+
+    /// 只检查格式（下载下来的原文），单独计上限。
+    pub(crate) fn check(tag: &str, text: &str) -> anyhow::Result<()> {
+        parse_text(tag, text, &mut Budget::default()).map(drop)
+    }
+
     /// 解析一个文件的原文。出错时说明是第几行。
     fn parse(tag: &str, text: &str, budget: &mut Budget) -> anyhow::Result<Self> {
         let mut reader = Reader::default();
@@ -217,9 +323,9 @@ impl RuleSet {
         &self.tag
     }
 
-    /// 有没有域名条目（DNS 规则只看这部分）。
+    /// 有没有域名条目（DNS 规则只看这部分）。"待下载"的名单算有（不让检查拦住临时构建）。
     pub fn has_domain(&self) -> bool {
-        !self.domains.is_empty()
+        self.pending || !self.domains.is_empty()
     }
 
     /// 有没有 IPv4、IPv6 网段：惰性解析时只查出现过的地址族。
@@ -368,6 +474,7 @@ impl Builder {
             domains: self.domains.finish(regexes)?,
             v4: self.v4,
             v6: self.v6,
+            pending: false,
         })
     }
 }
@@ -1171,13 +1278,20 @@ mod tests {
             tag: tag.into(),
             inline: None,
             path: Some(path.into()),
+            url: None,
+            interval: None,
+            detour: None,
+        };
+        let root = Sources {
+            resource_dir: Some(&dir),
+            ..Default::default()
         };
         let mut budget = Budget {
             source: TOTAL_SOURCE_LIMIT - big.len() - 10,
             ..Default::default()
         };
-        load_one(&config("a", "a.yaml"), Some(&dir), &mut budget).unwrap();
-        let e = load_one(&config("b", "a.yaml"), Some(&dir), &mut budget)
+        load_one(&config("a", "a.yaml"), root, &mut budget).unwrap();
+        let e = load_one(&config("b", "a.yaml"), root, &mut budget)
             .err()
             .unwrap();
         let e = format!("{e:#}");
@@ -1185,7 +1299,7 @@ mod tests {
             e.contains("原文合计最多") && e.contains("最多还能有 10 字节"),
             "{e}"
         );
-        let e = load_one(&config("c", "bad.yaml"), Some(&dir), &mut Budget::default())
+        let e = load_one(&config("c", "bad.yaml"), root, &mut Budget::default())
             .err()
             .unwrap();
         let e = format!("{e:#}");
@@ -1406,19 +1520,58 @@ mod tests {
             tag: tag.into(),
             inline: inline.map(entries),
             path: path.map(Into::into),
+            url: None,
+            interval: None,
+            detour: None,
         };
         let ok = "{ domain: a.test }";
-        let sets = RuleSets::load(&[config("a", Some(ok), None)], None).unwrap();
+        let sets = RuleSets::load(&[config("a", Some(ok), None)], Sources::default()).unwrap();
         assert_eq!(sets.get(&["a".into()]).unwrap()[0].tag(), "a");
         let e = sets.get(&["b".into()]).err().unwrap();
         assert!(e.to_string().contains("规则集 `b` 不存在"));
         let err = |configs: &[RuleSetConfig]| {
-            format!("{:#}", RuleSets::load(configs, None).err().unwrap())
+            format!(
+                "{:#}",
+                RuleSets::load(configs, Sources::default()).err().unwrap()
+            )
         };
         assert!(err(&[config("a", Some(ok), None), config("a", Some(ok), None)]).contains("重复"));
         assert!(err(&[config("a/b", Some(ok), None)]).contains("/"));
-        assert!(err(&[config("a", None, None)]).contains("inline 或 path"));
+        assert!(err(&[config("a", None, None)]).contains("inline、path 或 url"));
         assert!(err(&[config("a", Some(ok), Some("x.yaml"))]).contains("只能写一个"));
+        let remote = |url: &str| RuleSetConfig {
+            url: Some(url.into()),
+            ..config("r", None, None)
+        };
+        assert!(err(&[remote("http://a.test/x.yaml")]).contains("https"));
+        assert!(err(&[remote("https://a.test/x.yaml")]).contains("缓存目录"));
+        assert!(
+            err(&[RuleSetConfig {
+                interval: Some(std::time::Duration::from_secs(3600)),
+                ..config("a", Some(ok), None)
+            }])
+            .contains("只能和 url 一起写")
+        );
+        // 准备阶段：待下载的名单永远不匹配；候选原文照常解析
+        let mut overrides = Overrides::new();
+        overrides.insert("r".into(), Override::Pending);
+        let sources = Sources {
+            overrides: Some(&overrides),
+            ..Default::default()
+        };
+        let sets = RuleSets::load(&[remote("https://a.test/x.yaml")], sources).unwrap();
+        let r = &sets.get(&["r".into()]).unwrap()[0];
+        assert!(r.has_domain() && !r.matches_domain("a.test") && r.families() == (false, false));
+        overrides.insert(
+            "r".into(),
+            Override::Text("rule-set-version: 1\nentries:\n  domain: a.test\n".into()),
+        );
+        let sources = Sources {
+            overrides: Some(&overrides),
+            ..Default::default()
+        };
+        let sets = RuleSets::load(&[remote("https://a.test/x.yaml")], sources).unwrap();
+        assert!(sets.get(&["r".into()]).unwrap()[0].matches_domain("a.test"));
         assert!(err(&[config("a", None, Some("x.yaml"))]).contains("只能用 inline"));
         let e = err(&[config("b", Some("{ domain-regex: '(' }"), None)]);
         assert!(

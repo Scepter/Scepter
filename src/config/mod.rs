@@ -37,6 +37,8 @@ pub struct Config {
     pub limits: LimitsConfig,
     /// 资源目录：规则集的 `path` 相对它。只能由宿主给（[`Defaults::resource_dir`]），配置里不能写。
     pub resource_dir: Option<PathBuf>,
+    /// 缓存目录：远程规则集（`url`）下载下来放在这里。只能由宿主给（[`Defaults::cache_dir`]）。
+    pub cache_dir: Option<PathBuf>,
 }
 
 /// 配置文件里写的样子：没写的 `limits` 项、tun 的 `mtu` 还是 `None`，[`resolve`](Self::resolve) 时补齐。
@@ -75,6 +77,7 @@ impl ConfigInput {
             rule_sets: self.rule_sets,
             limits: self.limits.resolve(&defaults.limits),
             resource_dir: defaults.resource_dir.clone(),
+            cache_dir: defaults.cache_dir.clone(),
         }
     }
 }
@@ -109,6 +112,9 @@ pub struct Defaults {
     /// 资源目录：规则集的 `path` 相对它（CLI 是主配置所在的目录，iOS 是 App Group 里的 `Library/Scepter/`）。
     /// 没有时只能用 `inline`。
     pub resource_dir: Option<PathBuf>,
+    /// 缓存目录：远程规则集下载下来放在这里（CLI 是主配置所在目录下的 `.scepter-cache/`，
+    /// iOS 是 App Group 里的 `Library/Caches/Scepter/`），和资源目录分开。没有时不能用 `url`。
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for Defaults {
@@ -118,6 +124,7 @@ impl Default for Defaults {
             limits: LimitsConfig::default(),
             tun_mtu: DESKTOP_TUN_MTU,
             resource_dir: None,
+            cache_dir: None,
         }
     }
 }
@@ -136,6 +143,11 @@ impl Defaults {
 
     pub fn with_resource_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.resource_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache_dir = Some(dir.into());
         self
     }
 }
@@ -180,6 +192,26 @@ impl Config {
             global: targets.global.to_string(),
             direct: targets.direct_tag().to_string(),
         })
+    }
+
+    /// 托管模式启动前的本地准备（docs/design/rule-set.md 7.5）：不联网，把下载好的远程规则集新版本检查后换上；
+    /// 有还没下载的就报错。预检时在 [`hosted_tun`](Self::hosted_tun) 之前调用。`selections` 和启动时传入的一样。
+    pub fn prepare_hosted(&self, selections: &crate::Selections) -> anyhow::Result<()> {
+        crate::resource::prepare_local(self, &crate::dial::Dialer::default(), selections, true)
+    }
+
+    /// 更新远程规则集（docs/design/rule-set.md 7.5）：不需要实例、不开隧道也行，下载的只写成候选版本，
+    /// 下次启动的本地准备再换上。必须在 tokio 运行时里调用。
+    pub async fn update_resources(
+        &self,
+        request: crate::resource::UpdateRequest<'_>,
+    ) -> anyhow::Result<crate::resource::UpdateReport> {
+        crate::resource::update(self, request).await
+    }
+
+    /// 远程规则集的状态（磁盘上的版本），不联网。
+    pub fn resource_status(&self) -> anyhow::Result<Vec<crate::resource::SetStatus>> {
+        crate::resource::status(self)
     }
 
     /// 按托管模式检查整份配置（和 `Instance::start_hosted` 启动时的检查一样），
@@ -1046,6 +1078,13 @@ pub struct RuleSetConfig {
     pub inline: Option<RuleSetEntries>,
     /// 资源目录下的相对路径（文件格式见 docs/design/rule-set.md 第 3 节）。
     pub path: Option<String>,
+    /// 远程名单（https），下载到缓存目录，下载下来的新版本下次启动生效（docs/design/rule-set.md 7.4）。
+    pub url: Option<String>,
+    /// `url` 多久刷新一次，默认 24h，最少 1h。
+    #[serde(default, deserialize_with = "opt_duration_ms")]
+    pub interval: Option<Duration>,
+    /// 下载 `url` 经哪个出站（节点或分组），不写用直连模式的目标。
+    pub detour: Option<String>,
 }
 
 /// 名单的条目：五个地址字段，写法同 `match` 里的同名字段，只有一个值时可以不写成列表。

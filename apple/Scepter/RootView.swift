@@ -21,6 +21,20 @@ struct RootView: View {
             onToggle: run
         )
         .ignoresSafeArea()
+        .overlay(alignment: .top) {
+            if vpn.preparingResources {
+                // 启动前在下载缺的规则集（docs/design/rule-set.md 7.5）
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在下载规则集")
+                    Button("取消") { vpn.cancelPreparing() }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.top, 8)
+            }
+        }
         .alert("没有启动", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("好", role: .cancel) {}
         } message: {

@@ -2,10 +2,16 @@ import NetworkExtension
 
 private final class TunnelRun {
     weak var provider: PacketTunnelProvider?
+    /// 这一轮已经结束（启动失败、被停止）：后台队列上还没开始的预检就不做了（它会换上下载好的规则集，有写盘的副作用）。
+    private let lock = NSLock()
+    private var ended = false
 
     init(_ provider: PacketTunnelProvider) {
         self.provider = provider
     }
+
+    var isEnded: Bool { lock.withLock { ended } }
+    func end() { lock.withLock { ended = true } }
 }
 
 private let rustExit: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void = {
@@ -77,26 +83,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 #else
                 self.log.install()
                 #endif
-                let settings = try TunnelSettings.parse(config).networkSettings()
                 for problem in inputs.saved.problems.all { self.log.write(SCEPTER_LOG_WARN, problem) }
                 let saved = inputs.saved
                 let digest = configDigest(inputs.config)
-                self.setTunnelNetworkSettings(settings) { [weak self, weak run] error in
-                    guard let self, let run else { return }
-                    self.queue.async {
-                        self.settingsApplied(
-                            to: run, config: config, digest: digest, saved: saved, error: error
-                        )
+                // 预检里有远程规则集的本地准备（检查下载好的新版本、换上，docs/design/rule-set.md 7.5），
+                // 不联网但要整份检查几次：不占生命周期队列。结果回到队列上，这一轮还在启动才接着走。
+                DispatchQueue.global(qos: .userInitiated).async { [weak self, weak run] in
+                    guard let run, !run.isEnded else { return }
+                    let parsed = Result { try TunnelSettings.parse(config, selections: saved.selectionsJSON) }
+                    guard let self else { return }
+                    self.queue.async { [weak run] in
+                        guard let run, case .starting(let current, _) = self.state, current === run else { return }
+                        do {
+                            let settings = try parsed.get().networkSettings()
+                            self.applySettings(settings, to: run, config: config, digest: digest, saved: saved)
+                        } catch {
+                            self.failStart(run, error: error)
+                        }
                     }
-                }
-                // 系统若一直没有回调，让这次启动也能以可诊断的错误结束。
-                self.queue.asyncAfter(deadline: .now() + 30) { [weak self, weak run] in
-                    guard let run else { return }
-                    self?.failStart(run, error: scepterError("等待系统应用隧道网络设置超时（30 秒）"))
                 }
             } catch {
                 self.failStart(run, error: error)
             }
+        }
+    }
+
+    private func applySettings(
+        _ settings: NEPacketTunnelNetworkSettings, to run: TunnelRun, config: String, digest: Data, saved: SavedPolicy
+    ) {
+        setTunnelNetworkSettings(settings) { [weak self, weak run] error in
+            guard let self, let run else { return }
+            self.queue.async {
+                self.settingsApplied(to: run, config: config, digest: digest, saved: saved, error: error)
+            }
+        }
+        // 系统若一直没有回调，让这次启动也能以可诊断的错误结束。
+        queue.asyncAfter(deadline: .now() + 30) { [weak self, weak run] in
+            guard let run else { return }
+            self?.failStart(run, error: scepterError("等待系统应用隧道网络设置超时（30 秒）"))
         }
     }
 
@@ -111,10 +135,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard fd >= 0 else { throw rustFailure("查找 utun", detail) }
 
             let resources = try AppGroup.directory().path
+            let cache = try AppGroup.cacheDirectory().path
             let context = Unmanaged.passRetained(run)
             // NE 持有原 fd。Rust 用 F_DUPFD_CLOEXEC 复制，并在停止时关闭自己的副本。
             guard let instance = scepter_start(
-                config, resources, saved.selectionsJSON, saved.mode?.rawValue, fd, rustExit, context.toOpaque(),
+                config, resources, cache, saved.selectionsJSON, saved.mode?.rawValue, fd, rustExit, context.toOpaque(),
                 &detail
             ) else {
                 context.release()
@@ -159,6 +184,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func failStart(_ run: TunnelRun, error: Error) {
         guard case .starting(let current, let completion) = state, current === run else { return }
+        run.end()
         state = .idle
         scepter_set_logger(nil, nil, nil, 0)
         log.write(SCEPTER_LOG_ERROR, "启动失败，\(error.localizedDescription)")

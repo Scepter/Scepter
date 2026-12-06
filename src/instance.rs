@@ -47,6 +47,9 @@ impl Instance {
         } else {
             (None, Dialer::default())
         };
+        // 远程规则集：不联网，把下载好的新版本检查后换上；还没下载的报错（docs/design/rule-set.md 7.5，
+        // CLI 在这之前调 Config::update_resources 下载缺的）
+        crate::resource::prepare_local(&config, &dialer, &Selections::new(), false)?;
         let tunnel = Arc::new(config::build::build(&config, &dialer)?);
         // 接受对端主动访问的 WireGuard 端点也是入站
         if config.inbounds.is_empty() && !tunnel.endpoints().iter().any(|wg| wg.wants_inbound()) {
@@ -158,12 +161,15 @@ impl Instance {
     }
 }
 
-/// 入站都监听好之后才开始健康检查：`build` 不起任务（预检也会 build）。
-/// 没有分组时不起（也就没有可测的）。
+/// 入站都监听好之后才开始健康检查和远程规则集的刷新：`build` 不起任务（预检也会 build）。
+/// 没有分组时不起健康检查（也就没有可测的），没有远程规则集时不起刷新。
 fn start_scheduler(tunnel: &Arc<Tunnel>) -> JoinSet<()> {
     let mut scheduler = JoinSet::new();
     if !tunnel.groups().is_empty() {
         scheduler.spawn(tunnel.track(crate::health::run(tunnel.clone())));
+    }
+    if tunnel.remotes().is_some() {
+        scheduler.spawn(tunnel.track(crate::resource::refresh(tunnel.clone())));
     }
     scheduler
 }
@@ -180,4 +186,13 @@ fn spawn(tunnel: &Arc<Tunnel>, servers: Vec<Server>) -> JoinSet<anyhow::Result<(
         }
     }
     tasks
+}
+
+/// 启动的 future 要能交给 `tokio::spawn`（嵌入内核的程序可能这么用）：准备远程规则集不能让它丢掉 `Send`。
+#[cfg(desktop)]
+#[allow(dead_code)]
+fn start_is_send(
+    config: Config,
+) -> impl std::future::Future<Output = anyhow::Result<Instance>> + Send {
+    Instance::start(config)
 }

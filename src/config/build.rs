@@ -22,8 +22,9 @@ use crate::dial::{self, Dialer};
 use crate::dns::Dns;
 use crate::health::{Checker, Condition};
 use crate::outbound::{Group, GroupSpec, Node, Outbound};
+use crate::resource::{RemoteSet, Remotes};
 use crate::route::{Action, Modes, Router, Rule};
-use crate::ruleset::RuleSets;
+use crate::ruleset::{Overrides, RuleSets, Sources};
 use crate::session::Address;
 use crate::session::Network;
 use crate::tunnel::Tunnel;
@@ -31,7 +32,7 @@ use crate::tunnel::Tunnel;
 /// `dialer` 是内核建向外 socket 的地方，交给 DNS 和出站。
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn build(config: &Config, dialer: &Dialer) -> anyhow::Result<Tunnel> {
-    build_with(config, dialer, &Selections::new(), false)
+    build_with(config, dialer, &Selections::new(), false, None)
 }
 
 /// 托管模式（见 `Instance::start_hosted`）：网卡、路由、DNS 都由 App 设置。
@@ -42,7 +43,30 @@ pub fn build_hosted(
     dialer: &Dialer,
     selections: &Selections,
 ) -> anyhow::Result<Tunnel> {
-    build_with(config, dialer, selections, true)
+    build_with(config, dialer, selections, true, None)
+}
+
+/// 准备阶段的检查（docs/design/rule-set.md 7.4）：远程名单按 `overrides` 换成候选版本或待下载，其余照常，
+/// 整份走一遍 `build`（预算、引用、环都查），不留下运行时对象。
+pub(crate) fn check_with(
+    config: &Config,
+    dialer: &Dialer,
+    selections: &Selections,
+    hosted: bool,
+    overrides: &Overrides,
+) -> anyhow::Result<()> {
+    build_with(config, dialer, selections, hosted, Some(overrides)).map(drop)
+}
+
+/// 准备阶段下载用的临时运行时对象：还没下载的远程名单待下载（永远不匹配），只用它的出站和 DNS 下载，不接流量。
+pub(crate) fn build_for_prepare(
+    config: &Config,
+    dialer: &Dialer,
+    selections: &Selections,
+    hosted: bool,
+    overrides: &Overrides,
+) -> anyhow::Result<Tunnel> {
+    build_with(config, dialer, selections, hosted, Some(overrides))
 }
 
 fn build_with(
@@ -50,6 +74,7 @@ fn build_with(
     dialer: &Dialer,
     selections: &Selections,
     hosted: bool,
+    overrides: Option<&Overrides>,
 ) -> anyhow::Result<Tunnel> {
     check_limits(&config.limits)?;
 
@@ -76,7 +101,14 @@ fn build_with(
     };
 
     // 规则集先加载：DNS 分流表和路由规则都引用它们（docs/design/rule-set.md）
-    let rule_sets = RuleSets::load(&config.rule_sets, config.resource_dir.as_deref())?;
+    let rule_sets = RuleSets::load(
+        &config.rule_sets,
+        Sources {
+            resource_dir: config.resource_dir.as_deref(),
+            cache_dir: config.cache_dir.as_deref(),
+            overrides,
+        },
+    )?;
     let dns = Arc::new(Dns::with_rule_sets(
         &config.dns,
         &config.limits,
@@ -182,6 +214,18 @@ fn build_with(
             Outbound::Node(Arc::new(Node::new(&implicit, &dns, dialer)?))
         }
     };
+    // 远程名单的下载出站：detour，没写就是直连模式的目标（包括隐式的直连）
+    let mut remote_sets = Vec::new();
+    for c in &config.rule_sets {
+        let Some(url) = c.url.as_deref() else {
+            continue;
+        };
+        let via = match &c.detour {
+            Some(tag) => outbound(tag).with_context(|| format!("规则集 {} 的 detour", c.tag))?,
+            None => direct.clone(),
+        };
+        remote_sets.push(RemoteSet::new(c, url, via).with_context(|| format!("规则集 {}", c.tag))?);
+    }
     let modes = Modes {
         initial: config.route.default_mode,
         global: outbound(targets.global)?,
@@ -189,7 +233,18 @@ fn build_with(
     };
     let router = Router::new(rules, final_outbound, modes);
 
-    let tunnel = Tunnel::new(router, dns, detours, groups, checker, &config.limits);
+    let mut tunnel = Tunnel::new(router, dns, detours, groups, checker, &config.limits);
+    if let (false, Some(dir), Some(lock)) = (
+        remote_sets.is_empty(),
+        &config.cache_dir,
+        crate::resource::lock_path(config),
+    ) {
+        tunnel.set_remotes(Remotes {
+            sets: remote_sets,
+            cache_dir: dir.clone(),
+            lock,
+        });
+    }
     // 端点的运行时（socket、会话、任务）随换网 reset、随停止回收，不管有没有被 ping 过
     for endpoint in endpoints {
         tunnel.register_endpoint(endpoint);

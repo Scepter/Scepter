@@ -29,8 +29,31 @@ async fn main() -> anyhow::Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
-    let defaults = scepter::Defaults::default().with_resource_dir(dir);
+    // 远程规则集的缓存放在主配置旁边（docs/design/rule-set.md 7.4）
+    let defaults = scepter::Defaults::default()
+        .with_resource_dir(dir)
+        .with_cache_dir(dir.join(".scepter-cache"));
     let config = scepter::Config::parse_with(&text, &defaults)?;
+
+    // 远程规则集：先下载还没有的（启动本身不联网，docs/design/rule-set.md 7.5）
+    let report = config
+        .update_resources(scepter::UpdateRequest {
+            selections: &scepter::Selections::new(),
+            tags: None,
+            all: false,
+            hosted: false,
+            cancel: Default::default(),
+        })
+        .await?;
+    if !report.ready {
+        let failed: Vec<String> = report
+            .items
+            .iter()
+            .filter_map(|i| i.error.as_ref().map(|e| format!("规则集 {}：{e}", i.tag)))
+            .chain(report.check_error.clone())
+            .collect();
+        anyhow::bail!("远程规则集没准备好：{}", failed.join("；"));
+    }
 
     let mut instance = scepter::Instance::start(config).await?;
 
