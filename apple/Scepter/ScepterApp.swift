@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct SpectraApp: App {
+struct ScepterApp: App {
     @Environment(\.scenePhase) private var scenePhase
     /// 所有窗口（iPad 多窗口）共用一个：离线预选的写入队列和启动前的等待要是同一个，
     /// 否则在一个窗口点选、另一个窗口启动时，启动不会等那次保存。

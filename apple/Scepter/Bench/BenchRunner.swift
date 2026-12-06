@@ -43,17 +43,17 @@ struct BenchPlan: Decodable {
         guard let data = try? Data(contentsOf: url) else { return nil }
         let plan = try JSONDecoder().decode(Self.self, from: data)
         guard !plan.server.isEmpty, plan.tcpPort > 0, plan.udpPort > 0 else {
-            throw spectraError("bench.json 要写 server、tcpPort、udpPort（端口不能是 0）")
+            throw scepterError("bench.json 要写 server、tcpPort、udpPort（端口不能是 0）")
         }
-        guard !plan.steps.isEmpty else { throw spectraError("bench.json 没有步骤") }
+        guard !plan.steps.isEmpty else { throw scepterError("bench.json 没有步骤") }
         var names = Set<String>()
         for step in plan.steps {
-            guard names.insert(step.name).inserted else { throw spectraError("bench.json 的步骤名 \(step.name) 重复了") }
-            guard kinds.contains(step.kind) else { throw spectraError("bench.json 的步骤 \(step.name) 类型不认识：\(step.kind)") }
+            guard names.insert(step.name).inserted else { throw scepterError("bench.json 的步骤名 \(step.name) 重复了") }
+            guard kinds.contains(step.kind) else { throw scepterError("bench.json 的步骤 \(step.name) 类型不认识：\(step.kind)") }
             let counts = [step.streams, step.bytes, step.count, step.size, step.concurrency].compactMap { $0 }
             let times = [step.seconds, step.pps, step.timeout].compactMap { $0 }
             guard counts.allSatisfy({ $0 > 0 }), times.allSatisfy({ $0 > 0 }), (step.rest ?? 0) >= 0 else {
-                throw spectraError("bench.json 的步骤 \(step.name) 有不是正数的参数")
+                throw scepterError("bench.json 的步骤 \(step.name) 有不是正数的参数")
             }
         }
         return plan
@@ -70,7 +70,7 @@ final class BenchRunner: ObservableObject {
     /// 有步骤超时过：它的连接可能还在收发，会干扰之后的测试，重启 App 之前不再跑。
     @Published private(set) var poisoned = false
 
-    private let queue = DispatchQueue(label: "com.zayrick.spectra.bench", attributes: .concurrent)
+    private let queue = DispatchQueue(label: "com.zayrick.scepter.bench", attributes: .concurrent)
 
     /// 重新读 `bench.json`。
     func reload() {
@@ -196,7 +196,7 @@ final class BenchRunner: ObservableObject {
 
     private func perform(_ step: BenchPlan.Step, plan: BenchPlan) async throws -> [String: Any] {
         guard let tcp = NWEndpoint.Port(rawValue: plan.tcpPort), let udp = NWEndpoint.Port(rawValue: plan.udpPort) else {
-            throw spectraError("bench.json 的端口不对")
+            throw scepterError("bench.json 的端口不对")
         }
         switch step.kind {
         case "idle":
@@ -227,14 +227,14 @@ final class BenchRunner: ObservableObject {
                             // 服务器回复它收到了多少字节
                             let reply = try await c.readLine(timeout: 30)
                             guard Int(reply) == bytes else {
-                                throw spectraError("服务器只收到 \(reply) 字节，应该是 \(bytes)")
+                                throw scepterError("服务器只收到 \(reply) 字节，应该是 \(bytes)")
                             }
                             return bytes
                         } else {
                             try await c.send(Data("D \(bytes)\n".utf8))
                             let received = try await c.readAll()
                             guard received == bytes else {
-                                throw spectraError("只收到 \(received) 字节，应该是 \(bytes)")
+                                throw scepterError("只收到 \(received) 字节，应该是 \(bytes)")
                             }
                             return received
                         }
@@ -347,7 +347,7 @@ final class BenchRunner: ObservableObject {
                     "p50_ms": p(0.5) * 1000, "p99_ms": p(0.99) * 1000]
 
         default:
-            throw spectraError("不认识的步骤类型 \(step.kind)")
+            throw scepterError("不认识的步骤类型 \(step.kind)")
         }
     }
 }
@@ -428,14 +428,14 @@ private final class Conn: @unchecked Sendable {
                 case .failed(let error), .waiting(let error):
                     if once.take() { connection.cancel(); continuation.resume(throwing: error) }
                 case .cancelled:
-                    if once.take() { continuation.resume(throwing: spectraError("连接被取消")) }
+                    if once.take() { continuation.resume(throwing: scepterError("连接被取消")) }
                 default:
                     break
                 }
             }
             connection.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeout) {
-                if once.take() { connection.cancel(); continuation.resume(throwing: spectraError("连接超时")) }
+                if once.take() { connection.cancel(); continuation.resume(throwing: scepterError("连接超时")) }
             }
         }
         return conn
@@ -468,7 +468,7 @@ private final class Conn: @unchecked Sendable {
                 if let error { continuation.resume(throwing: error) } else { continuation.resume(returning: data ?? Data()) }
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                if once.take() { continuation.resume(throwing: spectraError("读超时")) }
+                if once.take() { continuation.resume(throwing: scepterError("读超时")) }
             }
         }
     }
@@ -479,11 +479,11 @@ private final class Conn: @unchecked Sendable {
         let deadline = Date() + timeout
         while !line.contains(0x0A) {
             let left = deadline.timeIntervalSinceNow
-            guard left > 0 else { throw spectraError("读超时") }
+            guard left > 0 else { throw scepterError("读超时") }
             let chunk = try await read(max: 64, timeout: left)
-            guard !chunk.isEmpty else { throw spectraError("服务器的回复没有换行就关闭了") }
+            guard !chunk.isEmpty else { throw scepterError("服务器的回复没有换行就关闭了") }
             line.append(chunk)
-            guard line.count <= 64 else { throw spectraError("服务器的回复太长") }
+            guard line.count <= 64 else { throw scepterError("服务器的回复太长") }
         }
         return String(decoding: line.prefix { $0 != 0x0A }, as: UTF8.self)
     }

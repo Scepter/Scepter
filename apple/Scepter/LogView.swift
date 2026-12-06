@@ -10,7 +10,7 @@ struct LogView: View {
     @State private var following = true
     @State private var scrollPhase = ScrollPhase.idle
 
-    /// 数和内核的级别一样（SPECTRA_LOG_*），越小越严重；「全部」连 trace 也显示。
+    /// 数和内核的级别一样（SCEPTER_LOG_*），越小越严重；「全部」连 trace 也显示。
     enum Level: Int, CaseIterable, Identifiable {
         case error = 1, warn, info, all = 5
 

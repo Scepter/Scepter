@@ -67,7 +67,7 @@ const GROUPS: u32 = (libc::RTMGRP_LINK
     | libc::RTMGRP_IPV6_ROUTE) as u32;
 /// 同时只能有一个实例开自动路由：大家的规则都标着 [`PROTOCOL`]，后来的会把先来的删掉。
 /// 用这个名字的抽象 unix socket 占位，进程退出（包括被强杀）时系统自己释放。
-const LOCK: &[u8] = b"spectra-auto-route";
+const LOCK: &[u8] = b"scepter-auto-route";
 
 /// 给内核自己的 socket 打标记，监控默认网卡。
 pub struct Network {

@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 
 /// socks 入站和 direct 入站，`port` 9 拒绝、10 静默丢弃，其他直连。direct 入站监听 `direct`，
 /// 它的目标是自己，用 override 改写成 9 端口再拒绝。
-async fn instance(socks: u16, direct: u16) -> spectra::Instance {
+async fn instance(socks: u16, direct: u16) -> scepter::Instance {
     let dns = server(fake_dns).await;
     start(&format!(
         "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}

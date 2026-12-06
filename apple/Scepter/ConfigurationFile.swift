@@ -38,7 +38,7 @@ struct ConfigurationFile {
             defer { try? FileManager.default.removeItem(at: staged) }
             try SharedLock.run(gate: gate) {
                 guard rename(staged.path, destination.path) == 0 else {
-                    throw spectraError("替换配置失败：\(String(cString: strerror(errno)))")
+                    throw scepterError("替换配置失败：\(String(cString: strerror(errno)))")
                 }
             }
         }

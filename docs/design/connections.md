@@ -120,7 +120,7 @@ App 的做法（`ConnectionFeed`）：
 
 ## 5. 日志
 
-内核不初始化日志（[lib.rs](../../src/lib.rs)）。`spectra::logs` 提供两样东西，由宿主决定用不用：
+内核不初始化日志（[lib.rs](../../src/lib.rs)）。`scepter::logs` 提供两样东西，由宿主决定用不用：
 
 - `LogBuffer`：最近的日志，条数和字节数都有上限（宿主给），满了挤掉最旧的。每条 `{seq, time, level, message}`，
   `message` 是消息加上其余字段 `key=value`，**边格式化边限长**，最长 4 KiB（超长的值不会先整个格式化出来再截）。
@@ -142,7 +142,7 @@ App 一轮读到的和游标一起交给界面：同一个进程接在显示的�
 
 | 宿主 | 做法 |
 |---|---|
-| iOS / macOS 的 NE（FFI） | 进程里装一份缓冲（2048 条、256 KiB）。`spectra_set_logger` 的回调只收不低于 `callback_level` 的（扩展用 WARN），INFO 不再跨 FFI。扩展把回调收到的和自己的生命周期日志写进 App Group 的文件：隧道没在运行时（启动失败、被系统停掉）App 读它 |
+| iOS / macOS 的 NE（FFI） | 进程里装一份缓冲（2048 条、256 KiB）。`scepter_set_logger` 的回调只收不低于 `callback_level` 的（扩展用 WARN），INFO 不再跨 FFI。扩展把回调收到的和自己的生命周期日志写进 App Group 的文件：隧道没在运行时（启动失败、被系统停掉）App 读它 |
 | App | 日志页两个来源：「实时」经 IPC 拉缓冲（1 秒一次，只在看得见时，隧道连着才有）；「文件」是告警和生命周期，什么时候都能看。级别筛选只是显示的过滤 |
 | 命令行 | 照旧 `RUST_LOG` 输出到终端，不装缓冲 |
 | 以后的桌面 App、控制接口 | 装同一个缓冲，读法相同 |
@@ -155,12 +155,12 @@ App 一轮读到的和游标一起交给界面：同一个进程接在显示的�
 Control::connections(since, limit, with_active) -> ConnectionPage
 Control::close_connection(id) -> bool        // 受理了（还活跃）返回 true
 Control::close_all_connections() -> usize   // 受理了几条
-spectra::logs::LogBuffer::read(since, limit, max_bytes) -> LogPage
+scepter::logs::LogBuffer::read(since, limit, max_bytes) -> LogPage
 ```
 
-FFI：`spectra_connections(instance, since, limit, with_active)`、`spectra_close_connection(instance, id)`、
-`spectra_close_all_connections(instance)`、`spectra_logs(since, limit)`（没有 instance，消息约 64 KiB 一页），
-都返回 JSON 或整数，约定同 `spectra_groups`，见 `ffi/include/spectra.h`。
+FFI：`scepter_connections(instance, since, limit, with_active)`、`scepter_close_connection(instance, id)`、
+`scepter_close_all_connections(instance)`、`scepter_logs(since, limit)`（没有 instance，消息约 64 KiB 一页），
+都返回 JSON 或整数，约定同 `scepter_groups`，见 `ffi/include/scepter.h`。
 
 IPC（协议版本 2，[app-ipc.md](app-ipc.md) 3.4）：`connections`、`logs` 只读；`closeConnection(id)`、`closeAllConnections` 带 run。
 每页最多 64 条连接、500 条日志。日志的游标属于扩展进程（回复带进程的 UUID），不属于某次运行。

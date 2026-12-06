@@ -232,17 +232,17 @@ DNS 规则里写分组的 tag 时报错，而不是：
 | 读不出来（权限、暂时性 I/O 错误） | 启动、预览时当作空数组并警告；**写入时让这次写入失败**，不把读不到的文件当成空表覆盖 |
 | 写文件失败 | 在线：选择已经生效，告诉 App"本轮已切换，但没能保存"。离线：保持原来的选中项，报错 |
 
-文件里是数组，交给内核（`spectra_start`、`spectra_config_groups`）的是 JSON 对象 `{分组: 成员}`，两处都用同一个逐项编码的函数转换，不经过 Swift 的字典（`[String: String]` 会把规范等价的两个 tag 合成一项）。直接把文件原文传进去会被当成格式不对、整个忽略，界面上看不出来，只是总显示默认项。
+文件里是数组，交给内核（`scepter_start`、`scepter_config_groups`）的是 JSON 对象 `{分组: 成员}`，两处都用同一个逐项编码的函数转换，不经过 Swift 的字典（`[String: String]` 会把规范等价的两个 tag 合成一项）。直接把文件原文传进去会被当成格式不对、整个忽略，界面上看不出来，只是总显示默认项。
 
 内核不自己写文件（[lib.rs](../../src/lib.rs)：内核不读写文件）。桌面 CLI 暂时没有切换的办法，以后有了控制接口再定它的保存方式。
 
 **两个写入者怎么不丢更新。** 原子替换只保证读不到半份 JSON；两个进程各自"读一份、改、整份写回"仍会互相覆盖（以前 NE 启动时把整个数组缓存在内存里，之后每次切换都写回这份缓存，App 离线改的会被冲掉）。所以：
 
-1. **一把跨进程的锁。** App Group 里放一个不会被替换、删除的 `shared.lock`，两个进程都用 `flock`（不能锁 JSON 本身：原子替换会换掉它的 inode）。App 在共享容器里持着文件锁时被挂起会被系统杀掉（0xdead10cc），所以 App 持锁的操作都在后台线程上、并向系统要一点后台时间（`beginBackgroundTask`）。持锁的操作：选择的读改写、App 导入配置时的最后一步替换、NE 启动时取快照。锁里只做短的文件读写；解析 YAML、调用 FFI、设置网卡、`spectra_start`、等 IPC 都在锁外。
+1. **一把跨进程的锁。** App Group 里放一个不会被替换、删除的 `shared.lock`，两个进程都用 `flock`（不能锁 JSON 本身：原子替换会换掉它的 inode）。App 在共享容器里持着文件锁时被挂起会被系统杀掉（0xdead10cc），所以 App 持锁的操作都在后台线程上、并向系统要一点后台时间（`beginBackgroundTask`）。持锁的操作：选择的读改写、App 导入配置时的最后一步替换、NE 启动时取快照。锁里只做短的文件读写；解析 YAML、调用 FFI、设置网卡、`scepter_start`、等 IPC 都在锁外。
 2. **每次只提交一个选择。** 进锁后重读最新的数组，按字节相同的分组 tag（`sameTag`）只改这一项，再原子写回。改不同分组的两次提交都保留，同一个分组后提交的生效。NE 不再在内存里缓存数组。旧文件里同一个分组（字节相同）出现多次时，后面的生效，下次写入时合成一项。
-3. **NE 启动时一次取定输入。** 进入 starting 后，在同一次持锁里读配置和选择（还有出站模式，[mode.md](mode.md) 第 5 节），随即解锁；网卡设置和稍后的 `spectra_start` 都用这一份，期间不再读盘（等系统应用网卡设置可能要几十秒，不能一直持锁）。以前配置在 `startTunnel` 开头读、选择在网卡设置完成后才读，合并到开头。
+3. **NE 启动时一次取定输入。** 进入 starting 后，在同一次持锁里读配置和选择（还有出站模式，[mode.md](mode.md) 第 5 节），随即解锁；网卡设置和稍后的 `scepter_start` 都用这一份，期间不再读盘（等系统应用网卡设置可能要几十秒，不能一直持锁）。以前配置在 `startTunnel` 开头读、选择在网卡设置完成后才读，合并到开头。
 
-**"下次启动"以 NE 取快照为界。** App 离线提交在 NE 持锁取快照之前，这一轮就用新选择；在之后（比如用户从系统设置启动，App 还没收到状态通知），新选择留在文件里给下一轮。连上后 App 显示 NE 实际在用的（`spectra_groups`），和用户刚点的不一样也不自动重放旧的点击（可能覆盖更新的在线选择），用户可以在线再切一次。
+**"下次启动"以 NE 取快照为界。** App 离线提交在 NE 持锁取快照之前，这一轮就用新选择；在之后（比如用户从系统设置启动，App 还没收到状态通知），新选择留在文件里给下一轮。连上后 App 显示 NE 实际在用的（`scepter_groups`），和用户刚点的不一样也不自动重放旧的点击（可能覆盖更新的在线选择），用户可以在线再切一次。
 
 **App 里的操作按顺序执行。** 离线预选进一个队列，按点击的顺序写：连点 B、C，最后生效的是 C。这个队列**不随状态变化丢弃**，启动要等已经受理的预选都写完（否则 NE 可能先取到旧的快照）；所有窗口（iPad 多窗口）共用一个控制器，所以也共用这个队列。点击时（同步）就取定分组、来源和预览的摘要，轮到它时已经不是离线（比如从系统设置启动了）就放弃：迟到的离线点击不能变成在线的 `.select`。发给 NE 的在线命令另成一个队列，带着点击时的运行身份，轮到它时已经不是那次运行就丢弃（[app-ipc.md](app-ipc.md) 5.5）。保存失败的分组记下来，之后同一个分组保存成功才去掉；按启动时还有对得上当前配置的失败，先报错、不启动，再按一次照原来的选择启动。读写文件失败时保留现在的预览（重读多半也读不出来，会显示成默认项）；只有"配置换了"才重新预览。
 
@@ -269,7 +269,7 @@ App 在隧道没运行时也显示分组，并且可以预先切换 selector，�
 |---|---|---|
 | 没有 VPN 配置、`.invalid`、`.disconnected` | 预览，标"启动时" | selector 可以，写文件 |
 | `.connecting` | 最近的预览（不标状态，页面不播报过渡状态） | 不能（点了不受理，样子不变） |
-| `.connected` | 进入 connected、回到前台都从 NE 校准（`spectra_groups`），以它为准。校准成功之前仍显示旧的，点击排队等校准成功再发；暂时性失败有限重试，仍失败时保留旧的、只读，提示没同步上，可以下拉重试（[app-ipc.md](app-ipc.md) 5.4） | 校准成功后可以，经 NE（`spectra_select`）。读失败也不能退回去写文件 |
+| `.connected` | 进入 connected、回到前台都从 NE 校准（`scepter_groups`），以它为准。校准成功之前仍显示旧的，点击排队等校准成功再发；暂时性失败有限重试，仍失败时保留旧的、只读，提示没同步上，可以下拉重试（[app-ipc.md](app-ipc.md) 5.4） | 校准成功后可以，经 NE（`scepter_select`）。读失败也不能退回去写文件 |
 | `.reasserting`、`.disconnecting` | 最近的在线快照（不标状态） | 不能（点了不受理，样子不变） |
 | 首次读 VPN 配置之前、未知状态 | 预览 | 不能 |
 
@@ -285,11 +285,11 @@ Rust：`Instance::control()` 返回一个可以 clone 的 `Control`，在 `Insta
 
 | Rust | C | 说明 |
 |---|---|---|
-| `Control::groups()` | `spectra_groups(instance, err) -> char*` | JSON 快照：每个分组的类型、成员（按顺序，带配置里的 `type`）、当前选中、每个成员的健康状态和延迟（还没测过是 `null`；是最近一次发布的整轮结果，见 6.3"结果"）。只读内存，不发包、不推进 load-balance、不算"用到"分组 |
-| `Control::select(group, member)` | `spectra_select(instance, group, member, err) -> int32_t` | 只对 selector；只能选直接成员。返回后新连接就用新选择 |
-| `Control::probe(group, done)` | `spectra_probe(instance, group, done, ctx, err) -> int32_t` | 立即测一个分组，见 6.3 的"手动"。放进队列就返回 0；之后 `done(ctx, ok)` 正好调一次：`ok` 为 1 是这一轮测完、选择已经按新结果算过，为 0 是中断。在内核的线程上调，最晚在 `spectra_stop` 返回前；回调里只能投递，不能调本实例的其他函数。返回 -1（分组不存在、已停止）时不调 `done`。`done` 不能为 NULL。单独测一个节点没有测试条件可用，不提供 |
-| `Instance::start_hosted(…, selections)` | `spectra_start(config, selections, …)` | 启动时恢复选中项，`selections` 是 JSON 对象，可以是 NULL。直接改 `spectra_start` 的签名，不留旧的：静态库和 App 在同一个仓库里一起编译，没有别的调用方 |
-| `Config::preview_groups(selections)` | `spectra_config_groups(config, selections, err) -> char*` | 不需要实例：只从配置和保存的选择算出各分组启动时的状态（7.1）。JSON 数组，内层在前：`[{"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],"selected":"auto"}]`，没有健康字段，成员只有 tag 和配置里的 `type`，自动分组的 `selected` 是 `null`。没有分组时是 `[]`。配置反序列化失败或分组检查失败返回 NULL，错误写进 `err`。配置按和 `spectra_start` 一样的平台默认值解析；`selections` 是 JSON 对象（不是文件里的数组，见第 7 节），NULL、格式不对和 `spectra_start` 一样处理（共用同一个函数）。返回值和错误串都用 `spectra_string_free` 释放。不起任务、不需要 tokio 运行时 |
+| `Control::groups()` | `scepter_groups(instance, err) -> char*` | JSON 快照：每个分组的类型、成员（按顺序，带配置里的 `type`）、当前选中、每个成员的健康状态和延迟（还没测过是 `null`；是最近一次发布的整轮结果，见 6.3"结果"）。只读内存，不发包、不推进 load-balance、不算"用到"分组 |
+| `Control::select(group, member)` | `scepter_select(instance, group, member, err) -> int32_t` | 只对 selector；只能选直接成员。返回后新连接就用新选择 |
+| `Control::probe(group, done)` | `scepter_probe(instance, group, done, ctx, err) -> int32_t` | 立即测一个分组，见 6.3 的"手动"。放进队列就返回 0；之后 `done(ctx, ok)` 正好调一次：`ok` 为 1 是这一轮测完、选择已经按新结果算过，为 0 是中断。在内核的线程上调，最晚在 `scepter_stop` 返回前；回调里只能投递，不能调本实例的其他函数。返回 -1（分组不存在、已停止）时不调 `done`。`done` 不能为 NULL。单独测一个节点没有测试条件可用，不提供 |
+| `Instance::start_hosted(…, selections)` | `scepter_start(config, selections, …)` | 启动时恢复选中项，`selections` 是 JSON 对象，可以是 NULL。直接改 `scepter_start` 的签名，不留旧的：静态库和 App 在同一个仓库里一起编译，没有别的调用方 |
+| `Config::preview_groups(selections)` | `scepter_config_groups(config, selections, err) -> char*` | 不需要实例：只从配置和保存的选择算出各分组启动时的状态（7.1）。JSON 数组，内层在前：`[{"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],"selected":"auto"}]`，没有健康字段，成员只有 tag 和配置里的 `type`，自动分组的 `selected` 是 `null`。没有分组时是 `[]`。配置反序列化失败或分组检查失败返回 NULL，错误写进 `err`。配置按和 `scepter_start` 一样的平台默认值解析；`selections` 是 JSON 对象（不是文件里的数组，见第 7 节），NULL、格式不对和 `scepter_start` 一样处理（共用同一个函数）。返回值和错误串都用 `scepter_string_free` 释放。不起任务、不需要 tokio 运行时 |
 
 **预览和启动共用一份分组规则。** 从 `build_outbounds` / `GroupBuilder` 里抽出不依赖 `Node`、`Dns` 的前半段，叫 `GroupPlan`：所有出站 tag 的唯一性、`/` 和 NUL 检查、点名展开（前向引用、按第一次出现去重、不能为空、引用不存在）、全图判环、最多 16 层、自动分组不能经过 load-balance、各策略参数的检查、selector 的初始选择（`initial_selection` 改成接收有序的成员 tag：先检查 `default`，写错了就报配置错，保存的选择有效也一样；再按保存的 → `default` → 第一个）。结果按依赖顺序（内层在前）列出每个分组的 tag、种类、直接成员 tag、初始选中下标和检查过的参数。
 
@@ -298,9 +298,9 @@ Rust：`Instance::control()` 返回一个可以 clone 的 `Control`，在 `Insta
 
 用户主动切换（`Group::select`）的校验仍然是"只对 selector、只能选直接成员"；离线预选在 App 里按预览做同样的检查（7.1），不另加 FFI。
 
-**App 也链接 `libspectra_ffi.a`**，不拆 crate、不加 feature：App 只调用预览入口 `spectra_config_groups`（和释放用的 `spectra_string_free`），链接时（dead strip）只留下 YAML 解析、`GroupPlan` 和 JSON（实测 Release 的 App 可执行文件从约 0.6 MB 到 2.1 MB，扩展不变）。验收看 Release 主 App 的 link map 里最终留下的代码：出现 BoringSSL、tokio 运行时、TUN 就说明预览的调用链带进了不该带的东西，要先改调用链；改不动再考虑把配置类型和 `GroupPlan` 拆到单独的 crate。不能用 `-all_load` / `-force_load`。Xcode 里由一个 `RustBuild` aggregate target 调 `build-rust.sh`，App 和扩展都依赖它，一次构建只跑一次 cargo。
+**App 也链接 `libscepter_ffi.a`**，不拆 crate、不加 feature：App 只调用预览入口 `scepter_config_groups`（和释放用的 `scepter_string_free`），链接时（dead strip）只留下 YAML 解析、`GroupPlan` 和 JSON（实测 Release 的 App 可执行文件从约 0.6 MB 到 2.1 MB，扩展不变）。验收看 Release 主 App 的 link map 里最终留下的代码：出现 BoringSSL、tokio 运行时、TUN 就说明预览的调用链带进了不该带的东西，要先改调用链；改不动再考虑把配置类型和 `GroupPlan` 拆到单独的 crate。不能用 `-all_load` / `-force_load`。Xcode 里由一个 `RustBuild` aggregate target 调 `build-rust.sh`，App 和扩展都依赖它，一次构建只跑一次 cargo。
 
-**句柄的生命周期。** C 的 `spectra_instance *` 是裸指针：同一个句柄上的 `spectra_groups` / `spectra_select` / `spectra_probe` 和 `spectra_stop` 必须由调用方串行，`spectra_stop` 之后指针失效。内核自己出错停下（`on_exit`）后，句柄在 `spectra_stop` 之前仍然可以调用，只是切换已经没有意义。
+**句柄的生命周期。** C 的 `scepter_instance *` 是裸指针：同一个句柄上的 `scepter_groups` / `scepter_select` / `scepter_probe` 和 `scepter_stop` 必须由调用方串行，`scepter_stop` 之后指针失效。内核自己出错停下（`on_exit`）后，句柄在 `scepter_stop` 之前仍然可以调用，只是切换已经没有意义。
 
 iOS：App 通过 `NETunnelProviderSession.sendProviderMessage` 发命令，扩展在 `handleAppMessage` 里调用上面的接口，和 start / stop 在同一个串行队列上，先确认还在运行、命令带的运行身份是不是现在这一次。调用都很快（读内存、放进队列），不会让生命周期队列等测速；测速完成的回调回到队列后再核对一次运行身份才取快照。消息格式和两端的规则见 [app-ipc.md](app-ipc.md)。
 
@@ -324,7 +324,7 @@ iOS：App 通过 `NETunnelProviderSession.sendProviderMessage` 发命令，扩�
 | 2 | 拆出拨号参数；HTTP 健康检查；调度器（去重、并发、取消）；健康表；`probe` | 只经 socks 可达的测试站能测通；拨号失败、超时、状态码不对分得清；读 `groups` 不发包；测试进行中 stop 能及时结束 |
 | 3 | url-test、fallback；空闲；被动触发 | 用虚拟时间覆盖：冷启动、抖动在容差内不换、全部失败、恢复要连续两次、空闲后再用 |
 | 4 | UDP 通道总数上限；load-balance（轮询） | 读状态不前进；同一个 flow 多次发包只选一次 |
-| 5 | `GroupPlan`；`preview_groups` / `spectra_config_groups`；App 链接静态库；离线显示和预选；选择文件的跨进程锁（7、7.1） | Rust：合法配置下，预览和真实 `build_hosted` 的分组顺序、种类、成员、初始选中逐项相同（无保存、成员删了、分组删了、嵌套、重复成员、16 层、NFC/NFD 两个不同 tag）；不合法的（`default` 写错加有效保存、没选中的成员成环、17 层、自动分组经过 load-balance）两条路径都拒绝；连续预览两次 load-balance 结果相同。跨进程：用同步点固定"App 提交在先""NE 取快照在先"两种顺序；两个进程改不同分组都保留；点击后配置被替换时放弃；在线切换后断开，预览显示新选择。App 的 link map 里没有 BoringSSL、tokio 运行时、TUN |
+| 5 | `GroupPlan`；`preview_groups` / `scepter_config_groups`；App 链接静态库；离线显示和预选；选择文件的跨进程锁（7、7.1） | Rust：合法配置下，预览和真实 `build_hosted` 的分组顺序、种类、成员、初始选中逐项相同（无保存、成员删了、分组删了、嵌套、重复成员、16 层、NFC/NFD 两个不同 tag）；不合法的（`default` 写错加有效保存、没选中的成员成环、17 层、自动分组经过 load-balance）两条路径都拒绝；连续预览两次 load-balance 结果相同。跨进程：用同步点固定"App 提交在先""NE 取快照在先"两种顺序；两个进程改不同分组都保留；点击后配置被替换时放弃；在线切换后断开，预览显示新选择。App 的 link map 里没有 BoringSSL、tokio 运行时、TUN |
 
 以后：provider 查询成员、热更新时带过选中项、https 测试、UDP 探测、按网络（TCP/UDP）分别选、`interrupt_exist_connections`、一致性哈希。
 

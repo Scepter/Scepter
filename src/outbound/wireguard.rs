@@ -1334,8 +1334,8 @@ pub(crate) mod fake {
     pub struct Peer {
         pub socket: UdpSocket,
         tunn: Tunn,
-        /// 最后一次收到包的来源（spectra 的外层地址）。
-        spectra: Option<SocketAddr>,
+        /// 最后一次收到包的来源（scepter 的外层地址）。
+        scepter: Option<SocketAddr>,
     }
 
     impl Peer {
@@ -1352,7 +1352,7 @@ pub(crate) mod fake {
             Peer {
                 socket,
                 tunn,
-                spectra: None,
+                scepter: None,
             }
         }
 
@@ -1366,7 +1366,7 @@ pub(crate) mod fake {
             let mut out = vec![0u8; 65535];
             loop {
                 let (n, from) = self.socket.recv_from(&mut datagram).await.unwrap();
-                self.spectra = Some(from);
+                self.scepter = Some(from);
                 let mut first = true;
                 loop {
                     let input: &[u8] = if first { &datagram[..n] } else { &[] };
@@ -1383,18 +1383,18 @@ pub(crate) mod fake {
             }
         }
 
-        /// 主动连 spectra（它在 `addr` 监听）：之后 [`send`](Self::send) 的包先触发握手。
+        /// 主动连 scepter（它在 `addr` 监听）：之后 [`send`](Self::send) 的包先触发握手。
         pub fn connect_to(&mut self, addr: SocketAddr) {
-            self.spectra = Some(addr);
+            self.scepter = Some(addr);
         }
 
-        /// 发一个内层包给 spectra（之前要收到过它的包）。
+        /// 发一个内层包给 scepter（之前要收到过它的包）。
         pub async fn send(&mut self, packet: &[u8]) {
             // 握手发起包 148 字节：小包触发握手时缓冲也要放得下
             let mut out = vec![0u8; packet.len().max(148) + 64];
             if let TunnResult::WriteToNetwork(data) = self.tunn.encapsulate(packet, &mut out) {
                 self.socket
-                    .send_to(data, self.spectra.expect("先收到过包"))
+                    .send_to(data, self.scepter.expect("先收到过包"))
                     .await
                     .unwrap();
             }

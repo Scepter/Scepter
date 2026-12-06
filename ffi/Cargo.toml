@@ -1,8 +1,8 @@
 [package]
-name = "spectra-ffi"
+name = "scepter-ffi"
 version = "0.1.0"
 edition = "2024"
-description = "spectra 内核的 C 接口（给 iOS / macOS 的 Network Extension 用），头文件在 include/spectra.h"
+description = "scepter 内核的 C 接口（给 iOS / macOS 的 Network Extension 用），头文件在 include/scepter.h"
 
 [lib]
 crate-type = ["staticlib"]
@@ -11,7 +11,7 @@ crate-type = ["staticlib"]
 anyhow = "1.0.104"
 ipnet = "2.12.2"
 serde_json = "1"
-spectra = { path = ".." }
+scepter = { path = ".." }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "registry"] }

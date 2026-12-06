@@ -1,7 +1,7 @@
 //! 外部资源的来源：规则集（以后还有代理订阅）的内容从哪来（docs/design/rule-set.md 第 6、7 节）。
 //!
 //! 现在只有本地文件（内联的内容由各自的消费者在配置里解析，比如规则集的 `inline` 是一个映射）。本地文件相对宿主给的资源目录（CLI 是主配置所在的目录，iOS 是 App Group 里的
-//! `Library/Spectra/`），配置里不能写资源目录本身，也不能跑出它。
+//! `Library/Scepter/`），配置里不能写资源目录本身，也不能跑出它。
 //!
 //! 越界检查（解析符号链接后要在资源目录里）和打开之间没有加锁：要求宿主保证读取期间没有别人改资源目录
 //! （CLI 是用户自己的目录，iOS 是 App 自己的容器）。
@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn paths_stay_inside_root() {
-        let dir = std::env::temp_dir().join(format!("spectra-resource-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("scepter-resource-{}", std::process::id()));
         let root = dir.join("root");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/a.rules"), "hello").unwrap();

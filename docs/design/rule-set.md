@@ -9,7 +9,7 @@
 
 - **规则集是一份具名的目标地址名单**：域名（五种写法）和 IP 网段。端口、网络类型、入站、动作都不在名单里，由引用它的规则写。同一份名单可以同时给路由和 DNS 分流表用。
 - 在顶层 `rule-sets` 里声明，`match` 里用 `rule-set: [tag, …]` 引用。
-- **名单是 spectra 自己的格式，写法和配置一样**（第 3 节）：字段名、值的写法都和 `match` 的地址字段相同。小名单直接在配置里写成映射（`inline`），大名单是一个 YAML 文件（`path`）。
+- **名单是 scepter 自己的格式，写法和配置一样**（第 3 节）：字段名、值的写法都和 `match` 的地址字段相同。小名单直接在配置里写成映射（`inline`），大名单是一个 YAML 文件（`path`）。
 - **内核只读自己的格式。** mihomo 的 classical、sing-box 的 SRS/JSON 这些别家的名单，在内核外面转换（第 10 节：现在由 Cloudflare Worker 转换 MetaCubeX 的名单）。
 - **规则集和代理订阅（provider）是两种"外部资源"**：来源的写法（`inline` / `path` / 以后的 `url`）、下载、缓存、刷新、原子替换共用一层（第 7 节），各自解释内容。
 - 第一版只有 `inline` 和 `path`；远程名单是第二阶段，代理订阅是第三阶段（第 8 节）。
@@ -173,7 +173,7 @@ DNS 选上游时只有问题、没有回答，所以 `rule-set` 在这里的意�
 
 建索引时尽量不多占一份：没有重复的名字原样用读进来的字节池，网段原地合并；内联的原文不复制（它已经在配置里）。
 
-Mac（Apple M 系列）release 实测：10 万域名（精确、后缀各半）加 1 万 IPv4 网段，解析加建索引约 11 ms，名字索引约 3 MiB，一次域名匹配约 0.3 µs、一次 IP 匹配约 10 ns（`cargo test --release --lib ruleset::tests::large -- --ignored --nocapture`）。所以 iOS 预检（`spectra_tun_settings`）和启动各读一遍，暂不共用编译好的索引；在最慢的受支持 iPhone 上测过再定。
+Mac（Apple M 系列）release 实测：10 万域名（精确、后缀各半）加 1 万 IPv4 网段，解析加建索引约 11 ms，名字索引约 3 MiB，一次域名匹配约 0.3 µs、一次 IP 匹配约 10 ns（`cargo test --release --lib ruleset::tests::large -- --ignored --nocapture`）。所以 iOS 预检（`scepter_tun_settings`）和启动各读一遍，暂不共用编译好的索引；在最慢的受支持 iPhone 上测过再定。
 
 十万个平均 20 字节的名字加索引约 2.7 MiB；一万个合并后的 IPv4 区间约 78 KiB（IPv6 约 313 KiB）。这是数组本身，分配器余量、原文、正则的编译和搜索缓存另算。
 
@@ -194,14 +194,14 @@ Mac（Apple M 系列）release 实测：10 万域名（精确、后缀各半）�
 `Config::parse` 仍然只收文本，不读文件；规则集在组装运行时对象（`build`）时读。`path` 相对**资源目录**，资源目录只能由宿主给（`Defaults`），配置里不能写：
 
 - CLI：主配置文件所在的目录。
-- iOS：App Group 里的 `Library/Spectra/`（主配置 `config.yaml` 也在这里）。
+- iOS：App Group 里的 `Library/Scepter/`（主配置 `config.yaml` 也在这里）。
 - 没有资源目录时（比如只传了配置文本的调用），`inline` 照样能用，`path` 报错说明缺资源目录。
 
 `path` 不能是绝对路径，不能有 `..`，解析符号链接后也不能跑出资源目录，要是普通文件（不阻塞地打开再判断：指向没有写端的 FIFO 时不能卡住启动）。读的时候按实际读到的字节计上限，不信文件大小，读到超出（包括所有名单合计剩下的额度）就停。
 
 越界检查和打开之间没有加锁，要求宿主保证读取期间没有别人改资源目录：CLI 是用户自己的目录，iOS 是 App 自己的容器。
 
-**iOS App 现在只导入主配置文件。** 要用 `path`，App 还要能把名单文件导入到 `Library/Spectra/` 下对应的相对路径（导入整个配置目录，或单独选文件），缺文件时在导入时就报出 tag 和路径；这部分留给 App 侧单独做。在那之前 iOS 上用 `inline`。
+**iOS App 现在只导入主配置文件。** 要用 `path`，App 还要能把名单文件导入到 `Library/Scepter/` 下对应的相对路径（导入整个配置目录，或单独选文件），缺文件时在导入时就报出 tag 和路径；这部分留给 App 侧单独做。在那之前 iOS 上用 `inline`。
 
 **预检和启动读的是同一个目录，但不是同一份快照。** 两次之间名单文件被换成另一份合法的，启动用的就是新的；面板上的配置摘要也只覆盖主配置。App 做导入时一起解决：在共享容器里准备好完整的一代（主配置和名单），启动时固定这一代，摘要覆盖整代。
 
@@ -271,13 +271,13 @@ providers:
 
 ## 10. 别家名单的转换（Cloudflare Worker）
 
-内核不读别家的格式，转换放在内核外面：现在是 `.tmp/_worker.js`（不在仓库里），一个代理 MetaCubeX/meta-rules-dat 的 Cloudflare Worker。把路径里的 `classical` 换成 `spectra`、扩展名换成 `.yaml`，就得到转换好的名单：
+内核不读别家的格式，转换放在内核外面：现在是 `.tmp/_worker.js`（不在仓库里），一个代理 MetaCubeX/meta-rules-dat 的 Cloudflare Worker。把路径里的 `classical` 换成 `scepter`、扩展名换成 `.yaml`，就得到转换好的名单：
 
 | 请求 | 上游 |
 |---|---|
-| `/rules/{geo,geo-lite}/geosite/spectra/<名字>.yaml` | `…/geosite/classical/<名字>.list` |
-| `/rules/{geo,geo-lite}/geoip/spectra/<名字>.yaml` | `…/geoip/classical/<名字>.list` |
-| `/rules/asn/spectra/<名字>.yaml` | `asn/<名字>.list`（每行一个裸网段） |
+| `/rules/{geo,geo-lite}/geosite/scepter/<名字>.yaml` | `…/geosite/classical/<名字>.list` |
+| `/rules/{geo,geo-lite}/geoip/scepter/<名字>.yaml` | `…/geoip/classical/<名字>.list` |
+| `/rules/asn/scepter/<名字>.yaml` | `asn/<名字>.list`（每行一个裸网段） |
 
 **读上游**：拆行同 mihomo 的 `ParseRulePayload`：按逗号分开，每段去掉两端空格，类型不分大小写；`DOMAIN-REGEX` 的值是第一个逗号后面的所有段，其他类型只取第二段（`no-resolve`、`src` 不读）。空行、`#` 和 `//` 开头的行跳过。
 
@@ -292,10 +292,10 @@ providers:
 | 裸网段（ASN） | `ip-cidr` | 裸地址补 `/32`、`/128` |
 | 其他类型（`PROCESS-NAME`、`DST-PORT`、`AND`……） | — | 全部跳过，按类型计数 |
 
-**输出**：`rule-set-version: 1` 和 `entries:`，每个字段只写一次，用比字段更深缩进的块列表，**所有值都加单引号**（`'` 写成 `''`，反斜杠原样）。开头的注释写跳过的汇总（按类型计数，写错的给出第一处的上游行号和原因，限长），响应头 `X-Spectra-Skipped` 是同样内容的简短 ASCII 版。按生成出来的 UTF-8 字节检查 4 KiB 行长和 8 MiB 文件上限（超出返回 422）。一条能用的都没有时返回 422，不输出空名单。
+**输出**：`rule-set-version: 1` 和 `entries:`，每个字段只写一次，用比字段更深缩进的块列表，**所有值都加单引号**（`'` 写成 `''`，反斜杠原样）。开头的注释写跳过的汇总（按类型计数，写错的给出第一处的上游行号和原因，限长），响应头 `X-Scepter-Skipped` 是同样内容的简短 ASCII 版。按生成出来的 UTF-8 字节检查 4 KiB 行长和 8 MiB 文件上限（超出返回 422）。一条能用的都没有时返回 422，不输出空名单。
 
 **要知道的后果**：
 
 - 转换后的名单比在 mihomo 里命中得少：跳过的类型（进程、端口、逻辑组合）在 mihomo 里能执行。Worker 跳过了条目照样返回 200，内核会成功加载这份缩小的名单，靠 Worker 输出的汇总发现。
-- `IP-CIDR,…,no-resolve` 在这里会为它惰性解析（spectra 的 `no-resolve` 以后写在路由规则上）；`IP-CIDR,…,src` 按**目标** IP 匹配（`SRC-IP-CIDR` 整行跳过）。
+- `IP-CIDR,…,no-resolve` 在这里会为它惰性解析（scepter 的 `no-resolve` 以后写在路由规则上）；`IP-CIDR,…,src` 按**目标** IP 匹配（`SRC-IP-CIDR` 整行跳过）。
 - 内核照样完整检查转换结果：Worker 漏掉的问题在加载时整份报错，不会悄悄装进半份名单。

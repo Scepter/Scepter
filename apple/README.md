@@ -1,6 +1,6 @@
-# Spectra iOS 真机验证
+# Scepter iOS 真机验证
 
-Spectra 在 Packet Tunnel 扩展中运行 Rust 内核。示例配置 `apple/config-ios.yaml` 用于验证 IPv4 直连和系统 DNS 劫持。
+Scepter 在 Packet Tunnel 扩展中运行 Rust 内核。示例配置 `apple/config-ios.yaml` 用于验证 IPv4 直连和系统 DNS 劫持。
 
 ## 构建准备
 
@@ -12,38 +12,38 @@ rustup target add aarch64-apple-ios
 (cd apple && xcodegen generate)
 ```
 
-Xcode 的 Debug、Release 和 Bench 配置都构建并链接 `target/aarch64-apple-ios/release/libspectra_ffi.a`：扩展用它运行内核，App 只用它在隧道没运行时显示、预选分组（`spectra_config_groups`，见 [groups.md](../docs/design/groups.md) 7.1），其余代码链接时去掉。`RustBuild` target 调 `build-rust.sh`，两个 target 都依赖它。Bench 配置（`Spectra-Bench` scheme）多编译性能测试的代码，见 [bench/README.md](bench/README.md)。修改 `project.yml` 或增删源码后重新运行 XcodeGen。
+Xcode 的 Debug、Release 和 Bench 配置都构建并链接 `target/aarch64-apple-ios/release/libscepter_ffi.a`：扩展用它运行内核，App 只用它在隧道没运行时显示、预选分组（`scepter_config_groups`，见 [groups.md](../docs/design/groups.md) 7.1），其余代码链接时去掉。`RustBuild` target 调 `build-rust.sh`，两个 target 都依赖它。Bench 配置（`Scepter-Bench` scheme）多编译性能测试的代码，见 [bench/README.md](bench/README.md)。修改 `project.yml` 或增删源码后重新运行 XcodeGen。
 
 ## 安装到 iPhone 或 iPad
 
-连接 iOS 26 或更新版本的真机，在设备上信任 Mac 并启用开发者模式。在 Xcode 登录团队 `92DWFLY372` 的开发者账号，确认 App 和扩展都启用自动签名、App Group `group.com.zayrick.spectra` 和 Packet Tunnel 能力。
+连接 iOS 26 或更新版本的真机，在设备上信任 Mac 并启用开发者模式。在 Xcode 登录团队 `92DWFLY372` 的开发者账号，确认 App 和扩展都启用自动签名、App Group `group.com.zayrick.scepter` 和 Packet Tunnel 能力。
 
-用 Xcode 打开 `apple/Spectra.xcodeproj`，选中 `Spectra` scheme 和这台真机，按 ⌘R 安装并启动。也可以用命令行签名构建并安装。
+用 Xcode 打开 `apple/Scepter.xcodeproj`，选中 `Scepter` scheme 和这台真机，按 ⌘R 安装并启动。也可以用命令行签名构建并安装。
 
 ```sh
-xcodebuild -project apple/Spectra.xcodeproj -scheme Spectra -configuration Debug \
+xcodebuild -project apple/Scepter.xcodeproj -scheme Scepter -configuration Debug \
   -derivedDataPath apple/build -destination 'id=<UDID>' -allowProvisioningUpdates build
 xcrun devicectl device install app --device '<UDID>' \
-  apple/build/Build/Products/Debug-iphoneos/Spectra.app
+  apple/build/Build/Products/Debug-iphoneos/Scepter.app
 ```
 
-首次安装后若打不开 App，提示 `profile has not been explicitly trusted`，在设备的「设置 → 通用 → VPN 与设备管理」中信任开发者，再打开 Spectra。
+首次安装后若打不开 App，提示 `profile has not been explicitly trusted`，在设备的「设置 → 通用 → VPN 与设备管理」中信任开发者，再打开 Scepter。
 
 ## 配置
 
-可以把 `apple/config-ios.yaml` 传到设备的「文件」，在 Spectra 点「导入配置文件」。也可以先打开一次 Spectra，让 App 创建共享目录，再从 Mac 推送配置。配置和日志都放在 `Library/Spectra/`，因为 `devicectl` 只能访问共享容器的 `Library/`。
+可以把 `apple/config-ios.yaml` 传到设备的「文件」，在 Scepter 点「导入配置文件」。也可以先打开一次 Scepter，让 App 创建共享目录，再从 Mac 推送配置。配置和日志都放在 `Library/Scepter/`，因为 `devicectl` 只能访问共享容器的 `Library/`。
 
 ```sh
 xcrun devicectl device copy to --device '<UDID>' \
-  --domain-type appGroupDataContainer --domain-identifier group.com.zayrick.spectra \
-  --source apple/config-ios.yaml --destination Library/Spectra/config.yaml
+  --domain-type appGroupDataContainer --domain-identifier group.com.zayrick.scepter \
+  --source apple/config-ios.yaml --destination Library/Scepter/config.yaml
 ```
 
-推送后切回 Spectra，在「预览配置」核对内容。
+推送后切回 Scepter，在「预览配置」核对内容。
 
 ## 验证 IPv4 直连和系统 DNS
 
-1. iOS 同时只能连接一个 VPN。先断开 Shadowrocket 等其他 VPN，再在 Spectra 点「启动」。首次启动时允许系统添加 VPN 配置，等状态变为「已连接」。
+1. iOS 同时只能连接一个 VPN。先断开 Shadowrocket 等其他 VPN，再在 Scepter 点「启动」。首次启动时允许系统添加 VPN 配置，等状态变为「已连接」。
 2. 在真机上用 Safari 打开 `http://1.1.1.1/cdn-cgi/trace`，确认页面显示 `ip=` 等字段。再打开一个 DNS 尚未缓存的域名，触发系统 DNS 查询。
 3. 打开「日志」的「实时」，对照请求时间核对以下片段（隧道的启动、停止在「文件」里）。直连 TCP 行的目标应为 `1.1.1.1`。
    「连接」页里能看到同样的连接：命中的规则、出站链和字节数。
@@ -59,8 +59,8 @@ xcrun devicectl device copy to --device '<UDID>' \
 
 ```sh
 xcrun devicectl device copy from --device '<UDID>' \
-  --domain-type appGroupDataContainer --domain-identifier group.com.zayrick.spectra \
-  --source Library/Spectra/spectra.log --destination ./spectra.log
+  --domain-type appGroupDataContainer --domain-identifier group.com.zayrick.scepter \
+  --source Library/Scepter/scepter.log --destination ./scepter.log
 ```
 
 真机已验证 iOS Network Extension 的 `system` 栈可用，转发用的 TCP 监听必须通过 `IP_BOUND_IF` 绑定到 utun（同 sing-tun 的 `ForwarderBindInterface`），否则改写后的 SYN 得不到回应。
@@ -68,7 +68,7 @@ xcrun devicectl device copy from --device '<UDID>' \
 ## 已知缺陷：只配 IPv4 时 IPv6 绕过隧道
 
 示例配置只给网卡配了 IPv4，`auto-route` 也就只装 IPv4 默认路由。手机所在网络有 IPv6 时（蜂窝网络通常有），
-App 查 AAAA 拿到真实的 IPv6 地址，系统发现 IPv6 不走 VPN，直接从物理网卡连出去，这部分流量不经过 spectra，规则也不起作用。
+App 查 AAAA 拿到真实的 IPv6 地址，系统发现 IPv6 不走 VPN，直接从物理网卡连出去，这部分流量不经过 scepter，规则也不起作用。
 桌面上 `strict-route` 会在网卡没有 IPv6 地址时禁止 IPv6，iOS 上还没有对应的处理。
 
 能想到的修法，等有 IPv6 环境再做：
@@ -93,11 +93,11 @@ App 查 AAAA 拿到真实的 IPv6 地址，系统发现 IPv6 不走 VPN，直接
 - 连着时在线切回 `direct`，断开：预览显示 `direct`（选择文件已被扩展更新）。
 - 连着时导入新配置：分组仍是扩展在用的，副标题提示「新配置下次启动时使用」；断开后显示新配置的分组。
 - 用 `devicectl` 推送一份分组写错的配置，回到 App：策略页保留之前的分组、顶部提示没能同步（第一次打开时整页显示错误），不能切换，「启动」后扩展报同样的错。
-- NE 先取快照、App 后提交：断开时从系统设置里打开 VPN，App 收到状态通知前在 Spectra 里切换（窗口很短，可在 `StartInputs.read` 后加断点卡住扩展）。本轮运行值是旧的，磁盘上是新的；连上后 App 显示运行值，下次启动用新的。
+- NE 先取快照、App 后提交：断开时从系统设置里打开 VPN，App 收到状态通知前在 Scepter 里切换（窗口很短，可在 `StartInputs.read` 后加断点卡住扩展）。本轮运行值是旧的，磁盘上是新的；连上后 App 显示运行值，下次启动用新的。
 - 两个写入者改不同分组：配置里放两个 selector A、B。断开时把 A 切到非默认项，启动，在线把 B 切到非默认项，断开：预览里 A、B 都是切过的（扩展写文件时重读了它，没有用启动时的旧内容盖掉 A）。
 - 点击之后、写入之前换了配置：断开时切换分组，同时在另一个窗口（iPad）导入另一份配置：切换被放弃，提示「配置已经换了，请重新选择」，文件里没有这次的选择。
 
-App 和扩展的交互（[app-ipc.md](../docs/design/app-ipc.md)）也还没在真机上验证过。App 一侧的请求日志在 Mac 的「控制台」里选中设备，按 subsystem `com.zayrick.spectra`、category `ipc` 过滤：
+App 和扩展的交互（[app-ipc.md](../docs/design/app-ipc.md)）也还没在真机上验证过。App 一侧的请求日志在 Mac 的「控制台」里选中设备，按 subsystem `com.zayrick.scepter`、category `ipc` 过滤：
 
 - 连着时锁屏几分钟再解锁，停在「策略」页：列表一直在，不出现红字；控制台里能看到回前台的 `groups` 请求。
 - 连着时把 App 切到后台，在系统设置里断开再连上，回到 App：分组换成新一次运行的（测速遮罩、没保存的提示都清掉），之前排着的切换不会落到新的运行上。

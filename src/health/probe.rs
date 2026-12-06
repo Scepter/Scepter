@@ -80,7 +80,7 @@ async fn attempt(
         format!("{host}:{}", url.port)
     };
     let request = format!(
-        "HEAD {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: spectra\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        "HEAD {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: scepter\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         url.path
     );
     // flush：TLS、ws 这类带缓冲的流不 flush 可能一直不发，两边都在等

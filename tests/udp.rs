@@ -10,7 +10,7 @@ mod common;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use spectra::Instance;
+use scepter::Instance;
 use tokio::net::UdpSocket;
 
 use common::{

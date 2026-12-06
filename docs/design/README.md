@@ -346,7 +346,7 @@ server-resolve: local     # 节点自己的域名用哪个 DNS 解析，可以�
 ### 4.7 `limits` —— 资源上限
 
 整个内核共用的上限，不写就用默认值，按项补（写了一部分时其余的仍用默认值）。默认值由宿主按平台选
-（`spectra::Defaults`，见 [platform.md](platform.md)「宿主接口」）：桌面和 macOS 的 NE 用"默认值"一列；
+（`scepter::Defaults`，见 [platform.md](platform.md)「宿主接口」）：桌面和 macOS 的 NE 用"默认值"一列；
 iOS 的 Network Extension 只有约 50 MB 内存，用"受限环境"一列（`LimitsConfig::constrained`）。
 
 | 配置项 | 默认值 | 受限环境 | 管什么 | 限制 |

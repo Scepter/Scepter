@@ -71,7 +71,7 @@ pub fn tls_acceptor() -> (tokio_rustls::TlsAcceptor, String) {
     // CA 和叶子证书的名字要不同：一样的话，OpenSSL 系（BoringSSL）会把叶子证书当成自签的
     ca_params
         .distinguished_name
-        .push(rcgen::DnType::CommonName, "spectra test CA");
+        .push(rcgen::DnType::CommonName, "scepter test CA");
     let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
     let leaf_key = rcgen::KeyPair::generate().unwrap();
     let mut leaf_params =
@@ -184,7 +184,7 @@ pub async fn start_ech_with(stale: bool, rotate: bool) -> TrojanServer {
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params
         .distinguished_name
-        .push(rcgen::DnType::CommonName, "spectra test CA");
+        .push(rcgen::DnType::CommonName, "scepter test CA");
     let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
     let leaf_key = rcgen::KeyPair::generate().unwrap();
     let mut names = CERT_NAMES.map(String::from).to_vec();

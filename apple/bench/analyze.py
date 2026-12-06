@@ -117,7 +117,7 @@ def main():
         stats = [s for s in load(out / "stats.jsonl") if s["t"] >= events[0]["t"] - 5000]
         if not stats:
             # 照样输出 App 测到的结果，最后以非零状态退出
-            print("!! stats.jsonl 里没有这一轮的采样（perf.json 没推送，或者扩展没写出来，看 spectra.log）", file=sys.stderr)
+            print("!! stats.jsonl 里没有这一轮的采样（perf.json 没推送，或者扩展没写出来，看 scepter.log）", file=sys.stderr)
     else:
         stats = []
         print("== 不经过隧道的基线，没有扩展的用量", file=sys.stderr)

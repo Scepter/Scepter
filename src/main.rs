@@ -15,7 +15,7 @@ fn main() {
 #[cfg(desktop)]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // 日志级别用环境变量 RUST_LOG 控制，默认 info；看解析细节用 RUST_LOG=spectra=debug
+    // 日志级别用环境变量 RUST_LOG 控制，默认 info；看解析细节用 RUST_LOG=scepter=debug
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
@@ -29,10 +29,10 @@ async fn main() -> anyhow::Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
-    let defaults = spectra::Defaults::default().with_resource_dir(dir);
-    let config = spectra::Config::parse_with(&text, &defaults)?;
+    let defaults = scepter::Defaults::default().with_resource_dir(dir);
+    let config = scepter::Config::parse_with(&text, &defaults)?;
 
-    let mut instance = spectra::Instance::start(config).await?;
+    let mut instance = scepter::Instance::start(config).await?;
 
     // 内核出错或收到退出信号，都先停干净再退出：开了 auto-route 时要把路由、DNS 改回来
     let result = tokio::select! {

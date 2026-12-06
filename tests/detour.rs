@@ -1,13 +1,13 @@
 //! DNS 上游的 detour（docs/design/dns-detour.md）：查询经过节点、分组发出去，走对出口，不自锁，不走路由。
 //!
-//! 节点 A、B 是两个 spectra 实例的 socks 入站，各自把发往 53 端口的流量（TCP、UDP）改写到自己的假 DNS：
+//! 节点 A、B 是两个 scepter 实例的 socks 入站，各自把发往 53 端口的流量（TCP、UDP）改写到自己的假 DNS：
 //! A 后面的回答 10.0.0.1，B 后面的回答 10.0.0.2。看答案就知道查询是经过谁发出去的。
 
 mod common;
 
 use std::net::SocketAddr;
 
-use spectra::Instance;
+use scepter::Instance;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 

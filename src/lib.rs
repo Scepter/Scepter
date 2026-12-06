@@ -1,4 +1,4 @@
-//! spectra 内核。
+//! scepter 内核。
 //!
 //! 内核是一个库，`main.rs` 只是其中一种外壳。iOS/macOS 的 Network Extension（`ffi/` 和 `apple/`）、
 //! 以后 Android 的 VpnService 都是"App 把内核当库调用"，见 docs/design/platform.md。

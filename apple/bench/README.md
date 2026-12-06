@@ -10,17 +10,17 @@
 
 | 部分 | 作用 |
 |---|---|
-| `spectra_stats`（ffi，平时也有） | 内核计数：任务、TCP 连接、UDP 映射/flow/通道/缓冲、DNS 并发/缓存、fake-ip、反查，和各项名额满了被拒绝的累计次数 |
-| `PacketTunnel/Bench/StatsSampler.swift` | 共享目录有 `perf.json` 时，按间隔把 `spectra_stats` 和进程指标追加到 `stats.jsonl`。`perf.json` 还可以用 `log` 改日志过滤规则 |
+| `scepter_stats`（ffi，平时也有） | 内核计数：任务、TCP 连接、UDP 映射/flow/通道/缓冲、DNS 并发/缓存、fake-ip、反查，和各项名额满了被拒绝的累计次数 |
+| `PacketTunnel/Bench/StatsSampler.swift` | 共享目录有 `perf.json` 时，按间隔把 `scepter_stats` 和进程指标追加到 `stats.jsonl`。`perf.json` 还可以用 `log` 改日志过滤规则 |
 | `PacketTunnel/Bench/ProcessMetrics.swift` | 扩展进程的指标：`phys_footprint` 及峰值、离 jetsam 上限还剩多少、malloc 用量、CPU 时间（user/sys）、`task_energy`（系统估计的耗电，纳焦）、唤醒次数、线程数 |
-| `Spectra/Bench/` | App 按 `bench.json` 依次产生流量（经过隧道），把每步的起止和结果写进 `bench-events.jsonl`；主界面上有手动开始的入口 |
+| `Scepter/Bench/` | App 按 `bench.json` 依次产生流量（经过隧道），把每步的起止和结果写进 `bench-events.jsonl`；主界面上有手动开始的入口 |
 | `bench/server.py` | Mac 上的压测服务器：TCP 下载/上传/长连接，UDP 回显 |
 | `bench/analyze.py` | 按时间对齐两份文件，算每一步的 CPU%、mW、footprint 和名额峰值 |
 | `tests/footprint.rs` | 桌面系统上用计数分配器测每单位资源的堆字节数（`cargo test --release --test footprint -- --ignored --nocapture --test-threads 1`；下面的数字是 macOS 上测的） |
 
 Bench 构建里 `perf.json`、`bench.json` 不存在时这些代码也什么都不做。
 
-`stats.jsonl` 每行：`{"t": Unix 毫秒, "pid": 扩展进程, "kernel": spectra_stats 的结果, "process": 进程指标}`，读不到的进程指标是 null。
+`stats.jsonl` 每行：`{"t": Unix 毫秒, "pid": 扩展进程, "kernel": scepter_stats 的结果, "process": 进程指标}`，读不到的进程指标是 null。
 
 ## 流量怎么走
 
@@ -34,12 +34,12 @@ App 连这个域名时，系统 DNS 由 fake-ip 回答，连接假 IP 进入隧�
 ## 跑一轮
 
 ```sh
-xcodebuild -project apple/Spectra.xcodeproj -scheme Spectra-Bench -derivedDataPath apple/build \
+xcodebuild -project apple/Scepter.xcodeproj -scheme Scepter-Bench -derivedDataPath apple/build \
   -destination 'id=<UDID>' -allowProvisioningUpdates build
-xcrun devicectl device install app --device <UDID> apple/build/Build/Products/Bench-iphoneos/Spectra.app
+xcrun devicectl device install app --device <UDID> apple/build/Build/Products/Bench-iphoneos/Scepter.app
 python3 apple/bench/server.py &                # Mac 上
-# 推送配置、perf.json（{"interval": 1}）、bench.json 到 Library/Spectra/，清空上一轮的 stats.jsonl、bench-events.jsonl
-xcrun devicectl device process launch --device <UDID> --terminate-existing com.zayrick.spectra -- -autobench
+# 推送配置、perf.json（{"interval": 1}）、bench.json 到 Library/Scepter/，清空上一轮的 stats.jsonl、bench-events.jsonl
+xcrun devicectl device process launch --device <UDID> --terminate-existing com.zayrick.scepter -- -autobench
 # 跑完（bench-events.jsonl 里出现 "done"）后拉回三份文件
 python3 apple/bench/analyze.py <结果目录>
 ```
@@ -48,7 +48,7 @@ python3 apple/bench/analyze.py <结果目录>
 是不是真换了进程以 `stats.jsonl` 里的 `pid` 为准，`analyze.py` 发现一轮里换过进程会提示。
 再加 `-novpn`（`-- -autobench -novpn`）时不连隧道，测同一网络不经过隧道的基线：没有 `stats.jsonl`，`analyze.py` 只输出 App 测到的结果。
 有步骤超时时整轮作废（它的连接可能还在收发），`analyze.py` 把它标成作废，重启 App 后再测。
-跑的时候手机要解锁、Spectra 留在前台（App 会关掉自动锁屏）。
+跑的时候手机要解锁、Scepter 留在前台（App 会关掉自动锁屏）。
 
 ## 注意
 

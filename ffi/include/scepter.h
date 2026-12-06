@@ -1,16 +1,16 @@
-// spectra 内核的 C 接口，给 iOS / macOS 的 Network Extension 用（spectra_start / spectra_stop / spectra_groups /
-// spectra_select / spectra_mode / spectra_set_mode / spectra_probe 只在 Apple 系统上有）。
-// App 本身只用 spectra_config_groups、spectra_config_mode 和 spectra_string_free。
+// scepter 内核的 C 接口，给 iOS / macOS 的 Network Extension 用（scepter_start / scepter_stop / scepter_groups /
+// scepter_select / scepter_mode / scepter_set_mode / scepter_probe 只在 Apple 系统上有）。
+// App 本身只用 scepter_config_groups、scepter_config_mode 和 scepter_string_free。
 //
 // 约定：
 // - 传进来的字符串都是以 NUL 结尾的 UTF-8，只在调用期间有效（内核会自己复制）。
-// - 返回的 `char *`（包括写进 `*err` 的错误）只读，不要修改；用原来的指针调用 spectra_string_free 释放一次。
+// - 返回的 `char *`（包括写进 `*err` 的错误）只读，不要修改；用原来的指针调用 scepter_string_free 释放一次。
 // - `err` 可以是 NULL（不要错误信息）。成功时 `*err` 被置成 NULL。
 // - Rust 的 panic 不会穿过这些函数：有 `err` 参数的函数把它当成错误返回，其他函数忽略它。
-// - spectra_start / spectra_stop 会阻塞，要在普通线程（比如 GCD 的后台队列）上调用，
+// - scepter_start / scepter_stop 会阻塞，要在普通线程（比如 GCD 的后台队列）上调用，
 //   不能在主线程、内核的回调里、或者别的 tokio 运行时的任务里调用。
-#ifndef SPECTRA_H
-#define SPECTRA_H
+#ifndef SCEPTER_H
+#define SCEPTER_H
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -20,40 +20,40 @@ extern "C" {
 #endif
 
 // 日志级别。
-#define SPECTRA_LOG_ERROR 1
-#define SPECTRA_LOG_WARN 2
-#define SPECTRA_LOG_INFO 3
-#define SPECTRA_LOG_DEBUG 4
-#define SPECTRA_LOG_TRACE 5
+#define SCEPTER_LOG_ERROR 1
+#define SCEPTER_LOG_WARN 2
+#define SCEPTER_LOG_INFO 3
+#define SCEPTER_LOG_DEBUG 4
+#define SCEPTER_LOG_TRACE 5
 
 // 日志回调。会在内核的多个线程上并发调用；`msg` 只在回调期间有效，要用就复制。
-// 回调里不要做慢的事（比如同步写盘），会拖住内核的工作线程；也不要在回调里调用 spectra_set_logger（会死锁）。
-typedef void (*spectra_log_fn)(void *ctx, int32_t level, const char *msg);
+// 回调里不要做慢的事（比如同步写盘），会拖住内核的工作线程；也不要在回调里调用 scepter_set_logger（会死锁）。
+typedef void (*scepter_log_fn)(void *ctx, int32_t level, const char *msg);
 
 // 内核运行中因为出错而自己停下时调用，最多一次，在内核的线程上调用。`msg` 只在回调期间有效。
-// 调用 spectra_stop 主动停止时不会调用。可能在 spectra_start 返回之前就被调用（刚启动就出错）。
+// 调用 scepter_stop 主动停止时不会调用。可能在 scepter_start 返回之前就被调用（刚启动就出错）。
 // 回调里只能把"要停止"的消息投递出去（比如 cancelTunnelWithError，或者 dispatch 到别的队列）然后马上返回，
-// 不能在回调里调用 spectra_stop：它要等内核的线程结束，而回调就在内核的线程上，会永远等下去。
-typedef void (*spectra_exit_fn)(void *ctx, const char *msg);
+// 不能在回调里调用 scepter_stop：它要等内核的线程结束，而回调就在内核的线程上，会永远等下去。
+typedef void (*scepter_exit_fn)(void *ctx, const char *msg);
 
-// 装上日志，设置日志回调。第一次调用时装上进程里的日志缓冲（spectra_logs 读它），之后可以重复调用替换回调和规则；
+// 装上日志，设置日志回调。第一次调用时装上进程里的日志缓冲（scepter_logs 读它），之后可以重复调用替换回调和规则；
 // `log` 为 NULL 时不再调用回调（缓冲照样记）。
-// `filter` 是 RUST_LOG 的写法（比如 "info"、"spectra=debug"），NULL 时用 "info"：决定记下哪些日志。
-// `callback_level` 是 SPECTRA_LOG_*：只有不低于这个级别的才交给回调（比如 SPECTRA_LOG_WARN 只收告警和错误，
+// `filter` 是 RUST_LOG 的写法（比如 "info"、"scepter=debug"），NULL 时用 "info"：决定记下哪些日志。
+// `callback_level` 是 SCEPTER_LOG_*：只有不低于这个级别的才交给回调（比如 SCEPTER_LOG_WARN 只收告警和错误，
 // INFO 只进缓冲，不跨 FFI）。
-// 进程里已经有别的 tracing subscriber 时装不上，回调不会被调用，spectra_logs 报错。
+// 进程里已经有别的 tracing subscriber 时装不上，回调不会被调用，scepter_logs 报错。
 // 它会等正在进行的回调都结束才返回，返回后旧的 `ctx` 不会再被用到。
-void spectra_set_logger(spectra_log_fn log, void *ctx, const char *filter, int32_t callback_level);
+void scepter_set_logger(scepter_log_fn log, void *ctx, const char *filter, int32_t callback_level);
 
 // 进程里最近的日志（2048 条、256 KiB，满了挤掉最旧的；不属于某个 instance，启动失败的日志也在），
 // `since` 之后的，最多 `limit` 条（至少 1 条），消息合计约 64 KiB。第一次传 0，之后传上一次的 next。
-// 设计见 docs/design/connections.md 第 5 节。用 spectra_string_free 释放；失败返回 NULL，错误写进 *err：
+// 设计见 docs/design/connections.md 第 5 节。用 scepter_string_free 释放；失败返回 NULL，错误写进 *err：
 // {"records":[{"seq":12,"time":1733000000000,"level":"info","message":"..."}],"next":12,"gap":false,"more":false}
 // time 是 Unix 毫秒；level 是 error、warn、info、debug、trace。gap：since 之后有日志已经被挤掉了。
 // more：还没读完，马上再读一次。since 比最后一条还大（比如别的进程的游标）时当成 0。可以在任何线程上调用。
-char *spectra_logs(uint64_t since, uint32_t limit, char **err);
+char *scepter_logs(uint64_t since, uint32_t limit, char **err);
 
-// 配置里没写的项用这个平台的默认值，spectra_tun_settings 和 spectra_start 一样：tun 的 mtu 默认 4064；
+// 配置里没写的项用这个平台的默认值，scepter_tun_settings 和 scepter_start 一样：tun 的 mtu 默认 4064；
 // iOS 上 limits 默认是内存受限环境的取值（docs/design/README.md 第 4.7 节），macOS 上和桌面一样。
 
 // 检查配置，返回 NE 需要的网卡设置（JSON）。失败返回 NULL，错误写进 *err。
@@ -69,54 +69,54 @@ char *spectra_logs(uint64_t since, uint32_t limit, char **err);
 // exclude 来自 route-exclude；没开时都是空数组，只有网卡自己的网段进来，和桌面上一样。
 // dns 只有开了 system-dns 时才有（网卡地址的下一个），否则是空数组。
 // `resource_dir` 是资源目录（规则集的 path 相对它，docs/design/rule-set.md 第 6 节），可以是 NULL（只能用 inline）。
-// 要和 spectra_start 传同一个。调用期间调用方要保证没有别人改这个目录（内核检查路径不越界和打开文件之间不加锁）。
-char *spectra_tun_settings(const char *config, const char *resource_dir, char **err);
+// 要和 scepter_start 传同一个。调用期间调用方要保证没有别人改这个目录（内核检查路径不越界和打开文件之间不加锁）。
+char *scepter_tun_settings(const char *config, const char *resource_dir, char **err);
 
 // 不需要实例：从配置和保存的分组选择算出各分组启动时的状态，给 App 在隧道没运行时显示、预选（不测速）。
-// 规则和 spectra_start 完全相同（default、保存的成员不在了回到 default、嵌套……），但只检查分组：
-// 路由、DNS、TUN 的错误要到 spectra_start 才报。不起线程、不碰网络，可以在任何线程上调用（内核的回调里除外）。
-// `selections` 和 spectra_start 的一样：JSON 对象 {"分组 tag": "成员 tag"}，可以是 NULL，格式不对时整个忽略。
+// 规则和 scepter_start 完全相同（default、保存的成员不在了回到 default、嵌套……），但只检查分组：
+// 路由、DNS、TUN 的错误要到 scepter_start 才报。不起线程、不碰网络，可以在任何线程上调用（内核的回调里除外）。
+// `selections` 和 scepter_start 的一样：JSON 对象 {"分组 tag": "成员 tag"}，可以是 NULL，格式不对时整个忽略。
 // 成功返回 JSON 数组（内层的分组在前，没有分组时是 []），配置或分组有错返回 NULL，错误写进 *err：
 // [{"tag":"auto","type":"url-test","members":[{"tag":"hk","type":"trojan"}],"selected":null},
 //  {"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],
 //   "selected":"auto"}]
 // members 是直接成员，按配置顺序（去掉重复），type 是成员在配置里的 type；selected 是启动时选中的直接成员，只有 selector 有：
 // 按保存的 → default → 第一个。url-test、fallback、load-balance 是 null：还没有测试结果，不算选择。
-char *spectra_config_groups(const char *config, const char *selections, char **err);
+char *scepter_config_groups(const char *config, const char *selections, char **err);
 
 // 不需要实例：启动时的出站模式和它的两个目标（docs/design/mode.md），给 App 在隧道没运行时显示、预选。
-// 目标的默认值和检查和 spectra_start 相同（同一份代码）。线程要求同 spectra_config_groups。
-// `mode` 和 spectra_start 的一样：保存的模式，NULL 时用配置的 route.default-mode。
+// 目标的默认值和检查和 scepter_start 相同（同一份代码）。线程要求同 scepter_config_groups。
+// `mode` 和 scepter_start 的一样：保存的模式，NULL 时用配置的 route.default-mode。
 // 成功返回 JSON，配置有错返回 NULL，错误写进 *err：
 // {"mode":"rule","global":"select","direct":"direct"}
 // global 是全局模式交给的节点或分组，direct 是直连模式交给的 direct 节点（配置里没有时是内核自己建的 "/direct"）。
-char *spectra_config_mode(const char *config, const char *mode, char **err);
+char *scepter_config_mode(const char *config, const char *mode, char **err);
 
 // 找出 NE 打开的 utun 控制 socket，返回它的 fd（仍归 NE，不要关）。在 setTunnelNetworkSettings 完成后调用。
 // 进程里的 utun 控制 socket 不是正好一个时失败，返回 -1，错误写进 *err。只在 Apple 系统上有。
-int32_t spectra_find_utun(char **err);
+int32_t scepter_find_utun(char **err);
 
-typedef struct spectra_instance spectra_instance;
+typedef struct scepter_instance scepter_instance;
 
-// 启动内核。`tun_fd` 是 NE 的 utun fd（spectra_find_utun 找到的）：内核复制一份自己用（FD_CLOEXEC），原来的 fd 仍归调用方。
+// 启动内核。`tun_fd` 是 NE 的 utun fd（scepter_find_utun 找到的）：内核复制一份自己用（FD_CLOEXEC），原来的 fd 仍归调用方。
 // 运行期间调用方不能再从这个 fd 收包（副本和它共用收包队列），也不要改它的非阻塞设置。
 // 返回时所有入站都已经监听好，入站任务已经开始运行（马上开始收包）。失败返回 NULL，错误写进 *err。
-// `on_exit` 可以是 NULL；`exit_ctx` 要一直有效，直到这个 instance 的 spectra_stop 返回。
+// `on_exit` 可以是 NULL；`exit_ctx` 要一直有效，直到这个 instance 的 scepter_stop 返回。
 //
 // `selections` 是上次保存的分组选择，JSON 对象 {"分组 tag": "成员 tag"}，可以是 NULL。
 // 在入站开始收包之前生效。分组或成员已经不在配置里的项忽略（成员不在时回到 default / 第一个），
-// 格式不对时整个忽略，都只记一条警告，不会让启动失败。只应当保存用户自己切换过的分组，见 spectra_select。
+// 格式不对时整个忽略，都只记一条警告，不会让启动失败。只应当保存用户自己切换过的分组，见 scepter_select。
 // `mode` 是上次保存的出站模式（rule、global、direct），可以是 NULL（用配置的 route.default-mode）；
-// 认不出来时记一条警告，用配置的。只应当保存用户自己切换过的模式，见 spectra_set_mode。
-// `resource_dir` 同 spectra_tun_settings。
-spectra_instance *spectra_start(const char *config, const char *resource_dir, const char *selections,
-                                const char *mode, int32_t tun_fd, spectra_exit_fn on_exit, void *exit_ctx,
+// 认不出来时记一条警告，用配置的。只应当保存用户自己切换过的模式，见 scepter_set_mode。
+// `resource_dir` 同 scepter_tun_settings。
+scepter_instance *scepter_start(const char *config, const char *resource_dir, const char *selections,
+                                const char *mode, int32_t tun_fd, scepter_exit_fn on_exit, void *exit_ctx,
                                 char **err);
 
-// 同一个 instance 上的 spectra_groups、spectra_select、spectra_mode、spectra_set_mode、spectra_probe、spectra_network_changed、spectra_stats、
-// spectra_connections、spectra_close_connection、spectra_close_all_connections、spectra_stop 必须由调用方串行
-// （比如都放在同一个串行队列上），spectra_stop 之后 instance 失效。内核因为出错自己停下后（on_exit 之后），
-// 在 spectra_stop 之前仍然可以调用。它们只读写内存，不等网络（耗时和分组的成员数成正比，还会写日志），
+// 同一个 instance 上的 scepter_groups、scepter_select、scepter_mode、scepter_set_mode、scepter_probe、scepter_network_changed、scepter_stats、
+// scepter_connections、scepter_close_connection、scepter_close_all_connections、scepter_stop 必须由调用方串行
+// （比如都放在同一个串行队列上），scepter_stop 之后 instance 失效。内核因为出错自己停下后（on_exit 之后），
+// 在 scepter_stop 之前仍然可以调用。它们只读写内存，不等网络（耗时和分组的成员数成正比，还会写日志），
 // 可以在任何线程上调用（内核的回调里除外）。
 
 // 所有分组的状态，JSON 数组，内层的分组在前。失败返回 NULL，错误写进 *err。
@@ -125,41 +125,41 @@ spectra_instance *spectra_start(const char *config, const char *resource_dir, co
 //              {"tag":"jp","type":"socks","state":"down","delay_ms":null,"error":"超时"}]}]
 // 分组的 type 是 selector、url-test、fallback 或 load-balance。members 是直接成员，按配置顺序，
 // type 是成员在配置里的 type（节点是协议，分组是分组的种类）；selected 是现在用的
-// 直接成员（load-balance 每条新连接换一个，是读取时下一条连接会用的那个）。只有 selector 能用 spectra_select 切换。
+// 直接成员（load-balance 每条新连接换一个，是读取时下一条连接会用的那个）。只有 selector 能用 scepter_select 切换。
 // state 按这个分组的测试条件（selector 用默认的）：up（delay_ms 是延迟）、down（error 是原因）、
 // unknown（没测过，或者结果过期了）。成员是分组时，看它现在选中的节点。
-char *spectra_groups(const spectra_instance *instance, char **err);
+char *scepter_groups(const scepter_instance *instance, char **err);
 
 // 把 selector 分组 `group` 切换到它的直接成员 `member`。成功返回 0，失败返回 -1，错误写进 *err。
 // 之后的连接用新选择，已有的连接不受影响。内核不保存选择：成功后由 App 记下 {group: member}，
-// 下次传给 spectra_start。
-int32_t spectra_select(const spectra_instance *instance, const char *group, const char *member,
+// 下次传给 scepter_start。
+int32_t scepter_select(const scepter_instance *instance, const char *group, const char *member,
                        char **err);
 
-// 现在的出站模式和两个目标，JSON，格式同 spectra_config_mode。失败返回 NULL，错误写进 *err。
-char *spectra_mode(const spectra_instance *instance, char **err);
+// 现在的出站模式和两个目标，JSON，格式同 scepter_config_mode。失败返回 NULL，错误写进 *err。
+char *scepter_mode(const scepter_instance *instance, char **err);
 
 // 切换出站模式：`mode` 是 rule、global 或 direct。成功返回 0，失败（认不出来）返回 -1，错误写进 *err。
-// 之后路由的连接用新模式；已有的连接不关（要马上生效就 spectra_close_all_connections），DNS 缓存不清。
-// 内核不保存模式：成功后由 App 记下来，下次传给 spectra_start。
-int32_t spectra_set_mode(const spectra_instance *instance, const char *mode, char **err);
+// 之后路由的连接用新模式；已有的连接不关（要马上生效就 scepter_close_all_connections），DNS 缓存不清。
+// 内核不保存模式：成功后由 App 记下来，下次传给 scepter_start。
+int32_t scepter_set_mode(const scepter_instance *instance, const char *mode, char **err);
 
-// 测速完成的通知。`ok` 为 1：这一轮测完、选择已经按新结果算过，之后用 spectra_groups 读结果；为 0：中断（内核停了）。
-// 在内核的线程上调用，可能早于 spectra_probe 返回。回调里只能把消息投递出去然后马上返回，不能调用本实例的函数。
-typedef void (*spectra_probe_fn)(void *ctx, int32_t ok);
+// 测速完成的通知。`ok` 为 1：这一轮测完、选择已经按新结果算过，之后用 scepter_groups 读结果；为 0：中断（内核停了）。
+// 在内核的线程上调用，可能早于 scepter_probe 返回。回调里只能把消息投递出去然后马上返回，不能调用本实例的函数。
+typedef void (*scepter_probe_fn)(void *ctx, int32_t ok);
 
 // 立即测一个分组：它每个直接成员现在选中的节点，按它的测试条件（selector 用默认的）。这个分组正在测时合并进这一轮。
-// 受理返回 0，之后 `done` 正好调一次，最晚在 spectra_stop 返回之前；失败返回 -1，错误写进 *err，`done` 不调。
+// 受理返回 0，之后 `done` 正好调一次，最晚在 scepter_stop 返回之前；失败返回 -1，错误写进 *err，`done` 不调。
 // `done` 不能为 NULL；`ctx` 要一直有效，直到 `done` 被调用。
-int32_t spectra_probe(const spectra_instance *instance, const char *group, spectra_probe_fn done, void *ctx,
+int32_t scepter_probe(const scepter_instance *instance, const char *group, scepter_probe_fn done, void *ctx,
                       char **err);
 
 // 默认网络换了（比如 Wi-Fi 换成蜂窝）：关掉正在转发的连接和 UDP 映射（客户端会重连），换网前发出的 DNS 查询
 // 回来时不再写缓存。只在默认网卡真的变了时调用：第一次读到不算，同一个网卡重复的通知去掉；没网了、又有网了各算一次。
 // iOS 上可以用 NWPathMonitor 判断。`instance` 为 NULL 时什么都不做。
-void spectra_network_changed(const spectra_instance *instance);
+void scepter_network_changed(const scepter_instance *instance);
 
-// 内核各项资源此刻的用量和一共传了多少字节，JSON（用 spectra_string_free 释放；失败返回 NULL，错误写进 *err）：
+// 内核各项资源此刻的用量和一共传了多少字节，JSON（用 scepter_string_free 释放；失败返回 NULL，错误写进 *err）：
 // {"upload":..,"download":..,"uptime_ms":..,"tasks":..,"tcp_connections":..,"udp_mappings":..,"udp_flows":..,"udp_channels":..,"udp_buffer":..,
 //  "dns_inflight":..,"dns_cache":..,"fake_ip":..,"reverse_mapping":..,
 //  "udp_mapping_rejects":..,"udp_flow_rejects":..,"udp_channel_rejects":..,"tcp_connection_rejects":..,
@@ -169,12 +169,12 @@ void spectra_network_changed(const spectra_instance *instance);
 // 开始多久了（单调时钟，毫秒）：隔一段时间读一次，字节差除以 uptime_ms 的差就是速度。
 // *_rejects 是启动以来名额满了被拒绝的累计次数；route_rejects、route_drops 是被路由规则拒绝的累计次数和其中 drop 的
 // 次数（docs/design/reject.md 第 7 节），不是名额满。其余是计数（udp_buffer 是字节）。各项分别读取，不是同一瞬间的快照。
-// 和 spectra_groups 一样要和同一个 instance 上的其他调用串行。
-char *spectra_stats(const spectra_instance *instance, char **err);
+// 和 scepter_groups 一样要和同一个 instance 上的其他调用串行。
+char *scepter_stats(const scepter_instance *instance, char **err);
 
 // 连接表（docs/design/connections.md）：`since` 之后打开、更新、关闭了的连接，最多 `limit` 条（至少 1 条），
 // `with_active` 时附上所有活跃连接的计数。第一次传 0，之后传上一次的 next；换了 instance 从 0 读。
-// 用 spectra_string_free 释放；失败返回 NULL，错误写进 *err：
+// 用 scepter_string_free 释放；失败返回 NULL，错误写进 *err：
 // {"connections":[{"id":7,"network":"tcp","inbound":"tun","source":"172.19.0.1:50000",
 //    "destination":"198.18.0.3:443","domain":"example.com","domainSource":"fake-ip","override":"..",
 //    "resolved":{"ips":["1.2.3.4"],"server":"dns"},"rule":"#3 domain=+.example.com","chain":["proxy","hk"],
@@ -184,22 +184,22 @@ char *spectra_stats(const spectra_instance *instance, char **err);
 // domain、domainSource、override、resolved、rule、end、reason、error 没有时不出现。phase 是 connecting、active
 // 或 closed；reason 是 done、error、closed、idle、network-changed、stopped。download 为 null：没法按这条连接算
 // （共用通道的 UDP flow）。gap：since 之后有关闭记录被挤掉了。active 是 [id, upload, download]，按 id 排；
-// sampled 是读的时候这次运行开始多久了（毫秒，同 spectra_stats 的 uptime_ms），算每条连接的速度用。
-char *spectra_connections(const spectra_instance *instance, uint64_t since, uint32_t limit, bool with_active,
+// sampled 是读的时候这次运行开始多久了（毫秒，同 scepter_stats 的 uptime_ms），算每条连接的速度用。
+char *scepter_connections(const scepter_instance *instance, uint64_t since, uint32_t limit, bool with_active,
                           char **err);
 
 // 请求关闭一条连接（TCP 连接或 UDP flow）：受理了返回 1，没有这条活跃的连接返回 0，`instance` 为 NULL 返回 -1。
-// 受理不等于已经关闭：连接结束后出现在 spectra_connections 的关闭记录里（reason 为 closed）。
-int32_t spectra_close_connection(const spectra_instance *instance, uint64_t id);
+// 受理不等于已经关闭：连接结束后出现在 scepter_connections 的关闭记录里（reason 为 closed）。
+int32_t scepter_close_connection(const scepter_instance *instance, uint64_t id);
 
 // 请求关闭现在所有的连接，返回受理了几条；`instance` 为 NULL 返回 -1。之后新来的连接不受影响。
-int64_t spectra_close_all_connections(const spectra_instance *instance);
+int64_t scepter_close_all_connections(const scepter_instance *instance);
 
 // 停止并等它真正结束，然后释放 `instance`。会阻塞，不要在主线程调用。
 // 内核已经因为出错停下（on_exit 已调用）时也要调用它来释放（在 on_exit 之外的线程上）。每个 instance 只能调用一次。
-void spectra_stop(spectra_instance *instance);
+void scepter_stop(scepter_instance *instance);
 
-void spectra_string_free(char *s);
+void scepter_string_free(char *s);
 
 #ifdef __cplusplus
 }

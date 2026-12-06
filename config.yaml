@@ -1,6 +1,6 @@
-# spectra 配置范本：列出现在支持的所有配置项
+# scepter 配置范本：列出现在支持的所有配置项
 # 运行：cargo run -- config.yaml
-# 看 DNS 细节：RUST_LOG=spectra=debug cargo run -- config.yaml
+# 看 DNS 细节：RUST_LOG=scepter=debug cargo run -- config.yaml
 #
 # 注释掉的是可选写法，去掉 # 就能用。通用约定：
 #   match 里不同字段之间是"且"，同一字段的列表内是"或"；只有一个值时可以不写成列表（port: 53 和 port: [53] 一样）
@@ -141,7 +141,7 @@ outbounds:
 # 规则集（docs/design/rule-set.md）：具名的域名、网段名单，路由规则和 DNS 分流表用 rule-set 引用
 # 名单的字段同 match 的地址字段：domain（+. 开头是后缀）、domain-keyword、domain-wildcard、domain-regex、ip-cidr，
 #   任何一项命中就算（不像 match 里域名和 ip-cidr 是"且"）
-# 来源二选一：inline 直接写成映射；path 是文件，相对这个配置文件所在的目录（iOS 上是 App 的共享目录 Library/Spectra/）
+# 来源二选一：inline 直接写成映射；path 是文件，相对这个配置文件所在的目录（iOS 上是 App 的共享目录 Library/Scepter/）
 # 文件是 YAML：第一行 rule-set-version: 1，下面 entries: 写同样的字段（通配符、正则加单引号）
 # mihomo 的 classical 名单内核不读，用 Worker 转换（docs/design/rule-set.md 第 10 节）
 rule-sets:

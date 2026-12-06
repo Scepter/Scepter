@@ -1,4 +1,4 @@
-name: Spectra
+name: Scepter
 options:
   # 界面是中文：系统格式化的单位、日期，系统弹窗、按钮也用中文（不写的话是英文，比如字节数会写成"Zero KB"）
   developmentLanguage: zh-Hans
@@ -17,7 +17,7 @@ settings:
   base:
     DEVELOPMENT_TEAM: 92DWFLY372
     CODE_SIGN_STYLE: Automatic
-    CODE_SIGN_ENTITLEMENTS: Spectra.entitlements
+    CODE_SIGN_ENTITLEMENTS: Scepter.entitlements
     SUPPORTED_PLATFORMS: iphoneos
     SUPPORTS_MACCATALYST: NO
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
@@ -31,29 +31,29 @@ settings:
       SWIFT_ACTIVE_COMPILATION_CONDITIONS: BENCH
 
 targets:
-  Spectra:
+  Scepter:
     type: application
     platform: iOS
     sources:
-      - path: Spectra
+      - path: Scepter
         excludes: [Info.plist]
       - Shared
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.zayrick.spectra
+        PRODUCT_BUNDLE_IDENTIFIER: com.zayrick.scepter
         GENERATE_INFOPLIST_FILE: YES
         # 和生成的合并。只放生成不了的键：CADisableMinimumFrameDurationOnPhone 让 iPhone 的 ProMotion 屏上
         # Core Animation 也能跑到 120 Hz（策略页的面板动画，docs/design/policy-ui.md）
-        INFOPLIST_FILE: Spectra/Info.plist
+        INFOPLIST_FILE: Scepter/Info.plist
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
-        # App 也链接内核的静态库，只用 spectra_config_groups（隧道没运行时显示、预选分组，docs/design/groups.md 7.1）。
+        # App 也链接内核的静态库，只用 scepter_config_groups（隧道没运行时显示、预选分组，docs/design/groups.md 7.1）。
         # 链接时 dead strip 掉其余的代码；不要加 -all_load / -force_load
-        SWIFT_OBJC_BRIDGING_HEADER: Shared/Spectra-Bridging-Header.h
+        SWIFT_OBJC_BRIDGING_HEADER: Shared/Scepter-Bridging-Header.h
         HEADER_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../ffi/include']
         LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../target/aarch64-apple-ios/release']
-        OTHER_LDFLAGS: ['$(inherited)', '-lspectra_ffi', '-lc++']
+        OTHER_LDFLAGS: ['$(inherited)', '-lscepter_ffi', '-lc++']
     dependencies:
       - target: RustBuild
       - target: PacketTunnel
@@ -69,15 +69,15 @@ targets:
       - Shared
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.zayrick.spectra.tunnel
+        PRODUCT_BUNDLE_IDENTIFIER: com.zayrick.scepter.tunnel
         INFOPLIST_FILE: PacketTunnel/Info.plist
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
-        SWIFT_OBJC_BRIDGING_HEADER: Shared/Spectra-Bridging-Header.h
+        SWIFT_OBJC_BRIDGING_HEADER: Shared/Scepter-Bridging-Header.h
         HEADER_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../ffi/include']
         LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../target/aarch64-apple-ios/release']
         # BoringSSL 是 C++ 写的，要链 libc++
-        OTHER_LDFLAGS: ['$(inherited)', '-lspectra_ffi', '-lc++']
+        OTHER_LDFLAGS: ['$(inherited)', '-lscepter_ffi', '-lc++']
     dependencies:
       - target: RustBuild
       - sdk: NetworkExtension.framework
@@ -90,20 +90,20 @@ aggregateTargets:
       base:
         ENABLE_USER_SCRIPT_SANDBOXING: NO
     buildScripts:
-      - name: Build spectra-ffi
+      - name: Build scepter-ffi
         basedOnDependencyAnalysis: false
         script: |
           PROFILE=release "$SRCROOT/build-rust.sh"
 
 schemes:
-  Spectra:
+  Scepter:
     build:
       targets:
-        Spectra: all
-  Spectra-Bench:
+        Scepter: all
+  Scepter-Bench:
     build:
       targets:
-        Spectra: all
+        Scepter: all
     run:
       config: Bench
     profile:

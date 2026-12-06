@@ -42,7 +42,7 @@ fn index(configs: &[OutboundConfig]) -> anyhow::Result<HashMap<&str, &OutboundCo
         if tag.contains('/') {
             bail!("出站 tag `{tag}` 不能包含 `/`");
         }
-        // YAML 的转义能写出 NUL。经过 C 字符串（FFI 的 spectra_select）时会被截断，可能切到别的成员
+        // YAML 的转义能写出 NUL。经过 C 字符串（FFI 的 scepter_select）时会被截断，可能切到别的成员
         if tag.contains('\0') {
             bail!("出站 tag `{}` 不能包含 NUL", tag.escape_debug());
         }
@@ -273,7 +273,7 @@ fn auto_condition(c: &AutoGroupConfig) -> anyhow::Result<Condition> {
 }
 
 /// 一个分组启动时的状态，[`Config::preview_groups`](super::Config::preview_groups) 的结果，
-/// 序列化成 FFI 的 `spectra_config_groups` 返回的 JSON。没有健康状态：预览不测速。
+/// 序列化成 FFI 的 `scepter_config_groups` 返回的 JSON。没有健康状态：预览不测速。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct GroupPreview {
     pub tag: String,

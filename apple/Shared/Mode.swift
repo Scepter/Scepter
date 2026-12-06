@@ -5,7 +5,7 @@ enum OutboundMode: String, Codable, CaseIterable, Sendable {
     case rule, global, direct
 }
 
-/// 现在的模式和两个强制模式的目标（出站的 tag）：spectra_mode、spectra_config_mode 返回的 JSON。
+/// 现在的模式和两个强制模式的目标（出站的 tag）：scepter_mode、scepter_config_mode 返回的 JSON。
 struct ModeState: Codable, Equatable, Sendable {
     let mode: OutboundMode
     /// 全局模式交给的节点或分组。

@@ -24,7 +24,7 @@ enum LogFile {
             return try body(file)
         }
         while true {
-            guard gate.enter() else { throw spectraError(gate.refusal) }
+            guard gate.enter() else { throw scepterError(gate.refusal) }
             // 普通文件上 O_NONBLOCK 只影响加锁：拿不到锁时 open 失败（EWOULDBLOCK），读写照常
             let fd = open(url.path, flags | O_CLOEXEC | O_NONBLOCK, S_IRUSR | S_IWUSR)
             if fd >= 0 {

@@ -5,7 +5,7 @@ mod common;
 
 use std::net::SocketAddr;
 
-use spectra::Instance;
+use scepter::Instance;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 

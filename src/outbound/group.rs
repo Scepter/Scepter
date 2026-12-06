@@ -423,7 +423,7 @@ fn fallback(states: &[State], current: usize, recovered: impl Fn(usize) -> bool)
         .unwrap_or(0)
 }
 
-/// 分组的状态快照。序列化成 FFI 的 `spectra_groups` 返回的 JSON。
+/// 分组的状态快照。序列化成 FFI 的 `scepter_groups` 返回的 JSON。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct GroupInfo {
     pub tag: String,

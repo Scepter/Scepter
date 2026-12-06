@@ -3,7 +3,7 @@ import SwiftUI
 import os
 
 /// App 一侧的 IPC 诊断日志（docs/design/app-ipc.md 5.7）：真机上在"控制台"里按 subsystem 过滤。
-private let ipcLog = Logger(subsystem: "com.zayrick.spectra", category: "ipc")
+private let ipcLog = Logger(subsystem: "com.zayrick.scepter", category: "ipc")
 
 /// 策略页显示的一份分组和出站模式（docs/design/app-ipc.md 1）：在线时是扩展的快照，离线时是预览。随时可以丢掉重新拉。
 struct PolicySnapshot {
@@ -509,10 +509,10 @@ final class TunnelController: ObservableObject {
             }
             let proto = (profile.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
             proto.providerBundleIdentifier = AppGroup.providerID
-            proto.serverAddress = "Spectra"
+            proto.serverAddress = "Scepter"
             proto.includeAllNetworks = false
             profile.protocolConfiguration = proto
-            profile.localizedDescription = "Spectra"
+            profile.localizedDescription = "Scepter"
             profile.isEnabled = true
             try await profile.saveToPreferences()
             try await profile.loadFromPreferences()

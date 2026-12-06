@@ -8,8 +8,8 @@ func sameTag(_ a: String, _ b: String) -> Bool {
     a.utf8.elementsEqual(b.utf8)
 }
 
-/// 一个分组的状态：隧道运行时对应 spectra_groups 返回的 JSON；没运行时由 spectra_config_groups 的预览转换过来
-/// （成员都是 unknown，见 Spectra/GroupPreview.swift）。
+/// 一个分组的状态：隧道运行时对应 scepter_groups 返回的 JSON；没运行时由 scepter_config_groups 的预览转换过来
+/// （成员都是 unknown，见 Scepter/GroupPreview.swift）。
 struct GroupState: Codable, Equatable, Sendable {
     let tag: String
     /// selector、url-test、fallback 或 load-balance。只有 selector 能手动切换。
@@ -81,7 +81,7 @@ enum SavedSelections {
         selections.append(SavedSelection(group: group, member: member))
     }
 
-    /// 交给 spectra_start、spectra_config_groups 的 JSON 对象 {"分组": "成员"}。逐项编码，不经过 Swift 的字典。
+    /// 交给 scepter_start、scepter_config_groups 的 JSON 对象 {"分组": "成员"}。逐项编码，不经过 Swift 的字典。
     /// 同一个分组出现多次时，内核取后面的。
     static func json(_ selections: [SavedSelection]) -> String {
         let encoder = JSONEncoder()

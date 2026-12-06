@@ -6,7 +6,7 @@ pub mod trojan;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use spectra::{Config, Instance};
+use scepter::{Config, Instance};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 

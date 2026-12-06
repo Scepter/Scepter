@@ -19,7 +19,7 @@ enum SharedLock {
         // 不阻塞地试：等锁期间后台时间用完就不再等（阻塞的 flock 没法取消）。
         // 每次试之前先进 gate：拿到锁的那一刻就已经在 gate 里，后台时间不会在这之间被交还
         while true {
-            guard gate?.enter() ?? true else { throw spectraError(gate?.refusal ?? "") }
+            guard gate?.enter() ?? true else { throw scepterError(gate?.refusal ?? "") }
             if flock(fd, LOCK_EX | LOCK_NB) == 0 { break }
             let error = errno
             gate?.leave()
@@ -37,7 +37,7 @@ enum SharedLock {
     }
 
     private static func posixError(_ operation: String) -> NSError {
-        spectraError("\(operation)失败：\(String(cString: strerror(errno)))")
+        scepterError("\(operation)失败：\(String(cString: strerror(errno)))")
     }
 }
 
@@ -124,7 +124,7 @@ struct SavedPolicy: Sendable {
         )
     }
 
-    /// 交给 spectra_start、spectra_config_groups 的分组选择。
+    /// 交给 scepter_start、scepter_config_groups 的分组选择。
     var selectionsJSON: String { SavedSelections.json(selections) }
 }
 

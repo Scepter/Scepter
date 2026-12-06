@@ -1,6 +1,6 @@
 # App 和扩展的交互规范
 
-iOS 上主 App（`apple/Spectra`）和 Network Extension（`apple/PacketTunnel`，里面跑着内核）之间怎么分工、怎么通信。
+iOS 上主 App（`apple/Scepter`）和 Network Extension（`apple/PacketTunnel`，里面跑着内核）之间怎么分工、怎么通信。
 策略页是第一个按这份规范做的功能；连接页、日志页按第 6 节接入（[connections.md](connections.md)），以后的流量图等照同样的方式。
 
 一句话：**系统管连接状态，扩展里的内核管"这一次运行"的真实状态，App Group 文件管"下一次启动"的输入；
@@ -15,7 +15,7 @@ App 只持有可以随时丢掉的显示快照，靠拉取校准，从不把一�
 | VPN 配置、连接状态（`NEVPNStatus`） | 系统 | `NETunnelProviderManager`，常驻一个，状态变化看 `.NEVPNStatusDidChange` |
 | 这一次运行实际用的配置、分组选择、健康状态、以后的流量和连接 | 扩展里的内核 | `sendProviderMessage` 拉取（第 3 节），快照带运行身份和版本 |
 | 下次启动用的配置（`config.yaml`）、用户显式选过的分组（`selections.json`）和出站模式（`mode.json`，[mode.md](mode.md) 第 5 节） | App Group 文件 | 持共享锁读写（[groups.md](groups.md) 第 7 节） |
-| 日志（`spectra.log`） | 扩展写、App 读 | 文件，按 inode 加锁（`LogFile`）。App 只在前台读，在后台时间里不阻塞地加锁（和 `shared.lock` 同样的规则） |
+| 日志（`scepter.log`） | 扩展写、App 读 | 文件，按 inode 加锁（`LogFile`）。App 只在前台读，在后台时间里不阻塞地加锁（和 `shared.lock` 同样的规则） |
 | 显示快照、请求队列、错误提示 | App 内存 | 随时可丢，重新拉取就能恢复 |
 
 推论：
@@ -108,18 +108,18 @@ App 自己产生的失败也用同一个类型：
 
 | 命令 | 副作用 | 回复 | 说明 |
 |---|---|---|---|
-| `groups` | 无 | `groups` | 全量分组快照（`spectra_groups`） |
+| `groups` | 无 | `groups` | 全量分组快照（`scepter_groups`） |
 | `select(group, member)` | 有，带 run | `selected` | 顺序：内核切换 → 持锁写选择文件（等锁最多 2 秒，写失败放进 `saveError`，切换仍然生效）→ 取一份快照 → 回复。切换生效之后不再回 `failure`：快照取不到时 `snapshot` 是空的，切换和保存的结果照样回。快照只是**当时的采样**：外层自动分组由内核异步重新算，可能还没跟上，App 过 0.5 秒再补读一次 |
 | `setMode(mode)` | 有，带 run | `selected` | 同 `select`：内核切换出站模式 → 持锁写 `mode.json` → 取一份快照（带着模式）→ 回复（[mode.md](mode.md)） |
 | `probe(group)` | 有，带 run | `groups` 或 `failure(interrupted)` | 受理后先不回复；内核测完时回调投递到扩展队列，在队列上**再核对还是不是这一次运行**，是就取一份快照回复，否则回 `interrupted` |
-| `connections(since, limit, active)` | 无 | `connections(run, page)` | 连接表的一页（`spectra_connections`，最多 64 条），游标属于 `run`。契约见 [connections.md](connections.md) 第 4 节 |
+| `connections(since, limit, active)` | 无 | `connections(run, page)` | 连接表的一页（`scepter_connections`，最多 64 条），游标属于 `run`。契约见 [connections.md](connections.md) 第 4 节 |
 | `closeConnection(id)` / `closeAllConnections` | 有，带 run | `closing(accepted)` | 请求关闭，受理了几条；受理不等于已经关闭，下一次读连接表才看到结果。结果未知时不重发 |
-| `stats` | 无 | `stats(run, stats)` | 内核的计数（`spectra_stats`）：这次运行一共的字节数、取数时间、连接数。App 隔一秒读一次算总速度、画流量图（[connections.md](connections.md) 第 7 节） |
-| `logs(since, limit)` | 无 | `logs(process, page)` | 扩展进程的日志缓冲的一页（`spectra_logs`，最多 500 条、约 64 KiB）。内核没在运行也能读（启动失败的日志也在）。缓冲属于进程，游标属于 `process`（扩展进程启动时生成的 UUID），换了就从 0 读 |
+| `stats` | 无 | `stats(run, stats)` | 内核的计数（`scepter_stats`）：这次运行一共的字节数、取数时间、连接数。App 隔一秒读一次算总速度、画流量图（[connections.md](connections.md) 第 7 节） |
+| `logs(since, limit)` | 无 | `logs(process, page)` | 扩展进程的日志缓冲的一页（`scepter_logs`，最多 500 条、约 64 KiB）。内核没在运行也能读（启动失败的日志也在）。缓冲属于进程，游标属于 `process`（扩展进程启动时生成的 UUID），换了就从 0 读 |
 
 ## 4. 扩展端规则
 
-1. **一个串行队列。** 启动、停止、所有消息都在 `PacketTunnelProvider.queue` 上处理：内核句柄（`spectra_instance *`）的调用和 `spectra_stop` 不能并发。
+1. **一个串行队列。** 启动、停止、所有消息都在 `PacketTunnelProvider.queue` 上处理：内核句柄（`scepter_instance *`）的调用和 `scepter_stop` 不能并发。
 2. **队列上不等待。** 消息处理只做读内存、放进队列这类很快的事。要等的（测速）用回调回复：内核线程上只投递到队列，在队列上取快照、再回复。
 3. **先核对再执行。** 解信封 → 版本 → 解正文 → 是否在运行 → 命令带的 run 是否是现在这次 → 执行。任何一步不过都回 `failure`，不抛出到系统。
 4. **快照在队列上取、在队列上编号。** revision 只在取快照时加一。
@@ -225,7 +225,7 @@ App 自己产生的失败也用同一个类型：
 
 ### 5.7 诊断
 
-App 用 `os.Logger`（subsystem `com.zayrick.spectra`，category `ipc`）记每个请求的 id、命令、耗时和结果；扩展把拒绝的请求（`staleRun`、`unsupported`）写进隧道日志。真机上用"控制台"按 subsystem 过滤就能看到 App 一侧。
+App 用 `os.Logger`（subsystem `com.zayrick.scepter`，category `ipc`）记每个请求的 id、命令、耗时和结果；扩展把拒绝的请求（`staleRun`、`unsupported`）写进隧道日志。真机上用"控制台"按 subsystem 过滤就能看到 App 一侧。
 
 ## 6. 加一个新功能（流量图、连接列表……）的清单
 
@@ -256,10 +256,10 @@ App 用 `os.Logger`（subsystem `com.zayrick.spectra`，category `ipc`）记每�
 | `apple/Shared/SharedLock.swift` | 共享锁，App 的后台时间门、扩展的等锁期限（`DeadlineGate`） |
 | `apple/Shared/Groups.swift` | 分组的数据类型、选择文件 |
 | `apple/PacketTunnel/PacketTunnelProvider.swift` | 扩展端：运行身份、消息处理 |
-| `apple/Spectra/TunnelController.swift` | App 端：manager、生命周期、请求函数、启动结果、策略的同步、命令和待确认的选择、提示 |
-| `apple/Spectra/SpectraApp.swift` | 前后台切换时调 `resume()` / `enterBackground()` |
+| `apple/Scepter/TunnelController.swift` | App 端：manager、生命周期、请求函数、启动结果、策略的同步、命令和待确认的选择、提示 |
+| `apple/Scepter/ScepterApp.swift` | 前后台切换时调 `resume()` / `enterBackground()` |
 | `apple/Shared/Connections.swift` | 连接表、日志缓冲的数据类型 |
-| `apple/Spectra/Poller.swift` | 页面看得见时定时拉（第 6 节第 3 条） |
-| `apple/Spectra/ConnectionFeed.swift`、`LogFeed.swift` | 连接页、日志页的数据：游标、拼接、关闭命令 |
-| `apple/Spectra/TrafficFeed.swift`、`Home/HomeTraffic.swift` | 首页的速度和流量图 |
-| `apple/Spectra/TunnelToggle.swift`、`TunnelTabBar.swift`、`RootView.swift` | 标签栏的开始按钮：样子和动作、在切换前否决选中、启动结果弹窗 |
+| `apple/Scepter/Poller.swift` | 页面看得见时定时拉（第 6 节第 3 条） |
+| `apple/Scepter/ConnectionFeed.swift`、`LogFeed.swift` | 连接页、日志页的数据：游标、拼接、关闭命令 |
+| `apple/Scepter/TrafficFeed.swift`、`Home/HomeTraffic.swift` | 首页的速度和流量图 |
+| `apple/Scepter/TunnelToggle.swift`、`TunnelTabBar.swift`、`RootView.swift` | 标签栏的开始按钮：样子和动作、在切换前否决选中、启动结果弹窗 |

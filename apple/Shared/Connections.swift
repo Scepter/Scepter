@@ -1,7 +1,7 @@
 import Foundation
 
 // 连接表和日志缓冲的数据（docs/design/connections.md）：扩展从内核拿到 JSON 解成这些类型，放进 IPC 回复交给 App。
-// 字段和 spectra_connections / spectra_logs 的 JSON 一一对应，见 ffi/include/spectra.h。
+// 字段和 scepter_connections / scepter_logs 的 JSON 一一对应，见 ffi/include/scepter.h。
 
 /// 一条连接（TCP 连接或 UDP flow），活跃的或者已经关闭的。
 struct Connection: Codable, Equatable, Identifiable, Sendable {
@@ -100,7 +100,7 @@ struct LogPage: Codable, Sendable {
     let more: Bool
 }
 
-/// 内核的计数（spectra_stats 的 JSON），只解码 App 用到的。
+/// 内核的计数（scepter_stats 的 JSON），只解码 App 用到的。
 struct KernelStats: Codable, Sendable {
     /// 这次运行一共的上行、下行字节（客户端这一侧，含已经关闭的连接和不属于哪条连接的流量）。
     let upload: UInt64

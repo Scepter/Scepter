@@ -13,10 +13,10 @@ ICMP 只会从 TUN 进来：socks5 只有 CONNECT 和 UDP ASSOCIATE，direct 入
 | | 做法 | 要注意的 |
 |---|---|---|
 | sing-box | 规则条件 `network: icmp`；TUN 的首包进 `PreMatch`，端口当成 0；选到能转发包的出口（direct 的 ping 端口、WireGuard、tailscale）就按 flow 转发 IP 包；`reject` 对 Echo 回主机/地址不可达，`drop` 静默，`reply` 在本地回 Echo Reply | 选到不支持 ICMP 的出口时可能落到底层栈**本地回答** Echo：ping 通不代表远端可达 |
-| sing-tun | direct 的 ping：Darwin / iOS 用非特权 `SOCK_DGRAM` + `IPPROTO_ICMP`；Linux 先试 raw，没权限再试 datagram；Windows 用 raw IP listener。flow 按（源 IP、目标 IP、Echo ID）记，处理系统改写 Echo ID。空闲 10 秒、最多 1024 个是 sing-box 传给 direct ping 端口的参数 | 选中包级出口时，fake-ip 若没有预先解析好的同族地址会直接拒绝（要用户另配 `resolve` 动作）；"自动补查目标再转发"是 spectra 的做法 |
+| sing-tun | direct 的 ping：Darwin / iOS 用非特权 `SOCK_DGRAM` + `IPPROTO_ICMP`；Linux 先试 raw，没权限再试 datagram；Windows 用 raw IP listener。flow 按（源 IP、目标 IP、Echo ID）记，处理系统改写 Echo ID。空闲 10 秒、最多 1024 个是 sing-box 传给 direct ping 端口的参数 | 选中包级出口时，fake-ip 若没有预先解析好的同族地址会直接拒绝（要用户另配 `resolve` 动作）；"自动补查目标再转发"是 scepter 的做法 |
 | mihomo | TUN 的 ICMP 不走代理规则：fake-ip、TUN 自己的网段、关了转发时本地假回答，其他直接从本机 ping | ping 结果和流量实际走哪里无关 |
 
-**spectra 的承诺：转发的 Echo，只有收到远端真实的回复才告诉客户端成功。** 不在本地假回答（以后真要，作为一个显式的动作加，比如 `reject: reply`）。
+**scepter 的承诺：转发的 Echo，只有收到远端真实的回复才告诉客户端成功。** 不在本地假回答（以后真要，作为一个显式的动作加，比如 `reject: reply`）。
 
 ## 2. 写法
 
@@ -62,7 +62,7 @@ route:
 - 第一个请求完成路由、选节点、解析目标，后面的请求复用；每个在途的请求另记序号和期限。
 - 空闲 **10 秒**（客户端没有新的请求）结束。flow 数、在途请求数、排队字节都有上限，不能每个序号起一个任务。
 - 换网、宿主关闭、内核停止时撤销在途请求，之后到的回复不再写回。
-- **迟到的回复怎么认。** 线上的回复不带 spectra 的 flow 代次，只靠内部代次分不清同一来源复用了 ID、序号的新旧请求。回复要同时对上实际的远端地址、线上的 ID、序号和在途记录才写回；后端发出的线上 ID 由后端分配，同一个 ID 在旧请求的期限过去之前不复用给别的 flow（系统改写 ID 的平台按改写后的对应）。
+- **迟到的回复怎么认。** 线上的回复不带 scepter 的 flow 代次，只靠内部代次分不清同一来源复用了 ID、序号的新旧请求。回复要同时对上实际的远端地址、线上的 ID、序号和在途记录才写回；后端发出的线上 ID 由后端分配，同一个 ID 在旧请求的期限过去之前不复用给别的 flow（系统改写 ID 的平台按改写后的对应）。
 - fake-ip 的 lease 在后续每个请求和写回时都检查：失效就撤销这个 flow，下一个请求重新反查。
 - 连接表：`network: icmp`，目标是纯 IP，加 `echoId`；规则、链照旧。策略拒绝 `0/0`、`reason: rejected`。
 

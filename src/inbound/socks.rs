@@ -220,7 +220,7 @@ async fn handshake(stream: &mut TcpStream) -> anyhow::Result<Request> {
 
 /// 回复：VER REP RSV + 绑定地址。
 /// 连接失败时回复的错误码（RFC 1928 第 6 节）：能看出是连目标失败的给具体的码，
-/// 客户端（比如经它 detour 的另一个 spectra）据此换下一个地址；其他的一律"一般失败"。
+/// 客户端（比如经它 detour 的另一个 scepter）据此换下一个地址；其他的一律"一般失败"。
 fn failure_reply(e: &io::Error) -> u8 {
     match e.kind() {
         io::ErrorKind::NetworkUnreachable => socks5::REPLY_NETWORK_UNREACHABLE,

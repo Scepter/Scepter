@@ -161,4 +161,4 @@ Node(trojan) ─ server.rs: 连到节点（server-resolve → Happy Eyeballs，d
 
 还没有的：https 健康检查经过 trojan 的端到端测试（内层测试站要用内置根证书信任，本机测不了，需要时加一个测试用的注入口）。
 
-互操作测试（手动，不进 `cargo test`）：用 sing-box（`.tmp/sing-box` 源码编出来）的 trojan + ws + tls 和纯 trojan + tls 两个入站做对端，spectra 的 socks 入站接 trojan 出站，经过它们下载 20 MB 文件、TCP echo 双向 20 MB（校验内容），UDP 发 0、1、1200、8000、9000 字节的包。2026-11-30 在 macOS 本机全部通过（TCP 约 500–750 MB/s）。
+互操作测试（手动，不进 `cargo test`）：用 sing-box（`.tmp/sing-box` 源码编出来）的 trojan + ws + tls 和纯 trojan + tls 两个入站做对端，scepter 的 socks 入站接 trojan 出站，经过它们下载 20 MB 文件、TCP echo 双向 20 MB（校验内容），UDP 发 0、1、1200、8000、9000 字节的包。2026-11-30 在 macOS 本机全部通过（TCP 约 500–750 MB/s）。

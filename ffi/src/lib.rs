@@ -1,7 +1,7 @@
-//! spectra 内核的 C 接口，给 iOS / macOS 的 Network Extension 用。接口说明和约定见 `include/spectra.h`。
+//! scepter 内核的 C 接口，给 iOS / macOS 的 Network Extension 用。接口说明和约定见 `include/scepter.h`。
 //!
-//! 内核本身不初始化日志、不建运行时（见 spectra 的 lib.rs），这两件事在这一层做：
-//! - 日志：全局装一个 tracing subscriber，每条日志格式化好后放进进程里的日志缓冲（[`spectra_logs`] 读），
+//! 内核本身不初始化日志、不建运行时（见 scepter 的 lib.rs），这两件事在这一层做：
+//! - 日志：全局装一个 tracing subscriber，每条日志格式化好后放进进程里的日志缓冲（[`scepter_logs`] 读），
 //!   不低于 App 要求的级别的再交给 App 设置的回调。
 //! - 运行时：每个实例一个 tokio 多线程运行时（2 个工作线程，NE 的内存很紧），停止时一起销毁。
 
@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use anyhow::{Context, anyhow};
 use ipnet::IpNet;
-use spectra::logs::{LogBuffer, LogLevel};
+use scepter::logs::{LogBuffer, LogLevel};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::{EnvFilter, Registry, reload};
 
@@ -23,7 +23,7 @@ pub type LogFn = extern "C" fn(ctx: *mut c_void, level: i32, msg: *const c_char)
 
 /// 进程里最近的日志（docs/design/connections.md 第 5 节）：2048 条、256 KiB，NE 的内存很紧。
 static LOGS: LazyLock<Arc<LogBuffer>> = LazyLock::new(|| Arc::new(LogBuffer::new(2048, 256 << 10)));
-/// [`spectra_logs`] 一次最多返回的消息字节数（JSON 转义之前），一页能放进一次 IPC 回复。
+/// [`scepter_logs`] 一次最多返回的消息字节数（JSON 转义之前），一页能放进一次 IPC 回复。
 const LOG_PAGE_BYTES: usize = 64 << 10;
 
 /// App 设置的日志回调。`ctx` 存成整数：裸指针不是 Send / Sync，指向什么、能不能跨线程用由 App 保证。
@@ -35,12 +35,12 @@ struct Sink {
     level: i32,
 }
 
-/// 读锁在回调期间一直拿着：[`spectra_set_logger`] 替换回调时拿写锁，等正在进行的回调都结束才返回，
+/// 读锁在回调期间一直拿着：[`scepter_set_logger`] 替换回调时拿写锁，等正在进行的回调都结束才返回，
 /// 所以它返回后旧的 `ctx` 不会再被用到。
 static SINK: RwLock<Option<Sink>> = RwLock::new(None);
 /// 全局 subscriber 只能装一次，之后只换过滤规则。装上了才有日志缓冲。
 static FILTER: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
-/// [`spectra_set_logger`] 整个过程串行：换回调和换过滤规则要一起生效。
+/// [`scepter_set_logger`] 整个过程串行：换回调和换过滤规则要一起生效。
 static SET_LOGGER: Mutex<()> = Mutex::new(());
 
 thread_local! {
@@ -49,7 +49,7 @@ thread_local! {
     static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
 }
 
-/// 头文件里 `SPECTRA_LOG_*` 的数。
+/// 头文件里 `SCEPTER_LOG_*` 的数。
 fn level_code(level: LogLevel) -> i32 {
     match level {
         LogLevel::Error => 1,
@@ -97,7 +97,7 @@ fn install_logger(filter: EnvFilter) {
     // 它在 subscriber 装好之后才失败，过滤规则就再也换不了）。别的代码已经装过 subscriber 时装不上，只能用别人的
     let subscriber = tracing_subscriber::registry()
         .with(filter)
-        .with(spectra::logs::layer(Some(LOGS.clone()), forward));
+        .with(scepter::logs::layer(Some(LOGS.clone()), forward));
     if tracing::subscriber::set_global_default(subscriber).is_ok() {
         let _ = FILTER.set(handle);
         // panic 的信息也进日志，否则在 NE 里只能去翻系统日志
@@ -112,7 +112,7 @@ fn install_logger(filter: EnvFilter) {
 /// # Safety
 /// `ctx` 由调用方保证在回调期间可用；`filter` 为 NULL 或指向 NUL 结尾的字符串。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn spectra_set_logger(
+pub unsafe extern "C" fn scepter_set_logger(
     log: Option<LogFn>,
     ctx: *mut c_void,
     filter: *const c_char,
@@ -132,12 +132,12 @@ pub unsafe extern "C" fn spectra_set_logger(
     }));
 }
 
-/// 进程里最近的日志，`since` 之后的最多 `limit` 条，JSON（[`spectra::logs::LogPage`]），见 include/spectra.h。
+/// 进程里最近的日志，`since` 之后的最多 `limit` 条，JSON（[`scepter::logs::LogPage`]），见 include/scepter.h。
 ///
 /// # Safety
 /// `err` 为 NULL 或可写。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn spectra_logs(
+pub unsafe extern "C" fn scepter_logs(
     since: u64,
     limit: u32,
     err: *mut *mut c_char,
@@ -145,7 +145,7 @@ pub unsafe extern "C" fn spectra_logs(
     let result = guard(|| {
         if FILTER.get().is_none() {
             anyhow::bail!(
-                "日志缓冲没有装上（还没调用过 spectra_set_logger，或者进程里已经有别的 tracing subscriber）"
+                "日志缓冲没有装上（还没调用过 scepter_set_logger，或者进程里已经有别的 tracing subscriber）"
             );
         }
         let page = LOGS.read(since, limit as usize, LOG_PAGE_BYTES);
@@ -159,8 +159,8 @@ pub unsafe extern "C" fn spectra_logs(
 
 /// Apple 的 NE 里的默认值：utun 超过 4064（4096 减 utun 的 32 字节头部空间）会变慢，sing-box 在 NE 里也用它
 /// （iOS 上实测，macOS 上待验证）。`memory_limited` 时用内存受限环境的 limits（iOS 的 NE 约 50 MB）。
-fn ne_defaults(memory_limited: bool) -> spectra::Defaults {
-    let defaults = spectra::Defaults::default().with_tun_mtu(4064);
+fn ne_defaults(memory_limited: bool) -> scepter::Defaults {
+    let defaults = scepter::Defaults::default().with_tun_mtu(4064);
     if memory_limited {
         defaults.with_constrained_limits()
     } else {
@@ -170,32 +170,32 @@ fn ne_defaults(memory_limited: bool) -> spectra::Defaults {
 
 /// 这个宿主上配置里没写的项用什么值。平台差异只在这里选（docs/design/platform.md「宿主接口」）：
 /// macOS 的 NE 没有 iOS 那样的内存上限，先用普通的 limits。
-fn parse_config(text: &str) -> anyhow::Result<spectra::Config> {
-    spectra::Config::parse_with(text, &ne_defaults(cfg!(target_os = "ios")))
+fn parse_config(text: &str) -> anyhow::Result<scepter::Config> {
+    scepter::Config::parse_with(text, &ne_defaults(cfg!(target_os = "ios")))
 }
 
 /// 同 [`parse_config`]，再带上资源目录（规则集的 `path` 相对它，docs/design/rule-set.md 第 6 节），NULL 时没有。
-fn parse_config_in(text: &str, resource_dir: Option<&str>) -> anyhow::Result<spectra::Config> {
+fn parse_config_in(text: &str, resource_dir: Option<&str>) -> anyhow::Result<scepter::Config> {
     let mut defaults = ne_defaults(cfg!(target_os = "ios"));
     if let Some(dir) = resource_dir {
         defaults = defaults.with_resource_dir(dir);
     }
-    spectra::Config::parse_with(text, &defaults)
+    scepter::Config::parse_with(text, &defaults)
 }
 
 /// 宿主保存的分组选择，启动和离线预览共用。坏了当作没有（docs/design/groups.md 第 7 节），不让内核起不来。
-fn parse_selections(text: Option<&str>) -> spectra::Selections {
+fn parse_selections(text: Option<&str>) -> scepter::Selections {
     let Some(text) = text else {
-        return spectra::Selections::new();
+        return scepter::Selections::new();
     };
     serde_json::from_str(text).unwrap_or_else(|e| {
         tracing::warn!("保存的分组选择格式不对，忽略: {e}");
-        spectra::Selections::new()
+        scepter::Selections::new()
     })
 }
 
 /// 宿主保存的出站模式，启动和离线预览共用。NULL 是没保存过；认不出来当作没有（同分组选择），用配置的。
-fn parse_mode(text: Option<&str>) -> Option<spectra::Mode> {
+fn parse_mode(text: Option<&str>) -> Option<scepter::Mode> {
     text?
         .parse()
         .inspect_err(|e| tracing::warn!("保存的出站模式不对，用配置的: {e}"))
@@ -204,13 +204,13 @@ fn parse_mode(text: Option<&str>) -> Option<spectra::Mode> {
 
 // ---------- 离线预览 ----------
 
-/// 不需要实例：从配置和保存的选择算出各分组启动时的状态，见 include/spectra.h 和
-/// [`spectra::Config::preview_groups`]。App 在隧道没运行时调用（docs/design/groups.md 7.1）。
+/// 不需要实例：从配置和保存的选择算出各分组启动时的状态，见 include/scepter.h 和
+/// [`scepter::Config::preview_groups`]。App 在隧道没运行时调用（docs/design/groups.md 7.1）。
 ///
 /// # Safety
 /// `config` 指向 NUL 结尾的字符串；`selections` 为 NULL 或指向 NUL 结尾的字符串；`err` 为 NULL 或可写。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn spectra_config_groups(
+pub unsafe extern "C" fn scepter_config_groups(
     config: *const c_char,
     selections: *const c_char,
     err: *mut *mut c_char,
@@ -228,12 +228,12 @@ pub unsafe extern "C" fn spectra_config_groups(
     unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
 }
 
-/// 不需要实例：启动时的出站模式和它的两个目标，见 include/spectra.h 和 [`spectra::Config::preview_mode`]。
+/// 不需要实例：启动时的出站模式和它的两个目标，见 include/scepter.h 和 [`scepter::Config::preview_mode`]。
 ///
 /// # Safety
 /// `config` 指向 NUL 结尾的字符串；`mode` 为 NULL 或指向 NUL 结尾的字符串；`err` 为 NULL 或可写。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn spectra_config_mode(
+pub unsafe extern "C" fn scepter_config_mode(
     config: *const c_char,
     mode: *const c_char,
     err: *mut *mut c_char,
@@ -255,7 +255,7 @@ pub unsafe extern "C" fn spectra_config_mode(
 /// # Safety
 /// `config` 指向 NUL 结尾的字符串；`resource_dir` 为 NULL 或指向 NUL 结尾的字符串；`err` 为 NULL 或可写。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn spectra_tun_settings(
+pub unsafe extern "C" fn scepter_tun_settings(
     config: *const c_char,
     resource_dir: *const c_char,
     err: *mut *mut c_char,
@@ -301,8 +301,8 @@ pub unsafe extern "C" fn spectra_tun_settings(
 /// `err` 为 NULL 或可写。
 #[cfg(target_vendor = "apple")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn spectra_find_utun(err: *mut *mut c_char) -> i32 {
-    let result = guard(|| spectra::find_utun().context("查找 utun 网卡失败"));
+pub unsafe extern "C" fn scepter_find_utun(err: *mut *mut c_char) -> i32 {
+    let result = guard(|| scepter::find_utun().context("查找 utun 网卡失败"));
     // SAFETY: 调用方保证
     unsafe { finish(result, err) }.unwrap_or(-1)
 }
@@ -330,7 +330,7 @@ mod instance {
     pub struct Instance {
         runtime: Runtime,
         /// 查看、切换分组。内核本身被移进了等待它结束的任务里。
-        control: spectra::Control,
+        control: scepter::Control,
         /// 发送（或者 drop）就让内核停下。
         stop: oneshot::Sender<()>,
         /// 内核停干净后收到。
@@ -357,7 +357,7 @@ mod instance {
     /// `tun_fd` 是打开的 fd，调用期间有效；`err` 为 NULL 或可写；
     /// `exit_ctx` 由调用方保证在 `on_exit` 调用期间可用。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn spectra_start(
+    pub unsafe extern "C" fn scepter_start(
         config: *const c_char,
         resource_dir: *const c_char,
         selections: *const c_char,
@@ -382,7 +382,7 @@ mod instance {
             let mode = parse_mode(unsafe { opt_str(mode) }?);
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
-                .thread_name("spectra")
+                .thread_name("scepter")
                 .enable_all()
                 .build()
                 .context("创建 tokio 运行时失败")?;
@@ -391,7 +391,7 @@ mod instance {
             }
             // SAFETY: 调用方保证 fd 在调用期间打开；内核只在启动时复制它
             let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(tun_fd) };
-            let instance = runtime.block_on(spectra::Instance::start_hosted(
+            let instance = runtime.block_on(scepter::Instance::start_hosted(
                 config,
                 fd,
                 &selections,
@@ -433,15 +433,15 @@ mod instance {
         unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
     }
 
-    /// 所有分组的状态，JSON 数组，内层的分组在前。只读内存，不等网络。格式见 `include/spectra.h`。
+    /// 所有分组的状态，JSON 数组，内层的分组在前。只读内存，不等网络。格式见 `include/scepter.h`。
     ///
     /// # Safety
-    /// `instance` 是 [`spectra_start`] 返回的、还没 stop 过的句柄。同一个句柄上的这些函数（`spectra_groups`、
-    /// `spectra_select`、`spectra_probe`、`spectra_connections`……）和 `spectra_stop` 由调用方串行，
-    /// `spectra_stop` 之后句柄失效。
+    /// `instance` 是 [`scepter_start`] 返回的、还没 stop 过的句柄。同一个句柄上的这些函数（`scepter_groups`、
+    /// `scepter_select`、`scepter_probe`、`scepter_connections`……）和 `scepter_stop` 由调用方串行，
+    /// `scepter_stop` 之后句柄失效。
     /// `err` 为 NULL 或可写。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn spectra_groups(
+    pub unsafe extern "C" fn scepter_groups(
         instance: *const Instance,
         err: *mut *mut c_char,
     ) -> *mut c_char {
@@ -455,12 +455,12 @@ mod instance {
         unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
     }
 
-    /// 默认网络换了，见 include/spectra.h 和 [`spectra::Control::network_changed`]。
+    /// 默认网络换了，见 include/scepter.h 和 [`scepter::Control::network_changed`]。
     ///
     /// # Safety
-    /// 同 [`spectra_groups`]。
+    /// 同 [`scepter_groups`]。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn spectra_network_changed(instance: *const Instance) {
+    pub unsafe extern "C" fn scepter_network_changed(instance: *const Instance) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: 调用方保证
             if let Some(instance) = unsafe { instance.as_ref() } {
@@ -469,12 +469,12 @@ mod instance {
         }));
     }
 
-    /// 内核各项资源此刻的用量，JSON（[`spectra::Stats`]），见 include/spectra.h。
+    /// 内核各项资源此刻的用量，JSON（[`scepter::Stats`]），见 include/scepter.h。
     ///
     /// # Safety
-    /// 同 [`spectra_groups`]。
+    /// 同 [`scepter_groups`]。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn spectra_stats(
+    pub unsafe extern "C" fn scepter_stats(
         instance: *const Instance,
         err: *mut *mut c_char,
     ) -> *mut c_char {
@@ -488,12 +488,12 @@ mod instance {
         unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
     }
 
-    /// 连接表里 `since` 之后的变化，JSON（[`spectra::ConnectionPage`]），见 include/spectra.h。只读内存。
+    /// 连接表里 `since` 之后的变化，JSON（[`scepter::ConnectionPage`]），见 include/scepter.h。只读内存。
     ///
     /// # Safety
-    /// 同 [`spectra_groups`]。
+    /// 同 [`scepter_groups`]。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn spectra_connections(
+    pub unsafe extern "C" fn scepter_connections(
         instance: *const Instance,
         since: u64,
         limit: u32,
@@ -516,9 +516,9 @@ mod instance {
     /// 受理不等于已经关闭。
     ///
     /// # Safety
-    /// 同 [`spectra_groups`]。
+    /// 同 [`scepter_groups`]。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn spectra_close_connection(instance: *const Instance, id: u64) -> i32 {
+    pub unsafe extern "C" fn scepter_close_connection(instance: *const Instance, id: u64) -> i32 {
         catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: 调用方保证
             match unsafe { instance.as_ref() } {
@@ -532,9 +532,9 @@ mod instance {
     /// 请求关闭现在所有的连接，返回受理了几条；`instance` 为 NULL 返回 -1。
     ///
     /// # Safety
-    /// 同 [`spectra_groups`]。
+    /// 同 [`scepter_groups`]。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn spectra_close_all_connections(instance: *const Instance) -> i64 {
+    pub unsafe extern "C" fn scepter_close_all_connections(instance: *const Instance) -> i64 {
         catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: 调用方保证
             match unsafe { instance.as_ref() } {
@@ -546,12 +546,12 @@ mod instance {
     }
 
     /// 把 selector 分组 `group` 切换到它的直接成员 `member`。成功返回 0，失败返回 -1。只写内存，不等网络。
-    /// 之后的连接用新选择，已有的不受影响。内核不保存选择，App 要自己记下来，下次传给 [`spectra_start`]。
+    /// 之后的连接用新选择，已有的不受影响。内核不保存选择，App 要自己记下来，下次传给 [`scepter_start`]。
     ///
     /// # Safety
-    /// 同 [`spectra_groups`]；`group`、`member` 指向 NUL 结尾的字符串。
+    /// 同 [`scepter_groups`]；`group`、`member` 指向 NUL 结尾的字符串。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn spectra_select(
+    pub unsafe extern "C" fn scepter_select(
         instance: *const Instance,
         group: *const c_char,
         member: *const c_char,
@@ -571,12 +571,12 @@ mod instance {
         unsafe { finish(result, err) }.unwrap_or(-1)
     }
 
-    /// 现在的出站模式和两个目标，JSON（[`spectra::ModeInfo`]），见 include/spectra.h。只读内存。
+    /// 现在的出站模式和两个目标，JSON（[`scepter::ModeInfo`]），见 include/scepter.h。只读内存。
     ///
     /// # Safety
-    /// 同 [`spectra_groups`]。
+    /// 同 [`scepter_groups`]。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn spectra_mode(
+    pub unsafe extern "C" fn scepter_mode(
         instance: *const Instance,
         err: *mut *mut c_char,
     ) -> *mut c_char {
@@ -591,12 +591,12 @@ mod instance {
     }
 
     /// 切换出站模式（`rule`、`global`、`direct`）。成功返回 0，失败返回 -1。只写内存。
-    /// 内核不保存模式，App 要自己记下来，下次传给 [`spectra_start`]。
+    /// 内核不保存模式，App 要自己记下来，下次传给 [`scepter_start`]。
     ///
     /// # Safety
-    /// 同 [`spectra_groups`]；`mode` 指向 NUL 结尾的字符串。
+    /// 同 [`scepter_groups`]；`mode` 指向 NUL 结尾的字符串。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn spectra_set_mode(
+    pub unsafe extern "C" fn scepter_set_mode(
         instance: *const Instance,
         mode: *const c_char,
         err: *mut *mut c_char,
@@ -617,9 +617,9 @@ mod instance {
     /// 失败返回 -1，`done` 不调。见头文件。
     ///
     /// # Safety
-    /// 同 [`spectra_groups`]；`group` 指向 NUL 结尾的字符串；`ctx` 由调用方保证在 `done` 调用之前可用。
+    /// 同 [`scepter_groups`]；`group` 指向 NUL 结尾的字符串；`ctx` 由调用方保证在 `done` 调用之前可用。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn spectra_probe(
+    pub unsafe extern "C" fn scepter_probe(
         instance: *const Instance,
         group: *const c_char,
         done: Option<ProbeFn>,
@@ -643,13 +643,13 @@ mod instance {
     }
 
     /// # Safety
-    /// `instance` 是 [`spectra_start`] 返回的、还没 stop 过的句柄，或者 NULL。不能在内核的线程上调用（比如 on_exit 里）。
+    /// `instance` 是 [`scepter_start`] 返回的、还没 stop 过的句柄，或者 NULL。不能在内核的线程上调用（比如 on_exit 里）。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn spectra_stop(instance: *mut Instance) {
+    pub unsafe extern "C" fn scepter_stop(instance: *mut Instance) {
         if instance.is_null() {
             return;
         }
-        // SAFETY: 调用方保证是 spectra_start 返回的、只 stop 一次
+        // SAFETY: 调用方保证是 scepter_start 返回的、只 stop 一次
         let instance = unsafe { Box::from_raw(instance) };
         let _ = catch_unwind(AssertUnwindSafe(move || {
             let Instance {
@@ -671,7 +671,7 @@ mod instance {
 /// # Safety
 /// `s` 是本库返回的字符串，或者 NULL。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn spectra_string_free(s: *mut c_char) {
+pub unsafe extern "C" fn scepter_string_free(s: *mut c_char) {
     if !s.is_null() {
         // SAFETY: 调用方保证是 CString::into_raw 得来的
         drop(unsafe { CString::from_raw(s) });
@@ -752,7 +752,7 @@ route: { final: direct }";
     #[test]
     fn ios_sample_config() {
         let text = include_str!("../../apple/config-ios.yaml");
-        let config = spectra::Config::parse_with(text, &ne_defaults(true)).unwrap();
+        let config = scepter::Config::parse_with(text, &ne_defaults(true)).unwrap();
         assert_eq!(config.limits.udp_mappings, 512, "iOS 上是受限环境的 limits");
         let tun = config.hosted_tun().unwrap();
         assert_eq!(tun.mtu, 4064);
@@ -762,14 +762,14 @@ route: { final: direct }";
             vec!["172.19.0.2".parse::<std::net::IpAddr>().unwrap()]
         );
         // macOS 的 NE：mtu 一样，limits 和桌面一样
-        let config = spectra::Config::parse_with(text, &ne_defaults(false)).unwrap();
+        let config = scepter::Config::parse_with(text, &ne_defaults(false)).unwrap();
         assert_eq!(config.limits.udp_mappings, 1024);
     }
 
     fn take(s: *mut c_char) -> String {
         assert!(!s.is_null());
         let text = unsafe { CStr::from_ptr(s) }.to_str().unwrap().to_string();
-        unsafe { spectra_string_free(s) };
+        unsafe { scepter_string_free(s) };
         text
     }
 
@@ -777,7 +777,7 @@ route: { final: direct }";
     fn tun_settings() {
         let config = CString::new(CONFIG).unwrap();
         let mut err = ptr::dangling_mut::<c_char>();
-        let json = unsafe { spectra_tun_settings(config.as_ptr(), ptr::null(), &mut err) };
+        let json = unsafe { scepter_tun_settings(config.as_ptr(), ptr::null(), &mut err) };
         assert!(err.is_null(), "成功时清空 err");
         let json: serde_json::Value = serde_json::from_str(&take(json)).unwrap();
         assert_eq!(
@@ -796,19 +796,19 @@ route: { final: direct }";
         );
 
         let bad = CString::new(CONFIG.replace("auto-route: true", "strict-route: true")).unwrap();
-        let json = unsafe { spectra_tun_settings(bad.as_ptr(), ptr::null(), &mut err) };
+        let json = unsafe { scepter_tun_settings(bad.as_ptr(), ptr::null(), &mut err) };
         assert!(json.is_null());
         assert!(take(err).contains("strict-route"));
         // err 为 NULL 时不写
         assert!(
-            unsafe { spectra_tun_settings(ptr::null(), ptr::null(), ptr::null_mut()) }.is_null()
+            unsafe { scepter_tun_settings(ptr::null(), ptr::null(), ptr::null_mut()) }.is_null()
         );
     }
 
     /// 规则集的 path 相对传进来的资源目录；没传时只能用 inline。
     #[test]
     fn tun_settings_resource_dir() {
-        let dir = std::env::temp_dir().join(format!("spectra-ffi-rules-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("scepter-ffi-rules-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.yaml"), "rule-set-version: 1\nentries:\n  domain: a.test\n").unwrap();
         let text = CONFIG.replace(
@@ -818,10 +818,10 @@ route: { final: direct }";
         let config = CString::new(text).unwrap();
         let root = CString::new(dir.to_str().unwrap()).unwrap();
         let mut err = ptr::null_mut();
-        let json = unsafe { spectra_tun_settings(config.as_ptr(), root.as_ptr(), &mut err) };
+        let json = unsafe { scepter_tun_settings(config.as_ptr(), root.as_ptr(), &mut err) };
         assert!(err.is_null());
         take(json);
-        let json = unsafe { spectra_tun_settings(config.as_ptr(), ptr::null(), &mut err) };
+        let json = unsafe { scepter_tun_settings(config.as_ptr(), ptr::null(), &mut err) };
         assert!(json.is_null());
         assert!(take(err).contains("只能用 inline"));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -842,7 +842,7 @@ route: { final: proxy }";
             let selections = selections.map(|s| CString::new(s).unwrap());
             let selections = selections.as_ref().map_or(ptr::null(), |s| s.as_ptr());
             let mut err = ptr::dangling_mut::<c_char>();
-            let json = unsafe { spectra_config_groups(config.as_ptr(), selections, &mut err) };
+            let json = unsafe { scepter_config_groups(config.as_ptr(), selections, &mut err) };
             assert!(err.is_null(), "成功时清空 err");
             serde_json::from_str::<serde_json::Value>(&take(json)).unwrap()
         };
@@ -866,21 +866,21 @@ route: { final: proxy }";
 
         let bad = CString::new(text.replace("[auto, direct]", "[auto, nowhere]")).unwrap();
         let mut err = ptr::null_mut();
-        assert!(unsafe { spectra_config_groups(bad.as_ptr(), ptr::null(), &mut err) }.is_null());
+        assert!(unsafe { scepter_config_groups(bad.as_ptr(), ptr::null(), &mut err) }.is_null());
         assert!(take(err).contains("nowhere"));
         assert!(
-            unsafe { spectra_config_groups(ptr::null(), ptr::null(), ptr::null_mut()) }.is_null()
+            unsafe { scepter_config_groups(ptr::null(), ptr::null(), ptr::null_mut()) }.is_null()
         );
     }
 
     #[cfg(target_vendor = "apple")]
     #[test]
     fn start_bad_fd() {
-        use super::instance::{spectra_start, spectra_stop};
+        use super::instance::{scepter_start, scepter_stop};
         let config = CString::new(CONFIG).unwrap();
         let mut err = ptr::null_mut();
         let instance = unsafe {
-            spectra_start(
+            scepter_start(
                 config.as_ptr(),
                 ptr::null(),
                 ptr::null(),
@@ -893,14 +893,14 @@ route: { final: proxy }";
         };
         assert!(instance.is_null());
         assert!(take(err).contains("tun_fd -1"));
-        unsafe { spectra_stop(ptr::null_mut()) };
+        unsafe { scepter_stop(ptr::null_mut()) };
     }
 
     /// 保存的选择坏了不影响启动；NULL 句柄报错而不是崩溃。
     #[cfg(target_vendor = "apple")]
     #[test]
     fn groups_api() {
-        use super::instance::{spectra_groups, spectra_select};
+        use super::instance::{scepter_groups, scepter_select};
         assert!(parse_selections(None).is_empty());
         assert!(parse_selections(Some("not json")).is_empty());
         assert!(parse_selections(Some("[1]")).is_empty());
@@ -908,20 +908,20 @@ route: { final: proxy }";
         assert_eq!(selections["proxy"], "hk");
 
         let mut err = ptr::null_mut();
-        assert!(unsafe { spectra_groups(ptr::null(), &mut err) }.is_null());
+        assert!(unsafe { scepter_groups(ptr::null(), &mut err) }.is_null());
         assert!(take(err).contains("NULL"));
         let (group, member) = (CString::new("proxy").unwrap(), CString::new("hk").unwrap());
         let result =
-            unsafe { spectra_select(ptr::null(), group.as_ptr(), member.as_ptr(), &mut err) };
+            unsafe { scepter_select(ptr::null(), group.as_ptr(), member.as_ptr(), &mut err) };
         assert_eq!(result, -1);
         assert!(take(err).contains("NULL"));
         use super::instance::{
-            spectra_close_all_connections, spectra_close_connection, spectra_connections,
+            scepter_close_all_connections, scepter_close_connection, scepter_connections,
         };
-        assert!(unsafe { spectra_connections(ptr::null(), 0, 10, true, &mut err) }.is_null());
+        assert!(unsafe { scepter_connections(ptr::null(), 0, 10, true, &mut err) }.is_null());
         assert!(take(err).contains("NULL"));
-        assert_eq!(unsafe { spectra_close_connection(ptr::null(), 1) }, -1);
-        assert_eq!(unsafe { spectra_close_all_connections(ptr::null()) }, -1);
+        assert_eq!(unsafe { scepter_close_connection(ptr::null(), 1) }, -1);
+        assert_eq!(unsafe { scepter_close_all_connections(ptr::null()) }, -1);
     }
 
     /// 装上日志后：缓冲里有全部日志，回调只收够级别的；游标接着读。
@@ -935,14 +935,14 @@ route: { final: proxy }";
         let seen: &Mutex<Vec<(i32, String)>> = Box::leak(Box::new(Mutex::new(Vec::new())));
         let filter = CString::new("info").unwrap();
         let ctx = seen as *const _ as *mut c_void;
-        unsafe { spectra_set_logger(Some(collect), ctx, filter.as_ptr(), 2) };
+        unsafe { scepter_set_logger(Some(collect), ctx, filter.as_ptr(), 2) };
         tracing::info!("logs_api 一条 info");
         tracing::warn!("logs_api 一条 warn");
         tracing::debug!("logs_api 过滤掉的 debug");
 
         let mut err = ptr::null_mut();
         let page: serde_json::Value =
-            serde_json::from_str(&take(unsafe { spectra_logs(0, 1000, &mut err) })).unwrap();
+            serde_json::from_str(&take(unsafe { scepter_logs(0, 1000, &mut err) })).unwrap();
         let mine: Vec<&str> = page["records"]
             .as_array()
             .unwrap()
@@ -953,7 +953,7 @@ route: { final: proxy }";
         assert_eq!(mine, ["logs_api 一条 info", "logs_api 一条 warn"]);
         let next = page["next"].as_u64().unwrap();
         let later: serde_json::Value =
-            serde_json::from_str(&take(unsafe { spectra_logs(next, 1000, &mut err) })).unwrap();
+            serde_json::from_str(&take(unsafe { scepter_logs(next, 1000, &mut err) })).unwrap();
         assert!(
             !later["records"]
                 .as_array()
@@ -962,7 +962,7 @@ route: { final: proxy }";
                 .any(|r| r["message"].as_str().unwrap().starts_with("logs_api"))
         );
 
-        unsafe { spectra_set_logger(None, ptr::null_mut(), ptr::null(), 0) };
+        unsafe { scepter_set_logger(None, ptr::null_mut(), ptr::null(), 0) };
         let got = seen.lock().unwrap();
         let mine: Vec<_> = got
             .iter()
@@ -979,7 +979,7 @@ route: { final: proxy }";
     #[test]
     fn find_utun_without_ne() {
         let mut err = ptr::null_mut();
-        assert_eq!(unsafe { spectra_find_utun(&mut err) }, -1);
+        assert_eq!(unsafe { scepter_find_utun(&mut err) }, -1);
         assert!(take(err).contains("utun"));
     }
 }

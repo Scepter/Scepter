@@ -23,21 +23,21 @@ struct TunnelSettings: Decodable {
     static func parse(_ config: String) throws -> TunnelSettings {
         var error: UnsafeMutablePointer<CChar>?
         let resources = try AppGroup.directory().path
-        guard let json = spectra_tun_settings(config, resources, &error) else {
+        guard let json = scepter_tun_settings(config, resources, &error) else {
             throw rustFailure("解析配置", error)
         }
-        defer { spectra_string_free(json) }
+        defer { scepter_string_free(json) }
         return try JSONDecoder().decode(Self.self, from: Data(bytes: json, count: strlen(json)))
     }
 
     private static func ipv4Mask(_ prefix: Int) throws -> String {
-        guard (0...32).contains(prefix) else { throw spectraError("无效的 IPv4 前缀 /\(prefix)") }
+        guard (0...32).contains(prefix) else { throw scepterError("无效的 IPv4 前缀 /\(prefix)") }
         let mask = prefix == 0 ? 0 : UInt32.max << (32 - prefix)
         return [24, 16, 8, 0].map { String((mask >> $0) & 255) }.joined(separator: ".")
     }
 
     private static func ipv6Prefix(_ prefix: Int) throws -> NSNumber {
-        guard (0...128).contains(prefix) else { throw spectraError("无效的 IPv6 前缀 /\(prefix)") }
+        guard (0...128).contains(prefix) else { throw scepterError("无效的 IPv6 前缀 /\(prefix)") }
         return NSNumber(value: prefix)
     }
 

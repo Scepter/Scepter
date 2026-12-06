@@ -1,6 +1,6 @@
 import Network
 
-/// 默认网络换了时通知一次（docs/design/platform.md「宿主接口」），由调用方转给内核（spectra_network_changed）。
+/// 默认网络换了时通知一次（docs/design/platform.md「宿主接口」），由调用方转给内核（scepter_network_changed）。
 ///
 /// 和桌面上内核自己的监控一样，只看默认网卡：`NWPath.availableInterfaces` 按系统的偏好排序，
 /// 取第一个物理网卡（Wi-Fi、蜂窝、有线），按它的 index 判断换没换。第一次读到只记下来不通知；

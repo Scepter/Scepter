@@ -1613,6 +1613,68 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "scepter"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "base64 0.22.1",
+ "boring",
+ "boring-sys",
+ "boringtun",
+ "brotli",
+ "brotli-decompressor 6.4.1",
+ "bytes",
+ "etherparse",
+ "foreign-types",
+ "futures-util",
+ "getifaddrs",
+ "getrandom 0.4.3",
+ "httparse",
+ "ipnet",
+ "libc",
+ "netlink-packet-core 0.9.0",
+ "netlink-packet-route 0.33.0",
+ "netlink-sys",
+ "rcgen",
+ "regex",
+ "route_manager",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha1",
+ "sha2",
+ "smoltcp",
+ "socket2",
+ "tokio",
+ "tokio-boring",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "tun-rs",
+ "webpki-root-certs",
+ "webpki-roots",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "scepter-ffi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ipnet",
+ "scepter",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1767,68 +1829,6 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "spectra"
-version = "0.1.0"
-dependencies = [
- "aho-corasick",
- "anyhow",
- "base64 0.22.1",
- "boring",
- "boring-sys",
- "boringtun",
- "brotli",
- "brotli-decompressor 6.4.1",
- "bytes",
- "etherparse",
- "foreign-types",
- "futures-util",
- "getifaddrs",
- "getrandom 0.4.3",
- "httparse",
- "ipnet",
- "libc",
- "netlink-packet-core 0.9.0",
- "netlink-packet-route 0.33.0",
- "netlink-sys",
- "rcgen",
- "regex",
- "route_manager",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha1",
- "sha2",
- "smoltcp",
- "socket2",
- "tokio",
- "tokio-boring",
- "tokio-rustls",
- "tokio-tungstenite",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "tun-rs",
- "webpki-root-certs",
- "webpki-roots",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "spectra-ffi"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ipnet",
- "serde_json",
- "spectra",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

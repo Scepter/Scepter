@@ -3,7 +3,7 @@ import Foundation
 
 /// 性能测试用（只在 Bench 构建配置里编译，见 apple/bench/README.md）：共享目录里有 `perf.json`
 /// （`{"interval": 秒数}`）时，隧道运行期间按这个间隔采样一次，每次一行 JSON 追加到 `stats.jsonl`：
-/// `{"t": Unix 毫秒, "pid": 扩展进程, "kernel": spectra_stats 的结果, "process": ProcessMetrics}`。
+/// `{"t": Unix 毫秒, "pid": 扩展进程, "kernel": scepter_stats 的结果, "process": ProcessMetrics}`。
 /// 分析时只在同一个进程的采样之间做差。`log` 可以改内核的日志过滤规则（比如 `warn`），测日志本身的开销。
 struct PerfSettings: Decodable {
     static let file = "perf.json"
@@ -25,7 +25,7 @@ final class StatsSampler {
     private let timer: DispatchSourceTimer
     private let output: FileHandle
 
-    /// `kernel` 在 `queue` 上调用（和内核句柄的其他调用串行），返回 `spectra_stats` 的 JSON。
+    /// `kernel` 在 `queue` 上调用（和内核句柄的其他调用串行），返回 `scepter_stats` 的 JSON。
     /// 打不开输出文件时返回 nil；之后写入失败时停止采样，原因交给 `failed`（也在 `queue` 上）。
     init?(settings: PerfSettings, queue: DispatchQueue, kernel: @escaping () -> String?,
           failed: @escaping (String) -> Void) {

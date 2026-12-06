@@ -1162,7 +1162,7 @@ mod tests {
     /// 原文合计按剩下的额度读；出错时带着来源。
     #[test]
     fn source_budget_and_origin() {
-        let dir = std::env::temp_dir().join(format!("spectra-ruleset-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("scepter-ruleset-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let big = doc(&[&format!("domain-keyword {}", "k".repeat(100))]);
         std::fs::write(dir.join("a.yaml"), &big).unwrap();

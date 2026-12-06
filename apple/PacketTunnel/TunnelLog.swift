@@ -24,7 +24,7 @@ final class TunnelLog {
     /// 一条日志最长这么多字节，超出的截掉。
     private static let lineLimit = 16 << 10
 
-    private let queue = DispatchQueue(label: "com.zayrick.spectra.log", qos: .utility)
+    private let queue = DispatchQueue(label: "com.zayrick.scepter.log", qos: .utility)
     private let system = OSLog(subsystem: AppGroup.providerID, category: "tunnel")
     private let file = Result { try AppGroup.file(AppGroup.logFile) }
     private let timestamp = ISO8601DateFormatter()
@@ -43,7 +43,7 @@ final class TunnelLog {
 
     func install(filter: String? = nil) {
         // shared 在扩展进程内常驻。替换或清除回调时 Rust 会等待正在执行的回调返回。
-        spectra_set_logger(rustLog, Unmanaged.passUnretained(self).toOpaque(), filter, SPECTRA_LOG_WARN)
+        scepter_set_logger(rustLog, Unmanaged.passUnretained(self).toOpaque(), filter, SCEPTER_LOG_WARN)
     }
 
     func write(_ level: Int32, _ message: String) {
@@ -95,15 +95,15 @@ final class TunnelLog {
         for (date, level, message, _) in lines {
             let label: String
             switch level {
-            case SPECTRA_LOG_ERROR: label = "ERROR"
-            case SPECTRA_LOG_WARN:  label = "WARN"
-            case SPECTRA_LOG_DEBUG: label = "DEBUG"
-            case SPECTRA_LOG_TRACE: label = "TRACE"
+            case SCEPTER_LOG_ERROR: label = "ERROR"
+            case SCEPTER_LOG_WARN:  label = "WARN"
+            case SCEPTER_LOG_DEBUG: label = "DEBUG"
+            case SCEPTER_LOG_TRACE: label = "TRACE"
             default:                label = "INFO"
             }
             let line = "\(timestamp.string(from: date)) [\(label)] \(message)"
-            if level == SPECTRA_LOG_ERROR || level == SPECTRA_LOG_WARN {
-                os_log("%{public}@", log: system, type: level == SPECTRA_LOG_ERROR ? .error : .default, line)
+            if level == SCEPTER_LOG_ERROR || level == SCEPTER_LOG_WARN {
+                os_log("%{public}@", log: system, type: level == SCEPTER_LOG_ERROR ? .error : .default, line)
             }
             data.append(contentsOf: line.utf8)
             data.append(0x0A)

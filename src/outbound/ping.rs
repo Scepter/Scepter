@@ -580,12 +580,12 @@ mod unix {
                 budget: budget(),
             };
             let v4: IpAddr = Ipv4Addr::LOCALHOST.into();
-            if let Err(e) = pinger.send(v4, b"spectra-a", reply(1, 1)) {
+            if let Err(e) = pinger.send(v4, b"scepter-a", reply(1, 1)) {
                 eprintln!("跳过：{e}");
                 return;
             }
-            pinger.send(v4, b"spectra-b", reply(1, 2)).unwrap();
-            other.send(v4, b"spectra-c", reply(2, 3)).unwrap();
+            pinger.send(v4, b"scepter-b", reply(1, 2)).unwrap();
+            other.send(v4, b"scepter-c", reply(2, 3)).unwrap();
             let mut got = Vec::new();
             for _ in 0..3 {
                 let r = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -598,9 +598,9 @@ mod unix {
             assert_eq!(
                 got,
                 vec![
-                    (1, 1, b"spectra-a".to_vec()),
-                    (1, 2, b"spectra-b".to_vec()),
-                    (2, 3, b"spectra-c".to_vec())
+                    (1, 1, b"scepter-a".to_vec()),
+                    (1, 2, b"scepter-b".to_vec()),
+                    (2, 3, b"scepter-c".to_vec())
                 ]
             );
 

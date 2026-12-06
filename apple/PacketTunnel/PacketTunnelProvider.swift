@@ -40,7 +40,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         case running(Unmanaged<TunnelRun>, OpaquePointer, RunInfo)
     }
 
-    private let queue = DispatchQueue(label: "com.zayrick.spectra.tunnel.lifecycle", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.zayrick.scepter.tunnel.lifecycle", qos: .userInitiated)
     private let log = TunnelLog.shared
     /// 这个扩展进程的身份：日志缓冲属于进程，App 靠它知道游标还能不能接着用（TunnelResult.logs）。
     private static let process = UUID()
@@ -60,8 +60,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         queue.async { [self] in
             guard case .idle = self.state else {
-                let error = spectraError("隧道已在启动或运行中")
-                self.log.write(SPECTRA_LOG_ERROR, error.localizedDescription)
+                let error = scepterError("隧道已在启动或运行中")
+                self.log.write(SCEPTER_LOG_ERROR, error.localizedDescription)
                 completionHandler(error)
                 return
             }
@@ -78,7 +78,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.log.install()
                 #endif
                 let settings = try TunnelSettings.parse(config).networkSettings()
-                for problem in inputs.saved.problems.all { self.log.write(SPECTRA_LOG_WARN, problem) }
+                for problem in inputs.saved.problems.all { self.log.write(SCEPTER_LOG_WARN, problem) }
                 let saved = inputs.saved
                 let digest = configDigest(inputs.config)
                 self.setTunnelNetworkSettings(settings) { [weak self, weak run] error in
@@ -92,7 +92,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 // 系统若一直没有回调，让这次启动也能以可诊断的错误结束。
                 self.queue.asyncAfter(deadline: .now() + 30) { [weak self, weak run] in
                     guard let run else { return }
-                    self?.failStart(run, error: spectraError("等待系统应用隧道网络设置超时（30 秒）"))
+                    self?.failStart(run, error: scepterError("等待系统应用隧道网络设置超时（30 秒）"))
                 }
             } catch {
                 self.failStart(run, error: error)
@@ -105,15 +105,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) {
         guard case .starting(let current, let completion) = state, current === run else { return }
         do {
-            if let error { throw spectraError("应用隧道网络设置失败，\(error.localizedDescription)") }
+            if let error { throw scepterError("应用隧道网络设置失败，\(error.localizedDescription)") }
             var detail: UnsafeMutablePointer<CChar>?
-            let fd = spectra_find_utun(&detail)
+            let fd = scepter_find_utun(&detail)
             guard fd >= 0 else { throw rustFailure("查找 utun", detail) }
 
             let resources = try AppGroup.directory().path
             let context = Unmanaged.passRetained(run)
             // NE 持有原 fd。Rust 用 F_DUPFD_CLOEXEC 复制，并在停止时关闭自己的副本。
-            guard let instance = spectra_start(
+            guard let instance = scepter_start(
                 config, resources, saved.selectionsJSON, saved.mode?.rawValue, fd, rustExit, context.toOpaque(),
                 &detail
             ) else {
@@ -122,32 +122,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             state = .running(context, instance, RunInfo(id: UUID(), started: Date(), configDigest: digest))
             revision = 0
-            log.write(SPECTRA_LOG_INFO, "隧道已启动")
+            log.write(SCEPTER_LOG_INFO, "隧道已启动")
             network = DefaultNetworkMonitor(queue: queue) { [weak self, weak run] in
                 // 上一轮的监控迟到的回调不能重置这一轮的内核
                 guard let self, let run, case .running(let current, let instance, _) = self.state,
                       current.takeUnretainedValue() === run else { return }
-                self.log.write(SPECTRA_LOG_INFO, "默认网络换了，关掉已有的连接")
-                spectra_network_changed(instance)
+                self.log.write(SCEPTER_LOG_INFO, "默认网络换了，关掉已有的连接")
+                scepter_network_changed(instance)
             }
             #if BENCH
             if let perf = PerfSettings.load() {
                 sampler = StatsSampler(settings: perf, queue: queue) { [weak self] in
                     guard let self, case .running(_, let instance, _) = self.state else { return nil }
                     var detail: UnsafeMutablePointer<CChar>?
-                    guard let json = spectra_stats(instance, &detail) else {
-                        spectra_string_free(detail)
+                    guard let json = scepter_stats(instance, &detail) else {
+                        scepter_string_free(detail)
                         return nil
                     }
-                    defer { spectra_string_free(json) }
+                    defer { scepter_string_free(json) }
                     return String(cString: json)
                 } failed: { [weak self] reason in
-                    self?.log.write(SPECTRA_LOG_WARN, reason)
+                    self?.log.write(SCEPTER_LOG_WARN, reason)
                 }
                 if sampler != nil {
-                    log.write(SPECTRA_LOG_INFO, "性能采样已开启，每 \(perf.interval) 秒写一次 \(PerfSettings.output)")
+                    log.write(SCEPTER_LOG_INFO, "性能采样已开启，每 \(perf.interval) 秒写一次 \(PerfSettings.output)")
                 } else {
-                    log.write(SPECTRA_LOG_WARN, "性能采样没开起来：打不开 \(PerfSettings.output)")
+                    log.write(SCEPTER_LOG_WARN, "性能采样没开起来：打不开 \(PerfSettings.output)")
                 }
             }
             #endif
@@ -160,8 +160,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func failStart(_ run: TunnelRun, error: Error) {
         guard case .starting(let current, let completion) = state, current === run else { return }
         state = .idle
-        spectra_set_logger(nil, nil, nil, 0)
-        log.write(SPECTRA_LOG_ERROR, "启动失败，\(error.localizedDescription)")
+        scepter_set_logger(nil, nil, nil, 0)
+        log.write(SCEPTER_LOG_ERROR, "启动失败，\(error.localizedDescription)")
         log.flush()
         completion(error as NSError)
     }
@@ -175,31 +175,31 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         sampler?.stop()
         sampler = nil
         #endif
-        spectra_stop(instance)
-        // spectra_stop 会等待 on_exit 返回，之后才能释放传给 Rust 的上下文。
+        scepter_stop(instance)
+        // scepter_stop 会等待 on_exit 返回，之后才能释放传给 Rust 的上下文。
         context.release()
-        spectra_set_logger(nil, nil, nil, 0)
+        scepter_set_logger(nil, nil, nil, 0)
     }
 
     fileprivate func kernelExited(_ run: TunnelRun, message: String) {
-        // Rust 线程只投递消息。即使回调早于 spectra_start 返回，这里也会在句柄就位后执行。
+        // Rust 线程只投递消息。即使回调早于 scepter_start 返回，这里也会在句柄就位后执行。
         queue.async {
             guard case .running(let context, _, _) = self.state, context.takeUnretainedValue() === run else { return }
-            self.log.write(SPECTRA_LOG_ERROR, "内核退出，\(message)")
+            self.log.write(SCEPTER_LOG_ERROR, "内核退出，\(message)")
             self.stopKernel()
             self.log.flush()
-            self.cancelTunnelWithError(spectraError(message))
+            self.cancelTunnelWithError(scepterError(message))
         }
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-        // 和启动、停止在同一个串行队列上：spectra_groups / spectra_select 不能和 spectra_stop 同时调用。
+        // 和启动、停止在同一个串行队列上：scepter_groups / scepter_select 不能和 scepter_stop 同时调用。
         // 每条消息正好回复一次，出错也回复（docs/design/app-ipc.md 第 4 节）
         queue.async {
             // 先解最小信封：版本不同、正文解不开时也能带着 id 回复
             let envelope = try? JSONDecoder().decode(TunnelEnvelope.self, from: messageData)
             let fail = { (message: String) in
-                self.log.write(SPECTRA_LOG_WARN, "拒绝 App 的请求：\(message)")
+                self.log.write(SCEPTER_LOG_WARN, "拒绝 App 的请求：\(message)")
                 completionHandler?(Self.encode(TunnelReply(
                     id: envelope?.id ?? 0, result: .failure(TunnelFailure(.unsupported, message))
                 )))
@@ -220,7 +220,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 try self.handle(request, reply: reply)
             } catch let failure as TunnelFailure {
                 if failure.kind == .staleRun {
-                    self.log.write(SPECTRA_LOG_WARN, "拒绝 App 的请求 \(request.id)（\(request.command.name)）：\(failure.message)")
+                    self.log.write(SCEPTER_LOG_WARN, "拒绝 App 的请求 \(request.id)（\(request.command.name)）：\(failure.message)")
                 }
                 reply(.failure(failure))
             } catch {
@@ -237,7 +237,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func handle(_ request: TunnelRequest, reply: @escaping (TunnelResult) -> Void) throws {
         // 日志缓冲属于进程，不管内核在不在运行都能读（启动失败的日志也在里面）
         if case .logs(let since, let limit) = request.command {
-            let page: LogPage = try rustJSON("读日志") { spectra_logs(since, UInt32(clamping: min(limit, Self.logPage)), &$0) }
+            let page: LogPage = try rustJSON("读日志") { scepter_logs(since, UInt32(clamping: min(limit, Self.logPage)), &$0) }
             return reply(.logs(process: Self.process, page: page))
         }
         guard case .running(_, let instance, let run) = state else {
@@ -269,7 +269,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             let context = Unmanaged.passRetained(probe)
             var detail: UnsafeMutablePointer<CChar>?
-            guard spectra_probe(instance, group, rustProbeDone, context.toOpaque(), &detail) == 0 else {
+            guard scepter_probe(instance, group, rustProbeDone, context.toOpaque(), &detail) == 0 else {
                 // 没受理：回调不会被调用，自己释放
                 context.release()
                 throw TunnelFailure(.invalid, rustFailure("测速", detail).localizedDescription)
@@ -281,7 +281,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 throw TunnelFailure(.invalid, "分组或成员的名字里有 NUL")
             }
             var detail: UnsafeMutablePointer<CChar>?
-            guard spectra_select(instance, group, member, &detail) == 0 else {
+            guard scepter_select(instance, group, member, &detail) == 0 else {
                 throw TunnelFailure(.invalid, rustFailure("切换分组", detail).localizedDescription)
             }
             // 持锁重读、只改这一项（App 离线时可能改过别的分组）
@@ -290,26 +290,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         case .setMode(let mode):
             var detail: UnsafeMutablePointer<CChar>?
-            guard spectra_set_mode(instance, mode.rawValue, &detail) == 0 else {
+            guard scepter_set_mode(instance, mode.rawValue, &detail) == 0 else {
                 throw TunnelFailure(.invalid, rustFailure("切换出站模式", detail).localizedDescription)
             }
             replySwitched(instance, run, reply) { try SavedMode.commit(mode, gate: $0) }
         case .connections(let since, let limit, let active):
             let limit = UInt32(clamping: min(limit, Self.connectionPage))
             let page: ConnectionPage = try rustJSON("读连接") {
-                spectra_connections(instance, since, limit, active, &$0)
+                scepter_connections(instance, since, limit, active, &$0)
             }
             reply(.connections(run: run, page: page))
         case .closeConnection(let id):
-            let accepted = spectra_close_connection(instance, id)
+            let accepted = scepter_close_connection(instance, id)
             guard accepted >= 0 else { throw TunnelFailure(.kernel, "关闭连接失败") }
             reply(.closing(accepted: Int(accepted)))
         case .closeAllConnections:
-            let accepted = spectra_close_all_connections(instance)
+            let accepted = scepter_close_all_connections(instance)
             guard accepted >= 0 else { throw TunnelFailure(.kernel, "关闭连接失败") }
             reply(.closing(accepted: Int(accepted)))
         case .stats:
-            let stats: KernelStats = try rustJSON("读计数") { spectra_stats(instance, &$0) }
+            let stats: KernelStats = try rustJSON("读计数") { scepter_stats(instance, &$0) }
             reply(.stats(run: run, stats: stats))
         case .logs:
             break // 上面已经回复
@@ -324,7 +324,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard let json = call(&detail) else {
             throw TunnelFailure(.kernel, rustFailure(what, detail).localizedDescription)
         }
-        defer { spectra_string_free(json) }
+        defer { scepter_string_free(json) }
         return try JSONDecoder().decode(T.self, from: Data(bytes: json, count: strlen(json)))
     }
 
@@ -339,7 +339,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             try save(DeadlineGate(seconds: 2))
         } catch {
             let message = "本轮已切换，但没能保存：\(error.localizedDescription)"
-            log.write(SPECTRA_LOG_WARN, message)
+            log.write(SCEPTER_LOG_WARN, message)
             saveError = message
         }
         // 切换、保存之后取一次采样；外层自动分组由内核异步重新算，可能还没跟上，App 之后会再读
@@ -348,8 +348,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// 取一份全量分组快照和出站模式，编上这次运行里的下一个序号。在队列上调。
     private func snapshot(_ instance: OpaquePointer, _ run: RunInfo) throws -> GroupsSnapshot {
-        let groups: [GroupState] = try rustJSON("读取分组") { spectra_groups(instance, &$0) }
-        let mode: ModeState = try rustJSON("读取出站模式") { spectra_mode(instance, &$0) }
+        let groups: [GroupState] = try rustJSON("读取分组") { scepter_groups(instance, &$0) }
+        let mode: ModeState = try rustJSON("读取出站模式") { scepter_mode(instance, &$0) }
         revision += 1
         return GroupsSnapshot(run: run, revision: revision, groups: groups, mode: mode)
     }
@@ -361,9 +361,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler()
             }
             if case .idle = self.state { return }
-            self.log.write(SPECTRA_LOG_INFO, "停止隧道，NEProviderStopReason \(reason.rawValue)")
+            self.log.write(SCEPTER_LOG_INFO, "停止隧道，NEProviderStopReason \(reason.rawValue)")
             if case .starting(let run, _) = self.state {
-                self.failStart(run, error: spectraError("启动过程中收到停止请求"))
+                self.failStart(run, error: scepterError("启动过程中收到停止请求"))
             } else {
                 self.stopKernel()
             }

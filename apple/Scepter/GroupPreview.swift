@@ -63,8 +63,8 @@ extension OutboundMode {
     }
 }
 
-/// 隧道没运行时的策略：由内核从配置和保存的选择算出启动时的分组和出站模式（spectra_config_groups、
-/// spectra_config_mode），预选写进文件，下次启动生效（docs/design/groups.md 7.1）。不测速，成员都是 unknown。
+/// 隧道没运行时的策略：由内核从配置和保存的选择算出启动时的分组和出站模式（scepter_config_groups、
+/// scepter_config_mode），预选写进文件，下次启动生效（docs/design/groups.md 7.1）。不测速，成员都是 unknown。
 enum GroupPreview {
     struct Snapshot {
         let groups: [GroupState]
@@ -77,7 +77,7 @@ enum GroupPreview {
         let problems: SavedPolicy.Problems
     }
 
-    /// spectra_config_groups 返回的一项。
+    /// scepter_config_groups 返回的一项。
     private struct Item: Decodable {
         let tag: String
         let type: String
@@ -108,8 +108,8 @@ enum GroupPreview {
         }
         guard let data else { return Snapshot(groups: [], mode: nil, digest: nil, problems: .none) }
         let text = try AppGroup.configText(data)
-        let items: [Item] = try configJSON("读取分组") { spectra_config_groups(text, saved.selectionsJSON, &$0) }
-        let mode: ModeState = try configJSON("读取出站模式") { spectra_config_mode(text, saved.mode?.rawValue, &$0) }
+        let items: [Item] = try configJSON("读取分组") { scepter_config_groups(text, saved.selectionsJSON, &$0) }
+        let mode: ModeState = try configJSON("读取出站模式") { scepter_config_mode(text, saved.mode?.rawValue, &$0) }
         let groups = items.map { item in
             GroupState(
                 tag: item.tag, type: item.type,
@@ -126,7 +126,7 @@ enum GroupPreview {
     ) throws -> T {
         var detail: UnsafeMutablePointer<CChar>?
         guard let json = call(&detail) else { throw rustFailure(what, detail) }
-        defer { spectra_string_free(json) }
+        defer { scepter_string_free(json) }
         return try JSONDecoder().decode(T.self, from: Data(bytes: json, count: strlen(json)))
     }
 
@@ -139,9 +139,9 @@ enum GroupPreview {
         }
         switch choice {
         case .member(let group, let member):
-            guard group.type == "selector" else { throw spectraError("分组 \(group.tag) 不能手动切换") }
+            guard group.type == "selector" else { throw scepterError("分组 \(group.tag) 不能手动切换") }
             guard group.members.contains(where: { sameTag($0.tag, member) }) else {
-                throw spectraError("\(member) 不是分组 \(group.tag) 的成员")
+                throw scepterError("\(member) 不是分组 \(group.tag) 的成员")
             }
             try SavedSelections.commit(group: group.tag, member: member, gate: gate, check: check)
         case .mode(let mode):
@@ -169,8 +169,8 @@ enum GroupPreview {
 @MainActor
 func withBackgroundTime<T>(_ work: @escaping @Sendable (_ gate: LockGate) throws -> T) async -> Result<T, Error> {
     let gate = BackgroundGate()
-    let id = UIApplication.shared.beginBackgroundTask(withName: "Spectra 共享文件") { gate.expire() }
-    guard id != .invalid else { return .failure(spectraError("系统没有给后台时间，稍后再试")) }
+    let id = UIApplication.shared.beginBackgroundTask(withName: "Scepter 共享文件") { gate.expire() }
+    guard id != .invalid else { return .failure(scepterError("系统没有给后台时间，稍后再试")) }
     gate.start(id)
     defer { gate.finish() }
     return await Task.detached { Result { try work(gate) } }.value

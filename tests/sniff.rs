@@ -17,7 +17,7 @@ const CHROME_HELLO: &[u8] = include_bytes!("../src/transport/testdata/chrome158-
 const CHROME_QUIC: &[u8] = include_bytes!("../src/sniff/testdata/chrome158-quic-initials.bin");
 
 /// socks 入站；direct 入站改写到 `echo` 后再嗅探。嗅出 `blocked.test`、`probe.test` 的拒绝，其他直连。
-async fn instance(socks: u16, direct: u16, echo: SocketAddr) -> spectra::Instance {
+async fn instance(socks: u16, direct: u16, echo: SocketAddr) -> scepter::Instance {
     let dns = server(fake_dns).await;
     start(&format!(
         "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}

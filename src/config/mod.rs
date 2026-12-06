@@ -106,7 +106,7 @@ pub struct Defaults {
     pub limits: LimitsConfig,
     /// tun 入站没写 `mtu` 时用它。
     pub tun_mtu: u16,
-    /// 资源目录：规则集的 `path` 相对它（CLI 是主配置所在的目录，iOS 是 App Group 里的 `Library/Spectra/`）。
+    /// 资源目录：规则集的 `path` 相对它（CLI 是主配置所在的目录，iOS 是 App Group 里的 `Library/Scepter/`）。
     /// 没有时只能用 `inline`。
     pub resource_dir: Option<PathBuf>,
 }

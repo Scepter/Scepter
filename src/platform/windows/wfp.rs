@@ -116,7 +116,7 @@ impl Session {
     fn add_sublayer(&self) -> io::Result<GUID> {
         let mut key = GUID::default();
         check(unsafe { UuidCreate(&mut key) } as u32)?;
-        let name = wide("spectra");
+        let name = wide("scepter");
         let sublayer = FWPM_SUBLAYER0 {
             subLayerKey: key,
             displayData: FWPM_DISPLAY_DATA0 {
@@ -138,7 +138,7 @@ impl Session {
         action: FWP_ACTION_TYPE,
         conditions: &[FWPM_FILTER_CONDITION0],
     ) -> io::Result<()> {
-        let name = wide("spectra");
+        let name = wide("scepter");
         let filter = FWPM_FILTER0 {
             displayData: FWPM_DISPLAY_DATA0 {
                 name: name.as_ptr().cast_mut(),
