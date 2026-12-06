@@ -1606,15 +1606,12 @@ dns:
             r#"
 rule-sets:
   - tag: office
-    inline: |
-      spectra-rule-set 1
-      domain +.office.test
-      domain-keyword corp
-      ip-cidr 10.0.0.0/8
+    inline:
+      domain: +.office.test
+      domain-keyword: corp
+      ip-cidr: 10.0.0.0/8
   - tag: other
-    inline: |
-      spectra-rule-set 1
-      domain other.test
+    inline: { domain: other.test }
 dns:
   servers:
     - { tag: local, address: "udp://223.5.5.5" }
@@ -1648,7 +1645,7 @@ dns:
         assert_eq!(pick("10.1.2.3", Purpose::Client), "remote", "网段不参与");
 
         let e = try_dns(
-            "rule-sets: [{ tag: ips, inline: \"spectra-rule-set 1\\nip-cidr 10.0.0.0/8\" }]\ndns:\n  servers: [{ tag: up, address: 'udp://1.1.1.1' }]\n  rules: [{ match: { rule-set: ips }, server: up }]\n  final: up",
+            "rule-sets: [{ tag: ips, inline: { ip-cidr: 10.0.0.0/8 } }]\ndns:\n  servers: [{ tag: up, address: 'udp://1.1.1.1' }]\n  rules: [{ match: { rule-set: ips }, server: up }]\n  final: up",
         )
         .err()
         .expect("只有网段的集合要报错");

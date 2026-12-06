@@ -1,6 +1,6 @@
 # 规则集与外部资源
 
-配置文件：[config.yaml](../../config.yaml)　代码：`src/ruleset.rs`（解析、索引）、`src/resource.rs`（来源、读取）
+配置文件：[config.yaml](../../config.yaml)　代码：`src/ruleset.rs`（格式、加载）、`src/domain.rs`（域名索引，和手写规则共用）、`src/resource.rs`（来源、读取）
 相关：[domain-match.md](domain-match.md)（域名写法）、[providers.md](providers.md)（代理订阅）
 
 ---
@@ -9,7 +9,8 @@
 
 - **规则集是一份具名的目标地址名单**：域名（五种写法）和 IP 网段。端口、网络类型、入站、动作都不在名单里，由引用它的规则写。同一份名单可以同时给路由和 DNS 分流表用。
 - 在顶层 `rule-sets` 里声明，`match` 里用 `rule-set: [tag, …]` 引用。
-- 名单是自家的逐行文本格式（第 3 节），不兼容 sing-box 的 SRS/JSON、mihomo 的 MRS/yaml；别家的名单用工具转换。
+- **名单是 spectra 自己的格式，写法和配置一样**（第 3 节）：字段名、值的写法都和 `match` 的地址字段相同。小名单直接在配置里写成映射（`inline`），大名单是一个 YAML 文件（`path`）。
+- **内核只读自己的格式。** mihomo 的 classical、sing-box 的 SRS/JSON 这些别家的名单，在内核外面转换（第 10 节：现在由 Cloudflare Worker 转换 MetaCubeX 的名单）。
 - **规则集和代理订阅（provider）是两种"外部资源"**：来源的写法（`inline` / `path` / 以后的 `url`）、下载、缓存、刷新、原子替换共用一层（第 7 节），各自解释内容。
 - 第一版只有 `inline` 和 `path`；远程名单是第二阶段，代理订阅是第三阶段（第 8 节）。
 
@@ -17,16 +18,14 @@
 
 ```yaml
 rule-sets:
+  - tag: push                     # 小名单直接写在配置里：一个映射，字段同下面文件里的 entries
+    inline: { domain: [mtalk.google.com, +.push.apple.com] }
   - tag: office
-    path: rules/office.rules      # 相对资源目录（第 6 节）
-  - tag: media
-    inline: |                     # 小名单直接写在配置里，格式和文件一样
-      spectra-rule-set 1
-      domain +.media.example
+    path: rules/office.yaml       # 大名单放文件，相对资源目录（第 6 节）
 
 route:
   rules:
-    - match: { network: tcp, port: 443, rule-set: [office, media] }
+    - match: { network: tcp, port: 443, rule-set: [office, push] }
       outbound: select
   final: direct
 
@@ -40,7 +39,7 @@ dns:
 | 字段 | 说明 |
 |---|---|
 | `tag` | 名字。不能是空的，不能有空白、控制字符和 `/`（和 provider 一样，留给以后的 id），不能重复 |
-| `inline` / `path` | 恰好写一个。`inline` 是名单原文；`path` 是相对资源目录的文件 |
+| `inline` / `path` | 恰好写一个。`inline` 是一个映射，字段同文件里的 `entries`（第 3 节）；`path` 是相对资源目录的文件 |
 
 `rule-set` 只有一个值时可以不写成列表；写成 `[]` 和没写一样（和其他字段的约定一致）。没有被任何规则引用的规则集也照样加载、检查。
 
@@ -48,28 +47,83 @@ dns:
 
 ## 3. 名单格式
 
-```text
-spectra-rule-set 1
+### 3.1 写法
+
+文件（比如 `rules/office.yaml`）：
+
+```yaml
 # 办公网络
-domain vpn.example
-domain +.office.example
-domain-keyword corp-cdn
-domain-wildcard img?.assets.example
-domain-regex ^edge[0-9]+\.svc\.example$
-ip-cidr 192.0.2.0/24
-ip-cidr 2001:db8:42::/48
+rule-set-version: 1
+entries:
+  domain:
+    - vpn.example
+    - +.office.example
+  domain-keyword: corp-cdn
+  domain-wildcard: '*.assets.example'
+  domain-regex: '^edge\d{1,3}\.svc\.example$'
+  ip-cidr:
+    - 192.0.2.0/24
+    - 2001:db8:42::/48
 ```
 
-- UTF-8，允许开头一个 BOM，LF 或 CRLF，最后一行可以没有换行。
-- 去掉行首尾的空格和制表符后，空行和 `#` 开头的行跳过。**第一个有效行必须是 `spectra-rule-set 1`**（格式版本；以后格式变了换数字，旧内核读到新版本时明确报错，而不是读错），中间的空白可以是多个空格或制表符。行长上限不算行尾的 `\n`、`\r\n`。
-- 其余每行是 `字段 值`，用第一段空格或制表符分开。值原样交给这个字段的解析器：值里的 `#` 是字面字符，正则只有它自己的一层转义。
-- 字段和 `match` 里的同名字段写法、语义完全相同（[domain-match.md](domain-match.md)）：`domain`（`+.` 开头是后缀）、`domain-keyword`、`domain-wildcard`、`domain-regex`、`ip-cidr`。`ip-cidr` 要写前缀长度（单个地址写 `/32`、`/128`），主机位不是 0 时按掩码规整。
-- 条目顺序无关，重复的去掉。一个条目都没有的名单报错（多半是文件坏了），不当成空集合。
-- 只能有这五种字段。写 `port`、`network` 这类条件报错：名单只回答"目标在不在里面"。
+配置里的 `inline` 就是 `entries` 这个映射本身（不写版本，固定按第 1 版解释）：
 
-**为什么是逐行文本，不用 YAML？** 大名单（十万条域名）用 YAML 解析时整个文档先变成事件和字符串，峰值内存是原文的好几倍；逐行格式可以边读边校验、边建索引，报错能指到行号，转换别家格式也只需要逐行改写。**为什么每行写字段名？** mihomo 的 domain / ipcidr 名单靠 `behavior` 区分，混合名单只能走逐条规则扫描的 classical；这里一行一种，一个名单里可以混着写，索引照样按种类分开建。
+```yaml
+inline: { domain: [vpn.example, +.office.example], ip-cidr: 192.0.2.0/24 }
+```
 
-**第一版不做二进制格式。** 先在最慢的受支持 iPhone 上测十万条的解析和建索引耗时、峰值内存，真成了瓶颈再由 App / CLI 离线编译成只读索引（带版本、摘要，读前校验范围）。
+- **字段**：`domain`、`domain-keyword`、`domain-wildcard`、`domain-regex`、`ip-cidr`，写法和语义同 `match` 里的同名字段（[domain-match.md](domain-match.md)）：`domain` 的 `+.` 开头是后缀、单独的 `.` 是 DNS 的根；`ip-cidr` 要写前缀长度（单个地址写 `/32`、`/128`），主机位按掩码规整，地址和前缀长度的写法要严格（IPv4 不能有前导 0，前缀长度不能有前导 0）。
+- 每个字段可以写一个值或一个列表，顺序任意，每个字段最多写一次；写成 `[]` 是零项。整份名单至少要有一项。条目顺序无关，重复的去掉。
+- **`entries` 里任何一项命中就算**（集合里的条目之间都是"或"）。这和 `match` 不一样：`match` 里域名条件和 `ip-cidr` 是"且"。所以叫 `entries` 而不是 `match`，从规则里搬一段过来时要想清楚。
+- 不认识的字段报错：写 `port`、`network`、`inbound` 这类条件不行，名单只回答"目标在不在里面"。
+- `rule-set-version` 是文件格式的版本：以后格式变了换数字，旧内核读到新版本时明确报错，而不是读错。
+
+### 3.2 文件是 YAML 的一个子集
+
+文件是合法的 YAML（编辑器有高亮、YAML 工具能检查），但内核**不用完整的 YAML 解析器读文件**，而是逐行读下面这个子集，读到一个值就检查、放进索引：
+
+| 行 | 写法 |
+|---|---|
+| 空行、注释 | 空白，或 `#` 开头（前面可以有空格） |
+| 版本 | 第一个键，顶格：`rule-set-version: 1`（不加引号的十进制） |
+| `entries` | 顶格：`entries:`，后面没有值，只出现一次 |
+| 字段 | 比 `entries` 缩进（同一份文件里所有字段缩进相同）：`字段:`（下面跟块列表）、`字段: 值`、`字段: [值, 值]`（单行的流式列表，最后可以多一个逗号） |
+| 列表项 | **比字段缩进更深**（YAML 允许和字段同列，这里不认）：`- 值`，同一个字段的项缩进相同 |
+
+- UTF-8，允许开头一个 BOM，LF 或 CRLF，最后一行可以没有换行；三种写法结果一样。缩进只能用空格（只有空白的行算空行）。除了制表符，行里（包括注释）不能有控制字符，也不能有 YAML 不允许的字符（C1 控制字符、U+FFFE、U+FFFF）和 libyaml 当成换行的 U+2028、U+2029：行中间的换行会把后面的内容藏进注释。
+- 键不加引号，是小写字母和 `-`，冒号前面没有空格、后面要有空格（或者行尾）。
+- **值**有三种写法：不加引号、单引号（`''` 是一个单引号，别的原样）、双引号（只认 `\\` `\"` `\/` `\t` `\n`，正则请用单引号）。一个值写在一行里。
+- 值后面可以跟注释：`- a.com  # 说明`、`rule-set-version: 1  # 说明`。注释前面要有空白：不加引号时 `a#b` 里的 `#` 是值的一部分；`'a'#x`、`[a]#x` 报错。`- # x` 是没有值（报错），不是值 `# x`。
+- **这些要加引号**（不加时报错，并说明原因；它们在 YAML 里有别的意思）：
+  - 以 `*` `&` `!` `|` `>` `%` `@` `` ` `` `[` `]` `{` `}` `,` `-` `?` `:` 开头的。最常见的是通配符 `'*.a.com'`（YAML 里 `*` 开头是别名）和以 `::` 开头的 IPv6 `'::/0'`。`-` `?` `:` 后面不是空白时 YAML 1.2 也认作普通值，但各家解析器不一样（libyaml 不认，`-0x1f` 还会变成数字），所以一律加引号。
+  - 值里有 `: `（冒号加空格）的。
+  - 在 YAML 里不是字符串的（YAML 1.2 core）：数字（`123`、`012`、`+1`、`1.5`、`.5`、`1e3`、`0x1f`、`0o17`）、`true` / `false`、`null` / `~`、`.inf` / `-.Inf` / `+.INF`、`.nan`，以及配置用的解析器当成数字的 `0b101`。`yes`、`on` 在 YAML 1.2 里是字符串，不用加。
+  - 流式列表 `[ … ]` 里含 `,` `[` `]` `{` `}` 的值。
+- 不支持（报错）：多行的值、`|` `>` 块、锚点和别名、标签（`!!str`）、文档标记（`---`、`...`）、跨行的流式列表、`{ }` 流式映射、带引号的键。
+- `+.a.com`、`2001:db8::/48`、`^a\d$` 这类不用加引号；正则建议都用单引号，省得想。
+
+**为什么不用完整的 YAML 解析器？** 实测（Apple M 系列，release，解析加建索引）：
+
+| | 10 万域名 + 1 万网段 | geosite cn（11 万条后缀） |
+|---|---|---|
+| 子集逐行读 | 约 11.5 ms，峰值 5.6 MiB | 约 14 ms，峰值 3.0 MiB |
+| 完整 YAML 解析（serde_yaml_ng）再建索引 | 约 40 ms，峰值 20.4 MiB | 约 38 ms，峰值 17.9 MiB |
+
+峰值是解析加建索引过程中多占的堆内存，不含读进来的原文（文件现在先整份读进内存，最多 8 MiB；`inline` 先由配置解析成映射）。完整解析先把整份文档变成十几万个字符串，索引建好前一直占着；iOS 的 Network Extension 只有 50 MB 左右。子集逐行读的峰值就是索引本身。YAML 文件也比 mihomo 的 classical 小（geosite cn 2.2 MiB 对 2.8 MiB）。
+
+**配置里的 `inline` 走正常的配置解析**（它本来就是配置的一部分，YAML 的写法都能用，包括锚点和别名）：小名单没有内存问题，大名单应该放文件。YAML 写法的错误（比如没加引号的 `*.a.com`、数字）由配置解析报，带着配置文件的行列；值的检查、条目的上限和文件一样，每项最多 4 KiB。
+
+### 3.3 报错
+
+自家格式只有一种写法，**写错就整份报错**，不跳过：文件报"第几行"，`inline` 报"哪个字段的第几项"，都带着原文。比如：
+
+```text
+规则集 office: "rules/office.yaml": 第 7 行: `*` 开头的值要加引号（YAML 里 * 是别名）
+规则集 push: inline: domain-wildcard 第 2 项 "[ab].com": 不能有 '['：只能是字母、数字和 - _ . * ?
+```
+
+- 第一个有效行不是 `rule-set-version: 1`、版本不认识：报错（以前的 `spectra-rule-set 1` 格式、mihomo 的 classical 名单都在这里被拦下，提示怎么转换）。
+- `inline` 写成字符串：报错，提示改成映射。
 
 ## 4. 匹配语义
 
@@ -105,11 +159,11 @@ DNS 选上游时只有问题、没有回答，所以 `rule-set` 在这里的意�
 
 ## 5. 索引与上限
 
-每个集合在加载时编译一次，路由和 DNS 的所有引用共用同一份（`Arc`）。
+每个集合在加载时编译一次，路由和 DNS 的所有引用共用同一份（`Arc`）。域名部分的索引（`DomainSet`，`src/domain.rs`）和手写规则的 `match.domain` 等字段共用：一条规则手写几千项也是二分查找，不逐个比较。
 
 | 条目 | 结构 |
 |---|---|
-| `domain` 精确、后缀 | 所有名字放进一块连续的字节池，两张按名字排序的 `(u32 偏移, u32 长度)` 表。精确查整个名字；后缀先查整个名字，再从每个点后面取切片查。都是二分，不分配、不反转字符串；十万条约 17 次比较 |
+| `domain` 精确、后缀 | 精确、后缀各一块连续的字节池，各一张按名字排序的 `(u32 偏移, u32 长度)` 表。精确查整个名字（二分）；后缀到 32 个时先查整个名字，再从每个点后面取切片查，每一级一次二分，不分配、不反转字符串，十万条约 17 次比较；不到 32 个逐项比较（项少时更快，[domain-match.md](domain-match.md) 第 4 节） |
 | `domain-keyword` | 不到 32 个时逐个 `contains`；更多时编成一个 Aho–Corasick 自动机一次扫完（`aho-corasick` 已经由 `regex` 带进来）。明确用紧凑的 NFA，不让它按个数自动选 DFA（构建峰值和常驻大得多）。建之前去掉以另一个关键字开头或结尾的关键字（`cdn` 在，`edge.cdn` 永远不会多命中什么）：互为后缀的关键字会让每个状态都带一串输出，构建时临时数据成倍膨胀 |
 | `domain-wildcard` | 沿用逐个模式的字节匹配（[domain-match.md](domain-match.md) 第 4 节），规范化后相同的去掉 |
 | `domain-regex` | 一个集合的正则合成一个 `RegexSet`，编译设置和上限同手写规则 |
@@ -123,7 +177,7 @@ Mac（Apple M 系列）release 实测：10 万域名（精确、后缀各半）�
 
 十万个平均 20 字节的名字加索引约 2.7 MiB；一万个合并后的 IPv4 区间约 78 KiB（IPv6 约 313 KiB）。这是数组本身，分配器余量、原文、正则的编译和搜索缓存另算。
 
-**上限（写死的常量，等真机测过再决定要不要放进 `limits`）。** 超出时整份报错：
+**上限（写死的常量，等真机测过再决定要不要放进 `limits`）。** 超出时整份报错。条目、正则、通配、关键字的合计包括 `inline` 和文件；原文字节和行长只管文件（`inline` 的每一项最多 4 KiB，它的原文是配置的一部分）：
 
 | 项 | 上限 |
 |---|---|
@@ -133,7 +187,7 @@ Mac（Apple M 系列）release 实测：10 万域名（精确、后缀各半）�
 | 所有名单的正则合计 | 64 |
 | 所有名单的通配合计 | 256 |
 | 所有名单的关键字合计 | 4096 个、256 KiB（自动机的构建峰值按它增长） |
-| 一行（不含行尾） | 4 KiB |
+| 文件的一行（不含行尾，注释也算） | 4 KiB |
 
 ## 6. 资源目录（宿主给）
 
@@ -157,7 +211,7 @@ Mac（Apple M 系列）release 实测：10 万域名（精确、后缀各半）�
 
 ```yaml
 rule-sets:
-  - { tag: region, url: "https://lists.example/region.rules", detour: select, interval: 24h, max-size: 4MiB }
+  - { tag: region, url: "https://lists.example/region.yaml", detour: select, interval: 24h, max-size: 4MiB }
 providers:
   - { tag: sub1, url: "https://sub.example/nodes", detour: select, interval: 1h, format: auto, drop: { name: "到期" } }
 ```
@@ -199,18 +253,49 @@ providers:
 
 | 阶段 | 内容 |
 |---|---|
-| 1（这次） | 格式、`inline` / `path`、索引、路由和 DNS 引用、资源目录（CLI、FFI） |
+| 1（这次） | 格式（自家的 YAML 子集）、`inline` / `path`、索引、路由和 DNS 引用、资源目录（CLI、FFI） |
 | 2 | 远程规则集：`url`、下载、缓存、离线启动；先"下次启动生效"，再做在线换代；宿主侧更新入口 |
 | 3 | 代理订阅：`providers`，作为资源层的第二个消费者 |
-| 以后 | `no-resolve`、取反、二进制索引（按真机测量）、iOS App 导入名单文件 |
+| 以后 | `no-resolve`（写在引用名单的路由规则上：同一份名单，有的规则要解析、有的不要）、`exclude`（`rule-set-version: 2`，排除集合）、名单的说明信息（名称、来源、更新时间）、二进制索引（按真机测量）、iOS App 导入名单文件 |
 
 ## 9. 和 sing-box、mihomo 的区别
 
 | | sing-box | mihomo | 这里 |
 |---|---|---|---|
 | 名单里能写什么 | headless rule：端口、网络、进程、逻辑与或、取反……；可合并的规则会和外层条件合并，拆成多条就可能改变结果 | `behavior` 三选一：domain / ipcidr / classical（逐条规则） | 只有目标地址：五种域名写法和网段，混写也能建索引 |
-| 格式 | JSON 源 + SRS 二进制 | yaml / text + MRS 二进制 | 逐行文本，第一版没有二进制 |
-| 坏条目 | 整份失败 | 部分文本策略只记警告、跳过坏条目，拒绝名单可能只装进一半 | 整份失败，保留上一个成功的版本 |
+| 格式 | JSON 源 + SRS 二进制 | yaml / text + MRS 二进制 | 和配置同样写法的 YAML（文件按子集逐行读），第一版没有二进制；别家的名单在内核外转换 |
+| 坏条目 | 整份失败 | classical 记警告、跳过解析不了的条目 | 整份失败，保留上一个成功的版本（转换时跳过的在转换那一步报告，第 10 节） |
 | 和订阅的关系 | 分开实现 | 共用 `resource.Fetcher` | 共用来源写法和资源层，各自解释内容 |
 
 源码位置：sing-box `route/rule/rule_set*.go`、`common/srs/`；mihomo `rules/provider/`、`component/resource/`。
+
+## 10. 别家名单的转换（Cloudflare Worker）
+
+内核不读别家的格式，转换放在内核外面：现在是 `.tmp/_worker.js`（不在仓库里），一个代理 MetaCubeX/meta-rules-dat 的 Cloudflare Worker。把路径里的 `classical` 换成 `spectra`、扩展名换成 `.yaml`，就得到转换好的名单：
+
+| 请求 | 上游 |
+|---|---|
+| `/rules/{geo,geo-lite}/geosite/spectra/<名字>.yaml` | `…/geosite/classical/<名字>.list` |
+| `/rules/{geo,geo-lite}/geoip/spectra/<名字>.yaml` | `…/geoip/classical/<名字>.list` |
+| `/rules/asn/spectra/<名字>.yaml` | `asn/<名字>.list`（每行一个裸网段） |
+
+**读上游**：拆行同 mihomo 的 `ParseRulePayload`：按逗号分开，每段去掉两端空格，类型不分大小写；`DOMAIN-REGEX` 的值是第一个逗号后面的所有段，其他类型只取第二段（`no-resolve`、`src` 不读）。空行、`#` 和 `//` 开头的行跳过。
+
+| 上游 | 转成 | 跳过（当成写错的） |
+|---|---|---|
+| `DOMAIN` | `domain` | 末尾或开头有点、空标签、有 `+.` `*` `?`、非 ASCII（mihomo 按字面比较，这里规范化后会多命中）。`DOMAIN,.` 转成根 `.` |
+| `DOMAIN-SUFFIX` | `domain: +.…` | 同上 |
+| `DOMAIN-KEYWORD` | `domain-keyword` | 非 ASCII（末尾的点保留，关键字的点照样算） |
+| `DOMAIN-WILDCARD` | `domain-wildcard` | 末尾有点、有 `[a-z0-9-_.*?]` 以外的字符、非 ASCII |
+| `DOMAIN-REGEX` | `domain-regex` | 超过 2 KiB；Rust 正则不支持的写法（环视、反向引用、`\p{…}`、原子组）；字符类减法 `[a-z-[aeiou]]`（mihomo 的 .NET 正则里是减法，这里是并集） |
+| `IP-CIDR`、`IP-CIDR6` | `ip-cidr` | 地址、前缀长度不合法（同 3.1 的严格写法） |
+| 裸网段（ASN） | `ip-cidr` | 裸地址补 `/32`、`/128` |
+| 其他类型（`PROCESS-NAME`、`DST-PORT`、`AND`……） | — | 全部跳过，按类型计数 |
+
+**输出**：`rule-set-version: 1` 和 `entries:`，每个字段只写一次，用比字段更深缩进的块列表，**所有值都加单引号**（`'` 写成 `''`，反斜杠原样）。开头的注释写跳过的汇总（按类型计数，写错的给出第一处的上游行号和原因，限长），响应头 `X-Spectra-Skipped` 是同样内容的简短 ASCII 版。按生成出来的 UTF-8 字节检查 4 KiB 行长和 8 MiB 文件上限（超出返回 422）。一条能用的都没有时返回 422，不输出空名单。
+
+**要知道的后果**：
+
+- 转换后的名单比在 mihomo 里命中得少：跳过的类型（进程、端口、逻辑组合）在 mihomo 里能执行。Worker 跳过了条目照样返回 200，内核会成功加载这份缩小的名单，靠 Worker 输出的汇总发现。
+- `IP-CIDR,…,no-resolve` 在这里会为它惰性解析（spectra 的 `no-resolve` 以后写在路由规则上）；`IP-CIDR,…,src` 按**目标** IP 匹配（`SRC-IP-CIDR` 整行跳过）。
+- 内核照样完整检查转换结果：Worker 漏掉的问题在加载时整份报错，不会悄悄装进半份名单。

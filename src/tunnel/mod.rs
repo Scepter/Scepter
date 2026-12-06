@@ -1254,11 +1254,11 @@ route:
 
     /// 规则集：`ips` 只有 IPv4 网段，`names` 只有域名，`both` 两种 IPv6 网段加域名。
     const SETS: &str = r#"rule-sets:
-  - { tag: ips, inline: "spectra-rule-set 1\nip-cidr 10.0.0.0/8" }
-  - { tag: names, inline: "spectra-rule-set 1\ndomain +.n.test\ndomain-wildcard w?.test" }
-  - { tag: v6, inline: "spectra-rule-set 1\nip-cidr fd00::/8\ndomain v6.test" }
-  - { tag: dual, inline: "spectra-rule-set 1\nip-cidr 10.0.0.0/8\nip-cidr fd00::/8" }
-  - { tag: eleven, inline: "spectra-rule-set 1\nip-cidr 11.0.0.0/8" }
+  - { tag: ips, inline: { ip-cidr: 10.0.0.0/8 } }
+  - { tag: names, inline: { domain: +.n.test, domain-wildcard: 'w?.test' } }
+  - { tag: v6, inline: { ip-cidr: fd00::/8, domain: v6.test } }
+  - { tag: dual, inline: { ip-cidr: [10.0.0.0/8, fd00::/8] } }
+  - { tag: eleven, inline: { ip-cidr: 11.0.0.0/8 } }
 "#;
 
     fn tunnel_with_sets(dns: std::net::SocketAddr, rules: &str) -> Arc<Tunnel> {

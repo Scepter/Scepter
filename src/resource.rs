@@ -1,64 +1,41 @@
 //! 外部资源的来源：规则集（以后还有代理订阅）的内容从哪来（docs/design/rule-set.md 第 6、7 节）。
 //!
-//! 现在只有内联和本地文件。本地文件相对宿主给的资源目录（CLI 是主配置所在的目录，iOS 是 App Group 里的
+//! 现在只有本地文件（内联的内容由各自的消费者在配置里解析，比如规则集的 `inline` 是一个映射）。本地文件相对宿主给的资源目录（CLI 是主配置所在的目录，iOS 是 App Group 里的
 //! `Library/Spectra/`），配置里不能写资源目录本身，也不能跑出它。
 //!
 //! 越界检查（解析符号链接后要在资源目录里）和打开之间没有加锁：要求宿主保证读取期间没有别人改资源目录
 //! （CLI 是用户自己的目录，iOS 是 App 自己的容器）。
 
-use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path};
 
 use anyhow::{Context, bail};
 
-/// 一项资源的来源，各种资源的声明里写法相同。
+/// 一项资源的来源，各种资源的声明里写法相同。以后还有 `url`（docs/design/rule-set.md 第 7 节）。
 pub enum ResourceSource<'a> {
-    /// 写在配置里的原文。
-    Inline(&'a str),
     /// 资源目录下的相对路径。
     Path(&'a str),
 }
 
 impl<'a> ResourceSource<'a> {
-    /// 来源要恰好写一个。
-    pub fn pick(inline: Option<&'a str>, path: Option<&'a str>) -> anyhow::Result<Self> {
-        match (inline, path) {
-            (Some(text), None) => Ok(ResourceSource::Inline(text)),
-            (None, Some(path)) => Ok(ResourceSource::Path(path)),
-            (None, None) => bail!("要写 inline 或 path"),
-            (Some(_), Some(_)) => bail!("inline 和 path 只能写一个"),
-        }
-    }
-
-    /// 读出内容，最多 `limit` 字节（按实际读到的算，不信文件大小，读到超出就停）。内联的不复制。
+    /// 读出内容，最多 `limit` 字节（按实际读到的算，不信文件大小，读到超出就停）。
     /// 超出时的错误说明带上 `limit_note`（这个额度是怎么来的）。来源（inline 或路径）由调用方加在外层。
     pub fn read(
         &self,
         root: Option<&Path>,
         limit: usize,
         limit_note: &str,
-    ) -> anyhow::Result<Cow<'a, str>> {
+    ) -> anyhow::Result<String> {
         let too_big = || anyhow::anyhow!("太大：{limit_note}（这次最多还能有 {limit} 字节）");
         match *self {
-            ResourceSource::Inline(text) => {
-                if text.len() > limit {
-                    return Err(too_big());
-                }
-                Ok(Cow::Borrowed(text))
-            }
-            ResourceSource::Path(path) => match read_file(root, path, limit)? {
-                Some(text) => Ok(Cow::Owned(text)),
-                None => Err(too_big()),
-            },
+            ResourceSource::Path(path) => read_file(root, path, limit)?.ok_or_else(too_big),
         }
     }
 
-    /// 报错时说明来源：`inline`，或者带引号的路径。
+    /// 报错时说明来源：带引号的路径。
     pub fn origin(&self) -> String {
         match self {
-            ResourceSource::Inline(_) => "inline".to_string(),
             ResourceSource::Path(path) => format!("{path:?}"),
         }
     }
@@ -125,9 +102,7 @@ mod tests {
     use super::*;
 
     fn read(root: Option<&Path>, path: &str) -> anyhow::Result<String> {
-        ResourceSource::Path(path)
-            .read(root, 16, "测试")
-            .map(|text| text.into_owned())
+        ResourceSource::Path(path).read(root, 16, "测试")
     }
 
     #[test]
@@ -169,13 +144,5 @@ mod tests {
         let none = format!("{:#}", read(None, "sub/a.rules").unwrap_err());
         assert!(none.contains("只能用 inline"), "{none}");
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn exactly_one_source() {
-        assert!(ResourceSource::pick(Some("a"), None).is_ok());
-        assert!(ResourceSource::pick(None, Some("a")).is_ok());
-        assert!(ResourceSource::pick(None, None).is_err());
-        assert!(ResourceSource::pick(Some("a"), Some("b")).is_err());
     }
 }

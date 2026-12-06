@@ -1041,10 +1041,45 @@ pub struct MatchConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct RuleSetConfig {
     pub tag: String,
-    /// 名单原文，格式同文件。
-    pub inline: Option<String>,
-    /// 资源目录下的相对路径。
+    /// 直接写在配置里的名单：字段同文件里的 `entries`。
+    #[serde(default, deserialize_with = "inline_entries")]
+    pub inline: Option<RuleSetEntries>,
+    /// 资源目录下的相对路径（文件格式见 docs/design/rule-set.md 第 3 节）。
     pub path: Option<String>,
+}
+
+/// 名单的条目：五个地址字段，写法同 `match` 里的同名字段，只有一个值时可以不写成列表。
+/// 任何一项命中就算（和 `match` 里域名条件与 `ip-cidr` 是"且"不同）。值在加载名单时检查。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RuleSetEntries {
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub domain: Vec<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub domain_keyword: Vec<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub domain_wildcard: Vec<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub domain_regex: Vec<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub ip_cidr: Vec<String>,
+}
+
+/// `inline` 是一个映射。以前是名单原文（字符串），写成字符串时说清楚怎么改。
+fn inline_entries<'de, D>(deserializer: D) -> Result<Option<RuleSetEntries>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    if value.is_string() {
+        return Err(D::Error::custom(
+            "inline 要写成映射，比如 `inline: { domain: [+.a.com], ip-cidr: 10.0.0.0/8 }`\
+             （不再是名单原文；mihomo 的名单用 Worker 转换，docs/design/rule-set.md 第 10 节）",
+        ));
+    }
+    serde_yaml_ng::from_value(value)
+        .map(Some)
+        .map_err(D::Error::custom)
 }
 
 impl MatchConfig {

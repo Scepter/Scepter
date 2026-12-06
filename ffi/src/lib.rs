@@ -810,10 +810,10 @@ route: { final: direct }";
     fn tun_settings_resource_dir() {
         let dir = std::env::temp_dir().join(format!("spectra-ffi-rules-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.rules"), "spectra-rule-set 1\ndomain a.test\n").unwrap();
+        std::fs::write(dir.join("a.yaml"), "rule-set-version: 1\nentries:\n  domain: a.test\n").unwrap();
         let text = CONFIG.replace(
             "route: { final: direct }",
-            "rule-sets: [{ tag: a, path: a.rules }]\nroute: { final: direct, rules: [{ match: { rule-set: a }, outbound: direct }] }",
+            "rule-sets: [{ tag: a, path: a.yaml }]\nroute: { final: direct, rules: [{ match: { rule-set: a }, outbound: direct }] }",
         );
         let config = CString::new(text).unwrap();
         let root = CString::new(dir.to_str().unwrap()).unwrap();

@@ -5,11 +5,12 @@
 //! 搜索用的缓存（惰性 DFA 的转移表有上限，见 [`REGEX_DFA_PER_ITEM`]；还有搜索的工作区）在第一次用到时建，
 //! 放在池里给并发的搜索借用。其余不分配内存。
 
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use anyhow::{Context, bail};
 use regex::bytes::{RegexSet, RegexSetBuilder};
 
 /// 一个正则的原文最长多少字节。域名最长 253 字节，正常的正则不会比它长多少。
-const REGEX_SOURCE_LIMIT: usize = 2048;
+pub(crate) const REGEX_SOURCE_LIMIT: usize = 2048;
 /// 一个正则编译出的 NFA 的大小上限，挡住 `(a{100}){100}` 这类原文很短、展开很大的写法。
 /// 合成 [`RegexSet`] 时按个数放大。
 const REGEX_SIZE_LIMIT: usize = 64 * 1024;
@@ -23,6 +24,10 @@ const REGEX_DFA_MIN: usize = 64 * 1024;
 const REGEX_DFA_MAX: usize = 2 * 1024 * 1024;
 /// 报错时最多显示原文的多少个字符。
 const ERROR_PREVIEW: usize = 64;
+/// 关键字到这么多个时编成一个自动机，少的逐个 `contains` 更快。
+const KEYWORD_AUTOMATON_MIN: usize = 32;
+/// 后缀到这么多个时按标签二分查找，少的逐项比较更快（[`DomainSet::matches_suffix`]）。
+const SUFFIX_SEARCH_MIN: usize = 32;
 
 /// 规则里四个域名字段的配置原文。
 #[derive(Clone, Copy, Default)]
@@ -33,46 +38,299 @@ pub struct DomainFields<'a> {
     pub regex: &'a [String],
 }
 
-/// 编译好的域名条件。
+/// 编译好的域名条件：一个 [`DomainSet`]。手写规则和规则集用同一套索引，
+/// 所以一条规则的 `domain` 写几千项也是二分查找，不逐个比较。
 #[derive(Default)]
-pub struct DomainMatcher {
-    patterns: Vec<DomainPattern>,
-    /// 已经转成小写。
-    keywords: Vec<String>,
-    wildcards: Vec<Wildcard>,
-    /// 这条规则所有的 `domain-regex` 合成一组，一次判完（没写时为 None）。
-    regexes: Option<RegexSet>,
-}
+pub struct DomainMatcher(DomainSet);
 
 impl DomainMatcher {
-    /// 检查并编译。出错时说明是哪个字段的第几项（从 1 开始）。
+    /// 检查并编译。出错时说明是哪个字段的第几项（从 1 开始）。按字段、原来的顺序逐项检查，
+    /// 都没问题才去重、建索引，所以报的总是写错的那一项。
     pub fn new(fields: DomainFields) -> anyhow::Result<Self> {
-        Ok(DomainMatcher {
-            patterns: parse_all("domain", fields.domain, DomainPattern::parse)?,
-            keywords: parse_all("domain-keyword", fields.keyword, parse_keyword)?,
-            wildcards: parse_all("domain-wildcard", fields.wildcard, Wildcard::parse)?,
-            regexes: build_regexes(fields.regex)?,
-        })
+        let mut builder = DomainSetBuilder::default();
+        for pattern in parse_all("domain", fields.domain, DomainPattern::parse)? {
+            builder.pattern(pattern)?;
+        }
+        for keyword in parse_all("domain-keyword", fields.keyword, parse_keyword)? {
+            builder.keyword(keyword);
+        }
+        for wildcard in parse_all("domain-wildcard", fields.wildcard, Wildcard::parse)? {
+            builder.wildcard(wildcard);
+        }
+        Ok(DomainMatcher(builder.finish(build_regexes(fields.regex)?)?))
     }
 
     /// 四个字段都没写：不参与判断。
     pub fn is_empty(&self) -> bool {
-        self.patterns.is_empty()
+        self.0.is_empty()
+    }
+
+    /// `domain` 要先经过 [`normalize`]。
+    pub fn matches(&self, domain: &str) -> bool {
+        self.0.matches(domain)
+    }
+}
+
+/// 一组编译好的域名条目：精确、后缀、关键字、通配、正则，任何一项命中就算。
+/// 手写规则（[`DomainMatcher`]）和规则集（[`crate::ruleset`]）共用。
+#[derive(Default)]
+pub(crate) struct DomainSet {
+    exact: Names,
+    suffix: Names,
+    keywords: Keywords,
+    wildcards: Vec<Wildcard>,
+    regexes: Option<RegexSet>,
+}
+
+impl DomainSet {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+            && self.suffix.is_empty()
             && self.keywords.is_empty()
             && self.wildcards.is_empty()
             && self.regexes.is_none()
     }
 
     /// `domain` 要先经过 [`normalize`]。便宜的先判，正则最后。
-    pub fn matches(&self, domain: &str) -> bool {
-        self.patterns.iter().any(|p| p.matches(domain))
-            || self.keywords.iter().any(|k| domain.contains(k.as_str()))
+    pub(crate) fn matches(&self, domain: &str) -> bool {
+        let name = domain.as_bytes();
+        self.exact.contains(name)
+            || self.matches_suffix(name)
+            || self.keywords.matches(domain)
             || self.wildcards.iter().any(|w| w.matches(domain))
-            || self
-                .regexes
-                .as_ref()
-                .is_some_and(|set| set.is_match(domain.as_bytes()))
+            || self.regexes.as_ref().is_some_and(|set| set.is_match(name))
     }
+
+    /// 后缀按标签边界，所以 `+.example.com` 不命中 `badexample.com`。
+    ///
+    /// 少的逐项比较；多的查整个名字，再从每个点后面取切片查：`a.b.example` 依次查 `a.b.example`、
+    /// `b.example`、`example`。每一级都是一次二分，项少时比逐项慢（1 项约 30 ns 对 3 ns），
+    /// 32 项左右两者持平，5000 项时快 30 多倍（`domain_list_speed`）。
+    fn matches_suffix(&self, name: &[u8]) -> bool {
+        if self.suffix.len() < SUFFIX_SEARCH_MIN {
+            return self.suffix.iter().any(|s| {
+                name == s
+                    || (name.len() > s.len()
+                        && name.ends_with(s)
+                        && name[name.len() - s.len() - 1] == b'.')
+            });
+        }
+        self.suffix.contains(name)
+            || name
+                .iter()
+                .enumerate()
+                .any(|(i, &b)| b == b'.' && self.suffix.contains(&name[i + 1..]))
+    }
+
+    /// 各种条目的个数（去重后）：（精确和后缀，关键字，通配，正则）。
+    pub(crate) fn counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.exact.len() + self.suffix.len(),
+            self.keywords.len(),
+            self.wildcards.len(),
+            self.regexes.as_ref().map_or(0, RegexSet::len),
+        )
+    }
+
+    /// 名字索引占的字节数（字节池加每项 8 字节的偏移、长度）。
+    #[cfg(test)]
+    pub(crate) fn name_bytes(&self) -> usize {
+        self.exact.pool.len() + self.suffix.pool.len() + (self.exact.len() + self.suffix.len()) * 8
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keyword_automaton(&self) -> bool {
+        matches!(self.keywords, Keywords::Automaton(..))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exact_len(&self) -> usize {
+        self.exact.len()
+    }
+}
+
+/// 逐项加进来的条目，[`finish`](Self::finish) 时去重、建索引。条目要已经检查过（各自的 `parse`）。
+#[derive(Default)]
+pub(crate) struct DomainSetBuilder {
+    exact: Names,
+    suffix: Names,
+    keywords: Vec<String>,
+    wildcards: Vec<Wildcard>,
+}
+
+impl DomainSetBuilder {
+    pub(crate) fn pattern(&mut self, pattern: DomainPattern) -> anyhow::Result<()> {
+        match pattern {
+            DomainPattern::Exact(name) => self.exact.push(&name),
+            DomainPattern::Suffix(name) => self.suffix.push(&name),
+        }
+    }
+
+    pub(crate) fn keyword(&mut self, keyword: String) {
+        self.keywords.push(keyword);
+    }
+
+    pub(crate) fn wildcard(&mut self, wildcard: Wildcard) {
+        self.wildcards.push(wildcard);
+    }
+
+    /// 正则由调用方合成一组（手写规则和规则集的报错、上限不同）。
+    pub(crate) fn finish(mut self, regexes: Option<RegexSet>) -> anyhow::Result<DomainSet> {
+        // 写法不同、规范化后相同的（大小写、连续的 *）也去掉
+        self.wildcards
+            .sort_unstable_by(|a, b| a.pattern().cmp(b.pattern()));
+        self.wildcards.dedup_by(|a, b| a.pattern() == b.pattern());
+        self.wildcards.shrink_to_fit();
+        Ok(DomainSet {
+            exact: self.exact.finish(),
+            suffix: self.suffix.finish(),
+            keywords: Keywords::new(self.keywords)?,
+            wildcards: self.wildcards,
+            regexes,
+        })
+    }
+}
+
+/// 一组名字：放在一块连续的字节池里，按名字排序的 (偏移, 长度) 表，二分查找。
+/// 比每个名字一个 `String` 省掉每项的堆分配和指针（十万项时差几 MiB）。
+/// DNS 的根（`.`）是长度为 0 的名字，所以判空看表的项数，不看字节池。
+#[derive(Default)]
+struct Names {
+    pool: Vec<u8>,
+    index: Vec<(u32, u32)>,
+}
+
+impl Names {
+    fn push(&mut self, name: &str) -> anyhow::Result<()> {
+        let offset = u32::try_from(self.pool.len()).context("名字太多")?;
+        let len = u32::try_from(name.len()).context("名字太长")?;
+        offset.checked_add(len).context("名字太多")?;
+        self.pool.extend_from_slice(name.as_bytes());
+        self.index.push((offset, len));
+        Ok(())
+    }
+
+    fn get(&self, (offset, len): (u32, u32)) -> &[u8] {
+        &self.pool[offset as usize..(offset + len) as usize]
+    }
+
+    /// 排序、去重。有重复时按排好的顺序重排字节池（去掉重复项占的字节）；没有就原样用，不多建一份。
+    fn finish(mut self) -> Self {
+        let mut index = std::mem::take(&mut self.index);
+        index.sort_unstable_by(|&a, &b| self.get(a).cmp(self.get(b)));
+        let before = index.len();
+        index.dedup_by(|a, b| self.get(*a) == self.get(*b));
+        if index.len() == before {
+            index.shrink_to_fit();
+            self.pool.shrink_to_fit();
+            self.index = index;
+            return self;
+        }
+        let mut out = Names {
+            pool: Vec::with_capacity(index.iter().map(|&(_, len)| len as usize).sum()),
+            index: Vec::with_capacity(index.len()),
+        };
+        for entry in index {
+            // 去重后只会更小，不会超过原来的 u32
+            let offset = out.pool.len() as u32;
+            out.pool.extend_from_slice(self.get(entry));
+            out.index.push((offset, entry.1));
+        }
+        out
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    fn contains(&self, name: &[u8]) -> bool {
+        self.index
+            .binary_search_by(|&entry| self.get(entry).cmp(name))
+            .is_ok()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.index.iter().map(|&entry| self.get(entry))
+    }
+}
+
+enum Keywords {
+    /// 已经转成小写。
+    List(Vec<String>),
+    Automaton(AhoCorasick, usize),
+}
+
+impl Default for Keywords {
+    fn default() -> Self {
+        Keywords::List(Vec::new())
+    }
+}
+
+impl Keywords {
+    fn new(mut list: Vec<String>) -> anyhow::Result<Self> {
+        prune_keywords(&mut list);
+        if list.len() < KEYWORD_AUTOMATON_MIN {
+            list.shrink_to_fit();
+            return Ok(Keywords::List(list));
+        }
+        let n = list.len();
+        // 明确用紧凑的 NFA：不让它按个数自动选 DFA（构建峰值和常驻都大得多）
+        let automaton = AhoCorasick::builder()
+            .kind(Some(AhoCorasickKind::ContiguousNFA))
+            .build(&list)
+            .context("关键字编译失败")?;
+        Ok(Keywords::Automaton(automaton, n))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Keywords::List(list) => list.len(),
+            Keywords::Automaton(_, n) => *n,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn matches(&self, domain: &str) -> bool {
+        match self {
+            Keywords::List(list) => list.iter().any(|k| domain.contains(k.as_str())),
+            Keywords::Automaton(automaton, _) => automaton.is_match(domain),
+        }
+    }
+}
+
+/// 去掉多余的关键字：含有另一个关键字的那个永远不会多命中什么（`cdn` 在，`edge.cdn` 就多余）。
+/// 这里去掉以另一个为前缀、或以另一个为后缀的（排序后和前一个保留的比，O(n log n)）。
+/// 去掉后缀关系很要紧：互为后缀的关键字会让自动机的每个状态都带着一串输出，构建时临时数据成倍膨胀。
+/// 剩下的、在中间包含另一个的（`a.cdn.b` 和 `cdn`）不影响结果，留着。
+pub(crate) fn prune_keywords(list: &mut Vec<String>) {
+    // 按正序排，前缀在前；再按反序（字节倒过来）排，后缀在前。和最近一个保留的比就够了：
+    // 以它开头的会连成一段排在它后面
+    list.sort_unstable();
+    list.dedup();
+    let mut kept: Option<String> = None;
+    list.retain(|k| match &kept {
+        Some(p) if k.starts_with(p.as_str()) => false,
+        _ => {
+            kept = Some(k.clone());
+            true
+        }
+    });
+    list.sort_unstable_by(|a, b| a.bytes().rev().cmp(b.bytes().rev()));
+    let mut kept: Option<String> = None;
+    list.retain(|k| match &kept {
+        Some(s) if k.ends_with(s.as_str()) => false,
+        _ => {
+            kept = Some(k.clone());
+            true
+        }
+    });
 }
 
 fn parse_all<T>(
@@ -149,20 +407,6 @@ impl DomainPattern {
         } else {
             DomainPattern::Exact(name)
         })
-    }
-
-    fn matches(&self, domain: &str) -> bool {
-        match self {
-            DomainPattern::Exact(d) => domain == d,
-            DomainPattern::Suffix(s) => {
-                // a.example.com 以 ".example.com" 结尾；不能只判断 ends_with("example.com")，
-                // 否则 badexample.com 也会命中
-                domain == s
-                    || (domain.len() > s.len()
-                        && domain.ends_with(s.as_str())
-                        && domain.as_bytes()[domain.len() - s.len() - 1] == b'.')
-            }
-        }
     }
 }
 
@@ -269,12 +513,34 @@ fn build_regexes(items: &[String]) -> anyhow::Result<Option<RegexSet>> {
 }
 
 /// 检查一个正则（长度、语法、编译上限），返回只有它一项的一组。规则集也用它逐行检查。
+/// 超出资源上限（太长、编译后太大）时错误是 [`RegexLimit`]，规则集据此整份报错，而不是当成写错的跳过。
 pub(crate) fn check_regex(s: &str) -> anyhow::Result<RegexSet> {
     if s.len() > REGEX_SOURCE_LIMIT {
-        bail!("正则太长：最多 {REGEX_SOURCE_LIMIT} 字节");
+        return Err(RegexLimit(format!("正则太长：最多 {REGEX_SOURCE_LIMIT} 字节")).into());
     }
-    regex_set(&[s]).map_err(|e| regex_error(s, e))
+    regex_set(&[s]).map_err(|e| match e {
+        regex::Error::CompiledTooBig(limit) => {
+            RegexLimit(format!("正则写法不对: 编译后超出上限 {limit} 字节")).into()
+        }
+        // 嵌套超限只能从语法错误的说明里认出来（regex 没有单独的错误种类）
+        regex::Error::Syntax(msg) if msg.contains("maximum number of nested") => {
+            RegexLimit(format!("正则写法不对: 嵌套超过 {REGEX_NEST_LIMIT} 层")).into()
+        }
+        e => regex_error(s, e),
+    })
 }
+
+/// 一个正则超出资源上限。
+#[derive(Debug)]
+pub(crate) struct RegexLimit(String);
+
+impl std::fmt::Display for RegexLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RegexLimit {}
 
 /// 语法错误的说明里带着整个模式和指向出错位置的 `^`。模式太长时只留最后的原因（`error: …` 那一行），
 /// 原文的开头已经在外层的上下文里了（[`preview`]）。
@@ -455,6 +721,111 @@ mod tests {
         // 同一个字段的第二项
         let second = matcher(&[], &[], &[], &["^x$", "^y$"]);
         assert!(second.matches("y"));
+    }
+
+    /// 手写的 `domain` 也走排序索引：和朴素的逐项比较结果一样（含根、重复项、标签边界、多层子域）。
+    #[test]
+    fn many_domains_match_naive() {
+        let mut items: Vec<String> = (0..40)
+            .flat_map(|i| [format!("e{i}.test"), format!("+.s{i}.test")])
+            .collect();
+        items.extend([".", "e3.test", "+.S7.TEST.", "+.example.com"].map(String::from));
+        let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+        let m = matcher(&refs, &[], &[], &[]);
+        let naive = |d: &str| {
+            items.iter().any(|p| match p.strip_prefix("+.") {
+                Some(s) => {
+                    let s = normalize(s);
+                    d == s || d.ends_with(&format!(".{s}"))
+                }
+                None if p == "." => d.is_empty(),
+                None => d == normalize(p),
+            })
+        };
+        for d in [
+            "",
+            "e3.test",
+            "x.e3.test",
+            "s7.test",
+            "a.b.s7.test",
+            "bads7.test",
+            "example.com",
+            "a.example.com",
+            "badexample.com",
+            "e40.test",
+            "test",
+            "com",
+        ] {
+            assert_eq!(m.matches(d), naive(d), "{d:?}");
+        }
+        // 后缀个数在逐项比较和二分查找的分界两边，结果一样
+        for n in [
+            SUFFIX_SEARCH_MIN - 1,
+            SUFFIX_SEARCH_MIN,
+            SUFFIX_SEARCH_MIN + 1,
+        ] {
+            let items: Vec<String> = (0..n).map(|i| format!("+.t{i}.test")).collect();
+            let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+            let m = matcher(&refs, &[], &[], &[]);
+            for i in [0, n - 1] {
+                assert!(m.matches(&format!("t{i}.test")), "{n}");
+                assert!(m.matches(&format!("a.b.t{i}.test")), "{n}");
+                assert!(!m.matches(&format!("xt{i}.test")), "{n}");
+                assert!(!m.matches(&format!("t{i}.test.cn")), "{n}");
+            }
+            assert!(
+                !m.matches(&format!("t{n}.test")) && !m.matches("test"),
+                "{n}"
+            );
+        }
+        // 重复项后面跟着写错的：报的还是原来的序号
+        let e = error(&["a.com", "a.com", "b..com"], &[], &[], &[]);
+        assert!(e.contains("match.domain 第 3 项"), "{e}");
+    }
+
+    /// 手写 `domain` 列表的匹配耗时：1 项、32 项、5000 项（后缀），和朴素的逐项比较对照。
+    /// `cargo test --release --lib domain::tests::domain_list_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn domain_list_speed() {
+        use std::time::Instant;
+        let names = [
+            "www.google.com",
+            "a.b.c.example.org",
+            "api.s17.test",
+            "img.cdn.example.net",
+            "s4999.test",
+            "miss.example",
+        ];
+        for n in [1usize, 32, 5000] {
+            let items: Vec<String> = (0..n).map(|i| format!("+.s{i}.test")).collect();
+            let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+            let m = matcher(&refs, &[], &[], &[]);
+            let naive: Vec<String> = (0..n).map(|i| format!("s{i}.test")).collect();
+            let rounds = 200_000 / n.max(1) + 1000;
+            let start = Instant::now();
+            let mut hits = 0;
+            for _ in 0..rounds {
+                for d in names {
+                    hits += usize::from(m.matches(std::hint::black_box(d)));
+                }
+            }
+            let indexed = start.elapsed() / (rounds * names.len()) as u32;
+            let start = Instant::now();
+            for _ in 0..rounds {
+                for d in names {
+                    let d = std::hint::black_box(d);
+                    hits += usize::from(naive.iter().any(|s| {
+                        d == s
+                            || (d.len() > s.len()
+                                && d.ends_with(s.as_str())
+                                && d.as_bytes()[d.len() - s.len() - 1] == b'.')
+                    }));
+                }
+            }
+            let linear = start.elapsed() / (rounds * names.len()) as u32;
+            println!("{n} 项：索引 {indexed:?}，逐项 {linear:?}（{hits}）");
+        }
     }
 
     #[test]

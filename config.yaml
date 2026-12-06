@@ -139,22 +139,18 @@ outbounds:
 # route 里：- { match: { inbound: office-wg, port: 8443 }, override: '127.0.0.1:8443', outbound: direct }
 
 # 规则集（docs/design/rule-set.md）：具名的域名、网段名单，路由规则和 DNS 分流表用 rule-set 引用
-# 名单格式：第一个有效行是 spectra-rule-set 1，之后每行"字段 值"，字段是
-#   domain、domain-keyword、domain-wildcard、domain-regex（写法同 match）、ip-cidr（要写前缀长度）；# 开头的行是注释
-# 来源二选一：inline 直接写；path 是文件，相对这个配置文件所在的目录（iOS 上是 App 的共享目录 Library/Spectra/）
+# 名单的字段同 match 的地址字段：domain（+. 开头是后缀）、domain-keyword、domain-wildcard、domain-regex、ip-cidr，
+#   任何一项命中就算（不像 match 里域名和 ip-cidr 是"且"）
+# 来源二选一：inline 直接写成映射；path 是文件，相对这个配置文件所在的目录（iOS 上是 App 的共享目录 Library/Spectra/）
+# 文件是 YAML：第一行 rule-set-version: 1，下面 entries: 写同样的字段（通配符、正则加单引号）
+# mihomo 的 classical 名单内核不读，用 Worker 转换（docs/design/rule-set.md 第 10 节）
 rule-sets:
   - tag: private
-    inline: |
-      spectra-rule-set 1
-      domain +.lan
-      domain +.local
-      ip-cidr 127.0.0.0/8
-      ip-cidr 10.0.0.0/8
-      ip-cidr 172.16.0.0/12
-      ip-cidr 192.168.0.0/16
-      ip-cidr fc00::/7
+    inline:
+      domain: [+.lan, +.local]
+      ip-cidr: [127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7]
   # - tag: cn
-  #   path: rules/cn.rules
+  #   path: rules/cn.yaml
 
 route:
   # 从上往下匹配。写了 outbound 或 action 的规则命中就结束，两者只能写一个；

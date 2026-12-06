@@ -1,27 +1,27 @@
 //! 规则集：具名的目标地址名单（域名、IP 网段），路由规则和 DNS 分流表用 `rule-set` 引用。
-//! 格式、语义、索引见 docs/design/rule-set.md。
+//! 格式（写法同配置的 YAML，文件按子集逐行读）、语义、索引见 docs/design/rule-set.md。
 //!
 //! 加载时整份解析、检查、建好索引，之后只读；路由和 DNS 的所有引用共用一份（`Arc`）。
+//! 写错就整份报错（文件说第几行，`inline` 说哪个字段的第几项）。
 //! 匹配时只有正则会分配（搜索缓存，同 [`crate::domain`]）。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use anyhow::{Context, bail};
 use ipnet::IpNet;
-use regex::bytes::RegexSet;
 
-use crate::config::RuleSetConfig;
-use crate::domain::{self, DomainPattern, Wildcard};
+use crate::config::{RuleSetConfig, RuleSetEntries};
+use crate::domain::{self, DomainPattern, DomainSet, DomainSetBuilder, Wildcard};
 use crate::resource::ResourceSource;
 
-/// 第一个有效行：格式和版本。
-pub const HEADER: &str = "spectra-rule-set 1";
-const HEADER_NAME: &str = "spectra-rule-set";
-const HEADER_VERSION: &str = "1";
+/// 文件的第一个键：格式的版本。
+const VERSION_KEY: &str = "rule-set-version";
+/// 认得的版本。
+const VERSION: &str = "1";
 
 /// 一份名单原文最多多少字节。
 const SOURCE_LIMIT: usize = 8 * 1024 * 1024;
@@ -33,10 +33,8 @@ const ENTRY_LIMIT: usize = 250_000;
 const REGEX_LIMIT: usize = 64;
 /// 所有名单的通配合计：通配逐个匹配，个数决定最坏耗时。
 const WILDCARD_LIMIT: usize = 256;
-/// 一行最多多少字节（不含行尾的 `\n`、`\r\n`）。
+/// 文件的一行最多多少字节（不含行尾的 `\n`、`\r\n`）。
 const LINE_LIMIT: usize = 4096;
-/// 关键字到这么多个时编成一个自动机，少的逐个 `contains` 更快。
-const KEYWORD_AUTOMATON_MIN: usize = 32;
 /// 所有名单的关键字合计：自动机的构建峰值按关键字的总字节数增长，原文、条目的上限管不住它。
 const KEYWORD_LIMIT: usize = 4096;
 /// 所有名单的关键字合计字节数。
@@ -102,28 +100,34 @@ fn load_one(
     budget: &mut Budget,
 ) -> anyhow::Result<RuleSet> {
     check_tag(&c.tag)?;
-    let source = ResourceSource::pick(c.inline.as_deref(), c.path.as_deref())?;
-    // 按剩下的合计额度读：读到超出就停，不先整份读进来再算
-    let remaining = TOTAL_SOURCE_LIMIT - budget.source;
-    let note = if remaining < SOURCE_LIMIT {
-        format!("所有规则集的原文合计最多 {TOTAL_SOURCE_LIMIT} 字节")
-    } else {
-        format!("一份最多 {SOURCE_LIMIT} 字节")
+    let set = match (&c.inline, &c.path) {
+        (Some(entries), None) => {
+            RuleSet::from_entries(&c.tag, entries, budget).context("inline")?
+        }
+        (None, Some(path)) => {
+            let source = ResourceSource::Path(path);
+            // 按剩下的合计额度读：读到超出就停，不先整份读进来再算
+            let remaining = TOTAL_SOURCE_LIMIT - budget.source;
+            let note = if remaining < SOURCE_LIMIT {
+                format!("所有规则集的原文合计最多 {TOTAL_SOURCE_LIMIT} 字节")
+            } else {
+                format!("一份最多 {SOURCE_LIMIT} 字节")
+            };
+            source
+                .read(root, SOURCE_LIMIT.min(remaining), &note)
+                .and_then(|text| {
+                    budget.source += text.len();
+                    RuleSet::parse(&c.tag, &text, budget)
+                })
+                .with_context(|| source.origin())?
+        }
+        (None, None) => bail!("要写 inline 或 path"),
+        (Some(_), Some(_)) => bail!("inline 和 path 只能写一个"),
     };
-    let set = source
-        .read(root, SOURCE_LIMIT.min(remaining), &note)
-        .and_then(|text| {
-            budget.source += text.len();
-            RuleSet::parse(&c.tag, &text, budget)
-        })
-        .with_context(|| source.origin())?;
+    let (names, keywords, wildcards, regexes) = set.domains.counts();
     tracing::debug!(
-        "规则集 {}: 域名 {}，关键字 {}，通配 {}，正则 {}，IPv4 区间 {}，IPv6 区间 {}",
+        "规则集 {}: 域名 {names}，关键字 {keywords}，通配 {wildcards}，正则 {regexes}，IPv4 区间 {}，IPv6 区间 {}",
         c.tag,
-        set.exact.len() + set.suffix.len(),
-        set.keywords.len(),
-        set.wildcards.len(),
-        set.regexes.as_ref().map_or(0, RegexSet::len),
         set.v4.len(),
         set.v6.len(),
     );
@@ -147,31 +151,64 @@ fn check_tag(tag: &str) -> anyhow::Result<()> {
 /// 一份编译好的名单。
 pub struct RuleSet {
     tag: String,
-    exact: Names,
-    suffix: Names,
-    keywords: Keywords,
-    wildcards: Vec<Wildcard>,
-    regexes: Option<RegexSet>,
+    /// 域名条目，和手写规则共用一套索引（[`DomainSet`]）。
+    domains: DomainSet,
     /// 合并过、按起点排序的闭区间。
     v4: Vec<(u32, u32)>,
     v6: Vec<(u128, u128)>,
 }
 
 impl RuleSet {
-    /// 解析整份原文。出错时说明是第几行。
+    /// 解析一个文件的原文。出错时说明是第几行。
     fn parse(tag: &str, text: &str, budget: &mut Budget) -> anyhow::Result<Self> {
+        let mut reader = Reader::default();
         let mut builder = Builder::default();
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let mut header = false;
         // lines() 认 `\n` 和 `\r\n`，行尾不算进行长
         for (i, raw) in text.lines().enumerate() {
             let line = i + 1;
-            builder
-                .line(raw, &mut header, budget)
-                .with_context(|| format!("第 {line} 行"))?;
+            reader.line(line, raw, &mut builder, budget).map_err(|e| {
+                if e.is::<EmptyField>() {
+                    e
+                } else {
+                    e.context(format!("第 {line} 行"))
+                }
+            })?;
         }
-        if !header {
-            bail!("没有内容：第一个有效行要是 `{HEADER}`");
+        reader.finish()?;
+        builder.finish(tag)
+    }
+
+    /// 配置里写的 `inline`（已经由配置解析成映射）。出错时说明是哪个字段的第几项。
+    fn from_entries(
+        tag: &str,
+        entries: &RuleSetEntries,
+        budget: &mut Budget,
+    ) -> anyhow::Result<Self> {
+        let mut builder = Builder::default();
+        let fields = [
+            (Field::Domain, &entries.domain),
+            (Field::Keyword, &entries.domain_keyword),
+            (Field::Wildcard, &entries.domain_wildcard),
+            (Field::Regex, &entries.domain_regex),
+            (Field::Cidr, &entries.ip_cidr),
+        ];
+        for (field, values) in fields {
+            for (i, value) in values.iter().enumerate() {
+                let checked = if value.len() > LINE_LIMIT {
+                    Err(anyhow::anyhow!("太长：一项最多 {LINE_LIMIT} 字节"))
+                } else {
+                    builder.value(field, value, budget)
+                };
+                checked.with_context(|| {
+                    format!(
+                        "{} 第 {} 项 {}",
+                        field.name(),
+                        i + 1,
+                        domain::preview(value)
+                    )
+                })?;
+            }
         }
         builder.finish(tag)
     }
@@ -182,11 +219,7 @@ impl RuleSet {
 
     /// 有没有域名条目（DNS 规则只看这部分）。
     pub fn has_domain(&self) -> bool {
-        !(self.exact.is_empty()
-            && self.suffix.is_empty()
-            && self.keywords.is_empty()
-            && self.wildcards.is_empty()
-            && self.regexes.is_none())
+        !self.domains.is_empty()
     }
 
     /// 有没有 IPv4、IPv6 网段：惰性解析时只查出现过的地址族。
@@ -194,27 +227,9 @@ impl RuleSet {
         (!self.v4.is_empty(), !self.v6.is_empty())
     }
 
-    /// `domain` 要先经过 [`domain::normalize`]。便宜的先判，正则最后。
+    /// `domain` 要先经过 [`domain::normalize`]。
     pub fn matches_domain(&self, domain: &str) -> bool {
-        let name = domain.as_bytes();
-        self.exact.contains(name)
-            || self.matches_suffix(name)
-            || self.keywords.matches(domain)
-            || self.wildcards.iter().any(|w| w.matches(domain))
-            || self.regexes.as_ref().is_some_and(|set| set.is_match(name))
-    }
-
-    /// 整个名字，再从每个点后面取切片：`a.b.example` 依次查 `a.b.example`、`b.example`、`example`。
-    /// 按标签边界，所以 `+.example.com` 不命中 `badexample.com`。
-    fn matches_suffix(&self, name: &[u8]) -> bool {
-        if self.suffix.is_empty() {
-            return false;
-        }
-        self.suffix.contains(name)
-            || name
-                .iter()
-                .enumerate()
-                .any(|(i, &b)| b == b'.' && self.suffix.contains(&name[i + 1..]))
+        self.domains.matches(domain)
     }
 
     pub fn contains_ip(&self, ip: IpAddr) -> bool {
@@ -248,141 +263,44 @@ fn merge<T: Copy + Ord>(ranges: &mut Vec<(T, T)>, next: impl Fn(T) -> Option<T>)
     ranges.shrink_to_fit();
 }
 
-/// 一组名字：放在一块连续的字节池里，按名字排序的 (偏移, 长度) 表，二分查找。
-/// 比每个名字一个 `String` 省掉每项的堆分配和指针（十万项时差几 MiB）。
-#[derive(Default)]
-struct Names {
-    pool: Vec<u8>,
-    index: Vec<(u32, u32)>,
+/// `entries` 里的字段，写法同 `match` 里的同名字段。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Domain,
+    Keyword,
+    Wildcard,
+    Regex,
+    Cidr,
 }
 
-impl Names {
-    fn push(&mut self, name: &str) -> anyhow::Result<()> {
-        let offset = u32::try_from(self.pool.len()).context("名字太多")?;
-        self.pool.extend_from_slice(name.as_bytes());
-        // 名字最长是一行，不会超过 u32
-        self.index.push((offset, name.len() as u32));
-        Ok(())
-    }
+impl Field {
+    const ALL: [Field; 5] = [
+        Field::Domain,
+        Field::Keyword,
+        Field::Wildcard,
+        Field::Regex,
+        Field::Cidr,
+    ];
 
-    fn get(&self, (offset, len): (u32, u32)) -> &[u8] {
-        &self.pool[offset as usize..(offset + len) as usize]
-    }
-
-    /// 排序、去重。有重复时按排好的顺序重排字节池（去掉重复项占的字节）；没有就原样用，不多建一份。
-    fn finish(mut self) -> Self {
-        let mut index = std::mem::take(&mut self.index);
-        index.sort_unstable_by(|&a, &b| self.get(a).cmp(self.get(b)));
-        let before = index.len();
-        index.dedup_by(|a, b| self.get(*a) == self.get(*b));
-        if index.len() == before {
-            index.shrink_to_fit();
-            self.pool.shrink_to_fit();
-            self.index = index;
-            return self;
-        }
-        let mut out = Names {
-            pool: Vec::with_capacity(index.iter().map(|&(_, len)| len as usize).sum()),
-            index: Vec::with_capacity(index.len()),
-        };
-        for entry in index {
-            let offset = out.pool.len() as u32;
-            out.pool.extend_from_slice(self.get(entry));
-            out.index.push((offset, entry.1));
-        }
-        out
-    }
-
-    fn len(&self) -> usize {
-        self.index.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
-
-    fn contains(&self, name: &[u8]) -> bool {
-        self.index
-            .binary_search_by(|&entry| self.get(entry).cmp(name))
-            .is_ok()
-    }
-}
-
-enum Keywords {
-    /// 已经转成小写。
-    List(Vec<String>),
-    Automaton(AhoCorasick, usize),
-}
-
-impl Keywords {
-    fn new(mut list: Vec<String>) -> anyhow::Result<Self> {
-        prune_keywords(&mut list);
-        if list.len() < KEYWORD_AUTOMATON_MIN {
-            list.shrink_to_fit();
-            return Ok(Keywords::List(list));
-        }
-        let n = list.len();
-        // 明确用紧凑的 NFA：不让它按个数自动选 DFA（构建峰值和常驻都大得多）
-        let automaton = AhoCorasick::builder()
-            .kind(Some(AhoCorasickKind::ContiguousNFA))
-            .build(&list)
-            .context("关键字编译失败")?;
-        Ok(Keywords::Automaton(automaton, n))
-    }
-
-    fn len(&self) -> usize {
+    fn name(self) -> &'static str {
         match self {
-            Keywords::List(list) => list.len(),
-            Keywords::Automaton(_, n) => *n,
+            Field::Domain => "domain",
+            Field::Keyword => "domain-keyword",
+            Field::Wildcard => "domain-wildcard",
+            Field::Regex => "domain-regex",
+            Field::Cidr => "ip-cidr",
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    fn matches(&self, domain: &str) -> bool {
-        match self {
-            Keywords::List(list) => list.iter().any(|k| domain.contains(k.as_str())),
-            Keywords::Automaton(automaton, _) => automaton.is_match(domain),
-        }
+    fn of(name: &str) -> Option<Self> {
+        Field::ALL.into_iter().find(|f| f.name() == name)
     }
 }
 
-/// 去掉多余的关键字：含有另一个关键字的那个永远不会多命中什么（`cdn` 在，`edge.cdn` 就多余）。
-/// 这里去掉以另一个为前缀、或以另一个为后缀的（排序后和前一个保留的比，O(n log n)）。
-/// 去掉后缀关系很要紧：互为后缀的关键字会让自动机的每个状态都带着一串输出，构建时临时数据成倍膨胀。
-/// 剩下的、在中间包含另一个的（`a.cdn.b` 和 `cdn`）不影响结果，留着。
-fn prune_keywords(list: &mut Vec<String>) {
-    // 按正序排，前缀在前；再按反序（字节倒过来）排，后缀在前。和最近一个保留的比就够了：
-    // 以它开头的会连成一段排在它后面
-    list.sort_unstable();
-    list.dedup();
-    let mut kept: Option<String> = None;
-    list.retain(|k| match &kept {
-        Some(p) if k.starts_with(p.as_str()) => false,
-        _ => {
-            kept = Some(k.clone());
-            true
-        }
-    });
-    list.sort_unstable_by(|a, b| a.bytes().rev().cmp(b.bytes().rev()));
-    let mut kept: Option<String> = None;
-    list.retain(|k| match &kept {
-        Some(s) if k.ends_with(s.as_str()) => false,
-        _ => {
-            kept = Some(k.clone());
-            true
-        }
-    });
-}
-
+/// 检查、收集条目，最后建索引。文件和 `inline` 共用。
 #[derive(Default)]
 struct Builder {
-    exact: Names,
-    suffix: Names,
-    keywords: Vec<String>,
-    wildcards: Vec<Wildcard>,
+    domains: DomainSetBuilder,
     regexes: Vec<String>,
     v4: Vec<(u32, u32)>,
     v6: Vec<(u128, u128)>,
@@ -390,45 +308,13 @@ struct Builder {
 }
 
 impl Builder {
-    fn line(&mut self, raw: &str, header: &mut bool, budget: &mut Budget) -> anyhow::Result<()> {
-        if raw.len() > LINE_LIMIT {
-            bail!("太长：一行最多 {LINE_LIMIT} 字节");
-        }
-        let line = raw.trim_matches([' ', '\t']);
-        if line.is_empty() || line.starts_with('#') {
-            return Ok(());
-        }
-        if !*header {
-            // 名字和版本之间的空白多几个也行
-            let mut words = line.split([' ', '\t']).filter(|w| !w.is_empty());
-            match (words.next(), words.next(), words.next()) {
-                (Some(HEADER_NAME), Some(HEADER_VERSION), None) => {}
-                (Some(HEADER_NAME), Some(version), None) => {
-                    bail!("不支持的格式版本 {version}：只认 `{HEADER}`")
-                }
-                _ => bail!("第一个有效行要是 `{HEADER}`"),
-            }
-            *header = true;
-            return Ok(());
-        }
-        let (field, value) = line
-            .split_once([' ', '\t'])
-            .with_context(|| format!("{} 缺少值：要写成 `字段 值`", domain::preview(line)))?;
-        let value = value.trim_start_matches([' ', '\t']);
+    /// 一个值：先计上限，再按字段检查（同手写规则的 `match`）。
+    fn value(&mut self, field: Field, value: &str, budget: &mut Budget) -> anyhow::Result<()> {
         Budget::charge(&mut budget.entries, ENTRY_LIMIT, 1, "条目数")?;
-        self.entries += 1;
-        self.entry(field, value, budget)
-            .with_context(|| format!("{field} {}", domain::preview(value)))
-    }
-
-    fn entry(&mut self, field: &str, value: &str, budget: &mut Budget) -> anyhow::Result<()> {
         domain::check_text(value)?;
         match field {
-            "domain" => match DomainPattern::parse(value)? {
-                DomainPattern::Exact(name) => self.exact.push(&name)?,
-                DomainPattern::Suffix(name) => self.suffix.push(&name)?,
-            },
-            "domain-keyword" => {
+            Field::Domain => self.domains.pattern(DomainPattern::parse(value)?)?,
+            Field::Keyword => {
                 Budget::charge(&mut budget.keywords, KEYWORD_LIMIT, 1, "关键字个数")?;
                 let keyword = domain::parse_keyword(value)?;
                 Budget::charge(
@@ -437,23 +323,19 @@ impl Builder {
                     keyword.len(),
                     "关键字字节数",
                 )?;
-                self.keywords.push(keyword);
+                self.domains.keyword(keyword);
             }
-            "domain-wildcard" => {
+            Field::Wildcard => {
                 Budget::charge(&mut budget.wildcards, WILDCARD_LIMIT, 1, "通配个数")?;
-                self.wildcards.push(Wildcard::parse(value)?);
+                self.domains.wildcard(Wildcard::parse(value)?);
             }
-            "domain-regex" => {
+            Field::Regex => {
                 Budget::charge(&mut budget.regexes, REGEX_LIMIT, 1, "正则个数")?;
                 // 逐个检查，出错能指到行；合成一组在 finish
                 domain::check_regex(value)?;
                 self.regexes.push(value.to_string());
             }
-            "ip-cidr" => match value
-                .parse::<IpNet>()
-                .context("要写成 网段/前缀长度")?
-                .trunc()
-            {
+            Field::Cidr => match cidr(value)? {
                 IpNet::V4(net) => self
                     .v4
                     .push((u32::from(net.network()), u32::from(net.broadcast()))),
@@ -461,10 +343,8 @@ impl Builder {
                     .v6
                     .push((u128::from(net.network()), u128::from(net.broadcast()))),
             },
-            _ => bail!(
-                "不认识的字段 `{field}`：只能是 domain、domain-keyword、domain-wildcard、domain-regex、ip-cidr"
-            ),
         }
+        self.entries += 1;
         Ok(())
     }
 
@@ -483,21 +363,483 @@ impl Builder {
                     .with_context(|| format!("domain-regex 的 {n} 项合成一组时超出编译上限"))?,
             ),
         };
-        // 写法不同、规范化后相同的（大小写、连续的 *）也去掉
-        self.wildcards
-            .sort_unstable_by(|a, b| a.pattern().cmp(b.pattern()));
-        self.wildcards.dedup_by(|a, b| a.pattern() == b.pattern());
-        self.wildcards.shrink_to_fit();
         Ok(RuleSet {
             tag: tag.to_string(),
-            exact: self.exact.finish(),
-            suffix: self.suffix.finish(),
-            keywords: Keywords::new(self.keywords)?,
-            wildcards: self.wildcards,
-            regexes,
+            domains: self.domains.finish(regexes)?,
             v4: self.v4,
             v6: self.v6,
         })
+    }
+}
+
+/// `地址/前缀长度`，写法要严格：地址用标准库解析（IPv4 不能有前导 0，IPv6 的 `::` 至少省略一段），
+/// 前缀长度是不带前导 0 的十进制。主机位按掩码规整。
+fn cidr(value: &str) -> anyhow::Result<IpNet> {
+    let Some((addr, prefix)) = value.split_once('/') else {
+        bail!("要写成 网段/前缀长度（单个地址写 /32、/128）");
+    };
+    let addr: IpAddr = addr.parse().map_err(|_| anyhow::anyhow!("地址写法不对"))?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    let valid = !prefix.is_empty()
+        && prefix.bytes().all(|b| b.is_ascii_digit())
+        && (prefix == "0" || !prefix.starts_with('0'));
+    let len = prefix.parse::<u8>().ok().filter(|&n| valid && n <= max);
+    let Some(len) = len else {
+        bail!("前缀长度要是 0–{max}（不能有前导 0）");
+    };
+    Ok(IpNet::new(addr, len).expect("前缀长度检查过").trunc())
+}
+
+/// 文件读到哪了。
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum Stage {
+    /// 还没读到 `rule-set-version`。
+    #[default]
+    Start,
+    /// 读过版本，等 `entries:`。
+    Version,
+    /// 在 `entries` 里。
+    Entries,
+}
+
+/// 正在读的块列表（`字段:` 下面的 `- 值`）。
+struct Block {
+    field: Field,
+    /// 字段在第几行（报"没有值"时用）。
+    line: usize,
+    /// `-` 的缩进，第一项定下来。
+    indent: Option<usize>,
+    items: usize,
+}
+
+/// 文件的逐行读取：YAML 的一个子集（docs/design/rule-set.md 3.2）。读到一个值就交给 [`Builder`]。
+#[derive(Default)]
+struct Reader {
+    stage: Stage,
+    /// `entries` 下字段的缩进（第一个字段定下来）。
+    field_indent: Option<usize>,
+    block: Option<Block>,
+    /// 写过的字段（每个只能写一次）。
+    seen: [bool; 5],
+}
+
+impl Reader {
+    fn line(
+        &mut self,
+        number: usize,
+        raw: &str,
+        builder: &mut Builder,
+        budget: &mut Budget,
+    ) -> anyhow::Result<()> {
+        if raw.len() > LINE_LIMIT {
+            bail!("太长：一行最多 {LINE_LIMIT} 字节");
+        }
+        // 注释也查：行中间的 CR 在 YAML 里是换行，会把后面的内容藏进注释里
+        if raw.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            bail!("有控制字符（只能用空格、制表符）");
+        }
+        // YAML 不允许的字符（C1 控制字符、U+FFFE/U+FFFF），和 libyaml 当成换行的 U+2028/U+2029
+        if !raw.is_ascii()
+            && let Some(c) = raw.chars().find(|&c| {
+                matches!(
+                    c,
+                    '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}'
+                )
+            })
+        {
+            bail!("有 YAML 不允许或当成换行的字符 {c:?}");
+        }
+        if raw.trim_matches([' ', '\t']).is_empty() {
+            return Ok(());
+        }
+        let indent = raw.bytes().take_while(|&b| b == b' ').count();
+        let rest = &raw[indent..];
+        if rest.starts_with('\t') {
+            bail!("缩进只能用空格，不能用制表符");
+        }
+        let rest = rest.trim_end_matches([' ', '\t']);
+        if rest.starts_with('#') {
+            return Ok(());
+        }
+        // 块列表里的 `- 值`（大名单几乎都是这种行，放在最前面）
+        if let Some(block) = &mut self.block {
+            let field_indent = self.field_indent.unwrap_or(0);
+            if block.indent.is_none() && indent > field_indent && rest.starts_with('-') {
+                block.indent = Some(indent);
+            }
+            if block.indent == Some(indent) {
+                let item = match rest.strip_prefix('-') {
+                    Some("") => bail!("`-` 后面缺少值"),
+                    Some(item) if item.starts_with(' ') => item.trim_start_matches(' '),
+                    _ => bail!("这里要是 `- 值`（`-` 后面要有空格）"),
+                };
+                if item.starts_with('#') {
+                    bail!("`-` 后面缺少值（`#` 开始的是注释）");
+                }
+                let (value, after) = scalar(item, false)?;
+                end(after)?;
+                block.items += 1;
+                let field = block.field;
+                return builder
+                    .value(field, &value, budget)
+                    .with_context(|| format!("{} {}", field.name(), domain::preview(&value)));
+            }
+            if indent > field_indent {
+                bail!("缩进不对：同一个字段下的 `- 值` 要对齐");
+            }
+            self.close_block()?;
+        }
+        if indent == 0 {
+            return self.top_level(rest);
+        }
+        if self.stage != Stage::Entries {
+            bail!("缩进不对：顶层的键要顶格写");
+        }
+        let field_indent = *self.field_indent.get_or_insert(indent);
+        if indent != field_indent {
+            bail!("缩进不对：entries 下的字段要对齐");
+        }
+        let (key, value) = key_value(rest)?;
+        let field = Field::of(key).with_context(|| {
+            format!(
+                "不认识的字段 `{key}`：只能是 domain、domain-keyword、domain-wildcard、domain-regex、ip-cidr"
+            )
+        })?;
+        let seen = &mut self.seen[field as usize];
+        if std::mem::replace(seen, true) {
+            bail!("字段 `{key}` 写了两次：同一个字段的值写在一起");
+        }
+        if value.is_empty() {
+            self.block = Some(Block {
+                field,
+                line: number,
+                indent: None,
+                items: 0,
+            });
+            return Ok(());
+        }
+        let mut add = |v: &str| {
+            builder
+                .value(field, v, budget)
+                .with_context(|| format!("{key} {}", domain::preview(v)))
+        };
+        if let Some(flow) = value.strip_prefix('[') {
+            return flow_list(flow, add);
+        }
+        let (v, after) = scalar(value, false)?;
+        end(after)?;
+        add(&v)
+    }
+
+    /// 顶格的行：`rule-set-version: 1`、`entries:`。
+    fn top_level(&mut self, rest: &str) -> anyhow::Result<()> {
+        if self.stage == Stage::Start {
+            // 不是自家格式时说清楚是什么、怎么办
+            if rest.split_whitespace().next() == Some("spectra-rule-set") {
+                bail!(
+                    "这是以前的格式：现在写成 `rule-set-version: 1` 和 `entries:`（docs/design/rule-set.md 第 3 节）"
+                );
+            }
+            if rest.starts_with("payload:") {
+                bail!(
+                    "这是 mihomo 的 rule-provider 名单：内核只读自家格式，用 Worker 转换（docs/design/rule-set.md 第 10 节）"
+                );
+            }
+            if looks_like_classical(rest) {
+                bail!(
+                    "这是 mihomo 的 classical 名单：内核只读自家格式，用 Worker 转换（docs/design/rule-set.md 第 10 节）"
+                );
+            }
+        }
+        if rest == "---" || rest == "..." {
+            bail!("不支持多文档（`{rest}`）");
+        }
+        let (key, value) = key_value(rest)?;
+        // 顶层的值（版本）后面也可以跟注释
+        let value = value
+            .find([' ', '\t'])
+            .filter(|&i| value[i..].trim_start_matches([' ', '\t']).starts_with('#'))
+            .map_or(value, |i| &value[..i]);
+        match (self.stage, key) {
+            (Stage::Start, VERSION_KEY) => {
+                if value != VERSION {
+                    bail!("不支持的版本 `{value}`：只认 `{VERSION_KEY}: {VERSION}`");
+                }
+                self.stage = Stage::Version;
+            }
+            (Stage::Start, _) => bail!("第一个键要是 `{VERSION_KEY}: {VERSION}`"),
+            (Stage::Version, "entries") if value.is_empty() => self.stage = Stage::Entries,
+            (Stage::Version, "entries") => bail!("`entries:` 后面不写值，字段写在下面（缩进）"),
+            (_, VERSION_KEY) => bail!("`{VERSION_KEY}` 只能写一次，写在最前面"),
+            (Stage::Entries, "entries") => bail!("`entries` 只能写一次"),
+            (_, key) => bail!("不认识的键 `{key}`：顶层只能有 {VERSION_KEY}、entries"),
+        }
+        Ok(())
+    }
+
+    /// 字段下面一项都没有时，错误报在字段那一行（[`EmptyField`]，不再加上当前行）。
+    fn close_block(&mut self) -> anyhow::Result<()> {
+        if let Some(block) = self.block.take()
+            && block.items == 0
+        {
+            return Err(EmptyField(block.line, block.field.name()).into());
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> anyhow::Result<()> {
+        self.close_block()?;
+        match self.stage {
+            Stage::Start => bail!("没有内容：第一个键要是 `{VERSION_KEY}: {VERSION}`"),
+            Stage::Version => bail!("缺少 `entries:`"),
+            Stage::Entries => Ok(()),
+        }
+    }
+}
+
+/// `字段:` 下面一项都没有（报在字段那一行）。
+#[derive(Debug)]
+struct EmptyField(usize, &'static str);
+
+impl std::fmt::Display for EmptyField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let EmptyField(line, name) = self;
+        write!(
+            f,
+            "第 {line} 行: `{name}:` 下面没有值：写 `- 值`，没有就写 `{name}: []`"
+        )
+    }
+}
+
+impl std::error::Error for EmptyField {}
+
+/// `DOMAIN-SUFFIX,a.com` 这样的行：类型是大写字母和 `-`，后面紧跟逗号。
+fn looks_like_classical(line: &str) -> bool {
+    line.split_once(',').is_some_and(|(kind, _)| {
+        !kind.is_empty()
+            && kind
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b'-' || b.is_ascii_digit())
+    })
+}
+
+/// `键: 值` 或 `键:`。键是小写字母和 `-`，不加引号。值后面的注释去掉。
+fn key_value(s: &str) -> anyhow::Result<(&str, &str)> {
+    let Some((key, rest)) = s.split_once(':') else {
+        bail!("要写成 `键: 值`");
+    };
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+        bail!(
+            "键 {} 写法不对：只能是小写字母和 -，不加引号",
+            domain::preview(key)
+        );
+    }
+    if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        bail!("`{key}:` 后面要有空格");
+    }
+    let rest = rest.trim_start_matches([' ', '\t']);
+    if rest.starts_with('#') {
+        return Ok((key, ""));
+    }
+    Ok((key, rest))
+}
+
+/// 值后面只能是空白和注释（注释前面要有空白：`'a'#x` 不行）。
+fn end(after: &str) -> anyhow::Result<()> {
+    let rest = after.trim_start_matches([' ', '\t']);
+    if rest.is_empty() || (rest.starts_with('#') && rest.len() < after.len()) {
+        Ok(())
+    } else {
+        bail!("值后面多了 {}", domain::preview(after))
+    }
+}
+
+/// 读一个值（不加引号、单引号、双引号），返回值和后面剩下的。`flow` 是在 `[ … ]` 里。
+fn scalar(s: &str, flow: bool) -> anyhow::Result<(Cow<'_, str>, &str)> {
+    match s.as_bytes().first() {
+        Some(b'\'') => single_quoted(&s[1..]),
+        Some(b'"') => double_quoted(&s[1..]),
+        Some(_) => plain(s, flow).map(|(v, after)| (Cow::Borrowed(v), after)),
+        None => bail!("缺少值"),
+    }
+}
+
+/// 不加引号的值：到注释（空白后面的 `#`）为止；在 `[ … ]` 里还到 `,` `]` 为止。
+/// YAML 里有别的意思的写法报错，提示加引号。
+fn plain(s: &str, flow: bool) -> anyhow::Result<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let first = bytes[0];
+    let next_blank = |i: usize| bytes.get(i + 1).is_none_or(|&b| b == b' ' || b == b'\t');
+    if matches!(
+        first,
+        b'*' | b'&' | b'!' | b'|' | b'>' | b'%' | b'@' | b'`' | b'[' | b']' | b'{' | b'}' | b','
+    ) || matches!(first, b'-' | b'?' | b':')
+    {
+        // `-` `?` `:` 后面不是空白时 YAML 1.2 也能当普通值，但各家解析器（libyaml）不一样，
+        // `-0x1f` 还会被当成数字：一律加引号，文件和 inline 的结果才一样（IPv6 写成 '::/0'）
+        let why = match first {
+            b'*' => "（YAML 里 * 开头是别名，通配符要写成 '*.a.com'）",
+            b'-' | b'?' | b':' => "（各家 YAML 解析器对它的理解不一样，比如 '::/0'）",
+            _ => "（YAML 里它有别的意思）",
+        };
+        bail!("`{}` 开头的值要加引号{why}", first as char);
+    }
+    let mut stop = bytes.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+            stop = i;
+            break;
+        }
+        if b == b':' && (next_blank(i) || (flow && matches!(bytes.get(i + 1), Some(b',' | b']')))) {
+            bail!("值里有 `: ` 或以 `:` 结尾，要加引号");
+        }
+        if flow && matches!(b, b',' | b'[' | b']' | b'{' | b'}') {
+            if matches!(b, b'[' | b'{' | b'}') {
+                bail!("列表里的值有 `{}`，要加引号", b as char);
+            }
+            stop = i;
+            break;
+        }
+    }
+    let value = s[..stop].trim_end_matches([' ', '\t']);
+    if not_a_string(value) {
+        bail!(
+            "{} 在 YAML 里不是字符串（数字、true、null……），要加引号",
+            domain::preview(value)
+        );
+    }
+    // 剩下的从值的末尾算起（带着注释前面的空白）
+    Ok((value, &s[value.len()..]))
+}
+
+/// YAML 1.2 core schema 里会被解析成非字符串的不加引号的值。
+fn not_a_string(v: &str) -> bool {
+    matches!(
+        v,
+        "~" | "null" | "Null" | "NULL" | "true" | "True" | "TRUE" | "false" | "False" | "FALSE"
+    ) || matches!(
+        v.strip_prefix(['+', '-']).unwrap_or(v),
+        ".inf" | ".Inf" | ".INF"
+    ) || matches!(v, ".nan" | ".NaN" | ".NAN")
+        || is_number(v)
+}
+
+/// `[-+]?[0-9]+`、`0o[0-7]+`、`0x[0-9a-fA-F]+`、`[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?`。
+fn is_number(v: &str) -> bool {
+    if let Some(hex) = v.strip_prefix("0x") {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    // 0b 不是 YAML 1.2 core 的整数，但配置用的解析器（serde_yaml_ng）把它当成数字：
+    // 文件和 inline 写法要一样，所以也要加引号
+    if let Some(bin) = v.strip_prefix("0b") {
+        return !bin.is_empty() && bin.bytes().all(|b| b == b'0' || b == b'1');
+    }
+    if let Some(oct) = v.strip_prefix("0o") {
+        return !oct.is_empty() && oct.bytes().all(|b| (b'0'..=b'7').contains(&b));
+    }
+    let b = v.strip_prefix(['+', '-']).unwrap_or(v).as_bytes();
+    let digits = |mut i: usize| {
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        (i, i - start)
+    };
+    let (mut i, int) = digits(0);
+    let mut frac = 0;
+    if i < b.len() && b[i] == b'.' {
+        (i, frac) = digits(i + 1);
+    }
+    if int == 0 && frac == 0 {
+        return false;
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        i += 1;
+        if i < b.len() && matches!(b[i], b'+' | b'-') {
+            i += 1;
+        }
+        let (j, exp) = digits(i);
+        if exp == 0 {
+            return false;
+        }
+        i = j;
+    }
+    i == b.len()
+}
+
+/// `'…'`：`''` 是一个单引号，别的原样（`\d` 就是 `\d`）。要在一行里结束。
+fn single_quoted(s: &str) -> anyhow::Result<(Cow<'_, str>, &str)> {
+    let mut owned: Option<String> = None;
+    let mut start = 0;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                owned
+                    .get_or_insert_with(String::new)
+                    .push_str(&s[start..=i]);
+                i += 2;
+                start = i;
+                continue;
+            }
+            let value = match owned {
+                Some(mut o) => {
+                    o.push_str(&s[start..i]);
+                    Cow::Owned(o)
+                }
+                None => Cow::Borrowed(&s[..i]),
+            };
+            return Ok((value, &s[i + 1..]));
+        }
+        i += 1;
+    }
+    bail!("单引号没有结束：一个值要写在一行里")
+}
+
+/// `"…"`：只认 `\\` `\"` `\/` `\t` `\n`（正则请用单引号）。要在一行里结束。
+fn double_quoted(s: &str) -> anyhow::Result<(Cow<'_, str>, &str)> {
+    let mut out = String::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Ok((Cow::Owned(out), &s[i + 1..])),
+            '\\' => match chars.next().map(|(_, c)| c) {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('/') => out.push('/'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some(c) => bail!("双引号里不认 `\\{c}`：正则请用单引号写"),
+                None => break,
+            },
+            c => out.push(c),
+        }
+    }
+    bail!("双引号没有结束：一个值要写在一行里")
+}
+
+/// 单行的 `[a, 'b', "c"]`（`[` 已经去掉）。允许最后多一个逗号。
+fn flow_list(mut s: &str, mut add: impl FnMut(&str) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    loop {
+        s = s.trim_start_matches([' ', '\t']);
+        if let Some(after) = s.strip_prefix(']') {
+            return end(after);
+        }
+        if s.is_empty() || s.starts_with('#') {
+            bail!("`[` 没有结束：流式列表要写在一行里（长的请写成 `- 值`）");
+        }
+        let (value, after) = scalar(s, true)?;
+        add(&value)?;
+        s = after.trim_start_matches([' ', '\t']);
+        if s.is_empty() || s.starts_with('#') {
+            bail!("`[` 没有结束：流式列表要写在一行里（长的请写成 `- 值`）");
+        }
+        if let Some(rest) = s.strip_prefix(',') {
+            s = rest;
+        } else if !s.starts_with(']') {
+            bail!("列表里的值之间要用逗号分开");
+        }
     }
 }
 
@@ -510,71 +852,264 @@ mod tests {
         RuleSet::parse("t", text, &mut Budget::default())
     }
 
-    fn set(lines: &[&str]) -> RuleSet {
-        parse(&format!("{HEADER}\n{}", lines.join("\n"))).unwrap()
+    /// 每项写成 `字段 值`，按字段归在一起写成文件（值都加单引号）。
+    fn doc(items: &[&str]) -> String {
+        let mut text = String::from("rule-set-version: 1\nentries:\n");
+        for field in Field::ALL {
+            let values: Vec<&str> = items
+                .iter()
+                .filter_map(|i| i.split_once(' ').filter(|(f, _)| *f == field.name()))
+                .map(|(_, v)| v)
+                .collect();
+            if values.is_empty() {
+                continue;
+            }
+            text.push_str(&format!("  {}:\n", field.name()));
+            for v in values {
+                text.push_str(&format!("    - '{}'\n", v.replace('\'', "''")));
+            }
+        }
+        text
+    }
+
+    fn set(items: &[&str]) -> RuleSet {
+        parse(&doc(items)).unwrap()
     }
 
     fn error(text: &str) -> String {
         format!("{:#}", parse(text).err().expect("应该报错"))
     }
 
+    fn entries(yaml: &str) -> RuleSetEntries {
+        serde_yaml_ng::from_str(yaml).unwrap()
+    }
+
+    const HEAD: &str = "rule-set-version: 1\nentries:\n";
+
     #[test]
     fn format() {
-        // BOM、CRLF、注释、空行、行首尾空白、制表符分隔、最后一行没有换行
-        let s = parse(
-            "\u{feff}# 注释\r\n\r\n  spectra-rule-set 1  \r\n\tdomain\t+.a.test\r\n# x\ndomain   B.test.\nip-cidr 10.1.2.3/8",
-        )
+        // BOM、CRLF、注释、空行、三种写法（块列表、单个值、单行列表）、三种引号、值后面的注释
+        let text = "\u{feff}# 办公网络\r\n\r\nrule-set-version: 1   # 版本\r\nentries:\r\n  domain:\r\n    # 精确\r\n    - vpn.test\r\n    - +.Office.TEST.   # 后缀\r\n    - '.'\r\n  domain-keyword: \"corp\"\r\n  domain-wildcard: ['*.w.test', \"img?.test\", ]\r\n  domain-regex: '^edge\\d{1,3}\\.svc$'\r\n  ip-cidr:\r\n      - 192.0.2.0/24\r\n      - 2001:db8::/32\r\n      - '10.1.2.3/8'";
+        let s = parse(text).unwrap();
+        assert!(s.matches_domain("vpn.test") && !s.matches_domain("a.vpn.test"));
+        assert!(s.matches_domain("office.test") && s.matches_domain("a.office.test"));
+        assert!(s.matches_domain(""), "单独的 . 是 DNS 的根");
+        assert!(s.matches_domain("mycorp.x"));
+        assert!(s.matches_domain("a.w.test") && s.matches_domain("img7.test"));
+        assert!(s.matches_domain("edge12.svc"));
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(s.contains_ip(ip("192.0.2.9")) && s.contains_ip(ip("2001:db8::1")));
+        assert!(s.contains_ip(ip("10.200.0.1")), "主机位按掩码规整");
+        assert_eq!(s.families(), (true, true));
+        // 值里的 # 是字面字符（前面没有空白）；单引号里 '' 是一个单引号
+        let s = parse(&format!("{HEAD}  domain-keyword: [a#b, 'it''s']")).unwrap();
+        assert!(s.matches_domain("xa#by") && s.matches_domain("it's"));
+        // 字段写成 [] 是零项
+        assert!(parse(&format!("{HEAD}  domain: []\n  ip-cidr: 10.0.0.0/8")).is_ok());
+    }
+
+    #[test]
+    fn inline_entries() {
+        let e =
+            entries("{ domain: [+.a.test, b.test], ip-cidr: 10.0.0.0/8, domain-regex: '^r\\d$' }");
+        let s = RuleSet::from_entries("t", &e, &mut Budget::default()).unwrap();
+        assert!(
+            s.matches_domain("x.a.test") && s.matches_domain("b.test") && s.matches_domain("r7")
+        );
+        assert!(s.contains_ip("10.1.1.1".parse().unwrap()));
+        let err = |yaml: &str| {
+            format!(
+                "{:#}",
+                RuleSet::from_entries("t", &entries(yaml), &mut Budget::default())
+                    .err()
+                    .unwrap()
+            )
+        };
+        let e = err("{ domain-wildcard: [ok.test, '[ab].com'] }");
+        assert!(
+            e.starts_with("domain-wildcard 第 2 项 \"[ab].com\": 不能有 '['"),
+            "{e}"
+        );
+        assert!(err("{ ip-cidr: 010.0.0.0/8 }").contains("ip-cidr 第 1 项"));
+        assert!(err("{}").contains("一个条目都没有"));
+        let long = format!("{{ domain-keyword: {} }}", "k".repeat(LINE_LIMIT + 1));
+        assert!(err(&long).contains("domain-keyword 第 1 项"));
+        // 不认识的字段、写成字符串（以前的名单原文）：配置解析时报错
+        assert!(serde_yaml_ng::from_str::<RuleSetEntries>("{ port: 443 }").is_err());
+        let c = serde_yaml_ng::from_str::<RuleSetConfig>("{ tag: a, inline: 'DOMAIN,a.com' }");
+        let e = c.err().unwrap().to_string();
+        assert!(e.contains("inline 要写成映射"), "{e}");
+    }
+
+    /// 写法和 `match` 一样：精确、后缀、根、末尾的点、大小写。
+    #[test]
+    fn values_like_match() {
+        let s = set(&["domain A.test.", "domain +.B.test", "domain-keyword CDN."]);
+        assert!(s.matches_domain("a.test") && !s.matches_domain("x.a.test"));
+        assert!(s.matches_domain("b.test") && s.matches_domain("x.b.test"));
+        assert!(s.matches_domain("cdn.x") && !s.matches_domain("cdn2.x"));
+    }
+
+    /// 网段写法严格：IPv4 不能有前导 0，IPv6 的 :: 至少省略一段，前缀长度不带前导 0。
+    #[test]
+    fn strict_cidr() {
+        for bad in [
+            "10.0.0.1",
+            "010.0.0.0/8",
+            "2001:db8:1:2:3:4:5::6/64",
+            "10.0.0.0/",
+            "10.0.0.0/+8",
+            "10.0.0.0/024",
+            "10.0.0.0/33",
+            "::/129",
+            "a.b.c.d/8",
+        ] {
+            let e = error(&doc(&[&format!("ip-cidr {bad}")]));
+            assert!(e.contains("第 4 行") && e.contains("ip-cidr"), "{bad}: {e}");
+        }
+        assert!(set(&["ip-cidr ::ffff:1.2.3.0/120"]).families() == (false, true));
+        assert!(set(&["ip-cidr 0.0.0.0/0"]).contains_ip("1.1.1.1".parse().unwrap()));
+    }
+
+    /// YAML 里有别的意思的写法要加引号；不支持的写法报错。行号对。
+    #[test]
+    fn yaml_subset() {
+        let bad = |body: &str, want: &str| {
+            let e = error(&format!("{HEAD}{body}"));
+            assert!(e.contains(want), "{body:?}: {e}");
+        };
+        bad(
+            "  domain-wildcard: *.a.test",
+            "第 3 行: `*` 开头的值要加引号（YAML 里 * 开头是别名",
+        );
+        bad("  domain-wildcard:\n    - *.a.test", "第 4 行: `*` 开头");
+        bad("  domain-keyword: 123", "不是字符串");
+        bad("  domain-keyword: [ok, 1e5]", "不是字符串");
+        bad("  domain-keyword: true", "不是字符串");
+        bad("  domain-keyword: ~", "不是字符串");
+        bad("  domain-keyword: -.inf", "`-` 开头");
+        bad("  domain-keyword: .inf", "不是字符串");
+        bad("  domain-keyword: a: b", "`: `");
+        bad("  domain-keyword: a:", "`: `");
+        bad("  domain-keyword: &x a", "`&` 开头");
+        bad("  domain-keyword: !!str a", "`!` 开头");
+        bad("  domain-keyword: |", "`|` 开头");
+        bad("  domain-keyword: { a: b }", "`{` 开头");
+        bad("  domain-keyword: [a, [b]]", "要加引号");
+        bad("  domain-keyword: [a, b", "`[` 没有结束");
+        bad("  domain-keyword: [a, b] x", "值后面多了");
+        bad("  domain-keyword: 'abc", "单引号没有结束");
+        bad("  domain-keyword: \"a\\d\"", "双引号里不认 `\\d`");
+        bad("  domain-keyword: 'a' b", "值后面多了");
+        bad("  domain:\n    -a.test", "`-` 后面要有空格");
+        bad("  domain:\n    -", "`-` 后面缺少值");
+        bad("  domain:\n    - #abc", "`-` 后面缺少值");
+        bad("  domain-keyword: 'a'#x", "值后面多了");
+        bad("  domain-keyword: [a]#x", "值后面多了");
+        bad("  domain-keyword: [a:, b]", "`: `");
+        bad("  domain-keyword: 0b10", "不是字符串");
+        bad("  domain-keyword: +.INF", "不是字符串");
+        bad("  domain-keyword: .5", "不是字符串");
+        bad("  domain-keyword: 012", "不是字符串");
+        bad("# x\rdomain: a\n  domain: b.test", "控制字符");
+        bad("  domain: a\u{0}b", "控制字符");
+        let e = error(&format!("{HEAD}  domain:\n  ip-cidr: 10.0.0.0/8"));
+        assert!(e.starts_with("第 3 行: `domain:` 下面没有值"), "{e}");
+        bad("  domain:", "第 3 行: `domain:` 下面没有值");
+        bad("  domain-keyword: [?]", "`?` 开头");
+        bad("  ip-cidr: [::/0]", "`:` 开头");
+        bad("  domain-keyword: -0x1f", "`-` 开头");
+        bad("  domain-keyword: a\u{81}b", "不允许");
+        bad("# a\u{2028}domain: x\n  domain: b.test", "当成换行");
+        bad("  domain-keyword: a\u{ffff}", "不允许");
+        bad("  domain:\n    - a.test\n      - b.test", "要对齐");
+        bad("  domain: a.test\n   ip-cidr: 10.0.0.0/8", "字段要对齐");
+        bad("  domain:\n\t- a.test", "制表符");
+        bad("  port: 443", "不认识的字段 `port`");
+        bad("  domain: a.test\n  domain: b.test", "写了两次");
+        bad("  'domain': a.test", "键 \"'domain'\" 写法不对");
+        bad("  domain:a.test", "后面要有空格");
+        bad("  domain: a.test\nother: 1", "不认识的键 `other`");
+        bad("  domain: a.test\n---", "多文档");
+        bad("  domain: a.test\nrule-set-version: 1", "只能写一次");
+        bad("  domain: a.test\nentries:", "`entries` 只能写一次");
+        // 这些在 YAML 里就是字符串，不用加引号
+        let s = parse(&format!(
+            "{HEAD}  domain: [+.a.test, a-b.test, _sip.test]\n  domain-keyword: [a:b, 1.2.3, x#y, null-x, true1, '1']\n  ip-cidr: ['::/0', 2001:db8::/32]\n\t\n  domain-wildcard: '*.w.test'"
+        ))
         .unwrap();
-        assert!(s.matches_domain("x.a.test") && s.matches_domain("a.test"));
-        assert!(s.matches_domain("b.test") && !s.matches_domain("x.b.test"));
-        assert!(s.contains_ip("10.200.0.1".parse().unwrap()));
-        // 值里的 # 是字面字符
-        assert!(set(&["domain-keyword a#b"]).matches_domain("xa#by"));
-        assert!(set(&[r"domain-regex ^r\d$"]).matches_domain("r7"));
+        assert!(
+            s.matches_domain("x.a.test") && s.matches_domain("a:b") && s.matches_domain("1.2.3")
+        );
     }
 
     #[test]
     fn errors() {
         assert!(error("").contains("没有内容"));
         assert!(error("# 只有注释\n").contains("没有内容"));
-        assert!(error("domain a.test").contains("第 1 行: 第一个有效行要是"));
-        assert!(error("spectra-rule-set 2\n").contains("不支持的格式版本 2"));
-        assert!(error(&format!("{HEADER}\n")).contains("一个条目都没有"));
-        let e = error(&format!("{HEADER}\n\ndomain a.test\nport 443"));
+        assert!(error("rule-set-version: 1\n").contains("缺少 `entries:`"));
+        assert!(error(HEAD).contains("一个条目都没有"));
+        assert!(error("rule-set-version: 2\nentries:\n  domain: a").contains("不支持的版本 `2`"));
+        assert!(error("rule-set-version: '1'\n").contains("不支持的版本"));
+        assert!(error("entries:\n  domain: a.test").contains("第一个键要是 `rule-set-version: 1`"));
+        assert!(error("rule-set-version: 1\nentries: x").contains("后面不写值"));
+        assert!(error("rule-set-version: 1\n  entries:").contains("顶格"));
+        // 别家的格式、以前的格式：说清楚怎么办
+        assert!(error("spectra-rule-set 1\ndomain a.test").contains("以前的格式"));
+        let e = error("# x\nDOMAIN-SUFFIX,a.test\nIP-CIDR,10.0.0.0/8,no-resolve");
         assert!(
-            e.contains("第 4 行") && e.contains("不认识的字段 `port`"),
+            e.contains("第 2 行") && e.contains("mihomo 的 classical") && e.contains("Worker"),
             "{e}"
         );
-        assert!(error(&format!("{HEADER}\ndomain")).contains("缺少值"));
-        assert!(error(&format!("{HEADER}\ndomain a b")).contains("空白"));
-        assert!(error(&format!("{HEADER}\ndomain *.a")).contains("domain-wildcard"));
-        assert!(error(&format!("{HEADER}\nip-cidr 10.0.0.1")).contains("网段/前缀长度"));
-        assert!(error(&format!("{HEADER}\nip-cidr 10.0.0.0/33")).contains("第 2 行"));
-        assert!(error(&format!("{HEADER}\ndomain-regex (")).contains("正则写法不对"));
-        let long = format!("{HEADER}\ndomain {}", "a".repeat(LINE_LIMIT));
+        assert!(error("payload:\n  - DOMAIN,a.test").contains("mihomo 的 rule-provider"));
+        // 值写错：整份报错，带着字段和原文
+        let e = error(&doc(&["domain ok.test", "domain *.a.test"]));
+        assert!(
+            e.contains("第 5 行: domain \"*.a.test\"") && e.contains("domain-wildcard"),
+            "{e}"
+        );
+        assert!(error(&doc(&["domain-regex ("])).contains("正则写法不对"));
+        let long = format!("{HEAD}  domain: {}", "a".repeat(LINE_LIMIT));
         assert!(error(&long).contains("太长"));
+        // 注释也算行长
+        let comment = format!("{HEAD}  domain: a.test\n#{}", "a".repeat(LINE_LIMIT));
+        assert!(error(&comment).contains("第 4 行"));
     }
 
     #[test]
     fn budgets() {
         let mut budget = Budget::default();
-        let wild: String = (0..WILDCARD_LIMIT)
-            .map(|i| format!("domain-wildcard w{i}*\n"))
+        let wild: Vec<String> = (0..WILDCARD_LIMIT)
+            .map(|i| format!("domain-wildcard w{i}*"))
             .collect();
-        RuleSet::parse("a", &format!("{HEADER}\n{wild}"), &mut budget).unwrap();
-        // 上限是所有名单合计
-        let e = RuleSet::parse("b", &format!("{HEADER}\ndomain-wildcard x*"), &mut budget)
+        let wild: Vec<&str> = wild.iter().map(String::as_str).collect();
+        RuleSet::parse("a", &doc(&wild), &mut budget).unwrap();
+        // 上限是所有名单合计，inline 也算
+        let e = RuleSet::from_entries("b", &entries("{ domain-wildcard: 'x*' }"), &mut budget)
             .err()
             .unwrap();
         assert!(format!("{e:#}").contains("通配个数合计超出上限"));
-        let mut budget = Budget::default();
-        let regex: String = (0..=REGEX_LIMIT)
-            .map(|i| format!("domain-regex ^r{i}$\n"))
+        let regex: Vec<String> = (0..=REGEX_LIMIT)
+            .map(|i| format!("domain-regex ^r{i}$"))
             .collect();
-        let e = RuleSet::parse("a", &format!("{HEADER}\n{regex}"), &mut budget)
+        let regex: Vec<&str> = regex.iter().map(String::as_str).collect();
+        let e = RuleSet::parse("a", &doc(&regex), &mut Budget::default())
             .err()
             .unwrap();
         assert!(format!("{e:#}").contains("正则个数合计超出上限"));
+        // 条目上限的边界
+        let mut budget = Budget {
+            entries: ENTRY_LIMIT - 1,
+            ..Default::default()
+        };
+        RuleSet::parse("a", &doc(&["domain a.test"]), &mut budget).unwrap();
+        let e = RuleSet::parse("b", &doc(&["domain b.test"]), &mut budget)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{e:#}").contains("第 4 行: domain \"b.test\": 所有规则集的条目数合计超出上限"),
+            "{e:#}"
+        );
     }
 
     /// 行长上限不算行尾：LF、CRLF、最后一行没有换行时同样的内容上限一样。
@@ -586,49 +1121,39 @@ mod tests {
                 (LINE_LIMIT, true),
                 (LINE_LIMIT + 1, false),
             ] {
-                let line = format!(
-                    "domain-keyword {}",
-                    "a".repeat(len - "domain-keyword ".len())
-                );
-                let text = format!("{HEADER}{end}{line}{end}");
-                let text = if end.is_empty() {
-                    format!("{HEADER}\n{line}")
-                } else {
-                    text
-                };
+                let line = format!("    - {}", "a".repeat(len - "    - ".len()));
+                let text = format!("{HEAD}  domain-keyword:\n{line}{end}");
                 assert_eq!(parse(&text).is_ok(), ok, "{len} {end:?}");
             }
         }
     }
 
     #[test]
-    fn header_and_dedup() {
-        assert!(parse("spectra-rule-set\t 1\ndomain a.test").is_ok());
-        assert!(error("spectra-rule-set 1 x\n").contains("第一个有效行要是"));
-        assert!(error("spectra-rule-setx 1\n").contains("第一个有效行要是"));
+    fn dedup() {
         // 规范化后相同的通配去掉
         let s = set(&[
             "domain-wildcard *.A.test",
-            "domain-wildcard **.a.test.",
+            "domain-wildcard **.a.test",
             "domain-wildcard b*",
         ]);
-        assert_eq!(s.wildcards.len(), 2);
+        assert_eq!(s.domains.counts().2, 2);
         assert!(s.matches_domain("x.a.test") && s.matches_domain("bz"));
     }
 
     #[test]
     fn keyword_budget() {
-        let many: String = (0..=KEYWORD_LIMIT)
-            .map(|i| format!("domain-keyword k{i}\n"))
+        let many: Vec<String> = (0..=KEYWORD_LIMIT)
+            .map(|i| format!("domain-keyword k{i}"))
             .collect();
-        let e = RuleSet::parse("a", &format!("{HEADER}\n{many}"), &mut Budget::default())
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let e = RuleSet::parse("a", &doc(&many), &mut Budget::default())
             .err()
             .unwrap();
         assert!(format!("{e:#}").contains("关键字个数合计超出上限"));
-        let long = format!("domain-keyword {}\n", "k".repeat(4000));
-        let bytes: String =
+        let long = format!("domain-keyword {}", "k".repeat(4000));
+        let bytes: Vec<&str> =
             std::iter::repeat_n(long.as_str(), KEYWORD_BYTES_LIMIT / 4000 + 1).collect();
-        let e = RuleSet::parse("a", &format!("{HEADER}\n{bytes}"), &mut Budget::default())
+        let e = RuleSet::parse("a", &doc(&bytes), &mut Budget::default())
             .err()
             .unwrap();
         assert!(format!("{e:#}").contains("关键字字节数合计超出上限"));
@@ -637,33 +1162,38 @@ mod tests {
     /// 原文合计按剩下的额度读；出错时带着来源。
     #[test]
     fn source_budget_and_origin() {
-        let big = format!("{HEADER}\ndomain-keyword {}\n", "k".repeat(100));
-        let config = |tag: &str| RuleSetConfig {
+        let dir = std::env::temp_dir().join(format!("spectra-ruleset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = doc(&[&format!("domain-keyword {}", "k".repeat(100))]);
+        std::fs::write(dir.join("a.yaml"), &big).unwrap();
+        std::fs::write(dir.join("bad.yaml"), doc(&["ip-cidr 1.2.3.4/33"])).unwrap();
+        let config = |tag: &str, path: &str| RuleSetConfig {
             tag: tag.into(),
-            inline: Some(big.clone()),
-            path: None,
+            inline: None,
+            path: Some(path.into()),
         };
         let mut budget = Budget {
             source: TOTAL_SOURCE_LIMIT - big.len() - 10,
             ..Default::default()
         };
-        load_one(&config("a"), None, &mut budget).unwrap();
-        let e = load_one(&config("b"), None, &mut budget).err().unwrap();
+        load_one(&config("a", "a.yaml"), Some(&dir), &mut budget).unwrap();
+        let e = load_one(&config("b", "a.yaml"), Some(&dir), &mut budget)
+            .err()
+            .unwrap();
         let e = format!("{e:#}");
         assert!(
             e.contains("原文合计最多") && e.contains("最多还能有 10 字节"),
             "{e}"
         );
-        let bad = RuleSetConfig {
-            tag: "c".into(),
-            inline: Some("spectra-rule-set 1\nip-cidr 1.2.3.4/33".into()),
-            path: None,
-        };
-        let e = format!(
-            "{:#}",
-            load_one(&bad, None, &mut Budget::default()).err().unwrap()
+        let e = load_one(&config("c", "bad.yaml"), Some(&dir), &mut Budget::default())
+            .err()
+            .unwrap();
+        let e = format!("{e:#}");
+        assert!(
+            e.starts_with("\"bad.yaml\": 第 4 行: ip-cidr \"1.2.3.4/33\""),
+            "{e}"
         );
-        assert!(e.starts_with("inline: 第 2 行"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 去掉含有别的关键字的关键字后，结果和逐个 contains 一样。
@@ -674,7 +1204,7 @@ mod tests {
             "img", "img2", "mg2",
         ];
         let mut list: Vec<String> = words.iter().map(|s| s.to_string()).collect();
-        prune_keywords(&mut list);
+        domain::prune_keywords(&mut list);
         list.sort();
         assert_eq!(
             list,
@@ -688,7 +1218,7 @@ mod tests {
         lines.extend((0..40).map(|i| format!("domain-keyword q{i}w")));
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         let s = set(&lines);
-        assert!(matches!(s.keywords, Keywords::Automaton(..)));
+        assert!(s.domains.keyword_automaton());
         for name in [
             "xcdn",
             "edge.cdn.net",
@@ -778,8 +1308,6 @@ mod tests {
         assert!(s.matches_domain("x.com.cn"));
         assert!(!s.matches_domain("xcom.cn"));
         assert!(!s.matches_domain("a.exact.test"));
-        // 只有精确条目时不查后缀
-        assert!(!set(&["domain a.test"]).matches_suffix(b"x.a.test"));
     }
 
     #[test]
@@ -792,8 +1320,9 @@ mod tests {
             .collect();
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         let s = set(&lines);
-        assert_eq!(s.exact.len(), 2000);
-        assert!(matches!(s.keywords, Keywords::Automaton(_, 40)));
+        assert_eq!(s.domains.exact_len(), 2000);
+        assert!(s.domains.keyword_automaton());
+        assert_eq!(s.domains.counts().1, 40);
         for i in (0..2000).step_by(97) {
             assert!(s.matches_domain(&format!("a.s{i}.test")));
             assert!(s.matches_domain(&format!("e{i}.test")));
@@ -875,25 +1404,27 @@ mod tests {
     fn catalog() {
         let config = |tag: &str, inline: Option<&str>, path: Option<&str>| RuleSetConfig {
             tag: tag.into(),
-            inline: inline.map(Into::into),
+            inline: inline.map(entries),
             path: path.map(Into::into),
         };
-        let ok = format!("{HEADER}\ndomain a.test");
-        let sets = RuleSets::load(&[config("a", Some(&ok), None)], None).unwrap();
+        let ok = "{ domain: a.test }";
+        let sets = RuleSets::load(&[config("a", Some(ok), None)], None).unwrap();
         assert_eq!(sets.get(&["a".into()]).unwrap()[0].tag(), "a");
         let e = sets.get(&["b".into()]).err().unwrap();
         assert!(e.to_string().contains("规则集 `b` 不存在"));
         let err = |configs: &[RuleSetConfig]| {
             format!("{:#}", RuleSets::load(configs, None).err().unwrap())
         };
-        assert!(
-            err(&[config("a", Some(&ok), None), config("a", Some(&ok), None)]).contains("重复")
-        );
-        assert!(err(&[config("a/b", Some(&ok), None)]).contains("/"));
+        assert!(err(&[config("a", Some(ok), None), config("a", Some(ok), None)]).contains("重复"));
+        assert!(err(&[config("a/b", Some(ok), None)]).contains("/"));
         assert!(err(&[config("a", None, None)]).contains("inline 或 path"));
-        assert!(err(&[config("a", None, Some("x.rules"))]).contains("只能用 inline"));
-        let e = err(&[config("a", Some("spectra-rule-set 1\nfoo bar"), None)]);
-        assert!(e.starts_with("规则集 a: inline: 第 2 行"), "{e}");
+        assert!(err(&[config("a", Some(ok), Some("x.yaml"))]).contains("只能写一个"));
+        assert!(err(&[config("a", None, Some("x.yaml"))]).contains("只能用 inline"));
+        let e = err(&[config("b", Some("{ domain-regex: '(' }"), None)]);
+        assert!(
+            e.starts_with("规则集 b: inline: domain-regex 第 1 项"),
+            "{e}"
+        );
     }
 
     /// 大名单的解析、建索引和匹配耗时（docs/design/rule-set.md 第 5 节）：
@@ -902,22 +1433,22 @@ mod tests {
     #[ignore]
     fn large() {
         use std::time::Instant;
-        let mut text = format!("{HEADER}\n");
+        let mut text = String::from("rule-set-version: 1\nentries:\n  domain:\n");
         for i in 0..100_000u32 {
             let kind = if i % 2 == 0 { "+." } else { "" };
-            text.push_str(&format!("domain {kind}host{i}.example{}.com\n", i % 977));
+            text.push_str(&format!("    - {kind}host{i}.example{}.com\n", i % 977));
         }
+        text.push_str("  ip-cidr:\n");
         for i in 0..10_000u32 {
             text.push_str(&format!(
-                "ip-cidr {}/24\n",
+                "    - {}/24\n",
                 std::net::Ipv4Addr::from(i.wrapping_mul(2_654_435_761) & 0xffff_ff00)
             ));
         }
         let start = Instant::now();
         let set = RuleSet::parse("large", &text, &mut Budget::default()).unwrap();
         let parse = start.elapsed();
-        let bytes =
-            set.exact.pool.len() + set.suffix.pool.len() + (set.exact.len() + set.suffix.len()) * 8;
+        let bytes = set.domains.name_bytes();
         let names: Vec<String> = (0..1000u32)
             .map(|i| match i % 3 {
                 0 => format!("a.b.host{}.example{}.com", i * 2, (i * 2) % 977),
