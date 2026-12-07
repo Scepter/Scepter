@@ -1,0 +1,168 @@
+# DNS servers
+
+Each entry in `dns.servers` declares one DNS server. Declaring a server does not put it into use; the [DNS rules](/en/config/dns/rules) and `dns.final` decide when it is asked.
+
+## Structure
+
+```yaml
+dns:
+  servers:
+    - tag: remote                          # string, required
+      address: https://1.1.1.1/dns-query   # string, required for regular servers
+      tls:                                 # map, default unset. tls:// and https:// only
+        enabled: true                      #   boolean, optional, can only be true
+        server-name: cloudflare-dns.com    #   string, default: verify against the IP in address
+        trusted-certificate: "<PEM>"       #   PEM text, default: built-in root certificates
+        certificate-sha256: "<fingerprint>"   # string or list, default unset
+        public-key-sha256: "<fingerprint>"    # string or list, default unset
+      detour: proxy                        # outbound tag, default: sent directly from this host
+      client-subnet: 203.0.113.0/24        # network or IP, default unset
+
+    - tag: fake                            # fake IP server
+      type: fake-ip                        # fake-ip, default unset (regular server)
+      inet4-range: 198.18.0.0/15           # IPv4 network, default unset
+      inet6-range: fc00::/18               # IPv6 network, default unset
+```
+
+At most one of `trusted-certificate`, `certificate-sha256` and `public-key-sha256` may be set; the skeleton lists all three only for reference.
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+The name of the server, referenced by `dns.rules[].server`, `dns.final`, a node's `server-resolver`, a direct outbound's `resolve.server` and `tls.ech.resolver`. It must be unique among DNS servers and cannot be `policy`, which is reserved for `resolve.server` on direct outbounds.
+
+### type
+
+**Type**: `fake-ip` · **Default**: unset · **Required**: no
+
+When unset, the entry is a regular upstream server and `address` is required. With `fake-ip`, the entry is a fake IP server: it never resolves anything, hands out addresses from a pool, and accepts only `tag`, `type`, `inet4-range` and `inet6-range`. See [Fake IP and reverse mapping](/en/config/dns/fake-ip).
+
+### address
+
+**Type**: string · **Default**: none · **Required**: for regular servers
+
+The protocol and address of the upstream, in the form `scheme://IP[:port][/path]`:
+
+| Scheme | Protocol | Default port | Example |
+|---|---|---|---|
+| `udp://` | DNS over UDP | 53 | `udp://223.5.5.5` |
+| `tcp://` | DNS over TCP | 53 | `tcp://8.8.8.8:53` |
+| `tls://` | DNS over TLS (DoT) | 853 | `tls://1.1.1.1` |
+| `https://` | DNS over HTTPS (DoH), over HTTP/1.1 | 443 | `https://223.5.5.5/dns-query` |
+
+Constraints:
+
+- The host must be an IP address, not a domain name. To verify the certificate against a domain name, keep the IP in `address` and put the name in `tls.server-name`.
+- Only `https://` accepts a path and query string, which are sent as written. Without a path, `/dns-query` is used.
+- IPv6 addresses must be bracketed in `https://` addresses and whenever a port is given: `'https://[2001:db8::53]/dns-query'`, `'udp://[2001:db8::53]:5353'`.
+- User info, `#` fragments and port 0 are not allowed.
+
+Behavior:
+
+- When a `udp://` answer is truncated, the core retries its own queries over TCP to the same address. Queries that applications send over TCP are forwarded over TCP directly. A `udp://` upstream should therefore also serve TCP.
+- `tcp://`, `tls://` and `https://` reuse connections, up to 4 concurrent connections per upstream.
+- A query has a total time limit of 5 seconds, covering queueing, connection setup and the exchange itself.
+
+### tls
+
+**Type**: map · **Default**: unset · **Required**: no
+
+TLS settings for `tls://` and `https://`. The block has the same format as [TLS](/en/config/tls), but DNS servers accept only these fields:
+
+| Field | Meaning |
+|---|---|
+| `enabled` | Optional; if present it must be `true` |
+| `server-name` | Name used for SNI (the server name sent in clear text during the TLS handshake) and certificate verification; also the `Host` of DoH requests. When unset, the certificate is verified against the IP in `address` and no SNI is sent |
+| `trusted-certificate` | Trust only these PEM certificates instead of the built-in roots |
+| `certificate-sha256` | Authenticate the server by the SHA-256 fingerprint of its certificate |
+| `public-key-sha256` | Authenticate the server by the SHA-256 fingerprint of its public key |
+
+At most one of the last three may be set. `insecure: true`, `alpn` (the application protocols offered during the TLS handshake), `client-fingerprint` and `ech` are not supported for DNS and fail to load. `udp://` and `tcp://` servers cannot have a `tls` block.
+
+### detour
+
+**Type**: outbound tag · **Default**: sent directly from this host · **Required**: no
+
+The outbound that carries this server's queries: a node, a group or a WireGuard endpoint. With a group, each query uses the group's current selection. Queries sent through `detour` bypass route rules and are not affected by the outbound mode. `null` is not accepted.
+
+`detour` can form a dial dependency loop with the resolution of node addresses; this is checked at load time. See [DNS rules](/en/config/dns/rules#dial-dependency-loops).
+
+### client-subnet
+
+**Type**: network or IP · **Default**: unset · **Required**: no
+
+The client subnet (EDNS Client Subnet, RFC 7871) attached to queries sent to this server. A bare IP is truncated to `/24` for IPv4 and `/56` for IPv6.
+
+- The core's own queries always carry it.
+- If an application's query already carries a client subnet, that value is kept; otherwise this one is added.
+- The subnet added by the core is removed from the answer before it is returned to the application.
+- Each server takes one subnet. For different subnets, declare two servers with the same address and different tags, and select them in the DNS rules.
+
+### inet4-range
+
+**Type**: IPv4 network · **Default**: unset · **Required**: no
+
+The IPv4 address pool of a fake IP server. Only valid with `type: fake-ip`. See [Fake IP and reverse mapping](/en/config/dns/fake-ip#inet4-range).
+
+### inet6-range
+
+**Type**: IPv6 network · **Default**: unset · **Required**: no
+
+The IPv6 address pool of a fake IP server. Only valid with `type: fake-ip`. See [Fake IP and reverse mapping](/en/config/dns/fake-ip#inet6-range).
+
+## Examples
+
+### DoH with a name-only certificate
+
+Many public resolvers present certificates that contain only a domain name. Keep the IP in `address` and set `server-name`:
+
+```yaml
+dns:
+  servers:
+    - tag: ali
+      address: https://223.5.5.5/dns-query
+      tls:
+        server-name: dns.alidns.com
+```
+
+### Queries through a proxy with a client subnet
+
+When queries leave through a proxy, the upstream sees the proxy's location. `client-subnet` lets the upstream pick nearby addresses for the given subnet instead:
+
+```yaml
+dns:
+  servers:
+    - tag: remote
+      address: https://8.8.8.8/dns-query
+      detour: proxy
+      client-subnet: 203.0.113.0/24
+```
+
+### Private DoT with a self-signed certificate
+
+```yaml
+dns:
+  servers:
+    - tag: private
+      address: tls://192.0.2.53
+      tls:
+        server-name: resolver.example.com
+        certificate-sha256: <64 hex digits>
+```
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `address: https://dns.google/dns-query` | ``地址 `dns.google` 要写成 IP（暂不支持域名）。要按域名校验证书，写 tls.server-name`` | The address must be an IP; domain names are not supported. Use `tls.server-name` to verify by name |
+| `address: quic://1.1.1.1` | ``不认识 `quic://`，只支持 udp://、tcp://、tls://、https://`` | Unknown scheme; only the four listed are supported |
+| `address: udp://1.1.1.1/x` | `只有 https:// 能写路径` | Only `https://` may have a path |
+| `address: https://2001:db8::1/dns-query` | ``https:// 里的 IPv6 要加方括号：`[2001:db8::1]` `` | IPv6 addresses in `https://` need brackets |
+| `address: tcp://1.1.1.1` with `tls` | `只有 tls://、https:// 能写 tls` | Only `tls://` and `https://` may have `tls` |
+| `tls://` address with `tls: { insecure: true }` | `tls:// 上游 的 tls 还不支持 insecure（暂不支持）` | `insecure` is not supported for DNS upstreams yet |
+| `tls://` address with `tls: { enabled: false }` | `tls:// 上游 的 tls 不能写 enabled: false（协议限制：tls:// 本身就是 TLS，不要加密就用 tcp:// 或 udp://）` | `tls://` is TLS by definition; use `tcp://` or `udp://` for plain DNS |
+| `tag: policy` | ``DNS 服务器不能叫 `policy`，这个名字留给直连出站的 resolve.server`` | `policy` is reserved for `resolve.server` on direct outbounds |
+| Regular server `remote` with `inet4-range` | `DNS 服务器 remote：inet4-range、inet6-range 只有 type: fake-ip 才写` | Address pools are only valid with `type: fake-ip` |

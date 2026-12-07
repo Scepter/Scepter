@@ -1,0 +1,179 @@
+# TUN
+
+`type: tun` 的入站创建一块虚拟网卡，接收系统路由到这块网卡的 TCP、UDP 流量和 ICMP Echo（ping）。写在 `inbounds` 里。
+
+## 结构
+
+```yaml
+inbounds:
+  - tag: tun-in              # 字符串，必填
+    type: tun                # 必填
+    address: 172.19.0.1/30   # 网段，一个或列表；默认 172.19.0.1/30
+    auto-route: false        # 布尔；默认 false
+    route-exclude: []        # 网段，一个或列表；默认空，需要 auto-route
+    strict-route: false      # 布尔；默认 false，需要 auto-route
+    system-dns: false        # 布尔；默认 false
+    mtu: 9000                # 整数 1280–65535；默认桌面 9000，托管模式 4064
+```
+
+## 字段
+
+### tag
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+入站的名字，见[入站 · tag](/zh/config/inbounds#tag)。
+
+### address
+
+**类型**：网段，一个或列表　**默认**：`172.19.0.1/30`　**必填**：否
+
+网卡自身的地址和网段，IPv4、IPv6 各最多一个。地址必须是普通单播地址，不能是未指定地址（`0.0.0.0`、`::`）、环回、组播或链路本地地址。
+
+网段内必须包含**网卡地址的下一个地址**：转发 TCP 时以它作为源地址，`system-dns` 也开在这个地址上。因此 `/32`、`/128` 不可用；默认值 `172.19.0.1/30` 的下一个地址是 `172.19.0.2`。IPv4 前缀短于 `/31` 时，下一个地址还不能是网段的广播地址：`172.19.0.2/30` 的下一个地址 `172.19.0.3` 是广播地址，加载报错；`/31` 没有广播地址，`172.19.0.0/31` 可用。
+
+`address` 中没有 IPv6 地址时，网卡不接管 IPv6，IPv6 流量照常从物理网卡发出。
+
+### auto-route
+
+**类型**：布尔　**默认**：`false`　**必填**：否
+
+把系统默认路由指向网卡。开启后，`address` 中已有的地址族（IPv4、IPv6）全部进入网卡，各物理网卡直连的本机网段除外。Scepter 自身发出的连接（直连、连接代理节点、DNS 上游）不会回到网卡：Windows、macOS 上把这些 socket 绑定到默认物理网卡；Linux 上给这些 socket 打 `SO_MARK` 标记，由策略路由跳过网卡。
+
+不开启时，Scepter 不修改路由表，只有发往网卡自身网段的流量进入网卡，其他路由需要自行设置。
+
+全部入站中最多一个 `tun` 入站开启 `auto-route`。
+
+### route-exclude
+
+**类型**：网段，一个或列表　**默认**：空　**必填**：否
+
+开启 `auto-route` 时不进入网卡的网段，这些网段按系统原有路由转发。必须和 `auto-route: true` 一起写。不能包含网卡自身的地址，不能和[假 IP](/zh/config/dns/fake-ip) 地址池重叠。
+
+在 Windows、macOS 上，排除的网段不应比本机所在网段更细，见[说明 · 排除局域网](#排除局域网)。
+
+### strict-route
+
+**类型**：布尔　**默认**：`false`　**必填**：否
+
+禁止网卡无法接管的流量从其他网卡发出。Scepter 自身的连接不受影响。必须和 `auto-route: true` 一起写，托管模式下不支持。
+
+| 条件 | 禁止的流量 | 代价 |
+|---|---|---|
+| `address` 中没有 IPv6 地址 | 本机所有 IPv6 流量 | IPv6 不可用，应用退回 IPv4 |
+| Windows 上同时开启 `system-dns` | 发往其他网卡 DNS 服务器的查询 | 其他网卡上的 DNS 服务无法访问 |
+
+第二项的原因是 Windows 会同时向所有网卡的 DNS 服务器查询，并采用最先返回的结果。
+
+### system-dns
+
+**类型**：布尔　**默认**：`false`　**必填**：否
+
+把系统 DNS 服务器设为网卡地址的下一个地址（默认 `172.19.0.2`）。发往该地址 53 端口的查询直接交给 DNS 模块，按[分流表](/zh/config/dns/rules)回答，效果等同于在所有路由规则之前隐含一条 `hijack-dns`。因此路由规则中的 `reject` 不能阻止系统 DNS 回答被拒绝域名的查询。
+
+各平台的支持情况见[说明 · 平台差异](#平台差异)。全部入站中最多一个 `tun` 入站开启 `system-dns`。
+
+### mtu
+
+**类型**：整数，`1280` 到 `65535`　**默认**：桌面 `9000`，托管模式 `4064`　**必填**：否
+
+网卡的 MTU。较大的 MTU 让系统少切分 TCP 段、少分片 UDP 包；数据发往真实网络时，系统仍按实际链路的 MTU 重新切分。
+
+## 示例
+
+### 接管整台电脑的流量
+
+```yaml
+inbounds:
+  - tag: tun-in
+    type: tun
+    address: [172.19.0.1/30, 'fdfe:dcba:9876::1/126']
+    auto-route: true
+    system-dns: true
+```
+
+IPv4、IPv6 都进入网卡，系统 DNS 交给 Scepter。macOS 命令行不支持 `system-dns`，需要去掉这一行，改用路由规则 `match: { port: 53 }` 加 `action: hijack-dns` 劫持 DNS 查询。
+
+### 局域网不经过 TUN
+
+```yaml
+inbounds:
+  - tag: tun-in
+    type: tun
+    auto-route: true
+    route-exclude: [192.168.0.0/16, 10.0.0.0/8]
+```
+
+### 没有 IPv6 地址时禁止 IPv6
+
+```yaml
+inbounds:
+  - tag: tun-in
+    type: tun
+    auto-route: true
+    strict-route: true
+```
+
+## 说明
+
+### 哪些流量进入网卡
+
+```text
+ 应用 ──▶ 系统路由表 ──▶ TUN 网卡 ──▶ 路由规则 ──▶ 出站 ──▶ 物理网卡
+               │
+               └─ 未指向 TUN 的流量照常从物理网卡发出
+```
+
+流量是否进入网卡由系统路由表决定，与路由规则无关。进入网卡的流量和其他入站一样经过路由规则；ICMP Echo 可以用 `network: icmp` 匹配，见[匹配条件](/zh/config/route/match)。
+
+退出时（Ctrl+C、SIGTERM；Windows 上关闭窗口、注销、关机）撤销对路由和 DNS 的修改。进程被强行终止时来不及撤销；Linux 在下次启动时清除上次遗留的设置。
+
+桌面上开启 `auto-route` 时，默认网卡变化（切换 Wi-Fi、插拔网线）会关闭全部已有的 TCP 连接和 UDP 映射（见[资源上限](/zh/config/limits#udp-的映射flow-和通道)），因为它们的 socket 仍绑定在旧网卡上；客户端重连时经新网卡发出。未开启 `auto-route` 时不做这项处理。
+
+TUN 收到的 ping 只能经 `direct` 节点和 WireGuard 端点转发；路由到其他代理节点时，客户端收到“主机不可达”。
+
+### 排除局域网
+
+在 Windows、macOS 上，接管路由由“全部地址减去 `route-exclude`”计算得出。排除的网段比本机网段更细时，算出的接管路由比本机网段的路由更具体，局域网的其他地址反而进入网卡。例如局域网为 `192.168.1.0/24` 时只排除 `192.168.1.1/32`，`192.168.1.2` 等地址会进入网卡。排除局域网时应写整个网段。Linux 优先使用主路由表中的具体路由，不受此影响。
+
+### 和假 IP 的关系
+
+使用[假 IP](/zh/config/dns/fake-ip) 时，应用连接的是地址池中的假地址，这些流量必须进入网卡才能换回域名。开启 `auto-route` 可以保证这一点；未开启时加载配置会给出警告（托管模式除外，见下）。地址池不能和网卡网段、`route-exclude` 重叠。
+
+### 平台差异
+
+| | Linux | macOS（命令行） | Windows | iOS（托管模式） |
+|---|---|---|---|---|
+| 权限 | root | root | 管理员；程序目录下需要 `wintun.dll` | App 的 VPN 权限 |
+| `auto-route` | 支持 | 支持 | 支持 | 支持，路由由 App 写入系统 |
+| `system-dns` | 支持，依赖 systemd-resolved | 不支持 | 支持 | 支持，由 App 设置 |
+| `strict-route` | 支持 | 支持 | 支持 | 不支持 |
+| `mtu` 默认值 | `9000` | `9000` | `9000` | `4064` |
+
+Linux 上同一网络命名空间内同时只能有一个 Scepter 实例开启 `auto-route`。
+
+### 托管模式
+
+在 iOS（托管模式）上，内核运行在 App 的 Packet Tunnel 扩展中，网卡由 App 打开后交给内核：
+
+- 配置中必须**正好一个** `tun` 入站，其他类型的入站不受限制。
+- 路由和系统 DNS 由 App 按配置写入系统。
+- 未开启 `auto-route` 但配置了假 IP 时，只有假 IP 地址池（网卡已有的地址族）被路由进隧道。
+- `address` 只有 IPv4 时，在有 IPv6 的网络（如蜂窝网络）上 IPv6 流量不进入隧道。
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `address: [10.0.0.1/30, 10.1.0.1/30]` | `address 里 IPv4、IPv6 各最多写一个` |
+| `address: []` | `address 不能为空` |
+| `address: 10.0.0.1/32` | `网段 10.0.0.1/32 里要有网卡地址的下一个地址（TCP 转发要用它，system-dns 也在这个地址上）` |
+| `route-exclude: 10.0.0.0/8`（未开启 `auto-route`） | `route-exclude 要和 auto-route 一起用` |
+| `strict-route: true`（未开启 `auto-route`） | `strict-route 要和 auto-route 一起用` |
+| `route-exclude: 172.16.0.0/12`（包含默认网卡地址） | `route-exclude 的 172.16.0.0/12 包含了网卡自己的地址` |
+| `address: 172.19.0.2/30` | `网段 172.19.0.2/30 里要有网卡地址的下一个地址（TCP 转发要用它，system-dns 也在这个地址上）` |
+| `mtu: 1000` | `mtu 至少要 1280` |
+| 两个 `tun` 入站都写 `auto-route: true` | `最多一个 TUN 入站开 auto-route` |
+| `system-dns: true`（macOS 命令行） | `macOS 上还不支持 system-dns` |
+| `strict-route: true`（托管模式） | `托管模式下还不支持 strict-route` |
+| `inbounds` 中没有 `tun` 入站（托管模式） | `托管模式下要正好一个 TUN 入站（网卡由 App 打开）` |

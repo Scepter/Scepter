@@ -1,0 +1,215 @@
+# 分流表
+
+`dns.rules` 是一个规则列表，决定每次解析使用哪台 DNS 服务器。应用的查询、路由规则的解析、直连拨号、代理节点解析自己的地址，都查这一张表。
+
+## 结构
+
+```yaml
+dns:
+  rules:
+    - match:                         # 映射，必填。不同条件之间为"且"
+        inbound: dns-in              #   入站的 tag，一个或列表
+        domain: +.example.com        #   域名，一个或列表
+        domain-keyword: cdn          #   文字，一个或列表
+        domain-wildcard: '*.example.com'   # 通配符，一个或列表
+        domain-regex: '^api\d+\.'    #   正则，一个或列表
+        rule-set: cn                 #   规则集的 tag，一个或列表
+        purpose: client              #   client、route、dial、node，一个或列表
+        outbound: hk                 #   节点的 tag，一个或列表
+        qtype: [A, AAAA]             #   记录类型，一个或列表
+      server: local                  # DNS 服务器的 tag，必填
+  final: remote                      # DNS 服务器的 tag，必填
+```
+
+所有匹配条件都可省略，省略的条件不参与判断。
+
+## 字段
+
+### match
+
+**类型**：映射　**默认**：无　**必填**：是
+
+匹配条件。不同条件之间为“且”，同一条件的多个值之间为“或”；四个域名条件（`domain`、`domain-keyword`、`domain-wildcard`、`domain-regex`）合起来算一个条件，彼此为“或”。写成 `{}` 时命中所有查询。各条件见下文 `match.*` 词条。
+
+### server
+
+**类型**：DNS 服务器的 `tag`　**默认**：无　**必填**：是
+
+命中时使用的服务器。指向假 IP 服务器时，`match` 必须满足[假 IP 规则的要求](/zh/config/dns/fake-ip#指向假-ip-的规则)。
+
+### final
+
+**类型**：DNS 服务器的 `tag`　**默认**：无　**必填**：是
+
+写在 `dns` 下，不在规则里。所有规则都未命中时使用的服务器，不能是假 IP 服务器。
+
+### match.inbound
+
+**类型**：入站的 `tag`，一个或列表　**默认**：不限　**必填**：否
+
+查询（或触发解析的连接）来自这些入站。`node` 查询和分组的健康检查由内核自己发起，没有入站，不会命中写了 `inbound` 的规则。
+
+### match.domain
+
+**类型**：字符串，一个或列表　**默认**：不限　**必填**：否
+
+`example.com` 只匹配它本身；`+.example.com` 匹配它本身和所有子域名。写法与路由规则相同，见[匹配条件](/zh/config/route/match#domain)。
+
+### match.domain-keyword
+
+**类型**：字符串，一个或列表　**默认**：不限　**必填**：否
+
+域名包含这段文字（不分大小写）。见[匹配条件](/zh/config/route/match#domain-keyword)。
+
+### match.domain-wildcard
+
+**类型**：字符串，一个或列表　**默认**：不限　**必填**：否
+
+通配符，匹配整个域名：`*` 为任意多个字符，`?` 为一个字符，都可以匹配点。见[匹配条件](/zh/config/route/match#domain-wildcard)。
+
+### match.domain-regex
+
+**类型**：字符串，一个或列表　**默认**：不限　**必填**：否
+
+正则表达式，不分大小写，不自动锚定。见[匹配条件](/zh/config/route/match#domain-regex)。
+
+### match.rule-set
+
+**类型**：规则集的 `tag`，一个或列表　**默认**：不限　**必填**：否
+
+查询的域名在所列任一规则集的**域名条目**中。选择服务器时还没有解析结果，规则集中的网段条目不参与匹配。
+
+- 被引用的规则集至少要有一个域名条目，只有网段的规则集加载报错。
+- 与其他条件（包括四个域名条件）为“且”。
+
+### match.purpose
+
+**类型**：`client`、`route`、`dial`、`node`，一个或列表　**默认**：不限　**必填**：否
+
+查询用途：
+
+| 值 | 发起方 |
+|---|---|
+| `client` | 应用发来的 DNS 查询 |
+| `route` | 需要 IP 的路由规则 |
+| `dial` | 直连出站或 WireGuard 端点连接域名目标；分组的健康检查、远程规则集的下载经直连出站进行时，同样发起 `dial` 查询 |
+| `node` | 代理节点解析自己的 `server`，WireGuard 端点解析对端的 `server`；节点没写 `tls.ech.resolver`、`server-resolver` 时，查询 ECH 配置也是 `node` 查询 |
+
+写了 `server-resolver` 的节点和端点不查分流表，直接使用指定的服务器。WireGuard 端点的 `dial` 查询不复用路由阶段的解析结果。
+
+### match.outbound
+
+**类型**：节点的 `tag`，一个或列表　**默认**：不限　**必填**：否
+
+正在拨号的节点：`dial` 查询为拨号的直连节点或 WireGuard 端点，`node` 查询为解析服务器地址的代理节点或 WireGuard 端点。只能写节点，不能写分组（分组不拨号，拨号的是分组选中的节点），写分组加载报错。写了 `outbound` 的规则只会命中 `dial` 和 `node` 查询。
+
+### match.qtype
+
+**类型**：`A`、`AAAA`、`CNAME`、`MX`、`NS`、`PTR`、`SOA`、`SRV`、`TXT`、`SVCB`、`HTTPS`，一个或列表　**默认**：不限　**必填**：否
+
+应用查询的记录类型，必须大写。只有应用的查询带有可匹配的记录类型，内核自己发起的查询不参与 `qtype` 匹配，因此写了 `qtype` 时必须写 `purpose: client`，且 `purpose` 只能是这一个值。
+
+## 示例
+
+### 局域网域名使用真实地址
+
+局域网规则排在假 IP 规则和其他宽泛规则之前：
+
+```yaml
+rule-sets:
+  - tag: private
+    inline: { domain: [+.lan, +.local, +.home.arpa] }
+
+dns:
+  rules:
+    - match: { rule-set: private }
+      server: local
+    - match: { purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
+      server: fake
+  final: remote
+```
+
+### 直连拨号使用国内 DNS
+
+```yaml
+dns:
+  rules:
+    - match: { purpose: dial, outbound: direct }
+      server: local
+```
+
+排在最前时，直连拨号的所有域名都使用 `local`；排在域名规则之后时，只有前面的规则都未命中的域名使用 `local`。同样的效果也可以在直连出站上用 `resolve.server: local` 实现，此时不查分流表，见[直连](/zh/config/outbounds/direct)。
+
+### 代理节点使用指定的 DNS
+
+```yaml
+dns:
+  rules:
+    - match: { outbound: [hk, jp] }   # 个别节点使用另一台服务器
+      server: remote
+    - match: { purpose: node }        # 其余节点
+      server: local
+    # 宽泛的域名规则排在这两条之后
+```
+
+`purpose: node` 的规则应排在宽泛的域名规则之前，否则节点的域名可能被域名规则交给一台经代理发出的服务器，构成拨号依赖环。也可以在节点上写 `server-resolver`，见[出站](/zh/config/outbounds#server-resolver)。
+
+### 某个入站的查询单独处理
+
+```yaml
+dns:
+  rules:
+    - match: { inbound: dns-in, purpose: client }
+      server: local
+```
+
+## 说明
+
+### 匹配顺序
+
+每次解析携带以下信息查表：域名、查询用途、入站（有时）、正在拨号的节点（`dial`、`node`）、记录类型（`client`）。分流表从上往下匹配，第一条命中的规则决定使用的服务器，后续规则不再检查；都未命中时使用 `dns.final`。规则顺序即优先级：例外写在前，宽泛规则写在后。
+
+### 拨号依赖环
+
+服务器的查询可以经代理发出（`detour`），代理节点又可能需要 DNS 解析自己的地址。两者互相依赖时构成环，运行时永远无法连通：
+
+```text
+连接节点 hk → 需要 hk.example.com 的 IP
+  → 分流表选中 remote，remote 的查询经 proxy 发出
+    → proxy 的成员 hk → 连接节点 hk → ……
+```
+
+加载配置时，内核把服务器的 `detour`、分组的所有成员（包括未选中的）、节点解析自己时使用的服务器连成依赖图，发现环即报错并列出整条环：
+
+```text
+Error: DNS 拨号依赖成环：DNS `remote` -detour-> `proxy` -成员-> `hk` -解析 hk.example.com（dns.final）-> DNS `remote`。节点没写 server-resolver 时按分流表选 DNS 服务器（purpose: node）：可以加一条 purpose: node 的规则（放在选中它的那条前面），指向不经过这些节点的服务器，或者给节点写上 server-resolver
+```
+
+括号中的 `dns.final` 指出是哪条规则选中了这台服务器。消除环的方法，任选一种：
+
+- 添加 `match: { purpose: node }` 规则，排在选中该服务器的规则之前，指向直接发出的服务器；
+- 在节点上写 `server-resolver`；
+- 节点的 `server` 改写为 IP。
+
+不成环的依赖允许存在，例如节点 B 的域名经一台借道节点 A 的服务器解析，而节点 A 的 `server` 是 IP。依赖链最多经过 8 台 DNS 服务器，超过时报错 `DNS 拨号依赖太深`。
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `outbound: proxy`，`proxy` 是分组 | ``DNS 规则的 outbound 要写实际拨号的节点，`proxy` 是分组`` |
+| `qtype: A`，没写 `purpose` | `写了 qtype 就要写 purpose: client（只有客户端的查询带着记录类型）` |
+| `qtype: A, purpose: [client, dial]` | `写了 qtype 就要写 purpose: client（只有客户端的查询带着记录类型）` |
+| `qtype: a` | ``dns.rules[0].match: unknown variant `a`, expected one of `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SOA`, `SRV`, `TXT`, `SVCB`, `HTTPS` `` |
+| `rule-set: ipset`，`ipset` 只有网段 | ``match.rule-set 第 1 项：规则集 `ipset` 只有网段，DNS 规则只看域名条目（选上游时还没有 IP）`` |
+| `server: fake`，没写 `purpose: client` | `指向 fake-ip 的规则要写 purpose: client` |
+| `server: fake`，`qtype: [A, MX]` | `指向 fake-ip 的规则要写 qtype，只能是 A、AAAA、HTTPS、SVCB` |
+
+完整的报错先给出位置，再给出原因：
+
+```text
+Error: 第 2 条 DNS 规则
+
+Caused by:
+    写了 qtype 就要写 purpose: client（只有客户端的查询带着记录类型）
+```

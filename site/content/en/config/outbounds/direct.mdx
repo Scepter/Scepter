@@ -1,0 +1,110 @@
+import { Callout } from 'nextra/components'
+
+# Direct
+
+An outbound with `type: direct` connects to the destination from this host without a proxy. It is listed under `outbounds`.
+
+## Structure
+
+```yaml
+outbounds:
+  - tag: direct              # string, required
+    type: direct             # required
+    resolve:                 # mapping, optional
+      server: policy         # policy or a DNS server tag; default policy
+      reuse: same-upstream   # same-upstream, always or never; default same-upstream
+```
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+Name of the outbound. See [Outbounds · tag](/en/config/outbounds#tag).
+
+### resolve.server
+
+**Type**: `policy` or a DNS server tag · **Default**: `policy` · **Required**: no
+
+DNS server used to resolve the destination when it is a domain name.
+
+- `policy`: query the [DNS rules](/en/config/dns/rules) with `purpose: dial` and `outbound` set to this node's tag.
+- A DNS server tag: always ask that server and skip the DNS rules. It must not be a [fake IP server](/en/config/dns/fake-ip).
+
+No DNS server can be named `policy`; the name is reserved for this field.
+
+### resolve.reuse
+
+**Type**: `same-upstream`, `always` or `never` · **Default**: `same-upstream` · **Required**: no
+
+Whether dialing reuses a resolution of the destination domain made earlier during routing (when route rules contain conditions that need an IP, such as `ip-cidr`).
+
+| Value | Behavior |
+|---|---|
+| `same-upstream` | Reuse the routing result if it came from the same DNS server this dial would ask; otherwise resolve again |
+| `always` | Reuse any routing result |
+| `never` | Always resolve again; the DNS cache still applies |
+
+When a result is reused, all resolved addresses take part in the connection, not only the one that matched a route rule.
+
+## Examples
+
+### Resolve all direct connections with the domestic DNS
+
+```yaml
+outbounds:
+  - tag: direct
+    type: direct
+    resolve:
+      server: local
+```
+
+### Choose the DNS for direct connections in the DNS rules
+
+```yaml
+outbounds:
+  - tag: direct
+    type: direct
+
+dns:
+  rules:
+    - match: { purpose: dial, outbound: direct }
+      server: local
+```
+
+With `resolve.server` at its default `policy`, the queries made when dialing directly are sent to `local` by this rule.
+
+### Use one resolution for both routing and connecting
+
+```yaml
+outbounds:
+  - tag: direct
+    type: direct
+    resolve:
+      reuse: always
+```
+
+## Notes
+
+### How a connection is made
+
+An IP destination is dialed directly. For a domain destination, all addresses are obtained according to `resolve` and tried with staggered starts in the manner of Happy Eyeballs (RFC 8305); the first connection to succeed is used. UDP cannot be probed, so it uses the first address of the result, and switches to an address of the other family only when the host definitely cannot send (network unreachable, address family not supported).
+
+### Several direct nodes
+
+A config can declare several `direct` nodes with different `resolve` settings for route rules to choose from. The DNS rules distinguish their queries with `match.outbound`.
+
+The "direct" [outbound mode](/en/config/route/mode) uses the first `direct` node in the config by default; `route.direct` selects another one. If the config has no `direct` node, the core creates one for direct mode. That node cannot be referenced by route rules, groups or the DNS rules.
+
+<Callout type="info">
+A `direct` node has no `detour`, `tls` or similar fields; writing them is an unknown-field error.
+</Callout>
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `detour: hk` | ``unknown field `detour`, expected `tag` or `resolve` `` | `direct` has no `detour` |
+| `resolve: { server: fake }` (a fake IP server) | ``DNS 服务器 `fake` 是 fake-ip，不能用来解析`` | A fake IP server cannot resolve addresses |
+| `resolve: { reuse: auto }` | ``unknown variant `auto`, expected one of `same-upstream`, `always`, `never` `` | Invalid value for `reuse` |

@@ -1,0 +1,218 @@
+import { Callout } from 'nextra/components'
+
+# Match conditions
+
+The `match` mapping of a route rule. It defines which connections the rule applies to and is written in every rule under `route.rules`.
+
+## Structure
+
+```yaml
+route:
+  rules:
+    - match:
+        inbound: socks-in            # inbound tag, one or a list, default: any
+        network: tcp                 # tcp, udp, icmp, one or a list, default: any
+        port: [80, 443]              # port number, one or a list, default: any
+        domain: +.example.com        # domain, one or a list, default: any
+        domain-keyword: cdn          # keyword, one or a list, default: any
+        domain-wildcard: '*.example.net'   # wildcard pattern, one or a list, default: any
+        domain-regex: '^api\d+\.'    # regular expression, one or a list, default: any
+        ip-cidr: 192.0.2.0/24        # IP range, one or a list, default: any
+        rule-set: cn                 # rule set tag, one or a list, default: any
+      outbound: proxy
+  final: direct
+```
+
+How conditions combine:
+
+- Different conditions are combined with AND; values within one condition's list are combined with OR.
+- Exception: `domain`, `domain-keyword`, `domain-wildcard` and `domain-regex` together form a single domain condition. The four fields are combined with OR, and the result is combined with the other conditions using AND.
+- A condition that is not written is not checked. An empty list `[]` is the same as not writing the condition. `match: {}` matches every connection.
+- A single value does not need to be a list: `port: 443` is the same as `port: [443]`.
+
+```yaml
+match: { domain: +.example.com, domain-keyword: cdn, port: 443 }
+# (example.com or a subdomain  OR  contains "cdn")  AND  port is 443
+```
+
+## Fields
+
+### inbound
+
+**Type**: inbound tag, one or a list · **Default**: any · **Required**: no
+
+The inbound the connection arrived on. The tag of a WireGuard endpoint is also accepted and matches traffic started by the peer. Referring to a tag that does not exist is a load error.
+
+### network
+
+**Type**: `tcp`, `udp`, `icmp`, one or a list · **Default**: any · **Required**: no
+
+The network type of the connection. `icmp` means ICMP Echo requests (ping) received by a TUN inbound; other inbounds do not produce ICMP connections.
+
+ICMP skips rules that contain `port`, `override` or `action: hijack-dns`. A rule whose only network is `icmp` and that also contains one of these fails to load. `sniff` applies only to TCP and UDP, so a rule whose only network is `icmp` cannot use `sniff` either.
+
+### port
+
+**Type**: port number, one or a list · **Default**: any · **Required**: no
+
+The destination port. Ranges are not supported. ICMP has no port, so a rule with `port` never matches ICMP.
+
+### domain
+
+**Type**: domain, one or a list · **Default**: any · **Required**: no
+
+Exact or suffix match on the destination domain:
+
+| Value | Matches | Does not match |
+|---|---|---|
+| `example.com` | `example.com` | `a.example.com` |
+| `+.example.com` | `example.com`, `a.b.example.com` | `badexample.com` |
+
+- The `+.` prefix means the domain itself and all of its subdomains, compared on label boundaries.
+- Both the destination and the configured value are lowercased and stripped of trailing dots before comparison.
+- The value cannot contain `*` or `?` (wildcards belong in `domain-wildcard`) and cannot have empty labels (`a..com`, `.a.com`).
+
+### domain-keyword
+
+**Type**: string, one or a list · **Default**: any · **Required**: no
+
+Matches when the destination domain contains the string. The comparison is literal and case-insensitive, and can span dots: `le.co` matches `example.com`. A trailing dot in the configured value is kept, and `*` and `?` are ordinary characters.
+
+### domain-wildcard
+
+**Type**: wildcard pattern, one or a list · **Default**: any · **Required**: no
+
+The pattern must match the entire destination domain. `*` matches any number of characters (including none) and `?` matches one byte; both can match dots.
+
+| Value | Matches | Does not match |
+|---|---|---|
+| `'*.example.com'` | `a.example.com`, `a.b.example.com` | `example.com` |
+| `'img?.example.com'` | `img7.example.com` | `img10.example.com` |
+
+The pattern may contain only letters, digits and `- _ . * ?`. It cannot start with `+.` and cannot have empty labels. To match exactly one level of subdomain, use `domain-regex: '^[^.]+\.example\.com$'`.
+
+<Callout type="warning">
+In YAML a value starting with `*` is an alias, so wildcard patterns must be quoted: `'*.example.com'`.
+</Callout>
+
+### domain-regex
+
+**Type**: regular expression, one or a list · **Default**: any · **Required**: no
+
+Matches when the destination domain matches the regular expression.
+
+- Matching is case-insensitive and not anchored: `api\d` matches `xapi3.example.com`. Write `^` and `$` to match the whole domain.
+- `\d` and `\w` match ASCII characters only.
+- Lookaround, backreferences and Unicode classes such as `\p` are not supported.
+- The source can be at most 2 KiB, nested at most 64 levels deep, and at most 64 KiB once compiled. Larger expressions fail to load.
+- Single quotes are recommended so that backslashes need no escaping.
+
+### ip-cidr
+
+**Type**: IP range, one or a list · **Default**: any · **Required**: no
+
+Matches when the destination IP address is in any of the ranges.
+
+- If the destination is an IP address, it is compared directly.
+- If the destination is a domain, it is resolved when matching reaches this rule (`purpose: route`). The condition matches when any resolved address is in range; it does not match if resolution fails. See [Routing · When domains are resolved](/en/config/route#when-domains-are-resolved).
+- Only the address families present in the ranges are queried.
+
+### rule-set
+
+**Type**: rule set tag, one or a list · **Default**: any · **Required**: no
+
+Matches when the destination is in any of the listed [rule sets](/en/config/rule-sets).
+
+- Domain entries are checked first. If any matches, the condition is satisfied without resolving.
+- If no domain entry matches and the lists contain IP ranges, the domain is resolved and compared as for `ip-cidr`.
+- If the lists contain only domain entries, a connection whose destination is an IP address and that has no usable domain does not match.
+- `rule-set` is a separate condition, combined with the domain condition and `ip-cidr` using AND.
+- Referring to an undeclared rule set is a load error.
+
+## Examples
+
+### Restrict by inbound, protocol and port
+
+```yaml
+- match: { inbound: socks-in, network: tcp, port: [80, 443], domain: +.example.com }
+  outbound: proxy
+```
+
+### Block QUIC
+
+```yaml
+- match: { network: udp, port: 443 }
+  action: reject
+```
+
+With only `port: 443`, TCP port 443 would be rejected as well.
+
+### OR across two conditions
+
+Different conditions are always combined with AND. For "this domain or this range", write two adjacent rules with the same outcome:
+
+```yaml
+- match: { domain: +.example.com }
+  outbound: proxy
+- match: { ip-cidr: 192.0.2.0/24 }
+  outbound: proxy
+```
+
+### Internationalized domain names
+
+Write internationalized domain names in their Punycode form, which starts with `xn--`. The core does not convert between Unicode and Punycode.
+
+```yaml
+- match: { domain: +.xn--fiqs8s }
+  outbound: direct
+```
+
+## Notes
+
+### Domain conditions when the destination is an IP address
+
+A rule with a domain condition does not match a connection whose destination is an IP address, except in these three cases:
+
+| Case | Where the domain comes from | Connection destination |
+|---|---|---|
+| The destination is in the [fake IP](/en/config/dns/fake-ip) pool | Recovered from the fake IP before routing | Replaced by the domain |
+| `dns.reverse-mapping` is on and the IP address appeared in a DNS answer the core returned | Reverse mapping | Stays the original IP address |
+| An earlier [sniffing](/en/config/route/actions#sniff) rule read a domain | First packet | Stays the original IP address |
+
+In the last two cases, the domain is used only for domain conditions and the domain entries of rule sets. `ip-cidr` still compares the original IP address.
+
+### Evaluation order
+
+Within a rule, conditions that need no network access are checked first: `network`, `inbound`, the domain condition, `port`, and the domain entries of rule sets. If any of them fails, the rule is skipped. Only when all of them pass is the domain resolved for `ip-cidr` or for IP ranges in rule sets. Adding port or inbound conditions to an `ip-cidr` rule therefore avoids unnecessary resolution.
+
+### Relation to DNS rules
+
+The `match` of [DNS rules](/en/config/dns/rules) also has `inbound`, the four domain fields and `rule-set`, with the same syntax and meaning. A DNS server is chosen before any IP address is known, so `rule-set` in DNS rules compares only the domain entries of each list. DNS rules also have three conditions of their own: `purpose`, `outbound` and `qtype`.
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `domain: ''` | `不能是空的` | Must not be empty |
+| `domain: 'a b.com'` | `不能有空白或控制字符` | Must not contain whitespace or control characters |
+| `domain: '*.example.com'` | `domain 里不能有 * 和 ?：通配符写在 domain-wildcard 里；要匹配字面的 *，用 domain-regex（比如 '^\*\.a\.com$'）` | `domain` cannot contain `*` or `?`; put wildcards in `domain-wildcard`, or use `domain-regex` to match a literal `*` |
+| `domain: a..com` | `有空的标签（开头的点或连续的点）` | Empty label (leading dot or consecutive dots) |
+| `domain-wildcard: '+.example.com'` | `+. 是 domain 的写法，通配符里用 *` | `+.` is `domain` syntax; use `*` in wildcards |
+| `domain-wildcard: '[ab].com'` | `不能有 '['：只能是字母、数字和 - _ . * ?` | `[` is not allowed; only letters, digits and `- _ . * ?` |
+| `domain-regex: '(a'` | `正则写法不对: …` followed by the regex parser's message | Invalid regular expression |
+| `inbound: tun-in`, `tun-in` not declared | ``规则引用了不存在的入站 `tun-in` `` | The rule refers to a nonexistent inbound `tun-in` |
+| `rule-set: cn`, `cn` not declared | under `match.rule-set`: ``第 1 项：规则集 `cn` 不存在`` | Item 1: rule set `cn` does not exist |
+| `match: { network: icmp, port: 80 }` | `network: icmp 不能和 port 一起写：ICMP 没有端口` | `network: icmp` cannot be combined with `port`; ICMP has no port |
+| `match: { network: icmp }` with `sniff` | `sniff 的 protocol 和规则的 network 对不上：tls、http 只对 tcp，quic 只对 udp` | The sniff protocols do not fit the rule's network: `tls` and `http` are TCP only, `quic` is UDP only |
+
+The error names the rule number, the field and the item:
+
+```text
+Error: 第 2 条路由规则
+
+Caused by:
+    0: match.domain-wildcard 第 3 项 "[ab].com"
+    1: 不能有 '['：只能是字母、数字和 - _ . * ?
+```
+
+This reads: route rule 2, item 3 of `match.domain-wildcard` (`"[ab].com"`), `[` is not allowed.

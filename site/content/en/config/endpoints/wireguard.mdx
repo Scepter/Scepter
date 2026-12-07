@@ -1,0 +1,307 @@
+import { Callout } from 'nextra/components'
+
+# WireGuard
+
+An endpoint with `type: wireguard` connects this machine to a WireGuard network. It goes in `endpoints`. See [Endpoints](/en/config/endpoints) for what an endpoint is and how its tag is used.
+
+## Structure
+
+```yaml
+endpoints:
+  - tag: office-wg                # string, required
+    type: wireguard               # required
+    address: 10.77.0.2/32         # network, one or a list, required; at most one IPv4 and one IPv6
+    private-key: "<base64 private key>"   # base64, required
+    mtu: 1420                     # integer 1280–65475; default 1420
+    server-resolver: local        # DNS server tag; default: chosen by the DNS rules
+    listen-port: 51820            # port; default: not listening
+    detour: hk                    # outbound tag; default: sent directly; not with listen-port
+    peers:                        # list, required, at least one
+      - server: wg.example.net:51820   # host:port; default unset (endpoint needs listen-port)
+        public-key: "<base64 public key>"   # base64, required
+        pre-shared-key: "<base64>"     # base64; default unset
+        allowed-ips: 10.77.0.0/24      # network, one or a list, required
+        keepalive: 25s                 # duration; default: none sent
+    accept:                       # list; default empty (peer-initiated connections refused)
+      - network: tcp              # tcp, udp, icmp, one or a list; default: any
+        port: 8443                # port, one or a list; default: any
+        source: 10.77.0.0/24      # network, one or a list; default: any
+```
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+The name of the endpoint, used as both an outbound name and an inbound name. It cannot match any inbound or outbound tag, and cannot contain `/` or a NUL character.
+
+### address
+
+**Type**: IP network, one or a list · **Default**: none · **Required**: yes
+
+The inner addresses of this side, at most one IPv4 and one IPv6, for example `[10.77.0.2/32, 'fd77::2/128']`. Only the IP is used; the prefix length has no effect.
+
+### private-key
+
+**Type**: string (standard base64, 32 bytes) · **Default**: none · **Required**: yes
+
+The private key of this side.
+
+### mtu
+
+**Type**: integer · **Default**: `1420` · **Required**: no
+
+The largest inner IP packet, 1280–65475. Inner UDP packets are not fragmented; packets larger than `mtu` are dropped.
+
+### server-resolver
+
+**Type**: DNS server tag · **Default**: chosen by the DNS rules · **Required**: no
+
+The DNS server that resolves a peer's `server` when it is a domain name. When unset, the server is chosen by the DNS rules with query purpose `node`. It cannot be a [fake IP server](/en/config/dns/fake-ip).
+
+### listen-port
+
+**Type**: port · **Default**: unset, not listening · **Required**: no
+
+The local port for outer UDP. Required for peers to start a handshake with this side. With it, a peer's `server` may be omitted; this side learns the peer's address from its packets. Cannot be combined with `detour`.
+
+### detour
+
+**Type**: outbound tag · **Default**: unset, sent directly from this machine · **Required**: no
+
+The outbound that carries the outer UDP. It must be able to forward UDP. With `detour`, `listen-port` is not allowed and every peer needs `server`. It cannot be `null`.
+
+### peers
+
+**Type**: list · **Default**: none · **Required**: yes
+
+The peers, at least one. For each connection, the peer is the one whose `allowed-ips` gives the longest prefix match for the real destination IP. If no peer matches, the connection fails; it does not fall back to a direct connection.
+
+### peers.server
+
+**Type**: `host:port` · **Default**: unset · **Required**: no
+
+The peer's outer UDP address. When unset, this side only waits for the peer to connect, and the endpoint must set `listen-port`.
+
+### peers.public-key
+
+**Type**: string (standard base64, 32 bytes) · **Default**: none · **Required**: yes
+
+The peer's public key. Two peers cannot share a public key.
+
+### peers.pre-shared-key
+
+**Type**: string (standard base64, 32 bytes) · **Default**: unset · **Required**: no
+
+The pre-shared key. It must match the peer.
+
+### peers.allowed-ips
+
+**Type**: IP network, one or a list · **Default**: none · **Required**: yes
+
+The inner addresses this peer carries, at least one. They apply in both directions:
+
+- Sending: selecting the peer (see `peers`).
+- Receiving: the inner source address of a packet from a peer is matched against the `allowed-ips` of all peers by longest prefix, and the result must be the peer that sent it; otherwise the packet is dropped.
+
+Each network may appear only once, whether in one peer or across peers. Networks are compared by network address, so `10.77.0.1/24` and `10.77.0.2/24` are the same network. `allowed-ips` does not change the system routing table; route rules decide which traffic enters the endpoint.
+
+### peers.keepalive
+
+**Type**: duration · **Default**: unset, none sent · **Required**: no
+
+The keepalive interval, for example `25s`. The smallest unit is seconds and the maximum is `65535s`. Use it when this side is behind NAT and the peer must be able to send traffic at any time.
+
+### accept
+
+**Type**: list of admission rules · **Default**: empty · **Required**: no
+
+Which connections a peer may open. Empty by default, so no peer-initiated connection is accepted; replies to existing connections are not affected. A connection is admitted if any rule matches.
+
+Admission is checked before routing, and the outbound mode cannot widen it. Admitted connections enter routing with the endpoint's tag as their inbound. Only connections to this side's inner address are accepted.
+
+### accept.network
+
+**Type**: `tcp`, `udp`, `icmp`, one or a list · **Default**: any · **Required**: no
+
+The protocol. `icmp` lets the peer ping this side's inner address; this side answers directly.
+
+### accept.port
+
+**Type**: port, one or a list · **Default**: any · **Required**: no
+
+The port on this side being accessed. It has no effect for `icmp`: a rule with `port` never matches a ping.
+
+### accept.source
+
+**Type**: IP network, one or a list · **Default**: any · **Required**: no
+
+The inner source address on the peer's side.
+
+Within a rule, different fields must all match, and any value of a field may match. None of the three fields can be an empty list `[]`.
+
+## Examples
+
+### Reach a private network
+
+Connections to `10.77.0.0/24` go through the WireGuard tunnel to the peer; everything else is direct:
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: direct
+    type: direct
+
+endpoints:
+  - tag: office-wg
+    type: wireguard
+    address: 10.77.0.2/32
+    private-key: "<base64 private key>"
+    peers:
+      - server: 198.51.100.7:51820
+        public-key: "<base64 public key>"
+        allowed-ips: 10.77.0.0/24
+
+route:
+  rules:
+    - match: { ip-cidr: 10.77.0.0/24 }
+      outbound: office-wg
+  final: direct
+```
+
+### Private domain names
+
+Private names are resolved by the private network's DNS server, which is reached through the endpoint:
+
+```yaml
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+    - tag: office-dns
+      address: udp://10.77.0.53
+      detour: office-wg
+  rules:
+    - match: { domain: "+.corp.example" }
+      server: office-dns
+  final: local
+
+route:
+  rules:
+    - match: { domain: "+.corp.example" }
+      outbound: office-wg
+    - match: { ip-cidr: 10.77.0.0/24 }
+      outbound: office-wg
+  final: direct
+```
+
+When the destination is a domain name, the endpoint resolves it locally: it sends a DNS query with purpose `dial` and `outbound` set to the endpoint's tag (`office-wg` here), then picks the peer by matching the resulting IP against `allowed-ips`. The first DNS rule above matches by domain only, so it also covers these queries, and `corp.example` and its subdomains are resolved by `office-dns`. See [DNS rules](/en/config/dns/rules) for choosing a server by query purpose and outbound.
+
+### Peer address is a domain name
+
+```yaml
+endpoints:
+  - tag: office-wg
+    type: wireguard
+    address: 10.77.0.2/32
+    private-key: "<base64 private key>"
+    server-resolver: local
+    peers:
+      - server: wg.example.net:51820
+        public-key: "<base64 public key>"
+        allowed-ips: 10.77.0.0/24
+        keepalive: 25s
+```
+
+### Let the peer reach a local service
+
+Allow `10.77.0.0/24` on the peer's side to reach TCP port 8443 on this side's inner address and to ping it, and forward port 8443 to a service at `127.0.0.1:8443`:
+
+```yaml
+endpoints:
+  - tag: office-wg
+    type: wireguard
+    address: 10.77.0.2/32
+    private-key: "<base64 private key>"
+    listen-port: 51820
+    accept:
+      - { network: tcp, port: 8443, source: 10.77.0.0/24 }
+      - { network: icmp }
+    peers:
+      - public-key: "<base64 public key>"
+        allowed-ips: 10.77.0.0/24
+
+route:
+  rules:
+    - match: { inbound: office-wg, port: 8443 }
+      override: 127.0.0.1:8443
+      outbound: direct
+  final: direct
+```
+
+The peer has no `server`, so this side waits for the peer's handshake and the endpoint sets `listen-port`. See [Rule actions](/en/config/route/actions) for `override`.
+
+### Reach the peer through a proxy
+
+The outer UDP is sent through `hk`:
+
+```yaml
+endpoints:
+  - tag: office-wg
+    type: wireguard
+    address: 10.77.0.2/32
+    private-key: "<base64 private key>"
+    detour: hk
+    peers:
+      - server: 198.51.100.7:51820
+        public-key: "<base64 public key>"
+        allowed-ips: 10.77.0.0/24
+```
+
+## Notes
+
+A connection handed to the endpoint goes through three independent decisions:
+
+| Decision | Made by |
+|---|---|
+| Whether it enters the endpoint | Route rules |
+| Which peer carries it | Longest prefix match of the destination IP in the peers' `allowed-ips` |
+| How the encrypted UDP reaches the peer | The physical network interface by default; the `detour` outbound if set |
+
+Known limitations:
+
+- Inner UDP packets are not fragmented; packets larger than `mtu` are dropped.
+- Peer-initiated connections are accepted only when they target this side's inner address. A peer cannot use this side as an exit to other addresses.
+
+<Callout type="info">
+Keys use the same format as other WireGuard implementations: 32 bytes, standard base64.
+</Callout>
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| A key that is not base64 | Causes, in order: `private-key`, `不是 base64` | `private-key` is not valid base64. |
+| A key of the wrong length | Causes, in order: `private-key`, `要 32 字节，是 16 字节` | The key must be 32 bytes; it is 16. |
+| Two IPv4 addresses in `address` | `address 里 IPv4、IPv6 各最多一个` | At most one IPv4 and one IPv6 address. |
+| `mtu: 1000` | `mtu 最小 1280` | The minimum `mtu` is 1280. |
+| `peers: []` | `peers 至少要有一个` | At least one peer is required. |
+| The same network in two peers' `allowed-ips` | `peers[0] 和 peers[1] 的 allowed-ips 都有 10.77.0.0/24` | Both peers list `10.77.0.0/24`. |
+| `[10.77.0.1/24, 10.77.0.2/24]` in one peer | `peers[0] 和 peers[0] 的 allowed-ips 都有 10.77.0.2/24` | The two entries are the same network. |
+| `keepalive: 70000s` | `keepalive 太长` | `keepalive` is too long (maximum `65535s`). |
+| Two peers with the same public key | `peers[0] 和 peers[1] 的 public-key 一样` | The two peers share a public key. |
+| A peer without `server` and no `listen-port` | `peers[0] 没写 server：只等对端连过来时端点要写 listen-port` | A peer without `server` requires the endpoint to set `listen-port`. |
+| Both `detour` and `listen-port` | `detour 和 listen-port 不能同时写` | `detour` and `listen-port` cannot be combined. |
+| `source: []` in `accept` | `不能是空列表（不限制就不写这个字段）` | Empty lists are not allowed; omit the field for no restriction. |
+| `detour: null` | `不能写成 null，不要这一项就别写` | `null` is not allowed; omit the field instead. See [Syntax](/en/config/syntax#null-values). |

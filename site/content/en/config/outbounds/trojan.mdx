@@ -1,0 +1,171 @@
+import { Callout } from 'nextra/components'
+
+# Trojan
+
+An outbound with `type: trojan` connects to a proxy server over the Trojan protocol, optionally over TLS and WebSocket. It is listed under `outbounds`.
+
+## Structure
+
+```yaml
+outbounds:
+  - tag: hk                            # string, required
+    type: trojan                       # required
+    server: hk.example.com:443         # host:port, required
+    server-resolver: local             # DNS server tag; default chosen by the DNS rules
+    password: your-password            # string, required
+    udp: true                          # boolean; default true
+    detour: jp                         # outbound tag; default dials from this host
+    tls:                               # mapping; default no encryption (plaintext Trojan), see TLS
+      enabled: true                    #   boolean, required when tls is present
+      server-name: hk.example.com      #   default: host of server
+      certificate-sha256: ...          #   server identity and other fields: see the TLS page
+    transport:                         # mapping; default none, see WebSocket transport
+      type: ws                         #   required
+      path: /                          #   default /
+```
+
+All fields of `tls` and `transport` are described in [TLS](/en/config/tls) and [WebSocket transport](/en/config/transport).
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+Name of the outbound. See [Outbounds · tag](/en/config/outbounds#tag).
+
+### server
+
+**Type**: `host:port` · **Default**: none · **Required**: yes
+
+Address of the Trojan server. See [Outbounds · server](/en/config/outbounds#server).
+
+### server-resolver
+
+**Type**: DNS server tag · **Default**: chosen by the DNS rules · **Required**: no
+
+DNS server used to resolve `server` when it is a domain name. With dynamic ECH and no `tls.ech.resolver`, the ECH configuration is also queried through this field (only when written explicitly; also when `server` is an IP address). If this field is omitted as well, the ECH query looks up the DNS rules separately for `tls.ech.query-name`. See [Outbounds · server-resolver](/en/config/outbounds#server-resolver).
+
+### password
+
+**Type**: string · **Default**: none · **Required**: yes
+
+Authentication password; must not be empty. Only strings are accepted: quote an all-digit password (`"12345678"`), otherwise loading fails. The error message does not contain the password.
+
+### udp
+
+**Type**: boolean · **Default**: `true` · **Required**: no
+
+Whether UDP is forwarded through this node. When `false`, UDP flows (a series of UDP packets from one source to one destination; see [Limits](/en/config/limits#udp-mappings-flows-and-channels)) routed to this node fail immediately, without a handshake with the server.
+
+### detour
+
+**Type**: outbound tag · **Default**: dial from this host · **Required**: no
+
+Connects to `server` through another outbound. See [Outbounds · detour](/en/config/outbounds#detour).
+
+### tls
+
+**Type**: mapping · **Default**: no encryption · **Required**: no
+
+TLS client settings. When `tls` is present, `tls.enabled` is required. Without `tls` the node speaks plaintext Trojan, and neither the password nor the traffic is encrypted.
+
+- `tls.server-name` defaults to the host of `server`. When `server` is an IP address, the certificate is verified against the IP and no SNI is sent.
+- With WebSocket, `tls.alpn` defaults to `http/1.1` and can only be `http/1.1`.
+- Only one way of verifying the server can be chosen: built-in root certificates, `trusted-certificate`, one of the two fingerprints, or `insecure`.
+
+See [TLS](/en/config/tls) for all fields.
+
+### transport
+
+**Type**: mapping · **Default**: none · **Required**: no
+
+Adds a WebSocket layer between Trojan and TLS (or plain TCP); `type: ws` is currently the only type. If `host` is omitted it falls back to `tls.server-name`, then to the host of `server`. See [WebSocket transport](/en/config/transport) for all fields.
+
+## Examples
+
+### TLS
+
+```yaml
+outbounds:
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    tls: { enabled: true }
+```
+
+The certificate of `hk.example.com` is verified with the built-in root certificates.
+
+### Through a CDN (TLS + WebSocket)
+
+```yaml
+outbounds:
+  - tag: hk
+    type: trojan
+    server: 203.0.113.10:443
+    password: your-password
+    tls:
+      enabled: true
+      server-name: hk.example.com
+    transport:
+      type: ws
+      path: /ws
+```
+
+`server` is the IP address of a CDN edge and `server-name` is the site's domain name. The TLS SNI, certificate verification and the WebSocket `Host` header all use `server-name`.
+
+### Server with a self-signed certificate
+
+```yaml
+outbounds:
+  - tag: home
+    type: trojan
+    server: 203.0.113.9:443
+    password: your-password
+    tls:
+      enabled: true
+      certificate-sha256: 6e8b1f0c4a7d2e9b5c3f1a0d8e7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c
+```
+
+The server is authenticated only by the SHA-256 fingerprint of its leaf certificate; `insecure` is not needed.
+
+### TCP only
+
+```yaml
+outbounds:
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    udp: false
+    tls: { enabled: true }
+```
+
+## Notes
+
+A connection is built from these layers:
+
+```text
+ Trojan protocol   password, udp
+ WebSocket         transport (optional)
+ TLS               tls (optional, normally present)
+ TCP               to server, or through detour
+```
+
+UDP packets are carried inside the Trojan connection to the server.
+
+<Callout type="warning">
+Without `tls` the node speaks plaintext Trojan. Use it only inside a channel that is already encrypted, for example when `detour` leads into another tunnel. A typical Trojan server needs `tls: { enabled: true }`.
+</Callout>
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `password: ""` | `password 不能为空` | `password` must not be empty |
+| `password: 12345678` | `要写成字符串（数字等要加引号），这里不显示它的值` | Must be a string (quote numbers); the value is not shown |
+| `tls: { server-name: hk.example.com }` | `写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密` | `tls` requires `enabled`; encryption is never decided implicitly |
+| `tls: { enabled: false, server-name: hk.example.com }` | `tls.enabled 是 false，不能再写别的 TLS 设置` | With `enabled: false`, no other TLS field is allowed |
+| `transport: { type: ws }` with `tls.alpn: h2` | ``alpn 里的 `h2` 用不了：WebSocket 现在只能跑在 http/1.1 上（HTTP/2 上的 WebSocket 暂不支持）`` | WebSocket runs only over HTTP/1.1; WebSocket over HTTP/2 is not supported |
+| `tls: null` | `不能写成 null，不要这一项就别写` | Omit the field instead of writing `null` |

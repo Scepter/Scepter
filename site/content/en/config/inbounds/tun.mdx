@@ -1,0 +1,179 @@
+# TUN
+
+An inbound with `type: tun` creates a virtual network interface and receives the TCP and UDP traffic and ICMP Echo (ping) that the system routes to it. It is listed under `inbounds`.
+
+## Structure
+
+```yaml
+inbounds:
+  - tag: tun-in              # string, required
+    type: tun                # required
+    address: 172.19.0.1/30   # prefix, one or a list; default 172.19.0.1/30
+    auto-route: false        # boolean; default false
+    route-exclude: []        # prefix, one or a list; default empty; requires auto-route
+    strict-route: false      # boolean; default false; requires auto-route
+    system-dns: false        # boolean; default false
+    mtu: 9000                # integer 1280–65535; default 9000 on desktop, 4064 in hosted mode
+```
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+Name of the inbound. See [Inbounds · tag](/en/config/inbounds#tag).
+
+### address
+
+**Type**: prefix, one or a list · **Default**: `172.19.0.1/30` · **Required**: no
+
+Address and prefix of the interface itself: at most one IPv4 and one IPv6. Each address must be an ordinary unicast address, not unspecified (`0.0.0.0`, `::`), loopback, multicast or link-local.
+
+The prefix must contain **the address following the interface address**. Scepter uses it as the source address when forwarding TCP, and `system-dns` listens on it. `/32` and `/128` are therefore not allowed; with the default `172.19.0.1/30`, the next address is `172.19.0.2`. For IPv4 prefixes shorter than `/31`, the next address must also not be the broadcast address: `172.19.0.2/30` fails to load because its next address `172.19.0.3` is the broadcast address. A `/31` has no broadcast address, so `172.19.0.0/31` is valid.
+
+If `address` contains no IPv6 address, the interface does not capture IPv6, and IPv6 traffic leaves through the physical interface as usual.
+
+### auto-route
+
+**Type**: boolean · **Default**: `false` · **Required**: no
+
+Points the system default route at the interface. All traffic of the address families present in `address` then enters the interface, except the local subnets directly attached to physical interfaces. Connections made by Scepter itself (direct dials, connections to proxy servers, DNS upstreams) do not loop back into the interface: on Windows and macOS their sockets are bound to the default physical interface; on Linux they carry an `SO_MARK` and policy routing sends them around the interface.
+
+When disabled, Scepter leaves the routing table alone. Only traffic for the interface's own subnet enters it; any other routes must be set up by hand.
+
+At most one `tun` inbound may enable `auto-route`.
+
+### route-exclude
+
+**Type**: prefix, one or a list · **Default**: empty · **Required**: no
+
+Prefixes that stay out of the interface when `auto-route` is enabled; they follow the system's original routes. Requires `auto-route: true`. Must not contain the interface's own address and must not overlap the [fake IP](/en/config/dns/fake-ip) address pool.
+
+On Windows and macOS, an excluded prefix should not be narrower than the local subnet it belongs to. See [Excluding the LAN](#excluding-the-lan).
+
+### strict-route
+
+**Type**: boolean · **Default**: `false` · **Required**: no
+
+Blocks traffic that the interface cannot capture from leaving through other interfaces. Scepter's own connections are not affected. Requires `auto-route: true`. Not supported in hosted mode.
+
+| Condition | Blocked traffic | Cost |
+|---|---|---|
+| `address` has no IPv6 address | All IPv6 traffic on the host | IPv6 is unavailable; applications fall back to IPv4 |
+| `system-dns` is also enabled on Windows | Queries to the DNS servers of other interfaces | DNS services on other interfaces become unreachable |
+
+The second case exists because Windows queries the DNS servers of all interfaces at once and uses the first answer.
+
+### system-dns
+
+**Type**: boolean · **Default**: `false` · **Required**: no
+
+Sets the system DNS server to the address following the interface address (`172.19.0.2` by default). Queries sent to port 53 of that address go straight to the DNS module and are answered according to the [DNS rules](/en/config/dns/rules). This is equivalent to an implicit `hijack-dns` before all route rules, so a `reject` route rule cannot stop the system DNS from answering queries for a rejected domain.
+
+Platform support is listed under [Platform differences](#platform-differences). At most one `tun` inbound may enable `system-dns`.
+
+### mtu
+
+**Type**: integer, `1280` to `65535` · **Default**: `9000` on desktop, `4064` in hosted mode · **Required**: no
+
+MTU of the interface. A larger MTU means the system splits fewer TCP segments and fragments fewer UDP packets. When the data goes out to the real network, the system segments it again according to the actual link MTU.
+
+## Examples
+
+### Capture all traffic on a computer
+
+```yaml
+inbounds:
+  - tag: tun-in
+    type: tun
+    address: [172.19.0.1/30, 'fdfe:dcba:9876::1/126']
+    auto-route: true
+    system-dns: true
+```
+
+Both IPv4 and IPv6 enter the interface, and the system DNS is handed to Scepter. The macOS command line does not support `system-dns`: remove that line and hijack DNS queries with a route rule `match: { port: 53 }` and `action: hijack-dns` instead.
+
+### Keep the LAN out of TUN
+
+```yaml
+inbounds:
+  - tag: tun-in
+    type: tun
+    auto-route: true
+    route-exclude: [192.168.0.0/16, 10.0.0.0/8]
+```
+
+### Block IPv6 when the interface has no IPv6 address
+
+```yaml
+inbounds:
+  - tag: tun-in
+    type: tun
+    auto-route: true
+    strict-route: true
+```
+
+## Notes
+
+### What enters the interface
+
+```text
+ App ──▶ system routing table ──▶ TUN interface ──▶ route rules ──▶ outbound ──▶ physical interface
+                  │
+                  └─ traffic not routed to TUN leaves through the physical interface as usual
+```
+
+The system routing table, not the route rules, decides whether traffic enters the interface. Traffic that does enter goes through the route rules like that of any other inbound; ICMP Echo can be matched with `network: icmp`, see [match conditions](/en/config/route/match).
+
+On exit (Ctrl+C, SIGTERM; on Windows, closing the window, signing out or shutting down) the changes to routes and DNS are reverted. A process that is killed cannot revert them; on Linux the leftovers are removed at the next start.
+
+On desktop with `auto-route` enabled, a change of the default interface (switching Wi-Fi, plugging or unplugging a cable) closes all existing TCP connections and UDP mappings (see [Limits](/en/config/limits#udp-mappings-flows-and-channels)), because their sockets are still bound to the old interface. Clients reconnect through the new interface. Without `auto-route` this does not happen.
+
+Ping received on TUN can only be forwarded through `direct` nodes and WireGuard endpoints. When it is routed to another proxy node, the client receives "host unreachable".
+
+### Excluding the LAN
+
+On Windows and macOS, the captured routes are computed as "all addresses minus `route-exclude`". If an excluded prefix is narrower than the local subnet, the computed routes are more specific than the subnet route, and the other LAN addresses end up in the interface. For example, on the LAN `192.168.1.0/24`, excluding only `192.168.1.1/32` sends `192.168.1.2` and the rest into the interface. Exclude the whole subnet. Linux consults specific routes in the main table first and is not affected.
+
+### Fake IP
+
+With [fake IP](/en/config/dns/fake-ip), applications connect to fake addresses from the pool, and that traffic must enter the interface to be mapped back to domain names. Enabling `auto-route` guarantees this; without it, loading the config logs a warning (except in hosted mode, see below). The pool must not overlap the interface subnet or `route-exclude`.
+
+### Platform differences
+
+| | Linux | macOS (command line) | Windows | iOS (hosted mode) |
+|---|---|---|---|---|
+| Privileges | root | root | Administrator; `wintun.dll` next to the program | VPN permission of the App |
+| `auto-route` | Supported | Supported | Supported | Supported; routes installed by the App |
+| `system-dns` | Supported; requires systemd-resolved | Not supported | Supported | Supported; set by the App |
+| `strict-route` | Supported | Supported | Supported | Not supported |
+| Default `mtu` | `9000` | `9000` | `9000` | `4064` |
+
+On Linux, only one Scepter instance per network namespace can enable `auto-route` at a time.
+
+### Hosted mode
+
+On iOS (hosted mode), the core runs inside the App's Packet Tunnel extension, and the App opens the interface and hands it to the core:
+
+- The config must contain **exactly one** `tun` inbound. Inbounds of other types are not restricted.
+- Routes and the system DNS are installed by the App according to the config.
+- With fake IP configured but `auto-route` disabled, only the fake IP pool (of the address families the interface has) is routed into the tunnel.
+- If `address` has only IPv4, IPv6 traffic does not enter the tunnel on networks with IPv6, such as cellular.
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `address: [10.0.0.1/30, 10.1.0.1/30]` | `address 里 IPv4、IPv6 各最多写一个` | At most one IPv4 and one IPv6 address |
+| `address: []` | `address 不能为空` | `address` must not be empty |
+| `address: 10.0.0.1/32` | `网段 10.0.0.1/32 里要有网卡地址的下一个地址（TCP 转发要用它，system-dns 也在这个地址上）` | The prefix must contain the next address after the interface address |
+| `route-exclude: 10.0.0.0/8` (without `auto-route`) | `route-exclude 要和 auto-route 一起用` | `route-exclude` requires `auto-route` |
+| `strict-route: true` (without `auto-route`) | `strict-route 要和 auto-route 一起用` | `strict-route` requires `auto-route` |
+| `route-exclude: 172.16.0.0/12` (contains the default interface address) | `route-exclude 的 172.16.0.0/12 包含了网卡自己的地址` | An excluded prefix contains the interface address |
+| `address: 172.19.0.2/30` | `网段 172.19.0.2/30 里要有网卡地址的下一个地址（TCP 转发要用它，system-dns 也在这个地址上）` | The next address is the broadcast address |
+| `mtu: 1000` | `mtu 至少要 1280` | `mtu` must be at least 1280 |
+| Two `tun` inbounds with `auto-route: true` | `最多一个 TUN 入站开 auto-route` | At most one TUN inbound may enable `auto-route` |
+| `system-dns: true` (macOS command line) | `macOS 上还不支持 system-dns` | `system-dns` is not supported on macOS yet |
+| `strict-route: true` (hosted mode) | `托管模式下还不支持 strict-route` | `strict-route` is not supported in hosted mode yet |
+| No `tun` inbound in `inbounds` (hosted mode) | `托管模式下要正好一个 TUN 入站（网卡由 App 打开）` | Hosted mode needs exactly one TUN inbound |

@@ -1,0 +1,193 @@
+---
+asIndexPage: true
+---
+
+import { Callout } from 'nextra/components'
+
+# 路由
+
+路由决定每条连接的处理方式：交给某个出站、作为 DNS 查询回答，或者拒绝。配置写在顶层的 `route` 里，由一张规则表 `rules` 和兜底出站 `final` 组成。
+
+## 结构
+
+```yaml
+route:
+  rules:                  # 规则列表，默认空
+    - match: { ... }      # 匹配条件，必填
+      outbound: proxy     # 或 action / override / sniff，见“规则动作”
+  final: proxy            # 出站 tag，必填
+  default-mode: rule      # rule、global 或 direct，默认 rule
+  global: proxy           # 出站 tag，默认同 final
+  direct: direct          # 直连出站 tag，默认为第一个直连出站
+```
+
+## 匹配过程
+
+一条连接按 `rules` 的书写顺序逐条比较：
+
+```text
+连接：socks-in  tcp  www.example.cn:443
+
+ #1  match: { port: 53 }               端口不是 53，不命中
+ #2  match: { domain: [+.cn] }         命中 → outbound: direct，结束
+ #3  …                                 不再比较
+     final                             不使用
+```
+
+- 第一条命中的终点规则决定结果，其后的规则不再比较。
+- 所有规则都不命中时，交给 `final`。
+- `match` 中的条件全部满足才算命中。`match: {}` 命中所有连接。条件的写法见[匹配条件](/zh/config/route/match)。
+
+### 终点规则与修饰规则
+
+| 类型 | 写法 | 命中后 |
+|---|---|---|
+| 终点规则 | 写了 `outbound`，或 `action`（`hijack-dns`、`reject`） | 按该规则处理，匹配结束 |
+| 修饰规则 | 只写了 `override` 或 `sniff` | 修改连接，从下一条规则继续匹配 |
+
+修饰规则在分流前改变连接本身：`override` 替换目标地址，`sniff` 从首包中读出域名。其后的规则按修改后的连接比较：
+
+```yaml
+route:
+  rules:
+    - match: { inbound: forward-in }
+      override: 192.0.2.10:80       # 目标改为 192.0.2.10:80，继续匹配
+    - match: { ip-cidr: 192.0.2.0/24 }
+      outbound: direct              # 按新目标比较，命中
+  final: proxy
+```
+
+各动作的字段与限制见[规则动作](/zh/config/route/actions)。
+
+## 域名的解析时机
+
+目标为域名的连接（SOCKS5 客户端提交的域名、由假 IP 换回的域名）在路由开始时不解析。路由遇到第一个需要 IP 的条件时才解析：
+
+- `ip-cidr` 条件；
+- `rule-set` 引用的名单含网段，且名单中的域名条目均未命中。
+
+在此之前已命中的连接不在本地解析。走代理的域名原样交给远端，由远端解析；走直连的域名由直连出站在拨号时解析。
+
+解析的规则：
+
+- 该次解析是一次 `purpose: route` 的查询，按 [DNS 分流表](/zh/config/dns/rules)选择上游。
+- 只查询条件中出现的地址族：只有 IPv4 网段时只查 A 记录。
+- 结果记录在连接上，后续规则直接使用，同一种记录在一次路由中只查询一次。
+- 解析出多个 IP 时，任意一个落在网段内即算命中。规则决定的是出站，不是具体连接哪个 IP。
+- 解析失败时，需要 IP 的条件不命中，继续匹配下一条规则。
+- 直连出站拨号时可以复用这次的结果，见[直连](/zh/config/outbounds/direct)。
+
+推迟解析不改变匹配结果：与一开始就解析相比，每条连接命中的规则相同，区别只在于省去了不必要的查询。在不改变优先级的前提下，将只看域名的规则写在 `ip-cidr` 规则之前，可以减少本地解析。
+
+## 路由日志
+
+内核为每条连接输出一行 `info` 级日志，方括号内为决定结果的规则：
+
+```text
+[socks-in] tcp 127.0.0.1:54483 => example.com:80 -> proxy/direct [#1 domain=+.example.com]
+[socks-in] tcp 127.0.0.1:54485 => www.example.net:80 ([203.0.113.10] @local) -> proxy/direct [final]
+[socks-in] tcp 127.0.0.1:54487 => 192.168.255.254:80 -> direct [#2 rule-set=private]
+```
+
+| 部分 | 含义 |
+|---|---|
+| `[socks-in]` | 入站 tag |
+| `-> proxy/direct` | 实际经过的出站：分组 `proxy` 选中了 `direct` |
+| `#1 domain=+.example.com` | 规则在 `rules` 中的序号（从 1 开始）及其条件 |
+| `final` | 没有规则命中 |
+| `([203.0.113.10] @local)` | 路由时解析过目标，解析结果及所用的 DNS 服务器 |
+
+第二行的连接在第 2 条规则处需要 IP（名单 `private` 含网段），因此解析了一次，最终未命中任何规则。
+
+<Callout type="info">
+TUN 入站开启 `system-dns` 时，发往网卡 DNS 地址的查询直接交给 DNS 模块：UDP 查询不经过路由，也不输出路由日志；TCP 查询经过内核插在所有规则之前的一条内置劫持规则，日志中该规则的名称为 `system-dns`。见 [TUN](/zh/config/inbounds/tun)。
+</Callout>
+
+## 字段
+
+### rules
+
+**类型**：规则列表　**默认**：空　**必填**：否
+
+路由规则，按书写顺序匹配。每条规则包含 `match` 和至少一种动作（`outbound`、`action`、`override`、`sniff`）。条件见[匹配条件](/zh/config/route/match)，动作见[规则动作](/zh/config/route/actions)。
+
+### final
+
+**类型**：出站 tag　**默认**：无　**必填**：是
+
+所有规则都不命中时使用的出站。可以是节点、分组或 WireGuard 端点。引用不存在的出站时加载报错。
+
+### default-mode
+
+**类型**：`rule`、`global` 或 `direct`　**默认**：`rule`　**必填**：否
+
+启动时的出站模式。App 中保存过的模式优先于此项。见[出站模式](/zh/config/route/mode)。
+
+### global
+
+**类型**：出站 tag　**默认**：与 `final` 相同　**必填**：否
+
+全局模式下普通流量交给的出站，可以是分组。见[出站模式](/zh/config/route/mode)。
+
+### direct
+
+**类型**：`type: direct` 的出站 tag　**默认**：第一个直连出站　**必填**：否
+
+直连模式下普通流量交给的出站，只能是直连出站。配置中没有直连出站时，内核使用内置的 `/direct`。见[出站模式](/zh/config/route/mode)。
+
+## 示例
+
+### 国内直连，其余走代理
+
+```yaml
+route:
+  rules:
+    - match: { port: 53 }
+      action: hijack-dns
+    - match: { rule-set: ads }
+      action: reject
+    - match: { rule-set: [private, cn] }
+      outbound: direct
+  final: proxy
+```
+
+名单 `private`、`cn`、`ads` 在 [`rule-sets`](/zh/config/rule-sets) 中声明。
+
+### 仅指定网站走代理
+
+```yaml
+route:
+  rules:
+    - match: { domain: [+.example.com, +.example.net] }
+      outbound: proxy
+  final: direct
+```
+
+### 指定入站全部走代理
+
+```yaml
+route:
+  rules:
+    - match: { inbound: socks-in }
+      outbound: proxy
+  final: direct
+```
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `final: proxy`，`proxy` 未声明 | ``route.final`` 之下：``出站 `proxy` 不存在`` |
+| `global: proxy`，`proxy` 未声明 | ``route.global：出站 `proxy` 不存在`` |
+| `direct: proxy`，`proxy` 未声明 | ``route.direct：出站 `proxy` 不存在`` |
+| `direct: proxy`，`proxy` 是分组 | ``route.direct：`proxy` 不是 direct 节点`` |
+| 第 2 条规则写 `outbound: proxy`，`proxy` 未声明 | `第 2 条路由规则` 之下：``出站 `proxy` 不存在`` |
+
+报错分层输出，`Error` 后为出错位置，`Caused by` 下为原因：
+
+```text
+Error: 第 2 条路由规则
+
+Caused by:
+    出站 `proxy` 不存在
+```

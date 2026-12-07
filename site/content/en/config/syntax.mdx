@@ -1,0 +1,113 @@
+import { Callout } from 'nextra/components'
+
+# Syntax
+
+Rules that apply throughout the config file: field names, lists, null values, units for durations and sizes, addresses, secret fields, and tags. Individual pages do not repeat them.
+
+## Field names
+
+Field names are lowercase words joined by hyphens (kebab-case): `auto-route`, `server-resolver`, `domain-keyword`. `auto_route` and `autoRoute` are unknown fields.
+
+## Unknown fields
+
+Every level of the config accepts only defined fields. An unknown field, including a misspelled one, fails to load. The error names the field and its location:
+
+```text
+Error: 配置格式错误
+
+Caused by:
+    inbounds: unknown field `users`, expected `tag` or `listen` at line 7 column 3
+```
+
+`配置格式错误` means "config format error". Format errors include the line and column in the config file.
+
+## Single values and lists
+
+A field that takes a list also accepts a single value without brackets:
+
+```yaml
+match: { port: 53 }          # same as port: [53]
+match: { port: [80, 443] }
+```
+
+This applies to the match conditions of route rules and DNS rules, the TUN `address` and `route-exclude`, the WireGuard `address` and `allowed-ips`, and other fields whose entries say "one or more".
+
+An empty list `[]` in a match condition is the same as omitting it: no restriction. Fields where an empty list could be misread as "allow nothing" reject `[]`, for example sniffing `protocol`, TLS `alpn`, and the fields of WireGuard `accept` entries. Their entries say "non-empty".
+
+## Null values
+
+An omitted optional field takes its default. Optional fields whose meaning would change if left empty **reject `null`** (including `~` and a key with nothing after the colon). These include `detour` on nodes, DNS servers and endpoints, `tls` on nodes and DNS servers, and every field of `limits`:
+
+```yaml
+detour: null   # error: 不能写成 null，不要这一项就别写 ("cannot be null; omit the field instead")
+```
+
+The reason: if `detour: null` were treated as omitted, a connection meant to go through a proxy would silently go direct.
+
+## Durations
+
+A duration is an **integer followed by a unit**:
+
+| Unit | Example |
+|---|---|
+| `ms` milliseconds | `300ms` |
+| `s` seconds | `30s` |
+| `m` minutes | `5m` |
+| `h` hours | `24h` |
+
+Fractions (`1.5s`) and compound values (`1h30m`) are not accepted; use a smaller unit instead: `1500ms`, `90m`. A number without a unit fails to load.
+
+Fields that accept `ms`: group `interval`, `timeout`, `idle` and `tolerance`; sniffing `timeout`; rule set `interval`. The smallest unit for the other duration fields (`limits.udp-timeout`, Hysteria 2 `hop-interval`, WireGuard `keepalive`) is `s`.
+
+## Sizes
+
+A byte size is an **integer followed by a binary unit**: `KiB`, `MiB` or `GiB`, as in `512KiB` or `8MiB`. `8MB`, `8M` and bare numbers are not accepted. Used by `limits.udp-buffer` and `limits.quic-window`.
+
+## Bandwidth
+
+Used by Hysteria 2 `up` and `down`. The unit is **bits per second**: `bps`, `kbps`, `mbps`, `gbps` or `tbps`, with decimal multiples (`1 mbps` = 1,000,000 bit/s). Units are case-insensitive, and a space between the number and the unit is allowed: `50 mbps`, `1gbps`. Bare numbers are not accepted.
+
+## Addresses
+
+| Form | Examples | Used by |
+|---|---|---|
+| `IP:port` | `127.0.0.1:1080`, `'[::1]:1080'` | inbound `listen` |
+| `host:port` | `hk.example.com:443`, `192.0.2.10:443`, `'[2001:db8::10]:443'` | node `server`, `override` |
+| CIDR | `10.0.0.0/8`, `'2001:db8::/32'` | `ip-cidr`, TUN `address`, `allowed-ips`, and others |
+
+An IPv6 address with a port is written in brackets. Remote addresses such as a node's `server` cannot use port 0; port 0 in an inbound's `listen` lets the system choose a port.
+
+<Callout type="warning">
+Values that start with `[`, `*` or `:` have special meaning in YAML and must be quoted: `'[::1]:1080'`, `'*.example.com'`, `'::/0'`. Quoting every IPv6 address and wildcard with single quotes is recommended.
+</Callout>
+
+## Secret fields
+
+The `password` of Trojan and Hysteria 2, Hysteria 2 `obfs.password`, WireGuard `private-key` and `pre-shared-key`, and the values of WebSocket `headers` accept only strings. Quote values that consist only of digits:
+
+```yaml
+password: "12345678"   # unquoted 12345678 is a number and fails to load
+```
+
+Type errors for these fields do not include the value, so secrets do not end up in logs.
+
+## tag
+
+A `tag` names a config item so that other fields can refer to it (see [Configuration overview](/en/config#components-refer-to-each-other-by-tag)).
+
+- Tags must be unique within their kind. Inbounds, outbounds, DNS servers and rule sets are separate namespaces, so an outbound and a DNS server can share a tag.
+- A WireGuard endpoint is both an inbound and an outbound. Its tag must not match any inbound or outbound.
+- Outbound and endpoint tags cannot contain `/` or NUL characters.
+- A DNS server cannot be named `policy`; that value is reserved for the direct outbound's `resolve.server`.
+- A rule set tag cannot be empty and cannot contain whitespace, control characters or `/`.
+
+Names like `geosite:cn` are ordinary tags with no special meaning. Declare them in `rule-sets` before use.
+
+## Load-time checks
+
+The config is checked in two stages. A failure in either stage stops startup:
+
+1. **Format**: field names, types and units. These errors start with `配置格式错误` ("config format error") and include the line and column.
+2. **Semantics**: whether referenced tags exist, whether field combinations are valid, whether dependencies form a cycle, whether values are in range. These errors name the inbound, outbound or rule number involved.
+
+Configurations that still work but are probably mistakes, such as a fake IP server with no TUN inbound that enables `auto-route`, produce a warning in the log, and the core starts normally.

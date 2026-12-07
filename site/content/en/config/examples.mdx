@@ -1,0 +1,185 @@
+import { Callout } from 'nextra/components'
+
+# Complete examples
+
+Complete configs to copy and adapt. Each one loads as written; replace the node addresses and passwords with your own. The examples build on each other: the second one replaces the first one's SOCKS5 inbound with a TUN interface that captures all traffic.
+
+## Desktop: SOCKS5 port with domain-based routing
+
+For setting a proxy in a browser or individual programs on a computer. Domestic domains and the local network go direct; everything else goes through proxy nodes. Two nodes form a latency-tested group, which sits inside a manually switchable group.
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local                       # domestic DNS, sent directly
+      address: udp://223.5.5.5
+    - tag: remote                      # overseas DNS, queries sent through the proxy
+      address: https://1.1.1.1/dns-query
+      detour: proxy
+  rules:
+    - match: { rule-set: private }     # local network names ask local
+      server: local
+    - match: { purpose: node }         # proxy nodes resolve their own names with local
+      server: local
+    - match: { rule-set: cn }          # domestic names ask local
+      server: local
+    - match: { purpose: dial, outbound: direct }
+      server: local                    # direct connections ask local for all other names
+  final: remote
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: direct
+    type: direct
+
+  - tag: proxy                         # switched manually; defaults to auto
+    type: selector
+    members: [auto, hk, jp, direct]
+
+  - tag: auto                          # picks the node with the lowest latency
+    type: url-test
+    members: [hk, jp]
+
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    tls: { enabled: true }
+
+  - tag: jp
+    type: hysteria2
+    server: jp.example.com:443
+    password: your-password
+
+rule-sets:
+  - tag: private
+    inline:
+      domain: [+.lan, +.local]
+      ip-cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 'fc00::/7']
+  - tag: cn
+    inline:
+      domain: [+.cn, +.baidu.com, +.qq.com]
+
+route:
+  rules:
+    - match: { port: 53 }              # connections to port 53 are answered as DNS queries
+      action: hijack-dns
+    - match: { rule-set: [cn, private] }   # domain entries of both lists are checked first;
+      outbound: direct                     # IP ranges only if no domain entry matches
+  final: proxy
+```
+
+Notes:
+
+- **`remote` is reached through the proxy, but node names need DNS.** If node names were also resolved by `remote`, connecting to a node would need DNS and DNS would need the node, and the config would fail to load with a cycle error. The second DNS rule, `purpose: node`, sends node names to `local`, which is reached directly, and breaks the cycle. See [DNS rules](/en/config/dns/rules).
+- **The `cn` list is shortened for the example.** Real configs usually use a file or a remote list. See [Rule sets](/en/config/rule-sets).
+- **Names are resolved only when an IP is needed.** `cn` and `private` share one rule. If the destination domain matches a domain entry in either list, the rule decides without resolving. If not, because `private` contains IP ranges, the core resolves the destination once at this rule (query purpose `route`, which the DNS rules send to `remote`) to check whether it points into the local network. If you do not need to recognize the local network by IP, remove `ip-cidr` from `private`; connections that go to the proxy are then never resolved locally.
+
+## Desktop: TUN capturing all traffic
+
+Replacing the SOCKS5 inbound above with a TUN interface sends every program's traffic through Scepter, with no per-program proxy settings. DNS uses fake IPs: an application's query immediately gets a fake address, and when the application connects to it, the core maps it back to the domain and routes by domain.
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+    - tag: remote
+      address: https://1.1.1.1/dns-query
+      detour: proxy
+    - tag: fake
+      type: fake-ip
+      inet4-range: 198.18.0.0/15
+  rules:
+    - match: { rule-set: private }     # local network names need real IPs; keep this before fake
+      server: local
+    - match: { purpose: node }
+      server: local
+    - match: { purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
+      server: fake                     # application queries get fake IPs
+    - match: { rule-set: cn }
+      server: local
+    - match: { purpose: dial, outbound: direct }
+      server: local
+  final: remote
+
+inbounds:
+  - tag: tun-in
+    type: tun
+    auto-route: true                   # default route points to the interface; restored on exit
+    system-dns: true                   # system DNS points to the interface; queries go to the core
+
+outbounds:
+  - tag: direct
+    type: direct
+  - tag: proxy
+    type: selector
+    members: [auto, hk, jp, direct]
+  - tag: auto
+    type: url-test
+    members: [hk, jp]
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    tls: { enabled: true }
+  - tag: jp
+    type: hysteria2
+    server: jp.example.com:443
+    password: your-password
+
+rule-sets:
+  - tag: private
+    inline:
+      domain: [+.lan, +.local]
+      ip-cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 'fc00::/7']
+  - tag: cn
+    inline:
+      domain: [+.cn, +.baidu.com, +.qq.com]
+
+route:
+  rules:
+    - match: { port: 53 }              # programs with a hard-coded DNS server also reach the core
+      action: hijack-dns
+    - match: { network: tcp, port: [80, 443] }
+      sniff: { protocol: [tls, http] } # reads the domain from the first packet when the target is an IP
+    - match: { network: udp, port: 443 }
+      sniff: { protocol: quic }
+    - match: { rule-set: [cn, private] }
+      outbound: direct
+  final: proxy
+```
+
+<Callout type="warning">
+TUN requires administrator (root) privileges, and on Windows `wintun.dll` must be next to the program. The macOS command line does not support `system-dns` yet: remove that line and set the system DNS to a public address such as `223.5.5.5`. Queries to it enter the interface through `auto-route`, and the `port: 53` rule with `hijack-dns` hands them to the core. Do not use an address inside the interface's subnet (such as `172.19.0.2`), which the interface drops, or a router on the local network, whose traffic does not pass through the interface. See [TUN](/en/config/inbounds/tun) for platform differences.
+</Callout>
+
+Compared with the first example:
+
+- **The `fake` rule must specify `purpose: client` and `qtype`.** Only application queries may receive fake IPs; the core needs real IPs for its own routing and dialing. `HTTPS` and `SVCB` queries also go to it (and get empty answers); otherwise the real IPs carried in those records would let applications bypass the fake IPs. See [Fake IP and reverse mapping](/en/config/dns/fake-ip).
+- **Sniffing applies only to connections whose target is an IP.** Connections to a fake IP already map back to a domain. Sniffing covers programs that skip the system DNS and connect to IPs directly. See [Rule actions](/en/config/route/actions#sniff).
+
+## iPhone and iPad: config for the app
+
+On iOS, the core runs in the app's Packet Tunnel extension; the system creates the interface and hands it to the core. The config is largely the same as on desktop, with these differences:
+
+- There must be **exactly one** `tun` inbound.
+- `strict-route` is not supported.
+- `system-dns` is applied by the app as the system DNS, so it works on iOS.
+- When omitted, `mtu` and `limits` use defaults suited to the extension (`mtu` 4064; see [Limits](/en/config/limits)).
+
+The `inbounds` of the previous example work on iOS unchanged:
+
+```yaml
+inbounds:
+  - tag: tun-in
+    type: tun
+    auto-route: true
+    system-dns: true
+```
+
+On iOS, a rule set's `path` is relative to `Library/Scepter/` in the app's shared container. The app currently imports only the main config file and cannot import list files, so use `inline` or `url` rule sets on iOS.

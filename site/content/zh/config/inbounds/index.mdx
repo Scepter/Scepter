@@ -1,0 +1,128 @@
+---
+asIndexPage: true
+---
+
+import { Callout } from 'nextra/components'
+
+# 入站
+
+入站接收进入 Scepter 的连接和 UDP 包，确定每条流量的目标地址，再交给[路由规则](/zh/config/route)。入站写在 `inbounds` 里，本身不分流，也不决定流量从哪个出站离开。
+
+## 入站类型
+
+| `type` | 接收方式 | 用途 |
+|---|---|---|
+| `socks` | 应用按 SOCKS5 协议把连接交给监听端口 | 支持代理设置的程序 |
+| `direct` | 应用直接连接监听端口，不握手 | 局域网 DNS 服务、端口转发 |
+| `tun` | 系统把流量路由进虚拟网卡 | 接管整台设备的流量。见 [TUN](/zh/config/inbounds/tun) |
+
+一份配置可以同时有多个入站。路由规则和 DNS 分流表用 `match.inbound` 按入站区分流量。
+
+## 结构
+
+`socks` 和 `direct` 入站的字段相同：
+
+```yaml
+inbounds:
+  - tag: socks-in            # 字符串，必填
+    type: socks              # socks 或 direct，必填
+    listen: 127.0.0.1:1080   # IP:端口，必填
+```
+
+## 字段
+
+### tag
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+入站的名字。路由规则和 DNS 分流表的 `match.inbound` 用它引用这个入站。同一份配置里入站的 tag 不能重复，也不能和 [WireGuard 端点](/zh/config/endpoints)的 tag 相同。
+
+### type
+
+**类型**：`socks`、`direct` 或 `tun`　**默认**：无　**必填**：是
+
+入站类型。`tun` 的字段见 [TUN](/zh/config/inbounds/tun)。
+
+### listen
+
+**类型**：`IP:端口`　**默认**：无　**必填**：是
+
+监听地址。只能写 IP，不能写域名；IPv6 写成 `'[::1]:1080'`。端口为 `0` 时由系统分配。`direct` 入站在同一地址上同时监听 TCP 和 UDP。
+
+`direct` 入站的 IP 写成 `0.0.0.0` 时，TCP 连接的目标是客户端实际连接的本机 IP；UDP 包的目标是 `0.0.0.0:端口`，回包从系统选择的地址发出。需要按目标 IP 分流，或本机有多个地址且客户端校验回包来源时，应监听具体的 IP。
+
+## socks 入站
+
+`type: socks` 的入站实现 SOCKS5 服务端：
+
+- 支持 `CONNECT`（TCP）和 `UDP ASSOCIATE`（UDP），不支持 `BIND`。
+- 只支持“无认证”方式，没有用户名密码设置。
+- 客户端给出的目标是域名时，路由规则直接按域名匹配，本地不解析。
+- UDP 关联在其 TCP 控制连接断开时结束；客户端连续 `limits.udp-timeout`（默认 `5m`）没有发出 UDP 包时也结束。
+
+<Callout type="warning">
+`socks` 入站没有认证。`listen` 为 `0.0.0.0` 或局域网地址时，同一网络中的任何主机都能使用它。仅供本机使用时写 `127.0.0.1`。
+</Callout>
+
+## direct 入站
+
+`type: direct` 的入站不做任何握手，把收到的 TCP 连接和 UDP 包原样交给路由。连接的目标就是监听地址本身，因此必须由路由规则决定如何处理：用 `action: hijack-dns` 当作 DNS 查询回答，或用 `override` 改写到真实的服务地址。
+
+<Callout type="warning">
+没有规则处理 `direct` 入站的流量时，流量按目标（即这个入站自身）直连，又回到同一端口，形成环路。切换到直连、全局[出站模式](/zh/config/route/mode)时同样会发生，所以端口转发必须用 `override` 改写目标，不能只写 `outbound`。
+</Callout>
+
+## 示例
+
+### 本机 SOCKS5 代理
+
+```yaml
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+```
+
+### 局域网 DNS 服务
+
+```yaml
+inbounds:
+  - tag: dns-in
+    type: direct
+    listen: 0.0.0.0:53
+
+route:
+  rules:
+    - match: { inbound: dns-in }
+      action: hijack-dns
+  final: proxy
+```
+
+发往这个端口的 DNS 查询交给 DNS 模块，按[分流表](/zh/config/dns/rules)回答。分流表可以用 `inbound: dns-in` 为这些查询单独选择上游。
+
+### 端口转发
+
+```yaml
+inbounds:
+  - tag: forward-in
+    type: direct
+    listen: 127.0.0.1:10080
+
+route:
+  rules:
+    - match: { inbound: forward-in }
+      override: 192.0.2.10:80
+      outbound: direct
+  final: proxy
+```
+
+连接本机 10080 端口的流量改写为发往 `192.0.2.10:80`，交给 `direct` 出站。`override` 见[规则动作](/zh/config/route/actions)。
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| 两个入站都写 `tag: socks-in` | ``入站 tag `socks-in` 重复`` |
+| `listen: localhost:1080` | `invalid socket address syntax` |
+| `socks` 入站写 `users: []` | ``unknown field `users`, expected `tag` or `listen` `` |
+| `match: { inbound: x }`（`x` 不存在） | ``规则引用了不存在的入站 `x` `` |

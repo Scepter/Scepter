@@ -1,0 +1,261 @@
+import { Callout } from 'nextra/components'
+
+# 规则集
+
+规则集是一份具名的目标名单，由域名和 IP 网段组成，写在顶层的 `rule-sets` 里，供路由规则和 DNS 分流表用 `rule-set` 条件引用。
+
+## 结构
+
+```yaml
+rule-sets:
+  - tag: cn                        # 字符串，必填
+    # 来源三选一：
+    inline:                        # 映射。直接写在配置里的名单
+      domain: [+.cn]               #   字符串，一个或列表
+      domain-keyword: []           #   字符串，一个或列表
+      domain-wildcard: []          #   字符串，一个或列表
+      domain-regex: []             #   字符串，一个或列表
+      ip-cidr: []                  #   网段，一个或列表
+    path: rules/cn.yaml            # 相对路径。资源目录下的名单文件
+    url: https://example.com/cn.yaml   # https 地址。远程名单
+    interval: 24h                  # 时长，默认 24h，最短 1h。只用于 url
+    detour: proxy                  # 出站的 tag，默认直连模式的目标。只用于 url
+```
+
+`inline`、`path`、`url` 恰好写一个，骨架中同时列出只为展示。
+
+## 字段
+
+### tag
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+规则集的名字，供 `match.rule-set` 引用。不能重复，不能为空，不能含空白、控制字符和 `/`。`geosite:cn` 这类名字只是普通的 tag，没有特殊含义。
+
+### inline
+
+**类型**：映射　**默认**：无　**必填**：与 `path`、`url` 三选一
+
+直接写在配置里的名单，字段同名单文件的 `entries`，见[名单条目](#名单条目)。适合小名单。`inline` 按正常的配置文件解析，YAML 的写法都可以使用，每一项最多 4 KiB。不能写成字符串。
+
+### path
+
+**类型**：相对路径　**默认**：无　**必填**：与 `inline`、`url` 三选一
+
+资源目录下的名单文件，格式见[名单文件格式](#名单文件格式)。资源目录：
+
+| 运行方式 | 资源目录 |
+|---|---|
+| 命令行 | 配置文件所在的目录 |
+| iOS（托管模式） | App 共享容器中的 `Library/Scepter/`，与配置文件同一目录 |
+
+路径不能是绝对路径，不能含 `..`，跟随符号链接后不能超出资源目录，必须指向普通文件。没有资源目录时（只提供了配置文本）不能使用 `path`。
+
+### url
+
+**类型**：`https://` 地址　**默认**：无　**必填**：与 `inline`、`path` 三选一
+
+远程名单。内核下载名单并存入缓存目录，之后从缓存读取，格式同名单文件。缓存目录：
+
+| 运行方式 | 缓存目录 |
+|---|---|
+| 命令行 | 配置文件所在目录下的 `.scepter-cache/` |
+| iOS（托管模式） | App 共享容器中的 `Library/Caches/Scepter/` |
+
+- 只支持 `https://`，可以带端口和查询串，不能带用户名密码或 `#` 片段。
+- 不跟随重定向，须写最终地址。
+- 一次下载的时限为 60 秒。
+- 日志中的 URL 去掉查询串，缓存中不保存 URL 原文。
+
+下载与生效的时机见[远程名单的更新](#远程名单的更新)。
+
+### interval
+
+**类型**：时长　**默认**：`24h`　**必填**：否
+
+远程名单检查更新的间隔，最短 `1h`。只能与 `url` 一起写。
+
+### detour
+
+**类型**：出站的 `tag`　**默认**：直连模式的目标　**必填**：否
+
+下载远程名单经由的出站，可以是节点或分组。下载不经过路由规则，不受出站模式影响。不写时使用直连模式的目标 `route.direct`，见[出站模式](/zh/config/route/mode)。只能与 `url` 一起写。
+
+## 名单条目
+
+`inline` 的值和名单文件中 `entries` 下的内容相同，可以写以下五个字段，写法与路由规则 `match` 的同名条件一致：
+
+| 字段 | 示例 | 见 |
+|---|---|---|
+| `domain` | `example.com`、`+.example.com` | [匹配条件](/zh/config/route/match#domain) |
+| `domain-keyword` | `cdn` | [匹配条件](/zh/config/route/match#domain-keyword) |
+| `domain-wildcard` | `'*.example.com'` | [匹配条件](/zh/config/route/match#domain-wildcard) |
+| `domain-regex` | `'^img\d+\.example\.net$'` | [匹配条件](/zh/config/route/match#domain-regex) |
+| `ip-cidr` | `192.0.2.0/24`、`2001:db8::/32` | [匹配条件](/zh/config/route/match#ip-cidr) |
+
+- 每个字段可以写一个值或列表，每个字段最多出现一次，整份名单至少一项。
+- `ip-cidr` 必须带前缀长度，单个地址写 `/32` 或 `/128`；IPv4 和前缀长度不能有前导 0。
+- 不能写 `port`、`network`、`inbound` 等条件。名单只描述目标，其他条件写在引用它的规则上。
+
+<Callout type="warning">
+名单中的条目之间都是“或”，任何一项命中即命中。路由规则的 `match` 中，域名条件与 `ip-cidr` 之间是“且”。把规则中的条件移入名单时，含义会改变。
+</Callout>
+
+## 名单文件格式
+
+`path` 和 `url` 指向的文件是 YAML，第一个键是版本，之后是 `entries`：
+
+```yaml
+# 办公网络
+rule-set-version: 1
+entries:
+  domain:
+    - vpn.example.com
+    - +.office.example.com
+  domain-keyword: corp-cdn
+  domain-wildcard: '*.assets.example.com'
+  domain-regex: '^edge\d{1,3}\.svc\.example\.com$'
+  ip-cidr:
+    - 192.0.2.0/24
+    - 2001:db8:42::/48
+```
+
+内核按行读取这个文件，只接受 YAML 的一个子集：
+
+| 内容 | 要求 |
+|---|---|
+| 版本 | 第一个键，顶格：`rule-set-version: 1` |
+| `entries` | 顶格的 `entries:`，后面不写值，只出现一次 |
+| 字段 | 比 `entries` 缩进，所有字段缩进相同。写法为 `字段:`（下接列表）、`字段: 值` 或单行的 `字段: [值, 值]` |
+| 列表项 | `- 值`，缩进比字段更深，同一字段的列表项缩进相同 |
+| 值 | 一个值写在一行内；可以不加引号、加单引号或双引号 |
+| 注释 | `#` 开头的行，或值后面的 `# 注释`（`#` 前须有空白） |
+
+- 编码为 UTF-8，缩进只能用空格，每行最多 4 KiB（含注释）。
+- 每个字段只能写一次。
+- 不支持：多行的值、`|` 和 `>` 块、锚点和别名、标签、`---` 和 `...` 文档标记、`{ }` 映射、跨行的 `[ ]` 列表、带引号的键。
+- 双引号中只识别 `\\`、`\"`、`\/`、`\t`、`\n` 五种转义。正则表达式应使用单引号。
+
+以下值必须加引号，否则加载报错：
+
+- 以 `*`、`&`、`!`、`|`、`>`、`%`、`@`、`` ` ``、`[`、`]`、`{`、`}`、`,`、`-`、`?`、`:` 开头的值，例如通配符 `'*.example.com'`、以 `::` 开头的 IPv6 网段 `'::/0'`。
+- 含 `: `（冒号加空格）或以 `:` 结尾的值。
+- 在 YAML 中会被读成非字符串的值：数字（`123`、`1e3`、`0x1f`、`0b101`）、`true`、`false`、`null`、`~`、`.inf`、`.nan` 等。
+- 单行 `[ ]` 列表中含 `,`、`[`、`]`、`{`、`}` 的值。
+
+### 其他格式的名单
+
+内核只读取上述格式。`payload:` 开头的 YAML 名单、`DOMAIN-SUFFIX,example.com` 这样逐行一条的名单、JSON 或二进制名单，须先转换为上述格式；内核读到这些格式时加载报错。按进程、端口匹配的条目和逻辑组合规则在本格式中无法表达，转换时只能舍弃。
+
+## 示例
+
+### 局域网直连
+
+```yaml
+rule-sets:
+  - tag: private
+    inline:
+      domain: [+.lan, +.local]
+      ip-cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+
+route:
+  rules:
+    - match: { rule-set: private }
+      outbound: direct
+  final: proxy
+```
+
+### 三种来源
+
+```yaml
+rule-sets:
+  - tag: private
+    inline: { domain: [+.lan], ip-cidr: 192.168.0.0/16 }
+  - tag: office
+    path: rules/office.yaml
+  - tag: cn
+    url: https://example.com/rules/cn.yaml
+    interval: 12h
+    detour: proxy
+```
+
+### 同一份名单用于路由和 DNS
+
+```yaml
+route:
+  rules:
+    - match: { rule-set: cn }
+      outbound: direct
+dns:
+  rules:
+    - match: { rule-set: cn }
+      server: local
+```
+
+## 说明
+
+### 在路由规则中的匹配
+
+- `rule-set` 列出多个规则集时，任一规则集命中即满足条件。
+- `rule-set` 是独立的条件，与同一规则中的其他条件（包括 `domain`、`ip-cidr`）为“且”。需要“或”时，写成两条相邻、去向相同的规则。
+- 先比对域名条目。所有被引用规则集的域名条目都未命中、且其中有网段时，才解析目标域名并比对网段，只解析名单中出现的地址族。前面的规则已解析过的，直接使用已有结果。
+- 一个域名解析出多个 IP 时，任一 IP 落在网段内即命中。
+
+### 在 DNS 分流表中的匹配
+
+选择 DNS 服务器时还没有解析结果，只比对域名条目。被 DNS 规则引用的规则集至少要有一个域名条目，见[分流表](/zh/config/dns/rules#matchrule-set)。
+
+### 远程名单的更新
+
+1. 首次启动时缓存中没有名单，先下载再启动。下载失败则不启动，报错指明名单和原因。内核不会以空名单启动，以免本应命中的流量落到 `final`。
+2. 缓存中已有名单时，直接使用缓存启动，不等待网络。
+3. 运行中按 `interval` 检查更新。下载到的新版本暂存，下次启动时生效，运行中的内核不替换名单。新版本在启动时同样要整份通过检查，未通过时继续使用旧版本。
+
+### 上限
+
+所有规则集（包括 `inline` 和文件）合计不能超过以下上限，超出时加载报错：
+
+| 项 | 上限 |
+|---|---|
+| 单个名单文件 | 8 MiB |
+| 所有名单文件合计 | 16 MiB |
+| 条目合计 | 250000 |
+| `domain-regex` 合计 | 64 |
+| `domain-wildcard` 合计 | 256 |
+| `domain-keyword` 合计 | 4096 个，共 256 KiB |
+| 名单文件的一行 | 4 KiB |
+| `inline` 的一项 | 4 KiB |
+
+没有被任何规则引用的规则集也会加载和检查。
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `inline`、`path`、`url` 都不写 | `要写 inline、path 或 url` |
+| 同时写 `path` 和 `inline` | `inline、path、url 只能写一个` |
+| `inline` 规则集写 `interval: 12h` | `interval、detour 只能和 url 一起写` |
+| 两个规则集都叫 `cn` | ``规则集 tag `cn` 重复`` |
+| `path: /etc/hosts` | `要写相对资源目录的路径，不能是绝对路径` |
+| `path: ../cn.yaml` | ``不能有 `..`：要在资源目录里`` |
+| `url: http://example.com/cn.yaml` | `只支持 https://` |
+| `url` 规则集写 `interval: 30m` | `最少 1h` |
+| 名单文件第一个键是 `entries:` | ``第一个键要是 `rule-set-version: 1` `` |
+| 名单文件中 `- *.example.com` | `` `*` 开头的值要加引号（YAML 里 * 开头是别名，通配符要写成 '*.a.com'）`` |
+| 名单文件中 `domain: example.com:` | ``值里有 `: ` 或以 `:` 结尾，要加引号`` |
+| 名单文件中 `domain-regex: "^edge\d"` | ``双引号里不认 `\d`：正则请用单引号写`` |
+
+名单内容的报错依次给出规则集、文件和行号：
+
+```text
+Error: 规则集 office
+
+Caused by:
+    0: "rules/office.yaml"
+    1: 第 8 行
+    2: `*` 开头的值要加引号（YAML 里 * 开头是别名，通配符要写成 '*.a.com'）
+```
+
+- `inline` 写成字符串时，报错提示改写为映射。
+- 名单文件是 `payload:` 格式、逐行规则格式或本格式的旧版本时，报错指明是哪种格式并提示先转换；其他不以 `rule-set-version: 1` 开头的文件报“第一个键要是 `rule-set-version: 1`”。
+- 使用 `url` 而首次下载失败、使用 `path` 而没有资源目录、使用 `url` 而没有缓存目录时，同样加载报错。

@@ -1,0 +1,216 @@
+# Hysteria 2
+
+`type: hysteria2` 的出站，经 Hysteria 2 协议（基于 QUIC）连接代理服务器。写在 `outbounds` 里。
+
+## 结构
+
+```yaml
+outbounds:
+  - tag: hk                       # 字符串，必填
+    type: hysteria2               # 必填
+    server: hk.example.com:443    # 主机:端口，必填
+    server-resolver: local        # DNS 服务器的 tag，默认按分流表选
+    password: your-password       # 字符串，必填
+    udp: true                     # 布尔，默认 true
+    up: 50 mbps                   # 带宽，默认不写（自动探测）
+    down: 200 mbps                # 带宽，默认不写（由服务器探测）
+    hop-ports: 20000-50000        # 端口和区间，默认不跳跃
+    hop-interval: 30s             # 时长，默认 30s，最短 5s
+    obfs:                         # 映射，默认不混淆
+      type: salamander            #   必填
+      password: your-obfs-password  # 字符串，必填，至少 4 字节
+    tls:                          # 映射，默认内置根证书、按 server 的主机名校验
+      server-name: hk.example.com
+    detour: jp                    # 出站的 tag，默认本机直接发
+```
+
+## 字段
+
+### tag
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+出站的名字，供路由规则、分组等引用。规则见[写法约定](/zh/config/syntax#tag)。
+
+### server
+
+**类型**：`主机:端口`　**默认**：无　**必填**：是
+
+服务器的地址。主机可以是域名或 IP，IPv6 加方括号（`'[2001:db8::10]:443'`）。端口不能是 `0`。写了 `hop-ports` 时，这个端口也属于跳跃范围。
+
+### server-resolver
+
+**类型**：DNS 服务器的 tag　**默认**：按分流表选　**必填**：否
+
+`server` 是域名时，用哪台 DNS 服务器解析它。不写时按分流表选，查询用途是 `node`。详见[出站](/zh/config/outbounds)。不能是[假 IP 服务器](/zh/config/dns/fake-ip)。
+
+### password
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+认证密码。不能为空，不能含换行等控制字符。纯数字要加引号。
+
+### udp
+
+**类型**：布尔　**默认**：`true`　**必填**：否
+
+是否经这个节点转发 UDP。服务器在认证时声明不支持 UDP 时，即使写 `true` 也不转发。
+
+### up
+
+**类型**：带宽　**默认**：不写　**必填**：否
+
+上行带宽，单位是比特每秒，例如 `50 mbps`，写法见[写法约定](/zh/config/syntax#带宽)。决定上行的拥塞控制方式：
+
+| 写了 `up` | 服务器的回应 | 上行怎么发 |
+|---|---|---|
+| 否 | 任意 | 自动探测可用带宽（BBR） |
+| 是 | 由客户端自动探测 | 自动探测（BBR） |
+| 是 | 不限速率 | 按 `up` 固定速率发送 |
+| 是 | 给出了自己能接收的速率 | 按 `up` 和该速率中较小的固定速率发送 |
+
+固定速率发送时，丢包不会降低发送速率。`up` 大于线路的实际带宽只会增加丢包。
+
+### down
+
+**类型**：带宽　**默认**：不写　**必填**：否
+
+下行带宽，通知服务器按这个速率发送。不写时由服务器自行探测。
+
+### hop-ports
+
+**类型**：端口和区间　**默认**：不写，不跳跃　**必填**：否
+
+端口跳跃的范围：逗号分隔的端口和闭区间，例如 `20000-50000`、`443,8443,9000-9100`。`server` 的端口自动并入。建立连接时从范围内随机选一个端口，之后每隔 `hop-interval` 随机换到另一个端口继续发送。端口取值 1 到 65535；区间前面的端口不能大于后面的。只写一个端口时要加引号（`hop-ports: "8443"`），否则会被读成数字。
+
+### hop-interval
+
+**类型**：时长　**默认**：`30s`　**必填**：否
+
+多久换一次端口，最短 `5s`，最小单位是秒。只有写了 `hop-ports` 才能写。
+
+### obfs
+
+**类型**：映射　**默认**：不写，不混淆　**必填**：否
+
+UDP 包的混淆，使 QUIC 包不可辨认。服务器开启同一种混淆时才能连通。
+
+### obfs.type
+
+**类型**：`salamander`　**默认**：无　**必填**：是
+
+混淆方式。目前只有 `salamander`。
+
+### obfs.password
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+混淆密码，至少 4 个字节，和服务器一致。和 `password`（认证）相互独立。
+
+### tls
+
+**类型**：映射　**默认**：内置根证书，按 `server` 的主机名校验　**必填**：否
+
+QUIC 握手使用的 TLS 设置，字段见 [TLS](/zh/config/tls)。在 Hysteria 2 上有以下限制：
+
+- `enabled` 可以不写，不能是 `false`（协议限制：QUIC 只能跑在 TLS 1.3 上）。
+- `alpn` 不能写（协议限制：认证是 HTTP/3 请求，内核固定协商 `h3`）。
+- `client-fingerprint`、`ech` 暂不支持。
+
+证书校验在握手中完成，校验失败时握手中止，`password` 不会发出。
+
+### detour
+
+**类型**：出站的 tag　**默认**：不写，本机直接发送　**必填**：否
+
+QUIC 的 UDP 包经过哪个出站（节点、分组或端点）发出。该出站必须能转发 UDP。不能写成 `null`。
+
+## 示例
+
+### 自签证书的服务器
+
+按证书指纹认服务器，不检查证书链和名字：
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: hk
+    type: hysteria2
+    server: 203.0.113.10:443
+    password: your-password
+    tls:
+      certificate-sha256: "ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89"
+
+route:
+  final: hk
+```
+
+指纹的写法见 [TLS · certificate-sha256](/zh/config/tls#certificate-sha256)。
+
+### 用 IP 连接、按域名校验证书
+
+```yaml
+- tag: hk
+  type: hysteria2
+  server: 203.0.113.10:443
+  password: your-password
+  tls:
+    server-name: hy.example.com
+```
+
+### 固定带宽
+
+线路带宽确定时，按固定速率发送：
+
+```yaml
+- tag: hk
+  type: hysteria2
+  server: hy.example.com:443
+  password: your-password
+  up: 50 mbps
+  down: 200 mbps
+```
+
+### 端口跳跃与混淆
+
+```yaml
+- tag: hk
+  type: hysteria2
+  server: hy.example.com:443
+  password: your-password
+  hop-ports: 20000-50000
+  hop-interval: 1m
+  obfs:
+    type: salamander
+    password: your-obfs-password
+```
+
+## 说明
+
+- **连接。** 一个节点同一时间使用一条 QUIC 连接，第一次有流量经过时才建立。所有 TCP 连接和 UDP 流量复用这条连接：每条 TCP 是一个 QUIC 流，UDP 走 QUIC 数据报。连接断开后，下一次使用时重新建立；新的 TCP 连接打开流时发现原连接刚刚断开，会自动换一条新连接重试一次。
+- **目标地址。** 连接的目标是域名时，域名原样发给服务器解析。
+- **缓冲。** 每条 QUIC 连接能缓冲的数据量由 `limits.quic-window` 决定，它同时限制单条连接的吞吐，见[资源上限](/zh/config/limits)。
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `password: ""` | `password 不能为空` |
+| `up: 50`（没有单位） | ``带宽 `50` 要写成 50 mbps、1 gbps 这样（bps、kbps、mbps、gbps、tbps，比特每秒）`` |
+| 只写 `hop-interval` | `hop-interval 只有写了 hop-ports 才能写` |
+| `hop-interval: 2s` | `hop-interval 最短 5s` |
+| `hop-ports: 8443`（未加引号） | ``invalid type: integer `8443`, expected a string`` |
+| `hop-ports: 500-400` | ``hop-ports 里的 `500-400` 前面的端口比后面的大`` |
+| `obfs` 的密码少于 4 字节 | `obfs 的 password 至少 4 个字节` |
+| `tls` 里写 `alpn` | `hysteria2 的 tls 不能写 alpn（协议限制：……）` |
+| `tls` 里写 `ech` | `hysteria2 的 tls 还不支持 ech（暂不支持）` |

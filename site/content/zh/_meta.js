@@ -15,5 +15,9 @@ export default {
   docs: {
     type: 'page',
     title: '文档'
+  },
+  config: {
+    type: 'page',
+    title: '配置'
   }
 }

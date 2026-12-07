@@ -1,0 +1,185 @@
+import { Callout } from 'nextra/components'
+
+# 完整示例
+
+这一页给出几份完整的配置，可以直接复制后修改。每份都能被内核加载，只需要把节点地址、密码换成你自己的。示例之间是递进的：第二份在第一份的基础上改成用 TUN 接管全部流量。
+
+## 桌面：SOCKS5 端口 + 按域名分流
+
+适合在电脑上给浏览器或个别程序设置代理。国内域名和局域网直连，其余经代理节点；两个节点放进一个自动测速的分组，再放进一个可以手动切换的分组。
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local                       # 国内 DNS，直接发出
+      address: udp://223.5.5.5
+    - tag: remote                      # 境外 DNS，查询经代理发出
+      address: https://1.1.1.1/dns-query
+      detour: proxy
+  rules:
+    - match: { rule-set: private }     # 局域网域名问 local
+      server: local
+    - match: { purpose: node }         # 代理节点解析自己的域名，问 local
+      server: local
+    - match: { rule-set: cn }          # 国内域名问 local
+      server: local
+    - match: { purpose: dial, outbound: direct }
+      server: local                    # 直连时其余域名也问 local
+  final: remote
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: direct
+    type: direct
+
+  - tag: proxy                         # 手动选择，默认用自动测速的 auto
+    type: selector
+    members: [auto, hk, jp, direct]
+
+  - tag: auto                          # 选延迟最低的节点
+    type: url-test
+    members: [hk, jp]
+
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    tls: { enabled: true }
+
+  - tag: jp
+    type: hysteria2
+    server: jp.example.com:443
+    password: your-password
+
+rule-sets:
+  - tag: private
+    inline:
+      domain: [+.lan, +.local]
+      ip-cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 'fc00::/7']
+  - tag: cn
+    inline:
+      domain: [+.cn, +.baidu.com, +.qq.com]
+
+route:
+  rules:
+    - match: { port: 53 }              # 发往 53 端口的连接当作 DNS 查询回答
+      action: hijack-dns
+    - match: { rule-set: [cn, private] }   # 先比对两份名单的域名条目，都没命中才按网段判断
+      outbound: direct
+  final: proxy
+```
+
+几个要点：
+
+- **`remote` 经代理发出，节点的域名却要靠 DNS 解析。** 如果节点的域名也去问 `remote`，就会出现“要连节点先得解析，要解析先得连节点”的环，加载时会报错。第二条 DNS 规则 `purpose: node` 让节点的域名问直接发出的 `local`，打破这个环。见[分流表](/zh/config/dns/rules)。
+- **`cn` 名单在这里写得很短，只为演示。** 实际使用时通常换成文件或远程名单，见[规则集](/zh/config/rule-sets)。
+- **域名在需要 IP 时才解析。** `cn`、`private` 合成一条规则：目标域名命中任一名单的域名条目时直接决定去向，不解析；都没命中时，因为 `private` 含网段，内核在这条规则处解析一次目标（查询用途为 `route`，按分流表落到 `remote`），判断它是否指向局域网。不需要按 IP 识别局域网时，去掉 `private` 的 `ip-cidr`，走代理的连接就完全不在本地解析。
+
+## 桌面：TUN 接管全部流量
+
+把上一份的 SOCKS5 入站换成 TUN 网卡，所有程序的流量都经过 Scepter，不需要逐个设置代理。DNS 用假 IP：应用查询域名时立刻拿到一个假地址，连接这个地址时内核再换回域名，按域名分流。
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+    - tag: remote
+      address: https://1.1.1.1/dns-query
+      detour: proxy
+    - tag: fake
+      type: fake-ip
+      inet4-range: 198.18.0.0/15
+  rules:
+    - match: { rule-set: private }     # 局域网域名要真实 IP，放在 fake 前面
+      server: local
+    - match: { purpose: node }
+      server: local
+    - match: { purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
+      server: fake                     # 应用的查询拿假 IP
+    - match: { rule-set: cn }
+      server: local
+    - match: { purpose: dial, outbound: direct }
+      server: local
+  final: remote
+
+inbounds:
+  - tag: tun-in
+    type: tun
+    auto-route: true                   # 默认路由指向网卡，退出时恢复
+    system-dns: true                   # 系统 DNS 指向网卡，查询直接交给内核
+
+outbounds:
+  - tag: direct
+    type: direct
+  - tag: proxy
+    type: selector
+    members: [auto, hk, jp, direct]
+  - tag: auto
+    type: url-test
+    members: [hk, jp]
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    tls: { enabled: true }
+  - tag: jp
+    type: hysteria2
+    server: jp.example.com:443
+    password: your-password
+
+rule-sets:
+  - tag: private
+    inline:
+      domain: [+.lan, +.local]
+      ip-cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 'fc00::/7']
+  - tag: cn
+    inline:
+      domain: [+.cn, +.baidu.com, +.qq.com]
+
+route:
+  rules:
+    - match: { port: 53 }              # 写死了 DNS 服务器地址的程序，查询也交给内核
+      action: hijack-dns
+    - match: { network: tcp, port: [80, 443] }
+      sniff: { protocol: [tls, http] } # 目标是 IP 的连接，从首包里读出域名
+    - match: { network: udp, port: 443 }
+      sniff: { protocol: quic }
+    - match: { rule-set: [cn, private] }   # 先比对两份名单的域名条目，都没命中才按网段判断
+      outbound: direct
+  final: proxy
+```
+
+<Callout type="warning">
+TUN 需要以管理员（root）权限运行，Windows 上还要把 `wintun.dll` 放在程序旁边。macOS 命令行还不支持 `system-dns`：去掉这一行，并把系统 DNS 设为一个公网地址（如 `223.5.5.5`）。发往它的查询经 `auto-route` 进入网卡，由 `port: 53` 的 `hijack-dns` 规则交给内核。不要设为网卡网段内的地址（如 `172.19.0.2`），也不要设为局域网内的路由器地址：前者会被网卡丢弃，后者不经过网卡。各平台的差异见 [TUN](/zh/config/inbounds/tun)。
+</Callout>
+
+和上一份相比：
+
+- **`fake` 规则必须写 `purpose: client` 和 `qtype`。** 只有应用发来的查询能拿假 IP；内核自己路由、拨号时要的是真实 IP。`HTTPS`、`SVCB` 也交给它（回答空结果），否则这两种记录里携带的真实 IP 会让应用绕过假 IP。见[假 IP 与反查](/zh/config/dns/fake-ip)。
+- **嗅探只处理目标是 IP 的连接。** 拿到假 IP 的连接已经能换回域名，不需要嗅探；嗅探照顾的是绕过系统 DNS、直接连 IP 的程序。见[规则动作](/zh/config/route/actions#sniff)。
+
+## iPhone、iPad：App 里的配置
+
+在 iOS 上，内核运行在 App 的 Packet Tunnel 扩展里，网卡由系统创建、交给内核使用。配置和桌面版基本一样，区别是：
+
+- 必须**正好一个** `tun` 入站。
+- 不支持 `strict-route`。
+- `system-dns` 由 App 设置成系统的 DNS，iOS 上可以开。
+- `mtu`、`limits` 不写时用适合扩展的默认值（`mtu` 4064，资源上限见[资源上限](/zh/config/limits)）。
+
+把上一份配置的 `inbounds` 原样保留就能在 iOS 上使用：
+
+```yaml
+inbounds:
+  - tag: tun-in
+    type: tun
+    auto-route: true
+    system-dns: true
+```
+
+规则集的 `path` 在 iOS 上相对 App 共享容器里的 `Library/Scepter/` 目录。App 目前只导入主配置文件，名单文件导入不进去，所以在 iOS 上请用 `inline` 或 `url` 的规则集。

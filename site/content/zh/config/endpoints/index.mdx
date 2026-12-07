@@ -1,0 +1,55 @@
+---
+asIndexPage: true
+---
+
+import { Callout } from 'nextra/components'
+
+# 端点
+
+端点是收发三层（IP）流量的网络端点，有自己的内层 IP 地址，相当于接入另一张网络的一台主机。端点写在顶层的 `endpoints` 里。目前只有一种端点：[WireGuard](/zh/config/endpoints/wireguard)。
+
+## 端点与普通出站
+
+| | 普通出站（`direct`、`socks`、`trojan`、`hysteria2`） | 端点 |
+|---|---|---|
+| 处理单位 | 连接：替客户端连到目标 | IP 包：在虚拟网络中收发 |
+| 地址 | 无 | 有自己的内层地址，例如 `10.77.0.2` |
+| 发起方 | 只有本端 | 本端；经 `accept` 准入后，对端也可以主动发起 |
+
+## 声明
+
+```yaml
+endpoints:
+  - tag: office-wg
+    type: wireguard
+    address: 10.77.0.2/32
+    private-key: "<base64 私钥>"
+    peers:
+      - server: wg.example.net:51820
+        public-key: "<base64 公钥>"
+        allowed-ips: 10.77.0.0/24
+
+route:
+  rules:
+    - match: { ip-cidr: 10.77.0.0/24 }
+      outbound: office-wg
+  final: direct
+```
+
+## tag 的两种身份
+
+端点的 tag 同时是一个出站名和一个入站名。
+
+**作为出站**，用法与普通节点相同，可以写在：
+
+- 路由规则的 `outbound`、`route.final`、`route.global`；
+- 分组的 `members`；
+- 代理节点、DNS 服务器、远程规则集的 `detour`。
+
+`route.direct` 除外，它只接受 `type: direct` 的出站。
+
+**作为入站**：对端主动新建的连接通过 `accept` 准入后，以端点的 tag 作为入站进入路由，可以用 `match: { inbound: office-wg }` 单独匹配。常见用法是配合 `override` 把连接转给本机的服务，见 [WireGuard · 对端访问本机服务](/zh/config/endpoints/wireguard#对端访问本机服务)。
+
+<Callout type="warning">
+端点的 tag 不能与任何入站、出站重名。
+</Callout>

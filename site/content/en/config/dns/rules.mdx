@@ -1,0 +1,217 @@
+# DNS rules
+
+`dns.rules` is a list of rules that selects the DNS server for each lookup. Queries from applications, lookups for route rules, direct dialing, and proxy nodes resolving their own addresses all consult this one table.
+
+## Structure
+
+```yaml
+dns:
+  rules:
+    - match:                         # map, required. Conditions are ANDed
+        inbound: dns-in              #   inbound tag, one or a list
+        domain: +.example.com        #   domain, one or a list
+        domain-keyword: cdn          #   text, one or a list
+        domain-wildcard: '*.example.com'   # wildcard, one or a list
+        domain-regex: '^api\d+\.'    #   regex, one or a list
+        rule-set: cn                 #   rule set tag, one or a list
+        purpose: client              #   client, route, dial, node; one or a list
+        outbound: hk                 #   node tag, one or a list
+        qtype: [A, AAAA]             #   record type, one or a list
+      server: local                  # DNS server tag, required
+  final: remote                      # DNS server tag, required
+```
+
+Every condition is optional; an omitted condition does not take part in matching.
+
+## Fields
+
+### match
+
+**Type**: map · **Default**: none · **Required**: yes
+
+The match conditions. Different conditions are ANDed; the values of a single condition are ORed. The four domain conditions (`domain`, `domain-keyword`, `domain-wildcard`, `domain-regex`) count as one condition and are ORed with each other. `{}` matches every query. Each condition is described in the `match.*` entries below.
+
+### server
+
+**Type**: DNS server tag · **Default**: none · **Required**: yes
+
+The server used when the rule matches. A rule that points to a fake IP server must meet the [requirements for fake IP rules](/en/config/dns/fake-ip#rules-that-point-to-a-fake-ip-server).
+
+### final
+
+**Type**: DNS server tag · **Default**: none · **Required**: yes
+
+Set under `dns`, not inside a rule. The server used when no rule matches. It cannot be a fake IP server.
+
+### match.inbound
+
+**Type**: inbound tag, one or a list · **Default**: any · **Required**: no
+
+The query, or the connection that triggered the lookup, came in through one of these inbounds. `node` queries and group health checks are issued by the core itself, have no inbound, and never match a rule with `inbound`.
+
+### match.domain
+
+**Type**: string, one or a list · **Default**: any · **Required**: no
+
+`example.com` matches only that name; `+.example.com` matches the name and all of its subdomains. Same syntax as in route rules; see [Match conditions](/en/config/route/match#domain).
+
+### match.domain-keyword
+
+**Type**: string, one or a list · **Default**: any · **Required**: no
+
+The domain contains this text, case-insensitively. See [Match conditions](/en/config/route/match#domain-keyword).
+
+### match.domain-wildcard
+
+**Type**: string, one or a list · **Default**: any · **Required**: no
+
+A wildcard pattern that must match the whole domain: `*` matches any number of characters and `?` matches one, both including dots. See [Match conditions](/en/config/route/match#domain-wildcard).
+
+### match.domain-regex
+
+**Type**: string, one or a list · **Default**: any · **Required**: no
+
+A regular expression, case-insensitive and not anchored. See [Match conditions](/en/config/route/match#domain-regex).
+
+### match.rule-set
+
+**Type**: rule set tag, one or a list · **Default**: any · **Required**: no
+
+The queried domain is among the **domain entries** of any of the listed rule sets. No answer exists yet when a server is being chosen, so the network entries of a rule set play no part.
+
+- Every referenced rule set must contain at least one domain entry; a rule set with only networks fails to load.
+- ANDed with the other conditions, including the four domain conditions.
+
+### match.purpose
+
+**Type**: `client`, `route`, `dial`, `node`; one or a list · **Default**: any · **Required**: no
+
+The query purpose:
+
+| Value | Asked by |
+|---|---|
+| `client` | A DNS query sent by an application |
+| `route` | A route rule that needs an IP |
+| `dial` | A direct outbound or WireGuard endpoint connecting to a domain target. Health checks and remote rule set downloads that go through a direct outbound also issue `dial` queries |
+| `node` | A proxy node resolving its own `server`, or a WireGuard endpoint resolving a peer's `server`. Fetching ECH configuration is also a `node` query when the node sets neither `tls.ech.resolver` nor `server-resolver` |
+
+Nodes and endpoints that set `server-resolver` do not consult the rules and use the named server directly. `dial` queries from a WireGuard endpoint never reuse the answer obtained during routing.
+
+### match.outbound
+
+**Type**: node tag, one or a list · **Default**: any · **Required**: no
+
+The node that is dialing: for `dial` queries, the direct node or WireGuard endpoint making the connection; for `node` queries, the proxy node or WireGuard endpoint resolving its server address. Only nodes are accepted. A group never dials by itself (the member it selects does), so naming a group fails to load. A rule with `outbound` only matches `dial` and `node` queries.
+
+### match.qtype
+
+**Type**: `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SOA`, `SRV`, `TXT`, `SVCB`, `HTTPS`; one or a list · **Default**: any · **Required**: no
+
+The record type of an application's query, in upper case. Only application queries carry a record type that can be matched; queries issued by the core take no part in `qtype` matching. A rule with `qtype` must therefore also set `purpose: client`, and `client` must be the only purpose.
+
+## Examples
+
+### Real addresses for LAN domains
+
+The LAN rule comes before the fake IP rule and any broad rules:
+
+```yaml
+rule-sets:
+  - tag: private
+    inline: { domain: [+.lan, +.local, +.home.arpa] }
+
+dns:
+  rules:
+    - match: { rule-set: private }
+      server: local
+    - match: { purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
+      server: fake
+  final: remote
+```
+
+### Domestic DNS for direct dialing
+
+```yaml
+dns:
+  rules:
+    - match: { purpose: dial, outbound: direct }
+      server: local
+```
+
+As the first rule, every domain dialed directly uses `local`. Placed after domain rules, it only applies to domains that no earlier rule matched. The same result is available without a rule by setting `resolve.server: local` on the direct outbound, which bypasses the table; see [Direct](/en/config/outbounds/direct).
+
+### A dedicated DNS server for proxy nodes
+
+```yaml
+dns:
+  rules:
+    - match: { outbound: [hk, jp] }   # exceptions use another server
+      server: remote
+    - match: { purpose: node }        # all other nodes
+      server: local
+    # broad domain rules go after these two
+```
+
+Place the `purpose: node` rule before broad domain rules. Otherwise a node's domain can be caught by a domain rule and sent to a server that is itself reached through the proxy, creating a dial dependency loop. Alternatively, set `server-resolver` on the node; see [Outbounds](/en/config/outbounds#server-resolver).
+
+### Separate handling for one inbound
+
+```yaml
+dns:
+  rules:
+    - match: { inbound: dns-in, purpose: client }
+      server: local
+```
+
+## Notes
+
+### Matching order
+
+Each lookup is checked against the table with the domain, the query purpose, the inbound (when there is one), the dialing node (`dial`, `node`) and the record type (`client`). Rules are evaluated top to bottom; the first match selects the server and later rules are not examined. If nothing matches, `dns.final` is used. Rule order is priority: put exceptions first and broad rules last.
+
+### Dial dependency loops
+
+A server's queries can be sent through a proxy (`detour`), and a proxy node may need DNS to resolve its own address. When the two depend on each other, the result is a loop that can never connect:
+
+```text
+connect to node hk → needs the IP of hk.example.com
+  → the rules select remote, whose queries go through proxy
+    → proxy's member hk → connect to node hk → …
+```
+
+At load time the core builds a dependency graph from server `detour`s, all group members (selected or not), and the servers that nodes use to resolve themselves. A loop fails to load, and the error lists the whole cycle:
+
+```text
+Error: DNS 拨号依赖成环：DNS `remote` -detour-> `proxy` -成员-> `hk` -解析 hk.example.com（dns.final）-> DNS `remote`。节点没写 server-resolver 时按分流表选 DNS 服务器（purpose: node）：可以加一条 purpose: node 的规则（放在选中它的那条前面），指向不经过这些节点的服务器，或者给节点写上 server-resolver
+```
+
+The message reads: the DNS dial dependency forms a loop — server `remote` goes through `proxy`, whose member `hk` resolves `hk.example.com` via `dns.final`, which is `remote` again. It suggests adding a `purpose: node` rule ahead of the rule that selected the server, or setting `server-resolver` on the node. The `dns.final` in parentheses names the rule that selected the server. Any one of these breaks the loop:
+
+- add a `match: { purpose: node }` rule ahead of the rule that selected the server, pointing to a server reached directly;
+- set `server-resolver` on the node;
+- write the node's `server` as an IP address.
+
+Dependencies without a cycle are allowed, for example node B's domain resolved by a server that goes through node A, where node A's `server` is an IP. A dependency chain may pass through at most 8 DNS servers; longer chains fail with `DNS 拨号依赖太深` (DNS dial dependency too deep).
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `outbound: proxy`, where `proxy` is a group | ``DNS 规则的 outbound 要写实际拨号的节点，`proxy` 是分组`` | `outbound` must name the node that actually dials; `proxy` is a group |
+| `qtype: A` without `purpose` | `写了 qtype 就要写 purpose: client（只有客户端的查询带着记录类型）` | `qtype` requires `purpose: client`; only application queries carry a record type |
+| `qtype: A, purpose: [client, dial]` | `写了 qtype 就要写 purpose: client（只有客户端的查询带着记录类型）` | Same: `client` must be the only purpose |
+| `qtype: a` | ``dns.rules[0].match: unknown variant `a`, expected one of `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SOA`, `SRV`, `TXT`, `SVCB`, `HTTPS` `` | Record types must be upper case |
+| `rule-set: ipset`, where `ipset` has only networks | ``match.rule-set 第 1 项：规则集 `ipset` 只有网段，DNS 规则只看域名条目（选上游时还没有 IP）`` | Item 1 of `match.rule-set`: the rule set has only networks, but DNS rules only use domain entries |
+| `server: fake` without `purpose: client` | `指向 fake-ip 的规则要写 purpose: client` | A rule pointing to a fake IP server needs `purpose: client` |
+| `server: fake` with `qtype: [A, MX]` | `指向 fake-ip 的规则要写 qtype，只能是 A、AAAA、HTTPS、SVCB` | Such a rule needs `qtype`, limited to `A`, `AAAA`, `HTTPS`, `SVCB` |
+
+The full error states the location first, then the cause:
+
+```text
+Error: 第 2 条 DNS 规则
+
+Caused by:
+    写了 qtype 就要写 purpose: client（只有客户端的查询带着记录类型）
+```
+
+Here `第 2 条 DNS 规则` means “DNS rule #2”.

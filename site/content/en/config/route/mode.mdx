@@ -1,0 +1,125 @@
+import { Callout } from 'nextra/components'
+
+# Outbound mode
+
+A runtime switch that decides whether ordinary traffic follows the route rules, goes entirely to the global outbound, or goes entirely direct. It is configured with three fields under `route`: `default-mode`, `global` and `direct`.
+
+## Structure
+
+```yaml
+route:
+  rules: [...]
+  final: proxy
+  default-mode: rule      # rule, global or direct, default rule
+  global: proxy           # outbound tag, defaults to final
+  direct: direct          # direct outbound tag, defaults to the first direct outbound
+```
+
+| Mode | Ordinary traffic goes to |
+|---|---|
+| `rule` | Whatever the route rules decide; `final` if no rule matches |
+| `global` | `route.global` |
+| `direct` | `route.direct` |
+
+## Fields
+
+### default-mode
+
+**Type**: `rule`, `global` or `direct` · **Default**: `rule` · **Required**: no
+
+The outbound mode at startup. On iOS (hosted mode), a mode chosen in the App is saved and takes precedence over this field at the next start; the saved mode is kept when the config is replaced. The command line does not save the mode and uses this field on every start.
+
+### global
+
+**Type**: outbound tag · **Default**: same as `final` · **Required**: no
+
+The outbound that receives ordinary traffic in global mode. It can be a node, a group or a WireGuard endpoint.
+
+### direct
+
+**Type**: tag of a `type: direct` outbound · **Default**: the first direct outbound · **Required**: no
+
+The outbound that receives ordinary traffic in direct mode. It must be a direct outbound.
+
+If the config has no direct outbound, the core creates a built-in one for direct mode, named `/direct`. It is not part of the outbound list, and route rules, groups and DNS rules cannot refer to it.
+
+## Examples
+
+### Rule-based routing with default targets
+
+With none of the three fields written, global mode uses `final` and direct mode uses the first direct outbound:
+
+```yaml
+route:
+  rules:
+    - match: { rule-set: cn }
+      outbound: direct
+  final: proxy
+```
+
+### A separate group for global mode
+
+```yaml
+outbounds:
+  - { tag: direct, type: direct }
+  - { tag: hk, type: socks, server: 192.0.2.1:1080 }
+  - { tag: jp, type: socks, server: 192.0.2.2:1080 }
+  - { tag: proxy, type: selector, members: [hk, jp, direct] }
+  - { tag: global, type: selector, members: [hk, jp] }
+route:
+  final: proxy
+  global: global
+```
+
+## Notes
+
+### What the mode replaces
+
+Global and direct mode do not bypass the rule list. Rules are still matched in order and the first terminal rule decides the result; only the following results are replaced by the mode's outbound:
+
+| Matched | `rule` | `global`, `direct` |
+|---|---|---|
+| `outbound` | Hand to that outbound | Hand to the mode's outbound |
+| `action: reject` | Reject | Hand to the mode's outbound |
+| No rule matches | Hand to `final` | Hand to the mode's outbound |
+| `action: hijack-dns` | Answer as a DNS query | Same |
+| `override` | Replace the destination, continue matching | Same |
+| `override` + `outbound` | Replace the destination, hand to that outbound | Replace the destination, hand to the mode's outbound |
+| `sniff` | Read the first packet, continue matching | Same if the rule comes before the last hijack or rewrite rule; skipped otherwise |
+
+<Callout type="warning">
+Reject rules are replaced too, so rules that block ads or QUIC have no effect in global and direct mode.
+</Callout>
+
+In global and direct mode, rules after the last hijack or rewrite rule are not evaluated, because their result is always the mode's outbound. As a result, these modes never resolve a domain locally for a later `ip-cidr` rule, and later sniffing rules do not read the first packet. This range is computed separately for TCP and UDP.
+
+### Relation to DNS
+
+The outbound mode affects routing only. It does not change which DNS server is used:
+
+- DNS queries from applications are still answered according to the DNS rules, and fake IPs are still assigned.
+- A DNS server with `detour` still sends its queries through that outbound, and one without still sends them directly. Global mode does not move direct DNS traffic onto the proxy.
+- Switching modes does not clear the DNS cache or the fake IP mappings.
+
+To reach a DNS server through a proxy, give it a `detour`. See [DNS servers](/en/config/dns/servers).
+
+### When a switch takes effect
+
+Each connection reads the mode once, when routing starts. After a switch, new TCP connections and new UDP flows (a UDP flow is the set of UDP packets from one source to one destination; see [Limits](/en/config/limits#udp-mappings-flows-and-channels)) use the new mode. Existing connections and UDP flows are not affected and are not closed.
+
+### Log
+
+For connections handed to the mode's outbound, the rule name in the log brackets is `mode=global` or `mode=direct`:
+
+```text
+[socks-in] tcp 127.0.0.1:54483 => example.com:443 -> global/hk [mode=global]
+```
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `global: proxy`, `proxy` not declared | ``route.global：出站 `proxy` 不存在`` | `route.global`: outbound `proxy` does not exist |
+| `direct: proxy`, `proxy` not declared | ``route.direct：出站 `proxy` 不存在`` | `route.direct`: outbound `proxy` does not exist |
+| `direct: proxy`, `proxy` is a group | ``route.direct：`proxy` 不是 direct 节点`` | `route.direct`: `proxy` is not a direct node |
+| `default-mode: auto` | ``route.default-mode: unknown variant `auto`, expected one of `rule`, `global`, `direct` `` (with line and column) | The value is not one of the three modes |

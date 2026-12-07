@@ -1,0 +1,174 @@
+import { Callout } from 'nextra/components'
+
+# WebSocket transport
+
+The `transport` block adds a transport layer between the proxy protocol and TLS (or plain TCP). The only type is `ws` (WebSocket). It appears in `socks` and `trojan` outbounds.
+
+## Structure
+
+```yaml
+outbounds:
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    tls:
+      enabled: true
+    transport:
+      type: ws                                  # required; ws is the only type
+      path: /ws                                 # starts with /, may include a query; default /
+      host: cdn.example.com                     # host or host:port; default: see the entry
+      headers:                                  # name-to-value mapping; default unset
+        User-Agent: Mozilla/5.0
+      max-early-data: 2048                      # integer 0–4096; default 0 (off)
+      early-data-header-name: Sec-WebSocket-Protocol   # header name; default unset (in the path)
+```
+
+Layers from outside in: TCP → TLS (when `tls` is enabled) → WebSocket → proxy protocol.
+
+## Fields
+
+### type
+
+**Type**: `ws` · **Default**: none · **Required**: yes
+
+The transport type. `ws` is the only one.
+
+### path
+
+**Type**: string · **Default**: `/` · **Required**: no
+
+The path of the WebSocket handshake request. It must start with `/` and may include a query string (`/ws?token=abc`). It cannot contain spaces, control characters or `#`. Logs show only the part before `?`.
+
+### host
+
+**Type**: host or `host:port` · **Default**: TLS `server-name`; the host in `server` if `server-name` is unset or TLS is off · **Required**: no
+
+The `Host` header of the handshake request: a domain name, `domain:port`, `[IPv6]` or `[IPv6]:port`. Set it when a CDN in front of the server distinguishes sites by `Host`.
+
+### headers
+
+**Type**: name-to-value mapping · **Default**: unset · **Required**: no
+
+Extra headers for the handshake request, sent in the order written. Values must be strings without line breaks or other control characters; when a value has the wrong type, the error does not show it. `Host` is not allowed here (use the `host` field), nor are headers the WebSocket handshake sets itself: `Upgrade`, `Connection`, `Content-Length`, `Transfer-Encoding` and any header starting with `Sec-WebSocket-`.
+
+### max-early-data
+
+**Type**: integer · **Default**: `0` · **Required**: no
+
+The maximum size of early data in bytes, 0–4096; `0` turns it off. With early data, the WebSocket handshake request carries the first bytes the proxy protocol sends (up to this many), which saves the round trip of waiting for the handshake response. The server must support early data too. What is carried depends on the outbound:
+
+| Outbound | Sent with the handshake request | When the WebSocket handshake completes |
+|---|---|---|
+| `trojan` | The Trojan request header and the client's first data | On the first write (deferred) |
+| `socks` | The SOCKS5 authentication negotiation only, no client data | While connecting, before the SOCKS5 handshake finishes |
+
+With early data on, the whole handshake request, sized for the longest possible early data, must fit in 8 KiB.
+
+### early-data-header-name
+
+**Type**: header name · **Default**: unset; early data is appended to the path · **Required**: no
+
+The request header that carries early data, commonly `Sec-WebSocket-Protocol`. It requires a non-zero `max-early-data`. It cannot be one of the WebSocket handshake's own headers (except `Sec-WebSocket-Protocol`) or repeat a name in `headers`.
+
+## Examples
+
+### Trojan over WebSocket and TLS
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    tls:
+      enabled: true
+    transport:
+      type: ws
+      path: /ws
+
+route:
+  final: hk
+```
+
+Both `Host` and the SNI are `hk.example.com`.
+
+### Connect to a CDN by IP
+
+Connect to the CDN's IP and use the site's domain name for the SNI and `Host`:
+
+```yaml
+- tag: hk
+  type: trojan
+  server: 203.0.113.10:443
+  password: your-password
+  tls:
+    enabled: true
+    server-name: hk.example.com
+  transport:
+    type: ws
+    path: /ws
+```
+
+### Early data
+
+```yaml
+transport:
+  type: ws
+  path: /ws
+  max-early-data: 2048
+  early-data-header-name: Sec-WebSocket-Protocol
+```
+
+### Unencrypted WebSocket
+
+Without `tls`, WebSocket runs directly over TCP:
+
+```yaml
+- tag: hk
+  type: socks
+  server: 203.0.113.10:80
+  transport:
+    type: ws
+    path: /socks
+```
+
+## Notes
+
+### Relation to TLS
+
+- With WebSocket, the TLS `alpn` can only be `http/1.1`, and `http/1.1` is sent even when `alpn` is unset. WebSocket over HTTP/2 is not supported yet.
+- When `host` is unset, it takes the TLS `server-name`, so the two normally match. See [TLS](/en/config/tls).
+
+### Effects of early data
+
+<Callout type="warning">
+When early data goes in the path, it contains the proxy protocol's request header (for Trojan, authentication data derived from the password) and ends up in the access logs of CDNs and other intermediaries.
+</Callout>
+
+- `trojan` only: with early data on, the WebSocket handshake completes on the first write. By then the SOCKS5 inbound has already told the client that the connection succeeded, so a failed handshake (for example a 403 from the server) closes the connection afterwards. The deferred handshake has its own 10-second limit.
+- `socks` outbounds complete the WebSocket and SOCKS5 handshakes while connecting, the same as without early data.
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `path: ws` | ``path `ws` 要以 / 开头`` | `path` must start with `/`. |
+| `Host` in `headers` | `Host 头写在 host 字段里` | Set `Host` with the `host` field. |
+| `Sec-WebSocket-Key` in `headers` | ``请求头 `Sec-WebSocket-Key` 由 WebSocket 握手自己设置，不能写`` | This header is set by the WebSocket handshake and cannot be written. |
+| `max-early-data: 8192` | `max-early-data 最大 4096` | The maximum `max-early-data` is 4096. |
+| `early-data-header-name` alone | `写了 early-data-header-name，要再写 max-early-data` | `early-data-header-name` requires `max-early-data`. |
+| `early-data-header-name` repeating a `headers` name | ``early-data-header-name `X-Ed` 和 headers 里的重复了`` | The name duplicates one in `headers`. |
+| Request too large with early data | `开了 early data 后整个请求头约 … 字节，超过 8 KiB，调小 max-early-data 或者请求头` | With early data the request is about … bytes, over 8 KiB; reduce `max-early-data` or the headers. |
+| `type: grpc` | ``unknown variant `grpc` `` | Unknown transport type. |

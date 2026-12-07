@@ -1,0 +1,110 @@
+import { Callout } from 'nextra/components'
+
+# 直连
+
+`type: direct` 的出站从本机直接连接目标，不经过代理。写在 `outbounds` 里。
+
+## 结构
+
+```yaml
+outbounds:
+  - tag: direct              # 字符串，必填
+    type: direct             # 必填
+    resolve:                 # 映射，可省略
+      server: policy         # policy 或 DNS 服务器的 tag；默认 policy
+      reuse: same-upstream   # same-upstream、always 或 never；默认 same-upstream
+```
+
+## 字段
+
+### tag
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+出站的名字，见[出站 · tag](/zh/config/outbounds#tag)。
+
+### resolve.server
+
+**类型**：`policy` 或 DNS 服务器的 tag　**默认**：`policy`　**必填**：否
+
+目标为域名时，用哪台 DNS 服务器把它解析成 IP。
+
+- `policy`：查询 [DNS 分流表](/zh/config/dns/rules)，查询用途为 `purpose: dial`，`outbound` 为本节点的 tag。
+- DNS 服务器的 tag：总是询问这台服务器，不查分流表。不能是[假 IP 服务器](/zh/config/dns/fake-ip)。
+
+DNS 服务器不能命名为 `policy`，这个名字保留给本字段。
+
+### resolve.reuse
+
+**类型**：`same-upstream`、`always` 或 `never`　**默认**：`same-upstream`　**必填**：否
+
+路由阶段已经为这条连接解析过目标域名时（路由规则中有 `ip-cidr` 等需要 IP 的条件），拨号是否沿用那次结果。
+
+| 取值 | 行为 |
+|---|---|
+| `same-upstream` | 路由阶段的结果来自本次拨号将询问的同一台 DNS 服务器时沿用，否则重新解析 |
+| `always` | 有结果就沿用 |
+| `never` | 总是重新解析；仍使用 DNS 缓存 |
+
+沿用时，解析出的全部地址都参与连接，不限于命中路由规则的那个地址。
+
+## 示例
+
+### 直连统一使用国内 DNS
+
+```yaml
+outbounds:
+  - tag: direct
+    type: direct
+    resolve:
+      server: local
+```
+
+### 在分流表中为直连单独指定 DNS
+
+```yaml
+outbounds:
+  - tag: direct
+    type: direct
+
+dns:
+  rules:
+    - match: { purpose: dial, outbound: direct }
+      server: local
+```
+
+`resolve.server` 为默认值 `policy` 时，直连拨号的查询按这条规则交给 `local`。
+
+### 路由判断和实际连接使用同一份解析结果
+
+```yaml
+outbounds:
+  - tag: direct
+    type: direct
+    resolve:
+      reuse: always
+```
+
+## 说明
+
+### 连接过程
+
+目标为 IP 时直接连接。目标为域名时，按 `resolve` 得到全部地址后，按 Happy Eyeballs（RFC 8305）的方式错开时间依次尝试，采用最先建立的连接。UDP 无法试连，使用解析结果中的第一个地址；只有本机明确无法发送（网络不可达、地址族不支持）时才换用另一地址族的地址。
+
+### 多个 direct 节点
+
+可以声明多个 `direct` 节点，分别设置不同的 `resolve`，由路由规则选用。DNS 分流表用 `match.outbound` 区分它们发出的查询。
+
+[出站模式](/zh/config/route/mode)中的“直连”默认使用配置中第一个 `direct` 节点，可以用 `route.direct` 指定其他节点。配置中没有 `direct` 节点时，内核为直连模式自动创建一个；它不能被路由规则、分组或 DNS 分流表引用。
+
+<Callout type="info">
+`direct` 节点没有 `detour`、`tls` 等字段，写了按未知字段报错。
+</Callout>
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `detour: hk` | ``unknown field `detour`, expected `tag` or `resolve` `` |
+| `resolve: { server: fake }`（假 IP 服务器） | ``DNS 服务器 `fake` 是 fake-ip，不能用来解析`` |
+| `resolve: { reuse: auto }` | ``unknown variant `auto`, expected one of `same-upstream`, `always`, `never` `` |

@@ -15,5 +15,9 @@ export default {
   docs: {
     type: 'page',
     title: 'Docs'
+  },
+  config: {
+    type: 'page',
+    title: 'Configuration'
   }
 }

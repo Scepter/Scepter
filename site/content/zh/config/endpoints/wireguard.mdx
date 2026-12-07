@@ -1,0 +1,307 @@
+import { Callout } from 'nextra/components'
+
+# WireGuard
+
+`type: wireguard` 的端点，把本机接入一个 WireGuard 网络。写在 `endpoints` 里。端点的概念和 tag 的用法见[端点](/zh/config/endpoints)。
+
+## 结构
+
+```yaml
+endpoints:
+  - tag: office-wg                # 字符串，必填
+    type: wireguard               # 必填
+    address: 10.77.0.2/32         # 网段，一个或列表，必填；IPv4、IPv6 各最多一个
+    private-key: "<base64 私钥>"   # base64，必填
+    mtu: 1420                     # 整数 1280–65475，默认 1420
+    server-resolver: local        # DNS 服务器的 tag，默认按分流表选
+    listen-port: 51820            # 端口，默认不监听
+    detour: hk                    # 出站的 tag，默认本机直接发；不能和 listen-port 同时写
+    peers:                        # 列表，必填，至少一个
+      - server: wg.example.net:51820   # 主机:端口，默认不写（要求端点写 listen-port）
+        public-key: "<base64 公钥>"    # base64，必填
+        pre-shared-key: "<base64>"     # base64，默认不写
+        allowed-ips: 10.77.0.0/24      # 网段，一个或列表，必填
+        keepalive: 25s                 # 时长，默认不发
+    accept:                       # 列表，默认为空（不接受对端主动新建的连接）
+      - network: tcp              # tcp、udp、icmp，一个或列表，默认不限
+        port: 8443                # 端口，一个或列表，默认不限
+        source: 10.77.0.0/24      # 网段，一个或列表，默认不限
+```
+
+## 字段
+
+### tag
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+端点的名字，同时用作出站名和入站名。不能与任何入站、出站重名，不能包含 `/` 和 NUL 字符。
+
+### address
+
+**类型**：IP 网段，一个或列表　**默认**：无　**必填**：是
+
+本端的内层地址，IPv4、IPv6 各最多一个，例如 `[10.77.0.2/32, 'fd77::2/128']`。只使用其中的 IP，前缀长度不起作用。
+
+### private-key
+
+**类型**：字符串（标准 base64，32 字节）　**默认**：无　**必填**：是
+
+本端私钥。
+
+### mtu
+
+**类型**：整数　**默认**：`1420`　**必填**：否
+
+内层 IP 包的最大长度，1280 到 65475。内层 UDP 包不分片，超过 `mtu` 的包被丢弃。
+
+### server-resolver
+
+**类型**：DNS 服务器的 tag　**默认**：按分流表选　**必填**：否
+
+对端的 `server` 是域名时，用哪台 DNS 服务器解析。不写时按分流表选，查询用途是 `node`。不能是[假 IP 服务器](/zh/config/dns/fake-ip)。
+
+### listen-port
+
+**类型**：端口　**默认**：不写，不监听　**必填**：否
+
+外层 UDP 在本机监听的端口。写了才能让对端主动握手；对端的 `server` 可以不写，本端从对端发来的包得知其地址。不能和 `detour` 同时写。
+
+### detour
+
+**类型**：出站的 tag　**默认**：不写，本机直接发送　**必填**：否
+
+外层 UDP 经过哪个出站发出，该出站必须能转发 UDP。写了 `detour` 时：不能写 `listen-port`，每个对端都必须写 `server`。不能写成 `null`。
+
+### peers
+
+**类型**：列表　**默认**：无　**必填**：是
+
+对端，至少一个。本端按连接的真实目标 IP，在所有对端的 `allowed-ips` 中做最长前缀匹配，选出对端；没有匹配的对端时连接失败，不回退到直连。
+
+### peers.server
+
+**类型**：`主机:端口`　**默认**：不写　**必填**：否
+
+对端外层 UDP 的地址。不写时本端只等待对端连过来，此时端点必须写 `listen-port`。
+
+### peers.public-key
+
+**类型**：字符串（标准 base64，32 字节）　**默认**：无　**必填**：是
+
+对端公钥。不同对端的公钥不能相同。
+
+### peers.pre-shared-key
+
+**类型**：字符串（标准 base64，32 字节）　**默认**：不写　**必填**：否
+
+预共享密钥，与对端一致。
+
+### peers.allowed-ips
+
+**类型**：IP 网段，一个或列表　**默认**：无　**必填**：是
+
+这个对端承载的内层地址，至少一个。用于两个方向：
+
+- 发出：选择对端（见 `peers`）。
+- 收到：对端发来的包，其内层源地址按所有对端的 `allowed-ips` 做最长前缀匹配，匹配结果必须正是发来的这个对端，否则丢弃。
+
+同一网段只能出现一次，不论在同一个对端还是不同对端；按网络号比较，主机位不同的写法也算同一网段（`10.77.0.1/24` 与 `10.77.0.2/24` 相同）。`allowed-ips` 不修改系统路由；哪些流量进入端点由路由规则决定。
+
+### peers.keepalive
+
+**类型**：时长　**默认**：不写，不发送　**必填**：否
+
+保活包的发送间隔，例如 `25s`，最小单位是秒，最长 `65535s`。本端位于 NAT 之后、且需要对端随时能主动发来流量时使用。
+
+### accept
+
+**类型**：准入规则的列表　**默认**：空　**必填**：否
+
+允许对端主动新建哪些连接。默认为空，不接受任何对端主动新建的连接（对已有连接的回包不受影响）。多条规则之间是“或”。
+
+准入在路由之前判断，出站模式不能放宽它。通过准入的连接以端点的 tag 为入站进入路由。只接受目标是本端内层地址的连接。
+
+### accept.network
+
+**类型**：`tcp`、`udp`、`icmp`，一个或列表　**默认**：不限　**必填**：否
+
+协议。`icmp` 表示允许对端 ping 本端内层地址，由本端直接回答。
+
+### accept.port
+
+**类型**：端口，一个或列表　**默认**：不限　**必填**：否
+
+本端被访问的端口。对 `icmp` 不起作用：写了 `port` 的规则不匹配 ping。
+
+### accept.source
+
+**类型**：IP 网段，一个或列表　**默认**：不限　**必填**：否
+
+对端一侧的内层源地址。
+
+一条规则内，不同字段之间是“且”，同一字段的多个值之间是“或”。三个字段都不能写成空列表 `[]`。
+
+## 示例
+
+### 访问内网网段
+
+发往 `10.77.0.0/24` 的连接经 WireGuard 隧道送到对端，其余直连：
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: direct
+    type: direct
+
+endpoints:
+  - tag: office-wg
+    type: wireguard
+    address: 10.77.0.2/32
+    private-key: "<base64 私钥>"
+    peers:
+      - server: 198.51.100.7:51820
+        public-key: "<base64 公钥>"
+        allowed-ips: 10.77.0.0/24
+
+route:
+  rules:
+    - match: { ip-cidr: 10.77.0.0/24 }
+      outbound: office-wg
+  final: direct
+```
+
+### 内网域名
+
+内网域名由内网 DNS 服务器解析，该服务器经端点访问：
+
+```yaml
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+    - tag: office-dns
+      address: udp://10.77.0.53
+      detour: office-wg
+  rules:
+    - match: { domain: "+.corp.example" }
+      server: office-dns
+  final: local
+
+route:
+  rules:
+    - match: { domain: "+.corp.example" }
+      outbound: office-wg
+    - match: { ip-cidr: 10.77.0.0/24 }
+      outbound: office-wg
+  final: direct
+```
+
+连接的目标是域名时，端点在本地解析它：发出查询用途为 `dial`、`outbound` 为端点 tag（这里是 `office-wg`）的 DNS 查询，再按得到的 IP 在 `allowed-ips` 中选对端。上面第一条 DNS 规则只看域名，对这类查询同样生效，因此 `corp.example` 及其子域名都由 `office-dns` 解析。按查询用途和出站单独指定解析服务器的写法见[分流表](/zh/config/dns/rules)。
+
+### 对端地址是域名
+
+```yaml
+endpoints:
+  - tag: office-wg
+    type: wireguard
+    address: 10.77.0.2/32
+    private-key: "<base64 私钥>"
+    server-resolver: local
+    peers:
+      - server: wg.example.net:51820
+        public-key: "<base64 公钥>"
+        allowed-ips: 10.77.0.0/24
+        keepalive: 25s
+```
+
+### 对端访问本机服务
+
+允许对端 `10.77.0.0/24` 访问本端内层地址的 TCP 8443 端口和 ping 本端，并把 8443 的连接转到本机 `127.0.0.1:8443`：
+
+```yaml
+endpoints:
+  - tag: office-wg
+    type: wireguard
+    address: 10.77.0.2/32
+    private-key: "<base64 私钥>"
+    listen-port: 51820
+    accept:
+      - { network: tcp, port: 8443, source: 10.77.0.0/24 }
+      - { network: icmp }
+    peers:
+      - public-key: "<base64 公钥>"
+        allowed-ips: 10.77.0.0/24
+
+route:
+  rules:
+    - match: { inbound: office-wg, port: 8443 }
+      override: 127.0.0.1:8443
+      outbound: direct
+  final: direct
+```
+
+对端未写 `server`，本端只等待对端握手，因此端点写了 `listen-port`。`override` 见[规则动作](/zh/config/route/actions)。
+
+### 经代理连接对端
+
+外层 UDP 经 `hk` 发出：
+
+```yaml
+endpoints:
+  - tag: office-wg
+    type: wireguard
+    address: 10.77.0.2/32
+    private-key: "<base64 私钥>"
+    detour: hk
+    peers:
+      - server: 198.51.100.7:51820
+        public-key: "<base64 公钥>"
+        allowed-ips: 10.77.0.0/24
+```
+
+## 说明
+
+一个连接交给端点后，经过三层相互独立的决定：
+
+| 层 | 由谁决定 |
+|---|---|
+| 是否进入端点 | 路由规则 |
+| 交给哪个对端 | 目标 IP 在各对端 `allowed-ips` 中的最长前缀匹配 |
+| 加密后的 UDP 怎样到达对端 | 默认经本机物理网卡发出；写了 `detour` 时经该出站发出 |
+
+已知限制：
+
+- 内层 UDP 包不分片，超过 `mtu` 的包被丢弃。
+- 对端主动新建的连接只接受目标为本端内层地址的连接，对端不能把本端当作访问其他地址的出口。
+
+<Callout type="info">
+密钥格式与其他 WireGuard 实现相同：32 字节，标准 base64。
+</Callout>
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| 密钥不是 base64 | 原因依次为 `private-key`、`不是 base64` |
+| 密钥长度不对 | 原因依次为 `private-key`、`要 32 字节，是 16 字节` |
+| `address` 写了两个 IPv4 | `address 里 IPv4、IPv6 各最多一个` |
+| `mtu: 1000` | `mtu 最小 1280` |
+| `peers: []` | `peers 至少要有一个` |
+| 两个对端的 `allowed-ips` 有相同网段 | `peers[0] 和 peers[1] 的 allowed-ips 都有 10.77.0.0/24` |
+| 同一对端写了 `[10.77.0.1/24, 10.77.0.2/24]` | `peers[0] 和 peers[0] 的 allowed-ips 都有 10.77.0.2/24` |
+| `keepalive: 70000s` | `keepalive 太长` |
+| 两个对端公钥相同 | `peers[0] 和 peers[1] 的 public-key 一样` |
+| 对端没写 `server`，端点没写 `listen-port` | `peers[0] 没写 server：只等对端连过来时端点要写 listen-port` |
+| 同时写 `detour` 和 `listen-port` | `detour 和 listen-port 不能同时写` |
+| `accept` 里写 `source: []` | `不能是空列表（不限制就不写这个字段）` |
+| `detour: null` | `不能写成 null，不要这一项就别写`，见[写法约定](/zh/config/syntax#空值null) |

@@ -1,0 +1,174 @@
+import { Callout } from 'nextra/components'
+
+# WebSocket 传输
+
+`transport` 块，在代理协议和 TLS（或裸 TCP）之间加一层传输。目前只有 `type: ws`（WebSocket）。写在 `socks`、`trojan` 出站里。
+
+## 结构
+
+```yaml
+outbounds:
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    tls:
+      enabled: true
+    transport:
+      type: ws                                  # 必填，目前只有 ws
+      path: /ws                                 # 以 / 开头，可带查询串，默认 /
+      host: cdn.example.com                     # 主机或主机:端口，默认见词条
+      headers:                                  # 名字到值的映射，默认不写
+        User-Agent: Mozilla/5.0
+      max-early-data: 2048                      # 整数 0–4096，默认 0（不用）
+      early-data-header-name: Sec-WebSocket-Protocol   # 请求头名，默认不写（放进路径）
+```
+
+连接的层次从外到内：TCP → TLS（启用 `tls` 时）→ WebSocket → 代理协议。
+
+## 字段
+
+### type
+
+**类型**：`ws`　**默认**：无　**必填**：是
+
+传输类型。目前只有 `ws`。
+
+### path
+
+**类型**：字符串　**默认**：`/`　**必填**：否
+
+WebSocket 握手请求的路径，必须以 `/` 开头，可以带查询串（`/ws?token=abc`），不能含空格、控制字符和 `#`。日志中只显示 `?` 之前的部分。
+
+### host
+
+**类型**：主机或 `主机:端口`　**默认**：TLS 的 `server-name`；未写 `server-name` 或未开 TLS 时为 `server` 的主机名　**必填**：否
+
+握手请求的 `Host` 头。写法：域名、`域名:端口`、`[IPv6]`、`[IPv6]:端口`。经 CDN 转发、CDN 按 `Host` 区分站点时需要设置。
+
+### headers
+
+**类型**：名字到值的映射　**默认**：不写　**必填**：否
+
+握手请求附加的请求头，按书写顺序发送。值必须是字符串，不能含换行等控制字符；值的类型错误时，报错不显示原值。不能写 `Host`（用 `host` 字段），也不能写由 WebSocket 握手自身设置的头：`Upgrade`、`Connection`、`Content-Length`、`Transfer-Encoding` 以及 `Sec-WebSocket-` 开头的头。
+
+### max-early-data
+
+**类型**：整数　**默认**：`0`　**必填**：否
+
+early data 的最大字节数，0 到 4096，`0` 表示不使用。开启后，WebSocket 握手请求携带代理协议最先发出的数据（最多这么多字节），省去等待握手响应的一个往返。服务器也须支持 early data。携带的内容因出站类型而异：
+
+| 出站 | 随握手请求发出 | WebSocket 握手何时完成 |
+|---|---|---|
+| `trojan` | Trojan 请求头和客户端的第一段数据 | 第一次写入数据时（推迟） |
+| `socks` | SOCKS5 的认证协商包，不含客户端数据 | 建立连接时，SOCKS5 握手完成之前 |
+
+开启后，整个握手请求（按最长的 early data 计算）不能超过 8 KiB。
+
+### early-data-header-name
+
+**类型**：请求头名　**默认**：不写，early data 接在路径后面　**必填**：否
+
+early data 放在哪个请求头里，常用 `Sec-WebSocket-Protocol`。写了它就必须写非 0 的 `max-early-data`。不能是 WebSocket 握手自身的头（`Sec-WebSocket-Protocol` 除外），不能和 `headers` 中的名字重复。
+
+## 示例
+
+### Trojan over WebSocket + TLS
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    tls:
+      enabled: true
+    transport:
+      type: ws
+      path: /ws
+
+route:
+  final: hk
+```
+
+`Host` 和 SNI 都是 `hk.example.com`。
+
+### 经 CDN 的 IP 连接
+
+连接 CDN 的 IP，SNI 和 `Host` 使用站点域名：
+
+```yaml
+- tag: hk
+  type: trojan
+  server: 203.0.113.10:443
+  password: your-password
+  tls:
+    enabled: true
+    server-name: hk.example.com
+  transport:
+    type: ws
+    path: /ws
+```
+
+### 开启 early data
+
+```yaml
+transport:
+  type: ws
+  path: /ws
+  max-early-data: 2048
+  early-data-header-name: Sec-WebSocket-Protocol
+```
+
+### 不加密的 WebSocket
+
+不写 `tls` 时，WebSocket 直接跑在 TCP 上：
+
+```yaml
+- tag: hk
+  type: socks
+  server: 203.0.113.10:80
+  transport:
+    type: ws
+    path: /socks
+```
+
+## 说明
+
+### 与 TLS 的关系
+
+- 使用 WebSocket 时，TLS 的 `alpn` 只能是 `http/1.1`；不写 `alpn` 时也发送 `http/1.1`。HTTP/2 上的 WebSocket 暂不支持。
+- `host` 未写时取 TLS 的 `server-name`，二者通常相同。见 [TLS](/zh/config/tls)。
+
+### early data 的影响
+
+<Callout type="warning">
+early data 放在路径中时，其中包含代理协议的请求头（Trojan 的请求头含有由密码导出的认证信息），会出现在 CDN 等中间服务器的访问日志里。
+</Callout>
+
+- 仅对 `trojan` 出站：开启 early data 后，连接在第一次写入数据时才完成 WebSocket 握手。此时 SOCKS5 入站已先向客户端回复连接成功，握手失败（例如服务器返回 403）时再关闭连接。推迟的握手单独限时 10 秒。
+- `socks` 出站在建立连接时完成 WebSocket 握手和 SOCKS5 握手，与不开 early data 时一样。
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `path: ws` | ``path `ws` 要以 / 开头`` |
+| `headers` 里写 `Host` | `Host 头写在 host 字段里` |
+| `headers` 里写 `Sec-WebSocket-Key` | ``请求头 `Sec-WebSocket-Key` 由 WebSocket 握手自己设置，不能写`` |
+| `max-early-data: 8192` | `max-early-data 最大 4096` |
+| 只写 `early-data-header-name` | `写了 early-data-header-name，要再写 max-early-data` |
+| `early-data-header-name` 与 `headers` 重名 | ``early-data-header-name `X-Ed` 和 headers 里的重复了`` |
+| 开启 early data 后请求过大 | `开了 early data 后整个请求头约 … 字节，超过 8 KiB，调小 max-early-data 或者请求头` |
+| `type: grpc` | ``unknown variant `grpc` `` |

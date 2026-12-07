@@ -1,0 +1,171 @@
+import { Callout } from 'nextra/components'
+
+# Trojan
+
+`type: trojan` 的出站经 Trojan 协议连接代理服务器，可以叠加 TLS 和 WebSocket。写在 `outbounds` 里。
+
+## 结构
+
+```yaml
+outbounds:
+  - tag: hk                            # 字符串，必填
+    type: trojan                       # 必填
+    server: hk.example.com:443         # 主机:端口，必填
+    server-resolver: local             # DNS 服务器的 tag；默认按分流表选
+    password: your-password            # 字符串，必填
+    udp: true                          # 布尔；默认 true
+    detour: jp                         # 出站的 tag；默认本机直接连接
+    tls:                               # 映射；默认不加密（明文 Trojan），见 TLS
+      enabled: true                    #   布尔，写了 tls 就必填
+      server-name: hk.example.com      #   默认 server 的主机名
+      certificate-sha256: ...          #   服务器身份等其他字段见 TLS 页
+    transport:                         # 映射；默认无，见 WebSocket 传输
+      type: ws                         #   必填
+      path: /                          #   默认 /
+```
+
+`tls` 和 `transport` 的全部字段见 [TLS](/zh/config/tls) 和 [WebSocket 传输](/zh/config/transport)。
+
+## 字段
+
+### tag
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+出站的名字，见[出站 · tag](/zh/config/outbounds#tag)。
+
+### server
+
+**类型**：`主机:端口`　**默认**：无　**必填**：是
+
+Trojan 服务器的地址，见[出站 · server](/zh/config/outbounds#server)。
+
+### server-resolver
+
+**类型**：DNS 服务器的 tag　**默认**：按分流表选择　**必填**：否
+
+`server` 为域名时用于解析它的 DNS 服务器。开启动态 ECH 且未写 `tls.ech.resolver` 时，ECH 配置的查询也使用本字段（只认显式写出的值，`server` 为 IP 时同样如此）；本字段也未写时，ECH 查询按 `tls.ech.query-name` 单独查分流表。详见[出站 · server-resolver](/zh/config/outbounds#server-resolver)。
+
+### password
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+认证密码，不能为空字符串。只接受字符串：纯数字密码要加引号（`"12345678"`），否则加载报错，报错信息中不包含密码。
+
+### udp
+
+**类型**：布尔　**默认**：`true`　**必填**：否
+
+是否经本节点转发 UDP。为 `false` 时，路由到本节点的 UDP flow（同一来源发往同一目标的一组 UDP 包，见[资源上限](/zh/config/limits#udp-的映射flow-和通道)）直接失败，不与服务器握手。
+
+### detour
+
+**类型**：出站的 tag　**默认**：本机直接连接　**必填**：否
+
+经另一个出站连接到 `server`，见[出站 · detour](/zh/config/outbounds#detour)。
+
+### tls
+
+**类型**：映射　**默认**：不加密　**必填**：否
+
+TLS 客户端设置。写了 `tls` 就必须写 `tls.enabled`。不写 `tls` 时为明文 Trojan，密码和流量均不加密。
+
+- `tls.server-name` 不写时取 `server` 的主机名；`server` 为 IP 时按 IP 校验证书，不发送 SNI。
+- 套 WebSocket 时 `tls.alpn` 默认为 `http/1.1`，且只能是 `http/1.1`。
+- 服务器身份的校验方式（内置根证书、`trusted-certificate`、两种指纹、`insecure`）只能选一种。
+
+完整字段见 [TLS](/zh/config/tls)。
+
+### transport
+
+**类型**：映射　**默认**：无　**必填**：否
+
+在 Trojan 和 TLS（或裸 TCP）之间加一层 WebSocket，目前只有 `type: ws`。`host` 不写时依次取 `tls.server-name`、`server` 的主机名。完整字段见 [WebSocket 传输](/zh/config/transport)。
+
+## 示例
+
+### TLS
+
+```yaml
+outbounds:
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    tls: { enabled: true }
+```
+
+用内置根证书校验 `hk.example.com` 的证书。
+
+### 经 CDN 转发（TLS + WebSocket）
+
+```yaml
+outbounds:
+  - tag: hk
+    type: trojan
+    server: 203.0.113.10:443
+    password: your-password
+    tls:
+      enabled: true
+      server-name: hk.example.com
+    transport:
+      type: ws
+      path: /ws
+```
+
+`server` 为 CDN 节点的 IP，`server-name` 为网站域名；TLS 的 SNI、证书校验和 WebSocket 的 `Host` 头都使用 `server-name`。
+
+### 自签证书的服务器
+
+```yaml
+outbounds:
+  - tag: home
+    type: trojan
+    server: 203.0.113.9:443
+    password: your-password
+    tls:
+      enabled: true
+      certificate-sha256: 6e8b1f0c4a7d2e9b5c3f1a0d8e7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c
+```
+
+只按叶子证书的 SHA-256 指纹认证服务器，不需要 `insecure`。
+
+### 只转发 TCP
+
+```yaml
+outbounds:
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    udp: false
+    tls: { enabled: true }
+```
+
+## 说明
+
+连接由下列各层叠加而成：
+
+```text
+ Trojan 协议   password、udp
+ WebSocket     transport（可选）
+ TLS           tls（可选，通常都要写）
+ TCP           连接 server，或经 detour
+```
+
+UDP 数据包封装在 Trojan 连接中发往服务器。
+
+<Callout type="warning">
+不写 `tls` 时为明文 Trojan，只应在已加密的通道中使用（例如经 `detour` 进入另一层隧道）。一般的 Trojan 服务器需要 `tls: { enabled: true }`。
+</Callout>
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `password: ""` | `password 不能为空` |
+| `password: 12345678` | `要写成字符串（数字等要加引号），这里不显示它的值` |
+| `tls: { server-name: hk.example.com }` | `写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密` |
+| `tls: { enabled: false, server-name: hk.example.com }` | `tls.enabled 是 false，不能再写别的 TLS 设置` |
+| `transport: { type: ws }` 且 `tls.alpn: h2` | ``alpn 里的 `h2` 用不了：WebSocket 现在只能跑在 http/1.1 上（HTTP/2 上的 WebSocket 暂不支持）`` |
+| `tls: null` | `不能写成 null，不要这一项就别写` |

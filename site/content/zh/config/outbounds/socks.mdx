@@ -1,0 +1,134 @@
+# SOCKS5
+
+`type: socks` 的出站把连接交给上游 SOCKS5 代理服务器。写在 `outbounds` 里。
+
+## 结构
+
+```yaml
+outbounds:
+  - tag: upstream                 # 字符串，必填
+    type: socks                   # 必填
+    server: 127.0.0.1:7890        # 主机:端口，必填
+    server-resolver: local        # DNS 服务器的 tag；默认按分流表选
+    username: alice               # 字符串，1–255 字节；默认不认证，和 password 一起写
+    password: your-password       # 字符串，1–255 字节；默认不认证，和 username 一起写
+    detour: hk                    # 出站的 tag；默认本机直接连接
+    tls:                          # 映射；默认不加密，见 TLS
+      enabled: true               #   布尔，写了 tls 就必填
+      server-name: proxy.example.com   # 默认 server 的主机名
+    transport:                    # 映射；默认无，见 WebSocket 传输
+      type: ws                    #   必填
+      path: /                     #   默认 /
+```
+
+## 字段
+
+### tag
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+出站的名字，见[出站 · tag](/zh/config/outbounds#tag)。
+
+### server
+
+**类型**：`主机:端口`　**默认**：无　**必填**：是
+
+上游 SOCKS5 服务器的地址，见[出站 · server](/zh/config/outbounds#server)。
+
+### server-resolver
+
+**类型**：DNS 服务器的 tag　**默认**：按分流表选择　**必填**：否
+
+`server` 为域名时用于解析它的 DNS 服务器。开启动态 ECH 且未写 `tls.ech.resolver` 时，ECH 配置的查询也使用本字段（只认显式写出的值，`server` 为 IP 时同样如此）。详见[出站 · server-resolver](/zh/config/outbounds#server-resolver)。
+
+### username
+
+**类型**：字符串　**默认**：不认证　**必填**：否
+
+用户名密码认证（RFC 1929）的用户名，长度 1 到 255 字节。必须和 `password` 同时写或同时不写。
+
+### password
+
+**类型**：字符串　**默认**：不认证　**必填**：否
+
+用户名密码认证的密码，长度 1 到 255 字节。必须和 `username` 同时写或同时不写。
+
+### detour
+
+**类型**：出站的 tag　**默认**：本机直接连接　**必填**：否
+
+经另一个出站连接到 `server`，见[出站 · detour](/zh/config/outbounds#detour)。控制连接和 UDP 数据包都经过 `detour`；`detour` 不能转发 UDP 时，本节点的 UDP 也不可用。
+
+### tls
+
+**类型**：映射　**默认**：不加密　**必填**：否
+
+在 SOCKS5 之下套一层 TLS。写了 `tls` 就必须写 `tls.enabled`。字段见 [TLS](/zh/config/tls)。上游服务器必须使用相同的设置。
+
+### transport
+
+**类型**：映射　**默认**：无　**必填**：否
+
+在 SOCKS5 和 TLS（或裸 TCP）之间加一层 WebSocket。字段见 [WebSocket 传输](/zh/config/transport)。
+
+## 示例
+
+### 本机已有的代理程序
+
+```yaml
+outbounds:
+  - tag: upstream
+    type: socks
+    server: 127.0.0.1:7890
+```
+
+### 用户名密码认证
+
+```yaml
+outbounds:
+  - tag: upstream
+    type: socks
+    server: proxy.example.com:1080
+    username: alice
+    password: your-password
+```
+
+### 链式代理的最后一跳
+
+```yaml
+outbounds:
+  - tag: us
+    type: socks
+    server: 198.51.100.7:1080
+    detour: hk
+```
+
+先连接 `hk`，再经 `hk` 连接 `198.51.100.7:1080`。
+
+### 套 TLS
+
+```yaml
+outbounds:
+  - tag: secure
+    type: socks
+    server: 203.0.113.5:1080
+    tls:
+      enabled: true
+      server-name: socks.example.com
+```
+
+`server` 为 IP 时，用 `server-name` 指定 SNI 和证书校验的名字。
+
+## 说明
+
+TCP 连接使用 SOCKS5 `CONNECT`。UDP 使用 `UDP ASSOCIATE`：Scepter 在一条控制连接上向上游申请 UDP 中继，之后的数据包都发往该中继，控制连接断开时 UDP 通道随之关闭。目标为域名时，TCP 和 UDP 都把域名原样写入请求，由上游解析。
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `username: alice`（未写 `password`） | `username 和 password 要一起写` |
+| `username: ""` | `username 要在 1 到 255 字节之间` |
+| `tls: { server-name: proxy.example.com }` | `写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密` |
+| `tls: { enabled: false, server-name: proxy.example.com }` | `tls.enabled 是 false，不能再写别的 TLS 设置` |
+| `detour: null` | `不能写成 null，不要这一项就别写` |

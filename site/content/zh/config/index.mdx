@@ -1,0 +1,140 @@
+import { Callout } from 'nextra/components'
+
+# 配置概览
+
+Scepter 的行为由一个 YAML 配置文件决定：从哪里接收流量、按什么规则分流、交给哪个出站、DNS 查询发给哪台服务器。本页说明配置文件的整体结构和各部分之间的关系。
+
+## 最小可用配置
+
+以下配置在本机监听一个 SOCKS5 端口，所有连接直接连到目标：
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: direct
+    type: direct
+
+route:
+  final: direct
+```
+
+将应用的 SOCKS5 代理设为 `127.0.0.1:1080` 后，其流量经过 Scepter。这份配置不做分流，但包含了所有必填部分。加入代理节点和分流规则的完整配置见[完整示例](/zh/config/examples)。
+
+## 配置文件的结构
+
+配置文件有七个顶层键，前四个必填：
+
+| 键 | 必填 | 管什么 |
+|---|---|---|
+| `dns` | 是 | 有哪些 DNS 服务器，每个域名该问哪一台。见 [DNS](/zh/config/dns) |
+| `inbounds` | 是 | 流量从哪里进来：SOCKS5 端口、TUN 网卡等。见[入站](/zh/config/inbounds) |
+| `outbounds` | 是 | 流量从哪里出去：直连、代理节点，以及在几个节点中挑一个的分组。见[出站](/zh/config/outbounds) |
+| `route` | 是 | 每条连接交给哪个出站。见[路由](/zh/config/route) |
+| `endpoints` | 否 | WireGuard 这类既能发也能收的端点。见[端点](/zh/config/endpoints) |
+| `rule-sets` | 否 | 具名的域名、网段名单，给路由规则和 DNS 分流表引用。见[规则集](/zh/config/rule-sets) |
+| `limits` | 否 | 连接数、缓存大小等资源上限，不写就用默认值。见[资源上限](/zh/config/limits) |
+
+四个必填的键都不能省略。至少要有一个接收流量的入口：`inbounds` 中的入站，或接受对端主动访问的 WireGuard 端点，否则启动时报错“没有配置任何入站”。`route.final` 必须引用一个出站或端点。
+
+## 一条连接经过哪些部分
+
+```text
+  应用
+   │
+   ▼
+ 入站 inbounds ─────────── 收下连接，得到目标（域名或 IP + 端口）
+   │
+   ▼
+ 路由 route.rules ──────── 从上往下逐条匹配，第一条命中的规则决定去向
+   │                       都没命中时用 route.final
+   ▼
+ 出站 outbounds ────────── 分组从成员里挑一个节点，节点连到目标
+   │
+   ▼
+  网络
+
+ DNS（dns）在旁边待命：应用发来的 DNS 查询、需要 IP 的路由规则、
+ 直连拨号、代理节点解析自己的服务器地址，都按同一张分流表选上游。
+```
+
+要点：
+
+- **去向只由路由规则决定。** 一条连接经过哪个出站，取决于它命中的规则。
+- **DNS 不是入站。** 应用发出的 DNS 查询是一条普通连接（通常发往 53 端口），由路由规则交给 DNS 模块回答。见 [规则动作 · hijack-dns](/zh/config/route/actions#action)。
+- **域名按需解析。** 仅凭域名即可决定去向的连接不在本地解析；交给代理节点的连接以域名发出，由远端解析。
+
+## 各部分靠 tag 互相引用
+
+入站、出站、DNS 服务器、规则集都有 `tag`，配置的其他位置按 tag 引用它们：
+
+```yaml
+dns:
+  servers:
+    - tag: local                # ← DNS 服务器的 tag
+      address: udp://223.5.5.5
+  final: local                  # 引用 DNS 服务器
+
+rule-sets:
+  - tag: private                # ← 规则集的 tag
+    inline: { ip-cidr: [10.0.0.0/8, 192.168.0.0/16] }
+
+outbounds:
+  - tag: direct                 # ← 出站的 tag
+    type: direct
+
+route:
+  rules:
+    - match: { rule-set: private }   # 引用规则集
+      outbound: direct               # 引用出站
+  final: direct
+```
+
+| 在哪里写 | 引用的是 |
+|---|---|
+| `route.rules[].outbound`、`route.final`、`route.global`、分组的 `members`、各处的 `detour` | 出站或端点的 tag |
+| `route.direct` | `type: direct` 的出站的 tag |
+| `match.inbound` | 入站的 tag（端点的 tag 也可以，表示对端主动发来的流量） |
+| `match.rule-set` | 规则集的 tag |
+| `dns.rules[].server`、`dns.final`、`server-resolver`、`resolve.server`、`tls.ech.resolver` | DNS 服务器的 tag |
+| `dns.rules[].match.outbound` | 节点的 tag（不能是分组） |
+
+引用与书写顺序无关：分组可以引用写在它之后的节点。引用不存在的 tag、tag 重名、引用成环，均在加载时报错。
+
+## 运行和排错
+
+桌面系统（Linux、macOS、Windows）上，以配置文件路径为参数运行命令行程序：
+
+```sh
+scepter config.yaml
+```
+
+省略路径时读取当前目录下的 `config.yaml`。日志级别由环境变量 `RUST_LOG` 控制，默认 `info`；`RUST_LOG=scepter=debug` 输出每条连接和每次 DNS 查询的细节。
+
+规则集的 `path` 相对于配置文件所在目录；远程规则集缓存在配置文件所在目录下的 `.scepter-cache/`。
+
+<Callout type="info">
+iPhone、iPad 上，内核运行在 App 的 Packet Tunnel 扩展中（托管模式），配置文件由 App 导入。托管模式要求配置中恰好有一个 `tun` 入站，`limits` 使用更小的默认值，见[资源上限](/zh/config/limits)。
+</Callout>
+
+配置有误时内核拒绝启动，并给出位置和原因。例如规则引用了未声明的出站：
+
+```text
+Error: 第 2 条路由规则
+
+Caused by:
+    出站 `proxy` 不存在
+```
+
+`Error` 后是出错位置，`Caused by` 下是原因；位置有多层时逐层列出。
+
+拼错的字段名、不生效的字段组合、可能出于笔误的空值都在加载时报错，不会被静默忽略。通用写法规则见[写法约定](/zh/config/syntax)。

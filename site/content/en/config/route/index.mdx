@@ -1,0 +1,195 @@
+---
+asIndexPage: true
+---
+
+import { Callout } from 'nextra/components'
+
+# Routing
+
+Routing decides what happens to each connection: it is handed to an outbound, answered as a DNS query, or rejected. Routing is configured under the top-level `route` key and consists of a rule list, `rules`, and a fallback outbound, `final`.
+
+## Structure
+
+```yaml
+route:
+  rules:                  # list of rules, default empty
+    - match: { ... }      # match conditions, required
+      outbound: proxy     # or action / override / sniff, see "Rule actions"
+  final: proxy            # outbound tag, required
+  default-mode: rule      # rule, global or direct, default rule
+  global: proxy           # outbound tag, defaults to final
+  direct: direct          # direct outbound tag, defaults to the first direct outbound
+```
+
+## How matching works
+
+A connection is compared against `rules` in the order they are written:
+
+```text
+connection: socks-in  tcp  www.example.cn:443
+
+ #1  match: { port: 53 }               port is not 53, no match
+ #2  match: { domain: [+.cn] }         match → outbound: direct, done
+ #3  …                                 not evaluated
+     final                             not used
+```
+
+- The first terminal rule that matches decides the result. Later rules are not evaluated.
+- If no rule matches, the connection goes to `final`.
+- A rule matches only when every condition in its `match` is satisfied. `match: {}` matches every connection. See [Match conditions](/en/config/route/match).
+
+### Terminal and modifier rules
+
+| Kind | Written as | When it matches |
+|---|---|---|
+| Terminal rule | `outbound`, or `action` (`hijack-dns`, `reject`) | The connection is handled as the rule says and matching stops |
+| Modifier rule | only `override` or `sniff` | The connection is modified and matching continues with the next rule |
+
+Modifier rules change the connection itself before it is routed: `override` replaces the destination address, and `sniff` reads a domain name from the first packet. Rules after a modifier see the modified connection:
+
+```yaml
+route:
+  rules:
+    - match: { inbound: forward-in }
+      override: 192.0.2.10:80       # destination becomes 192.0.2.10:80, matching continues
+    - match: { ip-cidr: 192.0.2.0/24 }
+      outbound: direct              # compared against the new destination: match
+  final: proxy
+```
+
+Fields and restrictions for each action are on [Rule actions](/en/config/route/actions).
+
+## When domains are resolved
+
+A connection whose destination is a domain name (a domain sent by a SOCKS5 client, or one recovered from a fake IP) is not resolved when routing starts. Routing resolves it only when it reaches the first condition that needs an IP address:
+
+- an `ip-cidr` condition;
+- a `rule-set` whose lists contain IP ranges, when none of their domain entries matched.
+
+A connection that matches before that point is not resolved locally. Domains sent to a proxy are passed through unchanged and resolved by the remote side; domains sent to a direct outbound are resolved by that outbound when it dials.
+
+Resolution follows these rules:
+
+- It is a query with `purpose: route`, and the upstream is chosen by the [DNS rules](/en/config/dns/rules).
+- Only the address families that appear in the condition are queried: if the condition has only IPv4 ranges, only the A record is requested.
+- The result is stored on the connection and reused by later rules. Each record type is queried at most once per routing pass.
+- If the name resolves to several IP addresses, the condition matches when any one of them is in range. A rule picks an outbound, not a specific IP address.
+- If resolution fails, conditions that need an IP address do not match, and matching continues with the next rule.
+- A direct outbound can reuse this result when it dials. See [Direct](/en/config/outbounds/direct).
+
+Deferring resolution does not change the result: every connection matches the same rule it would match if the name were resolved up front; only unnecessary queries are skipped. Where it does not change rule priority, placing domain-only rules before `ip-cidr` rules reduces local resolution.
+
+## Routing log
+
+The core writes one `info`-level log line per connection. The bracketed part at the end names the rule that decided the result:
+
+```text
+[socks-in] tcp 127.0.0.1:54483 => example.com:80 -> proxy/direct [#1 domain=+.example.com]
+[socks-in] tcp 127.0.0.1:54485 => www.example.net:80 ([203.0.113.10] @local) -> proxy/direct [final]
+[socks-in] tcp 127.0.0.1:54487 => 192.168.255.254:80 -> direct [#2 rule-set=private]
+```
+
+| Part | Meaning |
+|---|---|
+| `[socks-in]` | Inbound tag |
+| `-> proxy/direct` | Outbounds actually used: the group `proxy` selected `direct` |
+| `#1 domain=+.example.com` | Position of the rule in `rules` (starting at 1) and its conditions |
+| `final` | No rule matched |
+| `([203.0.113.10] @local)` | The destination was resolved during routing: the result and the DNS server used |
+
+The connection on the second line needed an IP address at rule 2 (the list `private` contains IP ranges), so it was resolved once, and in the end no rule matched.
+
+<Callout type="info">
+When a TUN inbound enables `system-dns`, queries sent to the interface's DNS address go straight to the DNS module. UDP queries bypass routing and produce no routing log line. TCP queries pass through a built-in hijack rule that the core inserts before all other rules; that rule appears in the log as `system-dns`. See [TUN](/en/config/inbounds/tun).
+</Callout>
+
+## Fields
+
+### rules
+
+**Type**: list of rules · **Default**: empty · **Required**: no
+
+Route rules, evaluated in the order written. Each rule has a `match` and at least one action (`outbound`, `action`, `override`, `sniff`). See [Match conditions](/en/config/route/match) and [Rule actions](/en/config/route/actions).
+
+### final
+
+**Type**: outbound tag · **Default**: none · **Required**: yes
+
+The outbound used when no rule matches. It can be a node, a group, or a WireGuard endpoint. Referring to an outbound that does not exist is a load error.
+
+### default-mode
+
+**Type**: `rule`, `global` or `direct` · **Default**: `rule` · **Required**: no
+
+The outbound mode at startup. A mode saved in the App takes precedence. See [Outbound mode](/en/config/route/mode).
+
+### global
+
+**Type**: outbound tag · **Default**: same as `final` · **Required**: no
+
+The outbound that receives ordinary traffic in global mode. It can be a group. See [Outbound mode](/en/config/route/mode).
+
+### direct
+
+**Type**: tag of a `type: direct` outbound · **Default**: the first direct outbound · **Required**: no
+
+The outbound that receives ordinary traffic in direct mode. It must be a direct outbound. If the config has no direct outbound, the core uses a built-in one named `/direct`. See [Outbound mode](/en/config/route/mode).
+
+## Examples
+
+### Domestic traffic direct, everything else through the proxy
+
+```yaml
+route:
+  rules:
+    - match: { port: 53 }
+      action: hijack-dns
+    - match: { rule-set: ads }
+      action: reject
+    - match: { rule-set: [private, cn] }
+      outbound: direct
+  final: proxy
+```
+
+The lists `private`, `cn` and `ads` are declared in [`rule-sets`](/en/config/rule-sets).
+
+### Only selected sites through the proxy
+
+```yaml
+route:
+  rules:
+    - match: { domain: [+.example.com, +.example.net] }
+      outbound: proxy
+  final: direct
+```
+
+### Everything from one inbound through the proxy
+
+```yaml
+route:
+  rules:
+    - match: { inbound: socks-in }
+      outbound: proxy
+  final: direct
+```
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `final: proxy`, `proxy` not declared | under ``route.final``: ``出站 `proxy` 不存在`` | Outbound `proxy` does not exist |
+| `global: proxy`, `proxy` not declared | ``route.global：出站 `proxy` 不存在`` | `route.global`: outbound `proxy` does not exist |
+| `direct: proxy`, `proxy` not declared | ``route.direct：出站 `proxy` 不存在`` | `route.direct`: outbound `proxy` does not exist |
+| `direct: proxy`, `proxy` is a group | ``route.direct：`proxy` 不是 direct 节点`` | `route.direct`: `proxy` is not a direct node |
+| Rule 2 has `outbound: proxy`, `proxy` not declared | under `第 2 条路由规则`: ``出站 `proxy` 不存在`` | Route rule 2: outbound `proxy` does not exist |
+
+Errors are printed in layers: the line after `Error` is the location, and the lines under `Caused by` give the reason:
+
+```text
+Error: 第 2 条路由规则
+
+Caused by:
+    出站 `proxy` 不存在
+```
+
+Here `第 2 条路由规则` means "route rule 2".

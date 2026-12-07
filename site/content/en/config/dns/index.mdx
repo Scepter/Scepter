@@ -1,0 +1,185 @@
+---
+asIndexPage: true
+---
+
+import { Callout } from 'nextra/components'
+
+# DNS
+
+`dns` is a top-level key of the config file. It decides which DNS server the core asks whenever a domain name has to be resolved to an IP address. It consists of a server list (`servers`), a set of DNS rules (`rules`), and a fallback server (`final`).
+
+## Structure
+
+```yaml
+dns:
+  servers: []               # list, required. DNS servers
+  rules: []                 # list, default empty. DNS rules
+  final: local              # DNS server tag, required. Used when no rule matches
+  reverse-mapping: false    # boolean, default false. Remember which domain a real IP came from
+```
+
+## When resolution happens
+
+A single connection can need a name resolved at up to four points:
+
+```text
+ App                        Scepter                                 Network
+   │ ① What is the IP of example.com?
+   │ ─────────────────────▶  answer with an IP (real or fake)
+   │
+   │ connect to that IP or domain
+   │ ─────────────────────▶  routing: pick an outbound
+   │                           rules that only look at domains → no lookup
+   │                           first rule that needs an IP → lookup   ← ②
+   │
+   │                         outbound:
+   │                           direct → resolve the target             ← ③
+   │                           proxy  → resolve the proxy server       ← ④
+   │                                    target domain is resolved remotely
+```
+
+Every lookup carries a **query purpose** (`purpose`) that identifies who is asking:
+
+| Point | `purpose` | Asked by |
+|---|---|---|
+| ① | `client` | A DNS query sent by an application |
+| ② | `route` | A route rule that needs an IP (`ip-cidr`, or a rule set that contains networks) |
+| ③ | `dial` | A direct outbound or WireGuard endpoint that is about to connect to a domain target |
+| ④ | `node` | A proxy node or WireGuard endpoint whose server address is a domain name |
+
+Not every point occurs for every connection:
+
+- With fake IPs, ① does not perform a real lookup.
+- If routing reaches a decision before any rule needs an IP, ② does not occur.
+- When the connection goes to a proxy node, the target domain is resolved by the remote server and ③ does not occur.
+
+## One table of DNS rules
+
+All four purposes share one table, `dns.rules`. Rules are evaluated top to bottom; the first rule that matches selects the server, and `dns.final` is used when none matches. Rules can distinguish queries by purpose, inbound, dialing node, domain and record type; see [DNS rules](/en/config/dns/rules).
+
+Because routing (②) and direct dialing (③) consult the same table, both can use the same answer from the same server. This prevents the IP that a rule was evaluated against from differing from the IP that is actually dialed. Whether a direct outbound reuses the answer obtained during routing is controlled by `resolve.reuse`; see [Direct](/en/config/outbounds/direct).
+
+The outbound mode (rule, global, direct) does not affect server selection. To send a server's queries through a proxy, set `detour` on that server; see [DNS servers](/en/config/dns/servers#detour).
+
+## How queries reach the DNS module
+
+DNS is not an inbound type. Queries from applications enter the DNS module through three entry points:
+
+| Query sent to | Handling |
+|---|---|
+| The DNS address of a TUN interface (TUN with `system-dns` enabled) | Passed straight to the DNS module |
+| Port 53 on any other address (hard-coded resolvers, queries sent over SOCKS5) | Passed to the DNS module by a route rule with `action: hijack-dns` |
+| The listen address of a `direct` inbound | Passed to the DNS module by an `action: hijack-dns` rule that selects the inbound with `inbound` |
+
+```yaml
+route:
+  rules:
+    - match: { inbound: dns-in }
+      action: hijack-dns
+    - match: { port: 53 }
+      action: hijack-dns
+```
+
+Once a query is in the DNS module, only `dns.rules` decides how it is answered; the entry point does not matter. To treat inbounds differently, use the `inbound` condition in the DNS rules. See [Rule actions](/en/config/route/actions#action) for `hijack-dns` and [TUN](/en/config/inbounds/tun) for `system-dns`.
+
+## Fields
+
+### servers
+
+**Type**: list · **Default**: none · **Required**: yes
+
+The DNS servers that can be used. Listing a server only declares it; `rules` and `final` decide when it is used. Fields of each entry are described in [DNS servers](/en/config/dns/servers).
+
+### rules
+
+**Type**: list · **Default**: empty · **Required**: no
+
+The DNS rules. Each entry consists of match conditions (`match`) and a server (`server`); see [DNS rules](/en/config/dns/rules).
+
+### final
+
+**Type**: DNS server tag · **Default**: none · **Required**: yes
+
+The server used when no rule matches. It cannot be a [fake IP server](/en/config/dns/fake-ip), because the core's own lookups (②③④) can fall through to it.
+
+### reverse-mapping
+
+**Type**: boolean · **Default**: `false` · **Required**: no
+
+When `true`, the core remembers which domain each real IP in an application's answer belongs to. A connection to that IP is then matched against the domain conditions of route rules using the remembered domain. See [Fake IP and reverse mapping](/en/config/dns/fake-ip#reverse-mapping).
+
+## Examples
+
+### Split domestic and foreign lookups
+
+Domestic domains, LAN domains and direct dialing use a domestic DNS server reached directly; everything else uses a foreign DNS server reached through the proxy. Applications send queries to `127.0.0.1:15353`.
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+    - tag: remote
+      address: https://1.1.1.1/dns-query
+      detour: proxy
+  rules:
+    - match: { rule-set: private }
+      server: local
+    - match: { purpose: node }
+      server: local
+    - match: { domain: [+.cn, +.qq.com, +.baidu.com] }
+      server: local
+    - match: { purpose: dial, outbound: direct }
+      server: local
+  final: remote
+
+rule-sets:
+  - tag: private
+    inline:
+      domain: [+.lan, +.local]
+      ip-cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+  - tag: dns-in
+    type: direct
+    listen: 127.0.0.1:15353
+
+outbounds:
+  - tag: direct
+    type: direct
+  - tag: hk
+    type: socks
+    server: hk.example.com:1080
+  - tag: proxy
+    type: selector
+    members: [hk, direct]
+
+route:
+  rules:
+    - match: { inbound: dns-in }
+      action: hijack-dns
+    - match: { port: 53 }
+      action: hijack-dns
+    - match: { domain: [+.cn, +.qq.com, +.baidu.com] }
+      outbound: direct
+    - match: { rule-set: private }
+      outbound: direct
+  final: proxy
+```
+
+What each rule does:
+
+| Rule | Effect |
+|---|---|
+| `rule-set: private` | LAN domains use `local`. It comes first so that it takes precedence |
+| `purpose: node` | Proxy nodes resolve their own addresses with `local`. Without it, `hk.example.com` falls through to `final: remote`, whose queries go through `hk`: a dial dependency loop, which fails to load. See [DNS rules](/en/config/dns/rules#dial-dependency-loops) |
+| `domain: [...]` | Domestic domains use `local`, for every purpose |
+| `purpose: dial, outbound: direct` | When the direct outbound dials, any remaining domain also uses `local` |
+| `final: remote` | All other queries, mostly applications asking for foreign domains, use `remote` |
+
+<Callout type="info">
+Queries to `remote` are sent through `proxy`, so lookups of foreign domains never touch the local network. When `proxy` is a group, each query follows the member that the group currently selects.
+</Callout>

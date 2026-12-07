@@ -1,0 +1,165 @@
+import { Callout } from 'nextra/components'
+
+# Limits
+
+`limits` sets upper bounds on the resources the core uses: concurrent connections, UDP sessions, cache entries and queued data. It is a top-level key shared by the whole core, not set per inbound. Every field is optional.
+
+## Structure
+
+```yaml
+limits:
+  tcp-connections: 1024      # positive integer, default 1024 (iOS 192)
+  udp-mappings: 1024         # positive integer, default 1024 (iOS 512)
+  udp-flows: 4096            # positive integer, default unlimited (iOS 2048)
+  udp-channels: 2048         # positive integer, default 2048 (iOS 768)
+  udp-timeout: 5m            # duration, 2m–24h, default 5m (iOS 2m)
+  udp-buffer: 8MiB           # size, at least 64KiB, default 8MiB (iOS 1MiB)
+  dns-cache: 4096            # positive integer, default 4096 (iOS 512)
+  dns-inflight: 128          # positive integer, default 128 (iOS 32)
+  fake-ip: 16384             # positive integer, at most 1048576, default 16384 (iOS 4096)
+  reverse-mapping: 4096      # positive integer, default 4096 (iOS 1024)
+  probes: 4                  # positive integer, default 4 (iOS 2)
+  quic-window: 16MiB         # size, at least 256KiB, default 16MiB (iOS 4MiB)
+```
+
+## Defaults
+
+There are two sets of defaults, chosen by the environment. Each field that the config omits takes the default for that environment:
+
+| Environment | Defaults |
+|---|---|
+| Desktop command line (Linux, macOS, Windows) | The first value in each comment above |
+| iOS (hosted mode: the core runs in the app's Packet Tunnel extension, whose process memory limit is about 50 MB) | The "iOS" value in parentheses |
+
+Limits cap counts only. Unused capacity takes no memory.
+
+## Fields
+
+### tcp-connections
+
+**Type**: positive integer · **Default**: `1024`, iOS `192` · **Required**: no
+
+Maximum number of TCP connections handled at once across all inbounds, including connections captured by TUN and the control connections of SOCKS5 UDP associations. At the limit, new connections are closed immediately. On iOS each connection uses about 20 KiB of memory.
+
+### udp-mappings
+
+**Type**: positive integer · **Default**: `1024`, iOS `512` · **Required**: no
+
+Maximum number of UDP mappings. Each client source address (such as `192.168.1.5:50000`) has one mapping. At the limit, packets from new sources are dropped; existing mappings are not affected.
+
+### udp-flows
+
+**Type**: positive integer · **Default**: unlimited, iOS `2048` · **Required**: no
+
+Maximum number of UDP flows (the packets from one source to one destination) across all mappings. At the limit, expired flows are removed first; if there is still no room, packets to new destinations are dropped and existing flows are not affected. Each mapping also has a fixed limit of 1024 flows.
+
+### udp-channels
+
+**Type**: positive integer · **Default**: `2048`, iOS `768` · **Required**: no
+
+Maximum number of UDP channels across all mappings. A channel is a socket that actually sends and receives packets. A mapping has one shared channel for each outbound node it uses. A flow whose destination was rewritten (a fake IP mapped back to a domain, or an `override` rule) gets a dedicated channel, with at most 64 dedicated channels per mapping. At the limit, packets of flows that need a new channel are dropped; existing channels are not affected. Switching groups, `load-balance`, and fake IPs under TUN all increase the channel count.
+
+### udp-timeout
+
+**Type**: duration, `2m` to `24h` · **Default**: `5m`, iOS `2m` · **Required**: no
+
+Idle timeout of a UDP mapping: the mapping ends when the client sends no packet for this long. A flow idle for the same time is routed again when its next packet arrives. SOCKS5 UDP associations use the same timeout.
+
+Only packets sent by the client reset the timer; received packets do not. Applications that only receive will be disconnected after the timeout. The `2m` minimum comes from RFC 4787.
+
+### udp-buffer
+
+**Type**: size, at least `64KiB` · **Default**: `8MiB`, iOS `1MiB` · **Required**: no
+
+Maximum total bytes of queued UDP packets (not yet sent, or not yet delivered to the inbound). Packets arriving beyond the limit are dropped.
+
+### dns-cache
+
+**Type**: positive integer · **Default**: `4096`, iOS `512` · **Required**: no
+
+Maximum number of DNS cache entries. One entry holds the answer for one combination of DNS server, name and record type.
+
+### dns-inflight
+
+**Type**: positive integer · **Default**: `128`, iOS `32` · **Required**: no
+
+Maximum number of DNS queries sent upstream and waiting for an answer. A and AAAA count separately. At the limit, new queries wait in a queue.
+
+### fake-ip
+
+**Type**: positive integer, at most `1048576` · **Default**: `16384`, iOS `4096` · **Required**: no
+
+Maximum number of entries in the fake IP table, one per domain (A and AAAA share an entry). At the limit, the least recently used entry is reclaimed. The effective limit never exceeds the number of addresses the pool can assign. See [Fake IP and reverse mapping](/en/config/dns/fake-ip).
+
+### reverse-mapping
+
+**Type**: positive integer · **Default**: `4096`, iOS `1024` · **Required**: no
+
+Maximum number of IPs in the reverse mapping table. At the limit, the oldest entry is evicted. Used only when `dns.reverse-mapping: true`. See [Fake IP and reverse mapping](/en/config/dns/fake-ip).
+
+### probes
+
+**Type**: positive integer · **Default**: `4`, iOS `2` · **Required**: no
+
+Maximum number of group health checks running at once. Each check is one HTTP request through a node; extra checks wait in a queue. See [Groups](/en/config/outbounds/groups).
+
+### quic-window
+
+**Type**: size, at least `256KiB` · **Default**: `16MiB`, iOS `4MiB` · **Required**: no
+
+Per QUIC connection (Hysteria 2), the maximum amount of received data not yet read by the application; the same bound applies to unacknowledged sent data. A single stream gets a quarter of it. Peak throughput of one connection is about the window divided by the round-trip time: `4MiB` at a 100 ms round trip is about 300 Mbit/s.
+
+## Examples
+
+### LAN gateway
+
+When many devices share one core, raise the connection and UDP session limits:
+
+```yaml
+limits:
+  tcp-connections: 4096
+  udp-mappings: 2048
+  udp-channels: 4096
+```
+
+### Receive-only UDP applications
+
+Lengthen the UDP idle timeout so that applications that only receive data are disconnected less often:
+
+```yaml
+limits:
+  udp-timeout: 30m
+```
+
+## Notes
+
+### UDP mappings, flows and channels
+
+UDP has no connections, so the core tracks UDP traffic in three layers, limited by `udp-mappings`, `udp-flows` and `udp-channels` respectively:
+
+```text
+mapping    one per client source address             udp-mappings
+ ├ flow    one per destination of that source;       udp-flows
+ │         its first packet decides the outbound
+ └ channel one per outbound the source uses;         udp-channels
+           the socket that sends and receives
+```
+
+Flows from the same source through the same node share one channel, so they appear to the outside as one address. The exception is a flow whose destination was rewritten (a fake IP mapped back to a domain, or an `override` rule): it gets a dedicated channel so that reply packets can be reported as coming from the client's original destination.
+
+<Callout type="info">
+At a limit, the core drops new connections or new packets; existing connections and sessions continue. Symptoms are new connections closing immediately or some UDP requests getting no reply.
+</Callout>
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `tcp-connections: 0` | `limits.tcp-connections 不能是 0` | Cannot be 0 (same for every count field) |
+| `udp-timeout: 300` | ``时长 `300` 要写成 30s、5m、1h 这样`` | A duration needs a unit, like 30s, 5m, 1h |
+| `udp-timeout: 1m` | `limits.udp-timeout 不能少于 2m（RFC 4787 REQ-5）` | Must be at least 2m |
+| `udp-buffer: 8MB` | ``大小 `8MB` 要写成 512KiB、8MiB 这样`` | A size needs a binary unit, like 512KiB, 8MiB |
+| `udp-buffer: 32KiB` | `limits.udp-buffer 至少要 64KiB，否则大的 UDP 包永远排不进去` | Must be at least 64KiB, or large UDP packets can never be queued |
+| `quic-window: 128KiB` | `limits.quic-window 至少要 256KiB` | Must be at least 256KiB |
+| `fake-ip: 2000000` | `limits.fake-ip 最多 1048576` | At most 1048576 |
+| `dns-cache: null` | `不能写成 null，不要这一项就别写` | Cannot be null; omit the field instead |

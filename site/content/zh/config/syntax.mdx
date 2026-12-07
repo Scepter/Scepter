@@ -1,0 +1,113 @@
+import { Callout } from 'nextra/components'
+
+# 写法约定
+
+整个配置文件通用的写法规则：字段名、列表、空值、时长与大小的单位、地址、机密字段、tag。各配置页不再重复这些规则。
+
+## 字段名
+
+字段名一律为小写字母加短横线（kebab-case）：`auto-route`、`server-resolver`、`domain-keyword`。`auto_route`、`autoRoute` 视为未知字段。
+
+## 未知字段
+
+配置的每一层只接受已定义的字段。未知字段（包括拼写错误）导致加载失败，报错指出字段名和位置：
+
+```text
+Error: 配置格式错误
+
+Caused by:
+    inbounds: unknown field `users`, expected `tag` or `listen` at line 7 column 3
+```
+
+格式错误附带配置文件的行号和列号。
+
+## 单值与列表
+
+接受列表的字段，只有一个值时可以省略列表：
+
+```yaml
+match: { port: 53 }          # 和 port: [53] 一样
+match: { port: [80, 443] }
+```
+
+适用于路由规则和 DNS 分流表的匹配条件、TUN 的 `address` 与 `route-exclude`、WireGuard 的 `address` 与 `allowed-ips` 等字段；各页的字段词条注明“一个或多个”。
+
+匹配条件写成空列表 `[]` 等同于不写，即不限制。空列表可能被误读为“全部禁止”的字段不接受 `[]`，例如嗅探的 `protocol`、TLS 的 `alpn`、WireGuard 准入规则的各项；这些字段的词条注明“非空”。
+
+## 空值（null）
+
+可选字段不写即取默认值。空值会改变含义的可选字段，例如节点、DNS 服务器、端点的 `detour`，节点和 DNS 服务器的 `tls`，`limits` 的各项，**不接受 `null`**（包括 `~` 和冒号后留空）：
+
+```yaml
+detour: null   # 报错：不能写成 null，不要这一项就别写
+```
+
+原因：若 `detour: null` 被当作未写，原本经代理的连接会变为直连，且不易察觉。
+
+## 时长
+
+时长写作**整数加单位**：
+
+| 单位 | 例子 |
+|---|---|
+| `ms` 毫秒 | `300ms` |
+| `s` 秒 | `30s` |
+| `m` 分 | `5m` |
+| `h` 小时 | `24h` |
+
+不接受小数（`1.5s`）和组合（`1h30m`），改用更小的单位：`1500ms`、`90m`。不带单位的数字导致加载失败。
+
+接受 `ms` 的字段：分组的 `interval`、`timeout`、`idle`、`tolerance`，嗅探的 `timeout`，规则集的 `interval`。其余时长字段（`limits.udp-timeout`、Hysteria 2 的 `hop-interval`、WireGuard 的 `keepalive`）的最小单位为 `s`。
+
+## 大小
+
+字节数写作**整数加二进制单位** `KiB`、`MiB`、`GiB`：`512KiB`、`8MiB`。不接受 `8MB`、`8M` 和不带单位的数字。用于 `limits.udp-buffer`、`limits.quic-window`。
+
+## 带宽
+
+用于 Hysteria 2 的 `up`、`down`。单位为**比特每秒**：`bps`、`kbps`、`mbps`、`gbps`、`tbps`，十进制换算（`1 mbps` = 1 000 000 bit/s）。单位不区分大小写，数字与单位之间可有空格：`50 mbps`、`1gbps`。不接受不带单位的数字。
+
+## 地址
+
+| 写法 | 例子 | 用在 |
+|---|---|---|
+| `IP:端口` | `127.0.0.1:1080`、`'[::1]:1080'` | 入站的 `listen` |
+| `主机:端口` | `hk.example.com:443`、`192.0.2.10:443`、`'[2001:db8::10]:443'` | 节点的 `server`、`override` |
+| 网段 | `10.0.0.0/8`、`'2001:db8::/32'` | `ip-cidr`、TUN 的 `address`、`allowed-ips` 等 |
+
+IPv6 地址带端口时加方括号。节点的 `server` 等远端地址端口不能为 0；入站 `listen` 的端口为 0 时由系统分配。
+
+<Callout type="warning">
+以 `[`、`*`、`:` 开头的值在 YAML 中有特殊含义，须加引号：`'[::1]:1080'`、`'*.example.com'`、`'::/0'`。建议 IPv6 地址和通配符一律加单引号。
+</Callout>
+
+## 机密字段
+
+Trojan 和 Hysteria 2 的 `password`、Hysteria 2 的 `obfs.password`、WireGuard 的 `private-key` 与 `pre-shared-key`、WebSocket 的 `headers` 值只接受字符串。纯数字须加引号：
+
+```yaml
+password: "12345678"   # 不加引号的 12345678 会被当成数字，加载时报错
+```
+
+类型错误的报错不包含字段的值，避免机密进入日志。
+
+## tag
+
+`tag` 是一项配置的名字，供其他位置引用（见[配置概览](/zh/config#各部分靠-tag-互相引用)）。
+
+- 同类内不能重名。入站、出站、DNS 服务器、规则集是各自独立的名字空间，出站和 DNS 服务器可以同名。
+- WireGuard 端点同时是入站和出站，它的 tag 不能和任何入站、出站重名。
+- 出站和端点的 tag 不能包含 `/` 和 NUL 字符。
+- DNS 服务器不能叫 `policy`，这个名字留给直连出站的 `resolve.server`。
+- 规则集的 tag 不能是空的，不能有空白、控制字符和 `/`。
+
+`geosite:cn` 这类名字是普通的 tag，没有特殊含义，使用前须在 `rule-sets` 中声明。
+
+## 加载检查
+
+配置分两步检查，任一步失败则不启动：
+
+1. **格式**：字段名、类型、单位。报错以“配置格式错误”开头，附行号和列号。
+2. **语义**：引用的 tag 是否存在、字段组合是否有效、依赖是否成环、取值是否在范围内。报错指出所在的入站、出站或第几条规则。
+
+不妨碍运行但多半出于疏忽的配置（例如配置了假 IP，却没有 TUN 入站开启 `auto-route`）在日志中给出警告，内核照常启动。

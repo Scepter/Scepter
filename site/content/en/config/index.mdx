@@ -1,0 +1,141 @@
+import { Callout } from 'nextra/components'
+
+# Configuration overview
+
+A single YAML config file controls everything Scepter does: where traffic comes in, how it is routed, which outbound carries it, and which server answers DNS queries. This page describes the overall structure of the file and how its parts relate.
+
+## Minimal config
+
+The following config listens on a local SOCKS5 port and connects every request directly to its destination:
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: direct
+    type: direct
+
+route:
+  final: direct
+```
+
+Point an application's SOCKS5 proxy at `127.0.0.1:1080` and its traffic goes through Scepter. This config does no routing, but it contains every required part. For complete configs with proxy nodes and routing rules, see [Complete examples](/en/config/examples).
+
+## File structure
+
+The config file has seven top-level keys. The first four are required:
+
+| Key | Required | Purpose |
+|---|---|---|
+| `dns` | Yes | Which DNS servers exist and which one answers each name. See [DNS](/en/config/dns) |
+| `inbounds` | Yes | Where traffic enters: SOCKS5 ports, a TUN interface. See [Inbounds](/en/config/inbounds) |
+| `outbounds` | Yes | Where traffic leaves: direct, proxy nodes, and groups that pick one of several nodes. See [Outbounds](/en/config/outbounds) |
+| `route` | Yes | Which outbound each connection uses. See [Routing](/en/config/route) |
+| `endpoints` | No | Endpoints that both send and receive traffic, such as WireGuard. See [Endpoints](/en/config/endpoints) |
+| `rule-sets` | No | Named lists of domains and IP ranges, referenced by route rules and DNS rules. See [Rule sets](/en/config/rule-sets) |
+| `limits` | No | Resource limits such as connection counts and cache sizes. Defaults apply when omitted. See [Limits](/en/config/limits) |
+
+None of the four required keys can be omitted. At least one entry point for traffic must exist: an inbound in `inbounds`, or a WireGuard endpoint that accepts peer-initiated traffic. Otherwise startup fails with `没有配置任何入站` ("no inbound configured"). `route.final` must reference an outbound or an endpoint.
+
+## Path of a connection
+
+```text
+  application
+   │
+   ▼
+ inbound (inbounds) ───── accepts the connection and learns its target
+   │                      (domain or IP, plus port)
+   ▼
+ routing (route.rules) ── rules are tried top to bottom; the first match
+   │                      decides; route.final applies when none match
+   ▼
+ outbound (outbounds) ─── a group picks one member node; the node
+   │                      connects to the target
+   ▼
+  network
+
+ DNS (dns) serves every lookup on the side: queries sent by applications,
+ rules that need an IP, direct dials, and proxy nodes resolving their own
+ server address all select an upstream through the same DNS rules.
+```
+
+Key points:
+
+- **Only route rules decide where a connection goes.** The outbound a connection uses depends on the rule it matches.
+- **DNS is not an inbound.** A DNS query sent by an application is an ordinary connection (usually to port 53). A route rule hands it to the DNS module. See [Rule actions · action](/en/config/route/actions#action).
+- **Names are resolved only when needed.** Connections whose destination can be decided from the domain alone are not resolved locally. Connections handed to a proxy node are sent by domain name and resolved by the remote side.
+
+## Components refer to each other by tag
+
+Inbounds, outbounds, DNS servers and rule sets each have a `tag`. Other parts of the config refer to them by tag:
+
+```yaml
+dns:
+  servers:
+    - tag: local                # ← tag of a DNS server
+      address: udp://223.5.5.5
+  final: local                  # refers to the DNS server
+
+rule-sets:
+  - tag: private                # ← tag of a rule set
+    inline: { ip-cidr: [10.0.0.0/8, 192.168.0.0/16] }
+
+outbounds:
+  - tag: direct                 # ← tag of an outbound
+    type: direct
+
+route:
+  rules:
+    - match: { rule-set: private }   # refers to the rule set
+      outbound: direct               # refers to the outbound
+  final: direct
+```
+
+| Field | Refers to |
+|---|---|
+| `route.rules[].outbound`, `route.final`, `route.global`, group `members`, every `detour` | Tag of an outbound or endpoint |
+| `route.direct` | Tag of a `type: direct` outbound |
+| `match.inbound` | Tag of an inbound (an endpoint tag also works and matches peer-initiated traffic) |
+| `match.rule-set` | Tag of a rule set |
+| `dns.rules[].server`, `dns.final`, `server-resolver`, `resolve.server`, `tls.ech.resolver` | Tag of a DNS server |
+| `dns.rules[].match.outbound` | Tag of a node (not a group) |
+
+References do not depend on order: a group can refer to a node defined after it. A reference to a missing tag, a duplicate tag, or a reference cycle fails at load time.
+
+## Running and troubleshooting
+
+On desktop systems (Linux, macOS, Windows), run the command-line program with the config path as its argument:
+
+```sh
+scepter config.yaml
+```
+
+Without an argument it reads `config.yaml` in the current directory. The `RUST_LOG` environment variable sets the log level; the default is `info`. `RUST_LOG=scepter=debug` logs every connection and every DNS query.
+
+A rule set's `path` is relative to the directory of the config file. Remote rule sets are cached in `.scepter-cache/` in the same directory.
+
+<Callout type="info">
+On iPhone and iPad, the core runs inside the app's Packet Tunnel extension (hosted mode) and the app imports the config file. Hosted mode requires exactly one `tun` inbound and uses smaller `limits` defaults. See [Limits](/en/config/limits).
+</Callout>
+
+If the config is invalid, the core refuses to start and reports where and why. For example, a rule that references an undeclared outbound:
+
+```text
+Error: 第 2 条路由规则
+
+Caused by:
+    出站 `proxy` 不存在
+```
+
+Error messages are currently in Chinese. Here, `Error` gives the location ("route rule 2") and `Caused by` gives the reason ("outbound `proxy` does not exist"). Nested locations are listed one per line.
+
+Misspelled field names, field combinations that would have no effect, and empty values that are probably typos all fail at load time instead of being ignored. For the general syntax rules, see [Syntax](/en/config/syntax).

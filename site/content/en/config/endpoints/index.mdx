@@ -1,0 +1,55 @@
+---
+asIndexPage: true
+---
+
+import { Callout } from 'nextra/components'
+
+# Endpoints
+
+An endpoint sends and receives layer 3 (IP) traffic and has its own inner IP address, like a host attached to another network. Endpoints go in the top-level `endpoints` key. There is one kind of endpoint: [WireGuard](/en/config/endpoints/wireguard).
+
+## Endpoints and regular outbounds
+
+| | Regular outbounds (`direct`, `socks`, `trojan`, `hysteria2`) | Endpoints |
+|---|---|---|
+| Unit of work | Connections: connects to the destination on behalf of the client | IP packets: sent and received on a virtual network |
+| Address | None | Its own inner address, such as `10.77.0.2` |
+| Who initiates | This side only | This side; the peer as well, once admitted by `accept` |
+
+## Declaring an endpoint
+
+```yaml
+endpoints:
+  - tag: office-wg
+    type: wireguard
+    address: 10.77.0.2/32
+    private-key: "<base64 private key>"
+    peers:
+      - server: wg.example.net:51820
+        public-key: "<base64 public key>"
+        allowed-ips: 10.77.0.0/24
+
+route:
+  rules:
+    - match: { ip-cidr: 10.77.0.0/24 }
+      outbound: office-wg
+  final: direct
+```
+
+## The tag is both an outbound and an inbound
+
+An endpoint's tag names an outbound and an inbound at the same time.
+
+**As an outbound**, it works like a regular node and can appear in:
+
+- a route rule's `outbound`, `route.final` and `route.global`;
+- a group's `members`;
+- the `detour` of a proxy node, a DNS server or a remote rule set.
+
+The exception is `route.direct`, which accepts only outbounds with `type: direct`.
+
+**As an inbound**: connections that the peer opens and that pass `accept` enter routing with the endpoint's tag as their inbound, so `match: { inbound: office-wg }` selects them. A common pattern is to forward them to a local service with `override`; see [WireGuard · Let the peer reach a local service](/en/config/endpoints/wireguard#let-the-peer-reach-a-local-service).
+
+<Callout type="warning">
+An endpoint's tag cannot be the same as any inbound or outbound tag.
+</Callout>

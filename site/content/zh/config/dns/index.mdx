@@ -1,0 +1,185 @@
+---
+asIndexPage: true
+---
+
+import { Callout } from 'nextra/components'
+
+# DNS
+
+`dns` 是配置文件的顶层键，决定内核每次需要把域名解析成 IP 时向哪台 DNS 服务器查询。它由服务器列表 `servers`、分流表 `rules` 和兜底服务器 `final` 组成。
+
+## 结构
+
+```yaml
+dns:
+  servers: []               # 列表，必填。DNS 服务器
+  rules: []                 # 列表，默认空。分流表
+  final: local              # DNS 服务器的 tag，必填。所有规则都未命中时使用
+  reverse-mapping: false    # 布尔，默认 false。记录真实 IP 与域名的对应关系
+```
+
+## 解析的四个时机
+
+一条连接从建立到连上目标，最多在四个时机需要解析域名：
+
+```text
+ 应用                       Scepter                                 网络
+   │ ① 查询 example.com 的 IP
+   │ ─────────────────────▶  返回 IP（真实 IP 或假 IP）
+   │
+   │ 连接这个 IP 或域名
+   │ ─────────────────────▶  路由：选择出站
+   │                           规则只看域名 → 不解析
+   │                           遇到需要 IP 的规则 → 解析     ← ②
+   │
+   │                         出站：
+   │                           直连 → 解析目标的 IP          ← ③
+   │                           代理 → 解析代理服务器的地址    ← ④
+   │                                  目标域名交给远端解析
+```
+
+每次解析都带有**查询用途**（`purpose`），标明发起方：
+
+| 时机 | `purpose` | 发起方 |
+|---|---|---|
+| ① | `client` | 应用发来的 DNS 查询 |
+| ② | `route` | 需要 IP 的路由规则（`ip-cidr`、含网段的规则集） |
+| ③ | `dial` | 直连出站或 WireGuard 端点连接域名目标前，解析目标的 IP |
+| ④ | `node` | 代理节点或 WireGuard 端点的服务器地址是域名，连接前解析它 |
+
+四个时机不一定都发生：
+
+- 使用假 IP 时，① 不做真实解析。
+- 路由在遇到需要 IP 的规则之前已经命中，② 不发生。
+- 连接交给代理节点时，目标域名由远端解析，③ 不发生。
+
+## 一张分流表
+
+四种用途共用同一张分流表 `dns.rules`。分流表从上往下匹配，第一条命中的规则决定使用哪台服务器；都未命中时使用 `dns.final`。规则可以按用途、发起查询的入站、正在拨号的节点、域名、记录类型区分，见[分流表](/zh/config/dns/rules)。
+
+路由判断（②）和直连拨号（③）查同一张表，因此两者可以使用同一台服务器的同一次解析结果，避免路由判断时的 IP 与实际连接的 IP 不一致。直连出站是否复用路由阶段的结果由 `resolve.reuse` 决定，见[直连](/zh/config/outbounds/direct)。
+
+出站模式（规则、全局、直连）不影响服务器的选择。需要某台服务器的查询经代理发出时，在该服务器上写 `detour`，见 [DNS 服务器](/zh/config/dns/servers#detour)。
+
+## 查询的入口
+
+DNS 不是一种入站。应用发出的 DNS 查询经由以下三种入口进入 DNS 模块：
+
+| 查询的目标 | 处理方式 |
+|---|---|
+| TUN 网卡的 DNS 地址（TUN 开启 `system-dns`） | 直接交给 DNS 模块 |
+| 其他地址的 53 端口（应用写死的 DNS 地址、经 SOCKS5 发出的查询） | 由 `action: hijack-dns` 的路由规则交给 DNS 模块 |
+| `direct` 入站的监听地址 | 由 `action: hijack-dns` 的路由规则交给 DNS 模块，用 `inbound` 条件选中该入站 |
+
+```yaml
+route:
+  rules:
+    - match: { inbound: dns-in }
+      action: hijack-dns
+    - match: { port: 53 }
+      action: hijack-dns
+```
+
+查询进入 DNS 模块后，回答方式只由 `dns.rules` 决定，与入口无关。不同入站需要不同行为时，在分流表中使用 `inbound` 条件。`hijack-dns` 见[规则动作](/zh/config/route/actions#action)，`system-dns` 见 [TUN](/zh/config/inbounds/tun)。
+
+## 字段
+
+### servers
+
+**类型**：列表　**默认**：无　**必填**：是
+
+可用的 DNS 服务器。列在这里的服务器只是被声明，由 `rules` 和 `final` 决定何时使用。每一项的字段见 [DNS 服务器](/zh/config/dns/servers)。
+
+### rules
+
+**类型**：列表　**默认**：空　**必填**：否
+
+分流表。每一项由匹配条件 `match` 和服务器 `server` 组成，见[分流表](/zh/config/dns/rules)。
+
+### final
+
+**类型**：DNS 服务器的 `tag`　**默认**：无　**必填**：是
+
+所有规则都未命中时使用的服务器。不能是[假 IP 服务器](/zh/config/dns/fake-ip)，因为内核自己的解析（②③④）也可能落到它。
+
+### reverse-mapping
+
+**类型**：布尔　**默认**：`false`　**必填**：否
+
+为 `true` 时，记录应用查询得到的真实 IP 与域名的对应关系；连接目标是这个 IP 时，用对应的域名匹配路由规则的域名条件。见[假 IP 与反查](/zh/config/dns/fake-ip#reverse-mapping)。
+
+## 示例
+
+### 国内外分流
+
+国内域名、局域网域名和直连拨号使用直连的国内 DNS，其余查询使用经代理的境外 DNS。应用的查询从 `127.0.0.1:15353` 进入。
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+    - tag: remote
+      address: https://1.1.1.1/dns-query
+      detour: proxy
+  rules:
+    - match: { rule-set: private }
+      server: local
+    - match: { purpose: node }
+      server: local
+    - match: { domain: [+.cn, +.qq.com, +.baidu.com] }
+      server: local
+    - match: { purpose: dial, outbound: direct }
+      server: local
+  final: remote
+
+rule-sets:
+  - tag: private
+    inline:
+      domain: [+.lan, +.local]
+      ip-cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+  - tag: dns-in
+    type: direct
+    listen: 127.0.0.1:15353
+
+outbounds:
+  - tag: direct
+    type: direct
+  - tag: hk
+    type: socks
+    server: hk.example.com:1080
+  - tag: proxy
+    type: selector
+    members: [hk, direct]
+
+route:
+  rules:
+    - match: { inbound: dns-in }
+      action: hijack-dns
+    - match: { port: 53 }
+      action: hijack-dns
+    - match: { domain: [+.cn, +.qq.com, +.baidu.com] }
+      outbound: direct
+    - match: { rule-set: private }
+      outbound: direct
+  final: proxy
+```
+
+各条规则的作用：
+
+| 规则 | 作用 |
+|---|---|
+| `rule-set: private` | 局域网域名使用 `local`。排在最前，优先于其他规则 |
+| `purpose: node` | 代理节点解析自己的地址时使用 `local`。缺少这一条时，`hk.example.com` 落到 `final: remote`，而 `remote` 的查询经过 `hk`，构成拨号依赖环，加载时报错，见[分流表](/zh/config/dns/rules#拨号依赖环) |
+| `domain: [...]` | 国内域名使用 `local`，对所有用途生效 |
+| `purpose: dial, outbound: direct` | 直连出站拨号时，其余域名也使用 `local` |
+| `final: remote` | 其余查询（主要是应用对境外域名的查询）使用 `remote` |
+
+<Callout type="info">
+`remote` 的查询经 `proxy` 发出，因此境外域名的查询不经过本地网络。`proxy` 是分组时，查询跟随分组当前选中的节点。
+</Callout>

@@ -1,0 +1,284 @@
+import { Callout } from 'nextra/components'
+
+# TLS
+
+The `tls` block configures client-side TLS: the server name, application protocol negotiation, how the server is authenticated, the ClientHello style and ECH. It appears in `socks`, `trojan` and `hysteria2` outbounds and in `tls://` and `https://` DNS servers. Each field means the same thing everywhere, but which fields are allowed depends on where the block is used; see [Where each field applies](#where-each-field-applies).
+
+## Structure
+
+```yaml
+tls:
+  enabled: true                   # boolean; required for TCP nodes that have a tls block
+  server-name: hk.example.com     # domain name or IP; default: see the entry
+  alpn: [h2, http/1.1]            # string or non-empty list; default: none sent (unless the context sets one)
+  # At most one of the next four; with none, the built-in root certificates are used
+  trusted-certificate: |          # PEM text
+    -----BEGIN CERTIFICATE-----
+    ...
+    -----END CERTIFICATE-----
+  certificate-sha256: "<SHA-256>"   # string or non-empty list
+  public-key-sha256: "<SHA-256>"    # string or non-empty list
+  insecure: false                 # boolean; default false
+  client-fingerprint: default     # default or chrome; default default
+  ech:                            # mapping; default: ECH not used
+    enabled: true                 # boolean; required when ech is present
+    config: "<base64>"            # standard base64; default: looked up in DNS
+    query-name: example.com       # domain name; default: server-name
+    resolver: local               # DNS server tag; default: see the entry
+```
+
+## Fields
+
+### enabled
+
+**Type**: boolean · **Default**: see the table · **Required**: for `socks` and `trojan` nodes that have a `tls` block
+
+Whether TLS is used.
+
+| Context | No `tls` block | With a `tls` block |
+|---|---|---|
+| `socks`, `trojan` nodes | Plaintext | `enabled` is required; when `false`, no other field may be set |
+| `hysteria2` nodes | TLS | May be omitted; cannot be `false` |
+| DNS `tls://`, `https://` | TLS | May be omitted; cannot be `false` |
+
+### server-name
+
+**Type**: domain name or IP · **Default**: for nodes, the host in `server`; for DNS servers, the IP in the address · **Required**: no
+
+The SNI (Server Name Indication: the name the client sends in plaintext at the start of the handshake to say which site it wants) and the name the certificate is verified against. It does not change the address that is connected to. When it is an IP, no SNI is sent and the certificate is verified against the IP. It cannot be an empty string. With the WebSocket transport, the `Host` header defaults to this value; for a DNS `https://` server, it is the `Host` of the HTTP request. Write IPv6 without brackets.
+
+### alpn
+
+**Type**: string or non-empty list · **Default**: none sent (unless the context sets one) · **Required**: no
+
+ALPN (Application-Layer Protocol Negotiation: agreeing in the TLS handshake on the application protocol that runs over it) protocol names, in order of preference, such as `[h2, http/1.1]`. Each name is 1–255 bytes; counting a 1-byte length prefix per name, the total is at most 1024 bytes. It cannot be an empty list.
+
+- With the WebSocket transport, only `http/1.1` is allowed, and `http/1.1` is sent even when `alpn` is unset.
+- `hysteria2` does not accept it; the core always uses `h3`.
+- DNS servers do not support it yet: `tls://` always uses `dot`, and `https://` always uses `http/1.1`.
+
+### trusted-certificate
+
+**Type**: PEM text · **Default**: unset, built-in root certificates · **Required**: no
+
+Trust only these certificates, one or more. CA certificates (including intermediate CAs) become trust anchors; a self-signed server certificate is compared byte for byte. A server certificate issued by another CA is not accepted here; to trust exactly one such certificate, use `certificate-sha256`. With this field, the built-in roots are no longer trusted, while the chain, name and validity period are still checked. Mutually exclusive with `certificate-sha256`, `public-key-sha256` and `insecure: true`.
+
+### certificate-sha256
+
+**Type**: string or non-empty list · **Default**: unset · **Required**: no
+
+Authenticate the server only by the SHA-256 of its certificate (the leaf certificate, full DER). Matching any listed value passes. The chain, name and validity period are not checked; the handshake signature must still be valid. Mutually exclusive with `trusted-certificate`, `public-key-sha256` and `insecure: true`.
+
+Write each value in one of two forms:
+
+- 64 hexadecimal characters, optionally with one of `:`, `-` or a space between bytes: `ab:cd:ef:01:…`;
+- 44 characters of standard base64.
+
+To compute it from a certificate file:
+
+```sh
+openssl x509 -in server.crt -outform der | openssl dgst -sha256
+```
+
+### public-key-sha256
+
+**Type**: string or non-empty list · **Default**: unset · **Required**: no
+
+Authenticate the server only by the SHA-256 of the public key in its certificate (the SubjectPublicKeyInfo, DER, taken as is). Otherwise the same as `certificate-sha256`. The value stays the same when the certificate is renewed with the same key.
+
+```sh
+openssl x509 -in server.crt -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256
+```
+
+### insecure
+
+**Type**: boolean · **Default**: `false` · **Required**: no
+
+When `true`, the server is not authenticated: the chain, name and validity period are not checked, though the handshake signature must still be valid. This gives no protection against man-in-the-middle attacks. DNS servers do not support `true` yet. Mutually exclusive with the other three authentication methods. With TLS enabled, `false` is the same as leaving it out; with `enabled: false`, even `insecure: false` is rejected.
+
+### client-fingerprint
+
+**Type**: `default` or `chrome` · **Default**: `default` · **Required**: no
+
+The style of the ClientHello.
+
+| Value | Meaning |
+|---|---|
+| `default` | The TLS library's (BoringSSL) own ClientHello |
+| `chrome` | Modeled on the ClientHello Chrome sends when it opens a `wss://` connection |
+
+`chrome` also changes the TLS 1.2 cipher suites and the accepted signature algorithms: servers with Ed25519 or P-521 certificates cannot be reached. Allowed only for `socks` and `trojan` nodes.
+
+### ech
+
+**Type**: mapping · **Default**: unset, ECH not used · **Required**: no
+
+Encrypted Client Hello: the real SNI in the ClientHello is encrypted, and only a public name is visible on the network. Allowed only for `socks` and `trojan` nodes.
+
+`ech.enabled: true` is strict. If no ECH configuration can be obtained, the configuration is unusable, the outer certificate fails verification, or the server does not accept ECH, the connection fails; it never falls back to plain TLS. If the server rejects ECH and supplies a new configuration, the core opens a new TCP connection and retries once with it, as part of the same connection attempt.
+
+ECH protects `server-name` (the host in `server` if unset), which must be a domain name. It cannot be combined with `insecure: true` or a certificate fingerprint.
+
+### ech.enabled
+
+**Type**: boolean · **Default**: none · **Required**: when `ech` is present
+
+Whether ECH is used. When `false`, no other `ech` field may be set.
+
+### ech.config
+
+**Type**: standard base64 string · **Default**: unset, looked up in DNS · **Required**: no
+
+A fixed ECH configuration: the complete ECHConfigList, including its leading 2-byte length. The base64 text is at most 8 KiB. With this field, no DNS lookup is made, and `query-name` and `resolver` are not allowed. A configuration fetched over plaintext DNS can be tampered with; a fixed configuration avoids that.
+
+### ech.query-name
+
+**Type**: domain name · **Default**: `server-name` · **Required**: no
+
+The name whose DNS HTTPS record holds the ECH configuration. A service name such as `_8443._https.example.com` is allowed. It only selects what to look up; ECH still protects `server-name`.
+
+### ech.resolver
+
+**Type**: DNS server tag · **Default**: the node's `server-resolver`; if that is unset, chosen by the DNS rules · **Required**: no
+
+The DNS server used to look up the HTTPS record. When chosen by the DNS rules, the query name is `query-name` and the query purpose is `node`. It cannot be a [fake IP server](/en/config/dns/fake-ip).
+
+## Examples
+
+### Public CA certificate
+
+```yaml
+- tag: hk
+  type: trojan
+  server: hk.example.com:443
+  password: your-password
+  tls:
+    enabled: true
+```
+
+### Connect by IP, verify by domain name
+
+```yaml
+- tag: hk
+  type: trojan
+  server: 203.0.113.10:443
+  password: your-password
+  tls:
+    enabled: true
+    server-name: hk.example.com
+```
+
+### Self-signed certificate
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: hk
+    type: trojan
+    server: 203.0.113.10:443
+    password: your-password
+    tls:
+      enabled: true
+      server-name: hk.example.com
+      certificate-sha256: "ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89"
+
+route:
+  final: hk
+```
+
+### Private CA
+
+```yaml
+tls:
+  enabled: true
+  trusted-certificate: |
+    -----BEGIN CERTIFICATE-----
+    MIIB...
+    -----END CERTIFICATE-----
+```
+
+### Chrome style with ECH
+
+```yaml
+- tag: hk
+  type: trojan
+  server: hk.example.com:443
+  password: your-password
+  tls:
+    enabled: true
+    client-fingerprint: chrome
+    ech:
+      enabled: true
+  transport:
+    type: ws
+    path: /ws
+```
+
+### Encrypted DNS upstream
+
+```yaml
+dns:
+  servers:
+    - tag: remote
+      address: https://1.1.1.1/dns-query
+      tls:
+        server-name: cloudflare-dns.com
+```
+
+## Notes
+
+### Four ways to authenticate the server
+
+| Setting | Chain checked | Name checked | Validity checked |
+|---|---|---|---|
+| None (built-in roots) | Yes | Yes | Yes |
+| `trusted-certificate` | Yes, against the given anchors | Yes | Yes |
+| `certificate-sha256` or `public-key-sha256` | No, fingerprint only | No | No |
+| `insecure: true` | No | No | No |
+
+Set at most one of the four, and only one kind of fingerprint. Authentication happens during the handshake; if it fails, the handshake stops and no password or request is sent.
+
+<Callout type="info">
+With a fingerprint, an expired certificate still passes. When the certificate (or key) changes, update the configuration as well.
+</Callout>
+
+### Where each field applies
+
+| Field | `socks`, `trojan` | `hysteria2` | DNS `tls://` | DNS `https://` |
+|---|---|---|---|---|
+| `enabled` | Required with `tls` | Optional, not `false` | Same | Same |
+| `server-name` | Yes | Yes | Yes | Yes |
+| `alpn` | Yes; only `http/1.1` with WebSocket | Protocol limit | Not supported yet | Not supported yet |
+| `trusted-certificate`, fingerprints | Yes | Yes | Yes | Yes |
+| `insecure: true` | Yes | Yes | Not supported yet | Not supported yet |
+| `client-fingerprint` | Yes | Not supported yet | Not supported yet | Not supported yet |
+| `ech` | Yes | Not supported yet | Not supported yet | Not supported yet |
+
+Errors state whether a field is rejected as a protocol limit (`协议限制`, the protocol does not allow it) or as not supported yet (`暂不支持`).
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `tls` on `trojan` without `enabled` | `写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密` | A `tls` block needs `enabled`; the core does not decide whether to encrypt. |
+| `enabled: false` with other fields | `tls.enabled 是 false，不能再写别的 TLS 设置` | No other TLS field may be set when `enabled` is `false`. |
+| Two authentication methods | `trusted-certificate 和 certificate-sha256 只能写一个（服务器身份四选一：……）` | Only one of the four authentication methods is allowed. |
+| A malformed fingerprint | ``certificate-sha256: `…` 不是 SHA-256：要 64 个十六进制字符（字节之间可以用 : - 空格分隔），或者 44 个字符的标准 base64`` | Not a SHA-256: use 64 hex characters or 44 base64 characters. |
+| `alpn: h2` with WebSocket | ``alpn 里的 `h2` 用不了：WebSocket 现在只能跑在 http/1.1 上（HTTP/2 上的 WebSocket 暂不支持）`` | WebSocket runs only over `http/1.1`. |
+| `client-fingerprint: firefox` | ``不支持的 client-fingerprint `firefox`（现在只有 default 和 chrome；……）`` | Only `default` and `chrome` are supported. |
+| `ech` without `ech.enabled` | `写了 ech 就要写 ech.enabled（true 或 false）` | An `ech` block needs `enabled`. |
+| `ech` with `insecure: true` | `ech 不能和 insecure 一起写（协议限制：ECH 被拒时要验证外层证书才能信服务器给的新配置）` | Protocol limit: after an ECH rejection, the outer certificate must be verified before a new configuration can be trusted. |
+| `ech` with a fingerprint | `ech 还不能和证书指纹一起写（暂不支持：……）` | ECH with a fingerprint is not supported yet. |
+| `ech.config` with `query-name` or `resolver` | `写了 config 就不查 DNS，query-name 和 resolver 不能一起写` | With `config` there is no DNS lookup, so `query-name` and `resolver` are not allowed. |
+| `ech` when `server` is an IP and `server-name` is unset | ``query-name `203.0.113.10` 不是合法的域名`` | The ECH lookup name is not a valid domain name. |
+| `insecure: true` on a DNS server | `https:// 上游 的 tls 还不支持 insecure（暂不支持）` | DNS `https://` servers do not support `insecure` yet. |

@@ -1,0 +1,168 @@
+# DNS 服务器
+
+`dns.servers` 的每一项声明一台 DNS 服务器。服务器只被声明，何时使用由[分流表](/zh/config/dns/rules)和 `dns.final` 决定。
+
+## 结构
+
+```yaml
+dns:
+  servers:
+    - tag: remote                          # 字符串，必填
+      address: https://1.1.1.1/dns-query   # 字符串，普通服务器必填
+      tls:                                 # 映射，默认不写。只用于 tls://、https://
+        enabled: true                      #   布尔，可省略，只能是 true
+        server-name: cloudflare-dns.com    #   字符串，默认按地址中的 IP 校验
+        trusted-certificate: "<PEM>"       #   PEM 文本，默认使用内置根证书
+        certificate-sha256: "<指纹>"        #   字符串或列表，默认不写
+        public-key-sha256: "<指纹>"         #   字符串或列表，默认不写
+      detour: proxy                        # 出站的 tag，默认本机直接发出
+      client-subnet: 203.0.113.0/24        # 网段或 IP，默认不写
+
+    - tag: fake                            # 假 IP 服务器
+      type: fake-ip                        # fake-ip，默认不写（普通服务器）
+      inet4-range: 198.18.0.0/15           # IPv4 网段，默认不写
+      inet6-range: fc00::/18               # IPv6 网段，默认不写
+```
+
+`trusted-certificate`、`certificate-sha256`、`public-key-sha256` 最多写一项，骨架中同时列出只为展示。
+
+## 字段
+
+### tag
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+服务器的名字，供 `dns.rules[].server`、`dns.final`、节点的 `server-resolver`、直连出站的 `resolve.server`、`tls.ech.resolver` 引用。在所有 DNS 服务器中不能重复，不能是 `policy`（该值保留给直连出站的 `resolve.server`）。
+
+### type
+
+**类型**：`fake-ip`　**默认**：不写　**必填**：否
+
+不写时是普通的上游服务器，必须写 `address`。写 `fake-ip` 时是假 IP 服务器：不做真实解析，从地址池分配假 IP，只能写 `tag`、`type`、`inet4-range`、`inet6-range`。见[假 IP 与反查](/zh/config/dns/fake-ip)。
+
+### address
+
+**类型**：字符串　**默认**：无　**必填**：普通服务器必填
+
+上游的协议和地址，格式为 `协议://IP[:端口][/路径]`：
+
+| 协议 | 含义 | 默认端口 | 示例 |
+|---|---|---|---|
+| `udp://` | DNS over UDP | 53 | `udp://223.5.5.5` |
+| `tcp://` | DNS over TCP | 53 | `tcp://8.8.8.8:53` |
+| `tls://` | DNS over TLS（DoT） | 853 | `tls://1.1.1.1` |
+| `https://` | DNS over HTTPS（DoH），使用 HTTP/1.1 | 443 | `https://223.5.5.5/dns-query` |
+
+约束：
+
+- 主机只能是 IP，不能是域名。需要按域名校验证书时，地址写 IP，域名写在 `tls.server-name`。
+- 只有 `https://` 可以带路径和查询串，原样发送；不写路径时使用 `/dns-query`。
+- IPv6 地址在 `https://` 中，以及其他协议带端口时，必须加方括号：`'https://[2001:db8::53]/dns-query'`、`'udp://[2001:db8::53]:5353'`。
+- 不能带用户名密码或 `#` 片段，端口不能是 0。
+
+行为：
+
+- `udp://` 的应答被截断时，内核自己的查询改用 TCP 向同一地址重查；应用经 TCP 发来的查询直接用 TCP 转发。`udp://` 上游应同时在 TCP 上提供服务。
+- `tcp://`、`tls://`、`https://` 复用连接，每台上游同时最多 4 条。
+- 一次查询的总时限为 5 秒，包括排队、建立连接和收发。
+
+### tls
+
+**类型**：映射　**默认**：不写　**必填**：否
+
+`tls://`、`https://` 的 TLS 设置，写法同 [TLS](/zh/config/tls)，在 DNS 上只能写以下字段：
+
+| 字段 | 含义 |
+|---|---|
+| `enabled` | 可省略；写时只能是 `true` |
+| `server-name` | SNI（TLS 握手时以明文发送的服务器名）和证书校验使用的名字，DoH 的 `Host` 也使用它。不写时按地址中的 IP 校验证书，不发送 SNI |
+| `trusted-certificate` | 只信任这些 PEM 证书，代替内置根证书 |
+| `certificate-sha256` | 按服务器证书的 SHA-256 指纹认证服务器 |
+| `public-key-sha256` | 按服务器公钥的 SHA-256 指纹认证服务器 |
+
+后三项最多写一项。`insecure: true`、`alpn`（TLS 握手时协商的应用层协议）、`client-fingerprint`、`ech` 在 DNS 上不支持，写了加载报错。`udp://`、`tcp://` 不能写 `tls`。
+
+### detour
+
+**类型**：出站的 `tag`　**默认**：本机直接发出　**必填**：否
+
+这台服务器的查询经哪个出站发出，可以是节点、分组或 WireGuard 端点。是分组时，每次查询按分组当前的选择发出。经 `detour` 发出的查询不经过路由规则，不受出站模式影响。不能写成 `null`。
+
+`detour` 可能与节点的域名解析构成拨号依赖环，加载时检查，见[分流表](/zh/config/dns/rules#拨号依赖环)。
+
+### client-subnet
+
+**类型**：网段或 IP　**默认**：不写　**必填**：否
+
+发给这台服务器的查询携带的客户端子网（EDNS Client Subnet，RFC 7871）。写 IP 时，IPv4 取 `/24`，IPv6 取 `/56`。
+
+- 内核自己的查询总是携带。
+- 应用的查询自身已带子网时保留原值，不覆盖；未带时加上。
+- 应答交还应用前，去掉内核加上的子网信息。
+- 每台服务器只能写一个子网。需要不同子网时，声明地址相同、`tag` 不同的两台服务器，在分流表中分别引用。
+
+### inet4-range
+
+**类型**：IPv4 网段　**默认**：不写　**必填**：否
+
+假 IP 服务器的 IPv4 地址池，只能和 `type: fake-ip` 一起写。见[假 IP 与反查](/zh/config/dns/fake-ip#inet4-range)。
+
+### inet6-range
+
+**类型**：IPv6 网段　**默认**：不写　**必填**：否
+
+假 IP 服务器的 IPv6 地址池，只能和 `type: fake-ip` 一起写。见[假 IP 与反查](/zh/config/dns/fake-ip#inet6-range)。
+
+## 示例
+
+### 证书中只有域名的 DoH
+
+许多公共 DNS 的证书只包含域名。地址写 IP，域名写在 `server-name`：
+
+```yaml
+dns:
+  servers:
+    - tag: ali
+      address: https://223.5.5.5/dns-query
+      tls:
+        server-name: dns.alidns.com
+```
+
+### 经代理查询，并指定客户端子网
+
+查询经代理发出时，上游看到的是代理的位置。`client-subnet` 让上游按指定子网返回就近的地址：
+
+```yaml
+dns:
+  servers:
+    - tag: remote
+      address: https://8.8.8.8/dns-query
+      detour: proxy
+      client-subnet: 203.0.113.0/24
+```
+
+### 自签证书的私有 DoT
+
+```yaml
+dns:
+  servers:
+    - tag: private
+      address: tls://192.0.2.53
+      tls:
+        server-name: resolver.example.com
+        certificate-sha256: <64 位十六进制指纹>
+```
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `address: https://dns.google/dns-query` | ``地址 `dns.google` 要写成 IP（暂不支持域名）。要按域名校验证书，写 tls.server-name`` |
+| `address: quic://1.1.1.1` | ``不认识 `quic://`，只支持 udp://、tcp://、tls://、https://`` |
+| `address: udp://1.1.1.1/x` | `只有 https:// 能写路径` |
+| `address: https://2001:db8::1/dns-query` | ``https:// 里的 IPv6 要加方括号：`[2001:db8::1]` `` |
+| `address: tcp://1.1.1.1` 并写了 `tls` | `只有 tls://、https:// 能写 tls` |
+| `tls://` 地址写 `tls: { insecure: true }` | `tls:// 上游 的 tls 还不支持 insecure（暂不支持）` |
+| `tls://` 地址写 `tls: { enabled: false }` | `tls:// 上游 的 tls 不能写 enabled: false（协议限制：tls:// 本身就是 TLS，不要加密就用 tcp:// 或 udp://）` |
+| `tag: policy` | ``DNS 服务器不能叫 `policy`，这个名字留给直连出站的 resolve.server`` |
+| `tag: remote` 的普通服务器写 `inet4-range` | `DNS 服务器 remote：inet4-range、inet6-range 只有 type: fake-ip 才写` |

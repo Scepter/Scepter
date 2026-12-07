@@ -1,0 +1,255 @@
+import { Callout } from 'nextra/components'
+
+# Groups
+
+An outbound with `type` set to `selector`, `url-test`, `fallback` or `load-balance`. A group opens no connections of its own: it picks one of its members and hands the connection to it. Groups go in `outbounds` and can be used anywhere an outbound is referenced.
+
+## Structure
+
+```yaml
+outbounds:
+  - tag: proxy                    # string, required
+    type: selector                # selector, url-test, fallback, load-balance; required
+    members: [auto, hk, jp]       # list of outbound tags, required, not empty
+    default: auto                 # member tag; default: first member (selector only)
+    ui:                           # mapping; default unset
+      hidden: false               # boolean; default false
+
+  - tag: auto
+    type: url-test
+    members: [hk, jp]
+    url: http://www.gstatic.com/generate_204   # http:// or https://; default as shown
+    expect: 204                   # status code 200–599; default 204
+    interval: 5m                  # duration; default 5m
+    timeout: 5s                   # duration; default 5s, at most interval
+    idle: 30m                     # duration; default 30m
+    tolerance: 50ms               # duration; default 50ms (url-test only)
+    ui:
+      hidden: false
+```
+
+`fallback` and `load-balance` take the same fields as `url-test`, except `tolerance`. `selector` takes none of the test fields (`url`, `expect`, `interval`, `timeout`, `idle`, `tolerance`).
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+The name of the group. The rules are the same as for other outbounds; see [Syntax](/en/config/syntax#tag).
+
+### type
+
+**Type**: `selector`, `url-test`, `fallback` or `load-balance` · **Default**: none · **Required**: yes
+
+How the group picks a member:
+
+| `type` | Member used | When it changes |
+|---|---|---|
+| `selector` | The member the user picked; otherwise `default`; otherwise the first member | When the user switches |
+| `url-test` | The available member with the lowest latency | When another member is faster by more than `tolerance`, or the current member becomes unavailable |
+| `fallback` | The first available member in `members` order | Immediately when the current member becomes unavailable; it switches back after an earlier member passes two tests in a row |
+| `load-balance` | Available and unknown members in turn; all members in turn if none is available | Advances for every new TCP connection and every new [UDP flow](/en/config/limits#udp-mappings-flows-and-channels) (the UDP packets from one source to one destination) |
+
+The last three are automatic groups. They choose based on health checks; see [Notes](#notes).
+
+### members
+
+**Type**: list of outbound tags · **Default**: none · **Required**: yes
+
+The members of the group: nodes, endpoints or other groups. Outbounds declared later in the file can be referenced. Duplicate tags keep only the first occurrence. The list cannot be empty.
+
+When a member is a group, the outer group uses the node that the inner group currently selects.
+
+### default
+
+**Type**: member tag · **Default**: first member · **Required**: no
+
+`selector` only. The member selected when the user has not chosen one. It must be a direct member of this group. If the App has saved a choice and that member is still in the group, the saved choice wins.
+
+### url
+
+**Type**: `http://` or `https://` URL · **Default**: `http://www.gstatic.com/generate_204` · **Required**: no
+
+`url-test`, `fallback` and `load-balance` only. The health check URL. With `https://`, a second TLS handshake with the test site runs over the node's connection and is verified with the built-in root certificates. When you change `url`, set `expect` to the status code that URL normally returns.
+
+### expect
+
+**Type**: integer · **Default**: `204` · **Required**: no
+
+`url-test`, `fallback` and `load-balance` only. The status code the test URL returns when healthy, 200–599. Any other status fails the test. The default `204` fits `generate_204`-style test URLs: when a captive portal intercepts them they return 200 or 302, so the portal is not mistaken for a working path.
+
+### interval
+
+**Type**: duration · **Default**: `5m` · **Required**: no
+
+`url-test`, `fallback` and `load-balance` only. The interval between scheduled tests. Cannot be 0. The maximum is 7 days, written `168h` (there is no `d` unit). Millisecond values are accepted. A result not refreshed for 3 × `interval` counts as unknown.
+
+### timeout
+
+**Type**: duration · **Default**: `5s` · **Required**: no
+
+`url-test`, `fallback` and `load-balance` only. The time limit for one test, from starting the connection to receiving the response status line. Cannot be 0 or greater than `interval`.
+
+### idle
+
+**Type**: duration · **Default**: `30m` · **Required**: no
+
+`url-test`, `fallback` and `load-balance` only. If no new connection or UDP flow goes through the group for this long, scheduled tests stop. The next connection through the group triggers an immediate test; that connection does not wait for the result. After startup, a group is idle until the first connection goes through it, so it is not tested before then. Cannot be 0; the maximum is 7 days (`168h`).
+
+### tolerance
+
+**Type**: duration · **Default**: `50ms` · **Required**: no
+
+`url-test` only. If the current member is available and its latency is within `tolerance` of the lowest latency, the group does not switch. This prevents flapping between members with similar latency.
+
+### ui
+
+**Type**: mapping · **Default**: unset · **Required**: no
+
+Settings for the App's interface. They do not affect routing, selection or health checks. Must be a mapping, not `null`.
+
+### ui.hidden
+
+**Type**: boolean · **Default**: `false` · **Required**: no
+
+When `true`, the App's Policy page (“策略”) does not list this group on its own. The group can still be referenced by route rules, `route.final` and the outbound mode, and it still appears and can be selected as a member of other groups.
+
+## Examples
+
+### Automatic selection with manual override
+
+The outer `selector` uses the automatic group by default and can be switched to a specific node:
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: proxy
+    type: selector
+    members: [auto, hk, jp, direct]
+    default: auto
+
+  - tag: auto
+    type: url-test
+    members: [hk, jp]
+
+  - tag: hk
+    type: socks
+    server: 203.0.113.10:1080
+  - tag: jp
+    type: socks
+    server: 203.0.113.20:1080
+  - tag: direct
+    type: direct
+
+route:
+  final: proxy
+```
+
+<Callout type="info">
+A `selector` is switched from the App (or another program that embeds the core). The desktop command-line program has no way to switch, so a `selector` always uses `default`, or the first member if `default` is unset.
+</Callout>
+
+### Primary and backup
+
+Use `hk` normally, switch to `jp` when `hk` is unavailable, and return to `hk` once it recovers:
+
+```yaml
+- tag: proxy
+  type: fallback
+  members: [hk, jp]
+  interval: 1m
+```
+
+### HTTPS test URL
+
+```yaml
+- tag: auto
+  type: url-test
+  members: [hk, jp]
+  url: https://www.example.com/healthz
+  expect: 200
+```
+
+### Hide a group from the Policy page
+
+```yaml
+- tag: lb
+  type: load-balance
+  members: [hk, jp]
+  ui:
+    hidden: true
+```
+
+## Notes
+
+### Health checks
+
+An automatic group sends an HTTP `HEAD` request to `url` through each member. The member's latency is the time from starting the connection to receiving the response status line:
+
+```text
+connect ─▶ handshake with node, node reaches test URL ─▶ HEAD ─▶ "HTTP/1.1 204"
+└──────────────────────────────── latency ──────────────────────────────────┘
+```
+
+- A status equal to `expect` is a success. A timeout, a connection failure or any other status is a failure. Redirects are not followed.
+- The measurement covers the whole path: node authentication, the remote connection and the leg to the test site.
+- Only TCP is tested. A passing test does not mean the member's UDP works.
+- Groups with the same test conditions (`url`, `expect`, `timeout`) share results; a node is not tested twice for the same conditions.
+- When regular traffic fails or times out opening a TCP connection through a node, each automatic group on the path tests that node once more, at most once every 30 seconds per node and test conditions. A single failed connection does not mark a node unavailable.
+- At most `limits.probes` tests run concurrently. See [Limits](/en/config/limits).
+- Results are kept in memory only and are measured again after a restart.
+
+A member is in one of three states: available (an unexpired success), unavailable (an unexpired failure) or unknown (never tested, or the result has expired).
+
+### When no member is available
+
+An automatic group never fails a connection just because all members look unavailable: the test URL may be unreachable while the real destination still works.
+
+| Situation | `url-test` | `fallback` | `load-balance` |
+|---|---|---|---|
+| No results yet (at startup) | First member | First member | All members in turn |
+| Current member becomes unknown | Keeps it | Keeps it | Unknown members stay in the rotation |
+| Current member unavailable, another available | Lowest-latency available member | First available member | Rotates over available and unknown members |
+| Current member unavailable, none available, some unknown | First unknown member | First unknown member | Same as above |
+| All unavailable | First member | First member | All members in turn |
+
+While the current `fallback` member is available or unknown, the group switches back only after an earlier member passes two tests in a row.
+
+### Switching and existing connections
+
+When a group changes its selection, only new TCP connections and new UDP flows use the new member. Established connections keep their node until they end.
+
+### Nesting
+
+Members can be groups, nested up to 16 levels, without cycles. An automatic group evaluates a member by the node it currently selects, so the members of an automatic group, including those reached through a `selector`, cannot be a `load-balance`: it has no fixed node to evaluate. A `selector` may have a `load-balance` member.
+
+### In DNS rules
+
+`match.outbound` in [DNS rules](/en/config/dns/rules) matches the node that actually connects. It cannot name a group.
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `members: []` | `分组 proxy 的 members 不能为空` | The group `proxy` has no members. |
+| A member that does not exist | ``分组 proxy 的成员 `us` 不存在`` | Member `us` of group `proxy` does not exist. |
+| Groups referencing each other | `分组成环：proxy → auto → proxy` | The groups form a cycle. |
+| `default` is not a direct member | ``default `us` 不是这个分组的成员`` | `us` is not a member of this group. |
+| `tolerance` on `fallback` or `load-balance` | `tolerance 只有 url-test 能写` | Only `url-test` accepts `tolerance`. |
+| `url` or another test field on `selector` | ``unknown field `url` `` | `selector` has no such field. |
+| `timeout` greater than `interval` | `timeout 不能超过 interval` | `timeout` cannot exceed `interval`. |
+| `interval: 0s` | `interval 不能是 0` | `interval` cannot be 0. |
+| `expect: 100` | `expect 要是 200 到 599 之间的状态码` | `expect` must be a status code from 200 to 599. |
+| Automatic group through `load-balance` | ``分组 auto：自动选择的分组不能经过 load-balance（成员 `lb` 经过 `lb`），它没有固定的节点可以评分`` | An automatic group cannot reach a `load-balance`, which has no fixed node to score. |
+| A group in a DNS rule's `outbound` | ``DNS 规则的 outbound 要写实际拨号的节点，`proxy` 是分组`` | A DNS rule's `outbound` must name the node that dials; `proxy` is a group. |

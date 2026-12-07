@@ -1,0 +1,175 @@
+---
+asIndexPage: true
+---
+
+import { Callout } from 'nextra/components'
+
+# Outbounds
+
+An outbound determines how traffic leaves Scepter: by connecting to the destination directly, or through a proxy server. Outbounds are listed under `outbounds` and referenced by tag from route rules, `route.final`, group members and `detour`.
+
+## Nodes and groups
+
+There are two kinds of outbound:
+
+- A **node** dials by itself, either straight to the destination or to a server over a proxy protocol.
+- A **group** does not dial. It selects one of its members and hands the traffic to it. Members can be nodes or other groups; the selection always ends at a node.
+
+When a route rule selects a group, a member is chosen once for each new TCP connection and each new UDP flow (a series of UDP packets from one source to one destination; see [Limits](/en/config/limits#udp-mappings-flows-and-channels)), and the choice does not change afterwards.
+
+| `type` | Kind | Description | UDP | ping |
+|---|---|---|---|---|
+| `direct` | node | Connects to the destination directly. See [Direct](/en/config/outbounds/direct) | yes | yes |
+| `socks` | node | Through an upstream SOCKS5 proxy. See [SOCKS5](/en/config/outbounds/socks) | yes | no |
+| `trojan` | node | Trojan protocol, optionally over TLS and WebSocket. See [Trojan](/en/config/outbounds/trojan) | yes, can be disabled | no |
+| `hysteria2` | node | Hysteria 2 protocol over QUIC. See [Hysteria 2](/en/config/outbounds/hysteria2) | yes, can be disabled | no |
+| `selector` | group | Manual selection | depends on the selected member | depends on the selected member |
+| `url-test` | group | Selects the member with the lowest latency | depends on the selected member | depends on the selected member |
+| `fallback` | group | Selects the first available member in order | depends on the selected member | depends on the selected member |
+| `load-balance` | group | New connections take turns among the members | depends on the selected member | depends on the selected member |
+
+"ping" refers to ICMP Echo received on a TUN inbound. When ping is routed to a node that does not support it, the client receives "host unreachable". WireGuard endpoints support ping.
+
+Group fields are described in [Groups](/en/config/outbounds/groups). WireGuard is configured under the top-level `endpoints`, but route rules, groups and `detour` can reference it like a node; see [Endpoints](/en/config/endpoints).
+
+## Common fields of proxy nodes
+
+The proxy nodes `socks`, `trojan` and `hysteria2` share the four fields below, with the same meaning in each type. A `direct` node has only `tag` of these, plus its own `resolve`; see [Direct](/en/config/outbounds/direct).
+
+```yaml
+outbounds:
+  - tag: hk                       # string, required
+    type: trojan                  # required
+    server: hk.example.com:443    # host:port, required
+    server-resolver: local        # DNS server tag; default chosen by the DNS rules
+    detour: jp                    # outbound tag; default dials from this host
+```
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+Name of the outbound. Tags are unique across all outbounds (including groups) and [endpoints](/en/config/endpoints), and must not contain `/` or NUL.
+
+### server
+
+**Type**: `host:port` · **Default**: none · **Required**: yes
+
+Address of the proxy server. The host can be a domain name, an IPv4 address or a bracketed IPv6 address (`'[2001:db8::10]:443'`); the port must not be `0`. When the host is a domain name, Scepter resolves it locally as described under [server-resolver](#server-resolver).
+
+### server-resolver
+
+**Type**: DNS server tag · **Default**: chosen by the DNS rules · **Required**: no
+
+DNS server used to resolve `server` when it is a domain name. It must exist and must not be a [fake IP server](/en/config/dns/fake-ip); both checks apply even when `server` is an IP address and this field takes no part in address resolution.
+
+If omitted, the [DNS rules](/en/config/dns/rules) are queried with `purpose: node`, `outbound` set to this node's tag, and no inbound. The DNS rules do not change after loading, so each node's server is fixed at load time.
+
+For `socks` and `trojan` with dynamic ECH (`tls.ech.enabled: true` without `tls.ech.config`) and no `tls.ech.resolver`, the ECH configuration is queried through an **explicitly written** `server-resolver`, also when `server` is an IP address. If neither is written, the ECH query looks up the DNS rules separately for `tls.ech.query-name` instead of reusing the server chosen for `server`. See [TLS](/en/config/tls).
+
+The **destination** domain of a connection is not resolved locally; it is passed to the proxy server as is.
+
+### detour
+
+**Type**: outbound tag · **Default**: dial from this host · **Required**: no
+
+Connects to `server` through another outbound (node or group), which chains proxies.
+
+- This node's `server` is still resolved locally; the next hop receives an IP address.
+- `trojan` opens a TCP connection through `detour`, and its UDP is carried inside that connection.
+- `socks` opens its control connection through `detour` over TCP and sends the packets of its UDP relay through the UDP channel of `detour`. If `detour` cannot carry UDP, UDP through this node is unavailable.
+- The outer layer of `hysteria2` and WireGuard is UDP; their packets go through the UDP channel of `detour`, which must be able to carry UDP.
+- When `detour` is a group, `socks` and `trojan` follow the group's current choice each time they connect. WireGuard keeps the path chosen at the start of a run (from handshake until the outer layer breaks or the network changes); switching the group affects only the next run.
+- A dependency chain can pass through at most 8 levels of `detour`.
+- `detour: null` is an error; it is not treated as dialing from this host.
+
+## Examples
+
+### Nodes, a group and direct
+
+```yaml
+outbounds:
+  - tag: direct
+    type: direct
+
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    tls: { enabled: true }
+
+  - tag: proxy
+    type: selector
+    members: [hk, direct]
+```
+
+With `outbound: proxy` in a route rule, traffic goes to the member currently selected in `proxy`.
+
+### Proxy chain
+
+```yaml
+outbounds:
+  - tag: hk
+    type: trojan
+    server: hk.example.com:443
+    password: your-password
+    tls: { enabled: true }
+
+  - tag: us
+    type: socks
+    server: us.example.com:1080
+    detour: hk
+```
+
+```text
+ Scepter ──▶ hk's server ──▶ us's server ──▶ destination
+```
+
+### Resolve all node addresses with a direct DNS server
+
+```yaml
+dns:
+  rules:
+    - match: { purpose: node }
+      server: local
+```
+
+Place this rule before the rules that split by domain; otherwise node domains may match those rules first.
+
+## Notes
+
+### Dependency cycles
+
+The following relations are dial dependencies:
+
+- a node depends on another outbound through `detour`;
+- a group depends on all of its members, including unselected ones;
+- a node depends on the DNS server that resolves its `server`, and with dynamic ECH also on the DNS server that queries the ECH configuration;
+- a DNS server depends on an outbound through its own `detour` (see [DNS servers](/en/config/dns/servers)).
+
+The dependencies must not form a cycle. The check runs at load time and reports the whole path. A cycle made of outbounds only is reported with the prefix `拨号依赖成环` ("dial dependency cycle"):
+
+```text
+Error: 拨号依赖成环：`hk` -detour-> `jp` -detour-> `hk`
+```
+
+A cycle that passes through a DNS server uses the prefix `DNS 拨号依赖成环` ("DNS dial dependency cycle"). If the cycle includes a server chosen by the DNS rules, the error ends with a hint to add a `purpose: node` rule or to write `server-resolver` or `tls.ech.resolver`.
+
+A typical cycle: a node's domain is resolved by a DNS server that sends its queries through a proxy, and that proxy is the node itself. Give the node a `server-resolver` that points to a direct DNS server, or add a `purpose: node` rule to the DNS rules before the rule that selects the proxied server.
+
+<Callout type="info">
+A dependency chain can pass through at most 8 DNS servers and 8 levels of `detour`. Exceeding either fails with `DNS 拨号依赖太深` ("DNS dial dependency too deep") or `detour 太深` ("detour too deep").
+</Callout>
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| Two outbounds with `tag: hk` | ``出站 tag `hk` 重复`` | Duplicate outbound tag |
+| `tag: a/b` | ``出站 tag `a/b` 不能包含 `/` `` | Outbound tags must not contain `/` |
+| `detour: x` (`x` does not exist) | ``出站 `x` 不存在`` | Unknown outbound |
+| `server: 192.0.2.1:0` | ``server `192.0.2.1:0` 的端口不能是 0`` | The port of `server` must not be 0 |
+| `server-resolver: fake` (a fake IP server) | ``DNS 服务器 `fake` 是 fake-ip，不能用来解析`` | A fake IP server cannot resolve addresses |
+| `detour: null` | `不能写成 null，不要这一项就别写` | Omit the field instead of writing `null` |
+| `hk` and `jp` use each other as `detour` | ``拨号依赖成环：`hk` -detour-> `jp` -detour-> `hk` `` | Dial dependency cycle |
+| A node's domain is resolved by a DNS server that goes through that node | `DNS 拨号依赖成环：…` | DNS dial dependency cycle |

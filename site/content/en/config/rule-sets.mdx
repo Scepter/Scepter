@@ -1,0 +1,263 @@
+import { Callout } from 'nextra/components'
+
+# Rule sets
+
+A rule set is a named list of targets made of domains and IP networks. Rule sets are declared under the top-level `rule-sets` key and referenced from route rules and DNS rules with the `rule-set` condition.
+
+## Structure
+
+```yaml
+rule-sets:
+  - tag: cn                        # string, required
+    # exactly one source:
+    inline:                        # map. A list written in the config
+      domain: [+.cn]               #   string, one or a list
+      domain-keyword: []           #   string, one or a list
+      domain-wildcard: []          #   string, one or a list
+      domain-regex: []             #   string, one or a list
+      ip-cidr: []                  #   network, one or a list
+    path: rules/cn.yaml            # relative path. A list file in the resource directory
+    url: https://example.com/cn.yaml   # https URL. A remote list
+    interval: 24h                  # duration, default 24h, minimum 1h. url only
+    detour: proxy                  # outbound tag, default: the direct-mode target. url only
+```
+
+Exactly one of `inline`, `path` and `url` is set; the skeleton shows all three only for reference.
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+The name of the rule set, referenced by `match.rule-set`. It must be unique and non-empty, and cannot contain whitespace, control characters or `/`. Names such as `geosite:cn` are ordinary tags with no special meaning.
+
+### inline
+
+**Type**: map · **Default**: none · **Required**: one of `inline`, `path`, `url`
+
+A list written directly in the config, with the same fields as `entries` in a list file; see [Entries](#entries). Suited to short lists. `inline` is parsed as part of the config file, so any YAML syntax works, and each item may be up to 4 KiB. It cannot be a string.
+
+### path
+
+**Type**: relative path · **Default**: none · **Required**: one of `inline`, `path`, `url`
+
+A list file in the resource directory, in the format described in [List file format](#list-file-format). The resource directory is:
+
+| Environment | Resource directory |
+|---|---|
+| Command line | The directory that contains the config file |
+| iOS (hosted mode) | `Library/Scepter/` in the App's shared container, next to the config file |
+
+The path cannot be absolute, cannot contain `..`, must stay inside the resource directory after following symbolic links, and must point to a regular file. Without a resource directory (only config text was supplied), `path` cannot be used.
+
+### url
+
+**Type**: `https://` URL · **Default**: none · **Required**: one of `inline`, `path`, `url`
+
+A remote list. The core downloads it into the cache directory and reads it from there; the format is the same as a list file. The cache directory is:
+
+| Environment | Cache directory |
+|---|---|
+| Command line | `.scepter-cache/` in the directory that contains the config file |
+| iOS (hosted mode) | `Library/Caches/Scepter/` in the App's shared container |
+
+- Only `https://` is supported. A port and query string are allowed; user info and `#` fragments are not.
+- Redirects are not followed; use the final URL.
+- Each download has a time limit of 60 seconds.
+- The query string is stripped from URLs in logs, and the cache does not store the URL itself.
+
+When downloads happen and take effect is described in [Remote list updates](#remote-list-updates).
+
+### interval
+
+**Type**: duration · **Default**: `24h` · **Required**: no
+
+How often a remote list is checked for updates; the minimum is `1h`. Only valid with `url`.
+
+### detour
+
+**Type**: outbound tag · **Default**: the direct-mode target · **Required**: no
+
+The outbound used to download a remote list, either a node or a group. Downloads bypass route rules and are not affected by the outbound mode. When unset, the direct-mode target `route.direct` is used; see [Outbound mode](/en/config/route/mode). Only valid with `url`.
+
+## Entries
+
+The value of `inline` and the content under `entries` in a list file accept the same five fields, written the same way as the corresponding route rule conditions:
+
+| Field | Example | See |
+|---|---|---|
+| `domain` | `example.com`, `+.example.com` | [Match conditions](/en/config/route/match#domain) |
+| `domain-keyword` | `cdn` | [Match conditions](/en/config/route/match#domain-keyword) |
+| `domain-wildcard` | `'*.example.com'` | [Match conditions](/en/config/route/match#domain-wildcard) |
+| `domain-regex` | `'^img\d+\.example\.net$'` | [Match conditions](/en/config/route/match#domain-regex) |
+| `ip-cidr` | `192.0.2.0/24`, `2001:db8::/32` | [Match conditions](/en/config/route/match#ip-cidr) |
+
+- Each field takes one value or a list and may appear at most once. A list must contain at least one entry.
+- `ip-cidr` requires a prefix length; write a single address as `/32` or `/128`. IPv4 octets and prefix lengths cannot have leading zeros.
+- Conditions such as `port`, `network` and `inbound` are not accepted. A list only describes targets; other conditions belong to the rule that references it.
+
+<Callout type="warning">
+Entries in a list are ORed: any single entry that matches is a match. In the `match` of a route rule, domain conditions and `ip-cidr` are ANDed. Moving conditions from a rule into a list changes their meaning.
+</Callout>
+
+## List file format
+
+Files referenced by `path` and `url` are YAML. The first key is the version, followed by `entries`:
+
+```yaml
+# Office network
+rule-set-version: 1
+entries:
+  domain:
+    - vpn.example.com
+    - +.office.example.com
+  domain-keyword: corp-cdn
+  domain-wildcard: '*.assets.example.com'
+  domain-regex: '^edge\d{1,3}\.svc\.example\.com$'
+  ip-cidr:
+    - 192.0.2.0/24
+    - 2001:db8:42::/48
+```
+
+The core reads the file line by line and accepts only a subset of YAML:
+
+| Element | Requirement |
+|---|---|
+| Version | The first key, unindented: `rule-set-version: 1` |
+| `entries` | An unindented `entries:` with no value, appearing once |
+| Fields | Indented below `entries`, all at the same indentation. Written as `field:` followed by a list, `field: value`, or a single-line `field: [value, value]` |
+| List items | `- value`, indented deeper than the field, all items of a field at the same indentation |
+| Values | One value per line; unquoted, single-quoted or double-quoted |
+| Comments | Lines starting with `#`, or `# comment` after a value (with whitespace before `#`) |
+
+- UTF-8, indentation with spaces only, at most 4 KiB per line including comments.
+- Each field may appear only once.
+- Not supported: multi-line values, `|` and `>` blocks, anchors and aliases, tags, `---` and `...` document markers, `{ }` maps, `[ ]` lists spanning lines, quoted keys.
+- Double-quoted values recognize only five escapes: `\\`, `\"`, `\/`, `\t`, `\n`. Use single quotes for regular expressions.
+
+The following values must be quoted, or the file fails to load:
+
+- Values starting with `*`, `&`, `!`, `|`, `>`, `%`, `@`, `` ` ``, `[`, `]`, `{`, `}`, `,`, `-`, `?` or `:`, such as the wildcard `'*.example.com'` or an IPv6 network starting with `::` like `'::/0'`.
+- Values containing `: ` (colon followed by a space) or ending with `:`.
+- Values that YAML would read as something other than a string: numbers (`123`, `1e3`, `0x1f`, `0b101`), `true`, `false`, `null`, `~`, `.inf`, `.nan` and so on.
+- Values inside a single-line `[ ]` list that contain `,`, `[`, `]`, `{` or `}`.
+
+### Lists in other formats
+
+The core reads only the format above. YAML lists that start with `payload:`, line-based lists such as `DOMAIN-SUFFIX,example.com`, and JSON or binary lists must be converted first; the core rejects them at load time. Entries that match by process or port, and logical combinations of rules, cannot be expressed in this format and are dropped during conversion.
+
+## Examples
+
+### Direct connections for the LAN
+
+```yaml
+rule-sets:
+  - tag: private
+    inline:
+      domain: [+.lan, +.local]
+      ip-cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+
+route:
+  rules:
+    - match: { rule-set: private }
+      outbound: direct
+  final: proxy
+```
+
+### All three sources
+
+```yaml
+rule-sets:
+  - tag: private
+    inline: { domain: [+.lan], ip-cidr: 192.168.0.0/16 }
+  - tag: office
+    path: rules/office.yaml
+  - tag: cn
+    url: https://example.com/rules/cn.yaml
+    interval: 12h
+    detour: proxy
+```
+
+### One list for routing and DNS
+
+```yaml
+route:
+  rules:
+    - match: { rule-set: cn }
+      outbound: direct
+dns:
+  rules:
+    - match: { rule-set: cn }
+      server: local
+```
+
+## Notes
+
+### Matching in route rules
+
+- When `rule-set` lists several rule sets, a match in any of them satisfies the condition.
+- `rule-set` is a separate condition, ANDed with the other conditions of the rule, including `domain` and `ip-cidr`. For OR, write two adjacent rules with the same outcome.
+- Domain entries are checked first. Only when no domain entry of any referenced rule set matches, and at least one of them contains networks, is the target domain resolved and checked against the networks; only the address families present in the lists are queried. An answer obtained by an earlier rule is reused.
+- When a domain resolves to several IPs, it matches if any of them falls inside a network.
+
+### Matching in DNS rules
+
+No answer exists yet when a DNS server is being chosen, so only domain entries are checked. A rule set referenced by a DNS rule must contain at least one domain entry; see [DNS rules](/en/config/dns/rules#matchrule-set).
+
+### Remote list updates
+
+1. On the first start the list is not in the cache, so it is downloaded before the core starts. If the download fails, the core does not start and reports which list failed and why. The core never starts with an empty list, which would let traffic that should match fall through to `final`.
+2. When the cache already has the list, the core starts from the cache without waiting for the network.
+3. While running, the core checks for updates every `interval`. A newly downloaded version is stored and takes effect at the next start; a running core never swaps lists. At the next start the new version must pass all checks as a whole; if it does not, the previous version stays in use.
+
+### Limits
+
+All rule sets together, including `inline` and files, are subject to these limits. Exceeding any of them fails to load:
+
+| Item | Limit |
+|---|---|
+| A single list file | 8 MiB |
+| All list files combined | 16 MiB |
+| Entries combined | 250000 |
+| `domain-regex` combined | 64 |
+| `domain-wildcard` combined | 256 |
+| `domain-keyword` combined | 4096 entries, 256 KiB in total |
+| One line of a list file | 4 KiB |
+| One `inline` item | 4 KiB |
+
+Rule sets that no rule references are still loaded and checked.
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| None of `inline`, `path`, `url` | `要写 inline、path 或 url` | One of `inline`, `path` or `url` is required |
+| Both `path` and `inline` | `inline、path、url 只能写一个` | Only one source may be set |
+| `interval: 12h` on an `inline` rule set | `interval、detour 只能和 url 一起写` | `interval` and `detour` are only valid with `url` |
+| Two rule sets named `cn` | ``规则集 tag `cn` 重复`` | Duplicate rule set tag |
+| `path: /etc/hosts` | `要写相对资源目录的路径，不能是绝对路径` | The path must be relative to the resource directory |
+| `path: ../cn.yaml` | ``不能有 `..`：要在资源目录里`` | `..` is not allowed; the file must be inside the resource directory |
+| `url: http://example.com/cn.yaml` | `只支持 https://` | Only `https://` is supported |
+| `interval: 30m` on a `url` rule set | `最少 1h` | The minimum is 1h |
+| A list file whose first key is `entries:` | ``第一个键要是 `rule-set-version: 1` `` | The first key must be `rule-set-version: 1` |
+| `- *.example.com` in a list file | `` `*` 开头的值要加引号（YAML 里 * 开头是别名，通配符要写成 '*.a.com'）`` | Values starting with `*` need quotes; in YAML `*` starts an alias |
+| `domain: example.com:` in a list file | ``值里有 `: ` 或以 `:` 结尾，要加引号`` | Values containing `: ` or ending with `:` need quotes |
+| `domain-regex: "^edge\d"` in a list file | ``双引号里不认 `\d`：正则请用单引号写`` | `\d` is not a valid escape in double quotes; use single quotes for regexes |
+
+Errors in list contents name the rule set, the file and the line:
+
+```text
+Error: 规则集 office
+
+Caused by:
+    0: "rules/office.yaml"
+    1: 第 8 行
+    2: `*` 开头的值要加引号（YAML 里 * 开头是别名，通配符要写成 '*.a.com'）
+```
+
+Here `规则集 office` is “rule set office” and `第 8 行` is “line 8”.
+
+- An `inline` written as a string fails with a message asking for a map.
+- A list file in `payload:` format, in the line-based format, or in an earlier version of this format fails with a message that names the format and asks for conversion. Any other file that does not start with `rule-set-version: 1` fails with `第一个键要是 rule-set-version: 1` (“the first key must be `rule-set-version: 1`”).
+- Using `url` when the first download fails, `path` without a resource directory, or `url` without a cache directory also fails to load.

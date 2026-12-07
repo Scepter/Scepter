@@ -1,0 +1,226 @@
+# 规则动作
+
+路由规则中 `match` 以外的字段，规定命中后如何处理连接。写在 `route.rules` 的每一条规则里，每条规则至少写一种动作。
+
+## 结构
+
+```yaml
+route:
+  rules:
+    - match: { ... }
+      outbound: proxy             # 出站 tag；与 action 二选一
+      action: reject              # hijack-dns 或 reject；与 outbound 二选一
+      reject: default             # default 或 drop，默认 default；仅配合 action: reject
+      override: 192.0.2.10:80     # 主机:端口；不能与 action、sniff 同写
+      sniff:                      # 不能与 outbound、action、override 同写
+        protocol: [tls, http]     # tls、http、quic，一个或列表，必填
+        timeout: 300ms            # 时长，默认 300ms，最大 2s
+        skip-domain: []           # 域名，一个或列表，默认空
+  final: direct
+```
+
+上面列出全部字段，一条规则只能使用以下组合之一：
+
+| 组合 | 类型 | 效果 |
+|---|---|---|
+| `outbound` | 终点 | 交给出站 |
+| `action: hijack-dns` | 终点 | 作为 DNS 查询回答 |
+| `action: reject`，可加 `reject` | 终点 | 拒绝 |
+| `override` | 修饰 | 替换目标后继续匹配 |
+| `override` + `outbound` | 终点 | 替换目标后交给出站 |
+| `sniff` | 修饰 | 读出域名后继续匹配 |
+
+终点规则命中后匹配结束；修饰规则修改连接后从下一条继续匹配，见[路由](/zh/config/route#终点规则与修饰规则)。
+
+## 字段
+
+### outbound
+
+**类型**：出站 tag　**默认**：无　**必填**：否
+
+将连接交给该出站，可以是节点、分组或 WireGuard 端点。分组在拨号时选出实际节点。与 `action` 不能同写。出站模式为全局或直连时，去向替换为模式的出站，见[出站模式](/zh/config/route/mode)。
+
+### action
+
+**类型**：`hijack-dns` 或 `reject`　**默认**：无　**必填**：否
+
+对连接执行的特殊处理。与 `outbound`、`override` 不能同写。
+
+| 值 | 效果 |
+|---|---|
+| `hijack-dns` | 将连接作为 DNS 查询交给内核的 DNS 模块，按 [DNS 分流表](/zh/config/dns/rules)回答（`purpose: client`），不连接原目标。适用于 TCP 和 UDP |
+| `reject` | 拒绝连接；对 UDP 拒绝的是该目标的 UDP flow（同一来源发往同一目标的一组 UDP 包，见[资源上限](/zh/config/limits#udp-的映射flow-和通道)）。拒绝方式由 [`reject`](#reject) 指定 |
+
+`hijack-dns` 的规则：
+
+- 对所有入站生效。只需劫持部分入站时，在 `match.inbound` 中列出这些入站。
+- ICMP 跳过劫持规则；只写 `network: icmp` 的规则不能配 `hijack-dns`。
+
+`reject` 的规则：出站模式为全局或直连时，拒绝规则与 `outbound` 规则一样被替换为模式的出站，拦截不生效。
+
+### reject
+
+**类型**：`default` 或 `drop`　**默认**：`default`　**必填**：否
+
+拒绝的方式，只能与 `action: reject` 同写。
+
+| 值 | 效果 |
+|---|---|
+| `default` | 尽快告知客户端连接失败 |
+| `drop` | 不回应，由客户端自行超时 |
+
+各入站下客户端收到的结果：
+
+| 入站 | `default` | `drop` |
+|---|---|---|
+| SOCKS5，TCP | 回复“规则不允许”（`0x02`）后关闭 | 不回复，最多 30 秒后关闭 |
+| SOCKS5，UDP | 被拒目标无回包，同一关联的其他目标不受影响 | 同左 |
+| `direct`，TCP | 立即断开（RST） | 不回应，最多 30 秒后关闭 |
+| `direct`，UDP | 无回包 | 同左 |
+| TUN，TCP | 握手阶段回 RST，连接立即失败 | 不回应，客户端重传至超时 |
+| TUN，UDP | 回 ICMP 端口不可达 | 不回应 |
+| TUN，ICMP | 回主机不可达 | 不回应 |
+
+补充：
+
+- **SOCKS5、`direct` 入站上 TCP 的 `drop` 有并发上限。** 同时处于等待中的连接数上限为 `limits.tcp-connections` 的八分之一，且在 1 到 32 之间。超出后，新的 `drop` 连接改按 `default` 立即拒绝。
+- **嗅探之后的拒绝。** 连接先经过[嗅探](#sniff)规则、之后才命中拒绝规则时，SOCKS5 已回复成功、TUN 已完成握手，`default` 只能以 RST 断开连接，不再回复 `0x02`，也不在握手阶段拒绝。
+- **UDP 目标的记忆。** 被拒绝的 UDP 目标保留 10 秒，期间同一来源发往该目标的包直接丢弃，不重新匹配规则。TUN 上为 `default` 时，期间仍按限频回 ICMP 端口不可达。切换到全局或直连模式后记忆立即失效。
+
+`drop` 适用于收到失败后立即重连的应用：不回应时，客户端按自身的超时与退避重试。
+
+### override
+
+**类型**：`主机:端口`　**默认**：无　**必填**：否
+
+将连接的目标替换为该地址。主机可以是域名或 IP，IPv6 需加方括号（`'[2001:db8::10]:80'`）。
+
+- 只写 `override` 时为修饰规则：替换后从下一条继续匹配，其后的规则按新目标比较。旧目标的解析结果和嗅探出的域名一并作废。
+- 与 `outbound` 同写时为终点规则：替换后直接交给该出站。
+- 不能与 `action`、`sniff` 同写。
+- ICMP 跳过 `override` 规则。
+
+### sniff
+
+**类型**：映射　**默认**：无　**必填**：否
+
+读取连接的首包，取出客户端要访问的域名，供其后的规则比较。修饰规则，不能与 `outbound`、`action`、`override` 同写。
+
+| 协议 | 读取内容 | 网络 |
+|---|---|---|
+| `tls` | TLS ClientHello 中的 SNI（客户端在握手时声明的服务器名） | TCP |
+| `http` | HTTP/1 请求的 `Host` | TCP |
+| `quic` | QUIC Initial 包中的 SNI | UDP |
+
+- 只处理目标为 IP 的连接。目标已是域名（SOCKS5 提交的域名、由假 IP 换回的域名）时跳过该规则。
+- 嗅出的域名只用于比较其后规则的域名条件和名单的域名条目。连接目标不变，`ip-cidr` 仍按原 IP 比较。
+- 一条连接只读一次首包：第一条生效的嗅探规则读取后，其后的嗅探规则全部跳过，无论是否读出域名。
+- 日志和连接表中标注域名来源，例如 `(tls example.com)`。
+
+### sniff.protocol
+
+**类型**：`tls`、`http`、`quic`，一个或列表　**默认**：无　**必填**：是
+
+要识别的协议。不能是空列表。`tls`、`http` 只作用于 TCP，`quic` 只作用于 UDP；规则写了 `network` 且与所列协议都不对应时加载报错。
+
+### sniff.timeout
+
+**类型**：时长（可用 `ms`）　**默认**：`300ms`　**必填**：否
+
+等待首包的最长时间。必须大于 0，不超过 `2s`。超时后视为未读出域名，继续匹配。
+
+### sniff.skip-domain
+
+**类型**：域名，一个或列表　**默认**：空　**必填**：否
+
+写法同 `match.domain`。嗅出的域名命中时视为未读出。用于排除 ECH 连接的外层公共名称。
+
+## 示例
+
+### 接收所有发往 53 端口的 DNS 查询
+
+```yaml
+- match: { port: 53 }
+  action: hijack-dns
+```
+
+### 将 direct 入站用作 DNS 服务器
+
+`direct` 入站不解析任何协议，配合劫持规则后，发往其端口的查询由内核回答：
+
+```yaml
+inbounds:
+  - tag: dns-in
+    type: direct
+    listen: 127.0.0.1:5353
+route:
+  rules:
+    - match: { inbound: dns-in }
+      action: hijack-dns
+  final: proxy
+```
+
+每个 `direct` 入站都需要一条劫持或 `override` 规则，否则连接会连回入站自身，见[入站](/zh/config/inbounds)。
+
+### 拦截广告与上报
+
+```yaml
+- match: { rule-set: ads }
+  action: reject
+- match: { domain: +.telemetry.example }
+  action: reject
+  reject: drop
+```
+
+### 端口转发
+
+发往本机 8080 端口的连接转到 `192.0.2.10:80`：
+
+```yaml
+inbounds:
+  - tag: forward-in
+    type: direct
+    listen: 127.0.0.1:8080
+route:
+  rules:
+    - match: { inbound: forward-in }
+      override: 192.0.2.10:80
+      outbound: direct
+  final: proxy
+```
+
+### TUN 下按域名分流目标为 IP 的连接
+
+```yaml
+route:
+  rules:
+    - match: { port: 53 }
+      action: hijack-dns
+    - match: { inbound: tun-in, network: tcp, port: [80, 443] }
+      sniff: { protocol: [tls, http] }
+    - match: { inbound: tun-in, network: udp, port: 443 }
+      sniff: { protocol: quic, skip-domain: [+.cloudflare-ech.com] }
+    - match: { rule-set: cn }
+      outbound: direct
+  final: proxy
+```
+
+## 说明
+
+- 嗅探需要等待客户端发出首包，只适用于客户端先发送数据的端口（如 80、443）。服务器先发送数据的协议（如 SMTP）会一直等到 `timeout`。
+- SOCKS5 连接停在嗅探规则时，内核先回复客户端连接成功，再读取首包；此后的拒绝或拨号失败只能断开连接，无法回复失败原因。在嗅探规则的 `match.inbound` 中只列 TUN 入站可避免这种情况。
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| 只写 `match` | `规则什么都没做：要写 outbound、action、override 或 sniff` |
+| `outbound` 与 `action` 同写 | `outbound 和 action 只能写一个` |
+| `reject: drop` 未配 `action: reject` | `reject 只能和 action: reject 一起写` |
+| `override` 与 `action` 同写 | `override 不能和 action 一起写` |
+| `sniff` 与 `outbound` 或 `action` 同写 | `sniff 不能和 outbound、action 一起写：嗅出的域名只给后面的规则用` |
+| `sniff` 与 `override` 同写 | `sniff 不能和 override 一起写：先后不清楚，要的话拆成两条` |
+| `match: { network: udp }` 配 `sniff: { protocol: tls }` | `sniff 的 protocol 和规则的 network 对不上：tls、http 只对 tcp，quic 只对 udp` |
+| `sniff: { protocol: tls, timeout: 3s }` | `sniff.timeout 要大于 0、不超过 2s` |
+| `match: { network: icmp }` 配 `override` | `network: icmp 不能和 override 一起写：改写的是 host:port，ICMP 没有端口` |
+| `match: { network: icmp }` 配 `action: hijack-dns` | `network: icmp 不能和 action: hijack-dns 一起写` |

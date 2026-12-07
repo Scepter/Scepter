@@ -1,0 +1,284 @@
+import { Callout } from 'nextra/components'
+
+# TLS
+
+`tls` 块，设置客户端 TLS：服务器名、应用层协议协商、如何认证服务器、ClientHello 的样式和 ECH。写在 `socks`、`trojan`、`hysteria2` 出站和 `tls://`、`https://` 的 DNS 服务器里，各处字段含义相同，可写的字段因场景而异，见[场景限制](#场景限制)。
+
+## 结构
+
+```yaml
+tls:
+  enabled: true                   # 布尔；TCP 上的节点写了 tls 就必填
+  server-name: hk.example.com     # 域名或 IP，默认见词条
+  alpn: [h2, http/1.1]            # 字符串或非空列表，默认不发（场景另有规定的除外）
+  # 下面四项至多写一项，都不写时用内置根证书
+  trusted-certificate: |          # PEM 文本
+    -----BEGIN CERTIFICATE-----
+    ...
+    -----END CERTIFICATE-----
+  certificate-sha256: "<SHA-256>"   # 字符串或非空列表
+  public-key-sha256: "<SHA-256>"    # 字符串或非空列表
+  insecure: false                 # 布尔，默认 false
+  client-fingerprint: default     # default 或 chrome，默认 default
+  ech:                            # 映射，默认不用
+    enabled: true                 # 布尔，写了 ech 就必填
+    config: "<base64>"            # 标准 base64，默认查 DNS
+    query-name: example.com       # 域名，默认 server-name
+    resolver: local               # DNS 服务器的 tag，默认见词条
+```
+
+## 字段
+
+### enabled
+
+**类型**：布尔　**默认**：见下表　**必填**：TCP 上的节点写了 `tls` 时必填
+
+是否启用 TLS。
+
+| 场景 | 不写 `tls` | 写了 `tls` |
+|---|---|---|
+| `socks`、`trojan` 节点 | 不加密 | 必须写 `enabled`；为 `false` 时不能再写其他字段 |
+| `hysteria2` 节点 | 使用 TLS | 可以不写；不能为 `false` |
+| DNS `tls://`、`https://` | 使用 TLS | 可以不写；不能为 `false` |
+
+### server-name
+
+**类型**：域名或 IP　**默认**：节点为 `server` 的主机名；DNS 服务器为地址中的 IP　**必填**：否
+
+TLS 握手发送的 SNI（Server Name Indication，客户端在握手开头以明文告诉服务器要访问的域名），也是校验证书时使用的名字。不改变连接的地址。为 IP 时不发送 SNI，按 IP 校验证书。不能是空字符串。使用 WebSocket 传输时，`Host` 请求头默认也取这个值；DNS 的 `https://` 服务器用它作为 HTTP 请求的 `Host`。IPv6 不加方括号。
+
+### alpn
+
+**类型**：字符串或非空列表　**默认**：不发送（场景另有规定的除外）　**必填**：否
+
+按偏好排序的 ALPN（Application-Layer Protocol Negotiation，在 TLS 握手中协商其上运行的应用协议）协议名，例如 `[h2, http/1.1]`。每项 1 到 255 字节；每项另加 1 字节长度前缀后，合计不超过 1024 字节。不能写成空列表。
+
+- 使用 WebSocket 传输时，只能是 `http/1.1`；不写时也发送 `http/1.1`。
+- `hysteria2` 不能写，内核固定使用 `h3`。
+- DNS 服务器暂不支持，`tls://` 固定使用 `dot`，`https://` 固定使用 `http/1.1`。
+
+### trusted-certificate
+
+**类型**：PEM 文本　**默认**：不写，使用内置根证书　**必填**：否
+
+只信任这些证书，可以是一张或多张：CA 证书（含中间 CA）作为信任锚；服务器自签的证书逐字节比对。不能放由其他 CA 签发的服务器证书，只认这一张证书时用 `certificate-sha256`。写了它就不再信任内置根证书，仍检查证书链、名字和有效期。与 `certificate-sha256`、`public-key-sha256`、`insecure: true` 互斥。
+
+### certificate-sha256
+
+**类型**：字符串或非空列表　**默认**：不写　**必填**：否
+
+只按服务器证书（叶子证书，完整 DER）的 SHA-256 认证服务器，与任一个值相同即通过。不检查证书链、名字、有效期；握手签名仍须有效。与 `trusted-certificate`、`public-key-sha256`、`insecure: true` 互斥。
+
+每个值写成以下一种：
+
+- 64 个十六进制字符，字节之间可用 `:`、`-` 或空格之一分隔：`ab:cd:ef:01:…`；
+- 44 个字符的标准 base64。
+
+从证书文件计算：
+
+```sh
+openssl x509 -in server.crt -outform der | openssl dgst -sha256
+```
+
+### public-key-sha256
+
+**类型**：字符串或非空列表　**默认**：不写　**必填**：否
+
+只按服务器证书中公钥（SubjectPublicKeyInfo，DER，原样取出）的 SHA-256 认证服务器。其余同 `certificate-sha256`。证书更换但密钥不变时，值不变。
+
+```sh
+openssl x509 -in server.crt -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256
+```
+
+### insecure
+
+**类型**：布尔　**默认**：`false`　**必填**：否
+
+为 `true` 时不认证服务器：不检查证书链、名字和有效期，握手签名仍须有效。无法防御中间人攻击。DNS 服务器暂不支持 `true`。与其他三种认证方式互斥。在启用 TLS 时写 `false` 等同于不写；`enabled: false` 时连 `insecure: false` 也不能写。
+
+### client-fingerprint
+
+**类型**：`default` 或 `chrome`　**默认**：`default`　**必填**：否
+
+ClientHello 的样式。
+
+| 值 | 含义 |
+|---|---|
+| `default` | TLS 库（BoringSSL）自身的 ClientHello |
+| `chrome` | 按 Chrome 浏览器发出的 ClientHello 构造，与 Chrome 建立 `wss://` 连接时一致 |
+
+`chrome` 同时改变 TLS 1.2 的密码套件和可接受的签名算法：不接受使用 Ed25519、P-521 证书的服务器。只有 `socks`、`trojan` 节点能写。
+
+### ech
+
+**类型**：映射　**默认**：不写，不使用 ECH　**必填**：否
+
+Encrypted Client Hello：加密 ClientHello 中的真实 SNI，网络上只能看到公共名字。只有 `socks`、`trojan` 节点能写。
+
+`ech.enabled: true` 是严格模式：未取得 ECH 配置、配置不可用、外层证书校验失败或服务器不接受 ECH 时，连接失败，不回退为普通 TLS。服务器拒绝 ECH 并提供新配置时，内核在本次建立连接的过程中重新建立 TCP 连接，用新配置重试一次。
+
+ECH 保护的是 `server-name`（未写时为 `server` 的主机名），它必须是域名。不能与 `insecure: true` 或证书指纹同时使用。
+
+### ech.enabled
+
+**类型**：布尔　**默认**：无　**必填**：写了 `ech` 时必填
+
+是否使用 ECH。为 `false` 时不能再写 `ech` 的其他字段。
+
+### ech.config
+
+**类型**：标准 base64 字符串　**默认**：不写，查询 DNS　**必填**：否
+
+固定的 ECH 配置：完整的 ECHConfigList，包含开头 2 字节的总长度。base64 文本最长 8 KiB。写了它就不查询 DNS，不能再写 `query-name`、`resolver`。通过明文 DNS 查到的配置可能被篡改，固定配置可以避免这一点。
+
+### ech.query-name
+
+**类型**：域名　**默认**：`server-name`　**必填**：否
+
+查询哪个名字的 DNS HTTPS 记录以获取 ECH 配置，可以是服务名形式，例如 `_8443._https.example.com`。只决定查询对象，ECH 保护的仍是 `server-name`。
+
+### ech.resolver
+
+**类型**：DNS 服务器的 tag　**默认**：节点的 `server-resolver`；也未写时按分流表选　**必填**：否
+
+查询 HTTPS 记录使用的 DNS 服务器。按分流表选择时，查询名是 `query-name`，查询用途是 `node`。不能是[假 IP 服务器](/zh/config/dns/fake-ip)。
+
+## 示例
+
+### 公共 CA 证书
+
+```yaml
+- tag: hk
+  type: trojan
+  server: hk.example.com:443
+  password: your-password
+  tls:
+    enabled: true
+```
+
+### 用 IP 连接、按域名校验
+
+```yaml
+- tag: hk
+  type: trojan
+  server: 203.0.113.10:443
+  password: your-password
+  tls:
+    enabled: true
+    server-name: hk.example.com
+```
+
+### 自签证书
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: hk
+    type: trojan
+    server: 203.0.113.10:443
+    password: your-password
+    tls:
+      enabled: true
+      server-name: hk.example.com
+      certificate-sha256: "ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89"
+
+route:
+  final: hk
+```
+
+### 自有 CA
+
+```yaml
+tls:
+  enabled: true
+  trusted-certificate: |
+    -----BEGIN CERTIFICATE-----
+    MIIB...
+    -----END CERTIFICATE-----
+```
+
+### Chrome 样式与 ECH
+
+```yaml
+- tag: hk
+  type: trojan
+  server: hk.example.com:443
+  password: your-password
+  tls:
+    enabled: true
+    client-fingerprint: chrome
+    ech:
+      enabled: true
+  transport:
+    type: ws
+    path: /ws
+```
+
+### 加密 DNS 上游
+
+```yaml
+dns:
+  servers:
+    - tag: remote
+      address: https://1.1.1.1/dns-query
+      tls:
+        server-name: cloudflare-dns.com
+```
+
+## 说明
+
+### 认证服务器的四种方式
+
+| 写了什么 | 检查证书链 | 检查名字 | 检查有效期 |
+|---|---|---|---|
+| 都不写（内置根证书） | 是 | 是 | 是 |
+| `trusted-certificate` | 是，信任锚换成给出的证书 | 是 | 是 |
+| `certificate-sha256` 或 `public-key-sha256` | 否，只比对指纹 | 否 | 否 |
+| `insecure: true` | 否 | 否 | 否 |
+
+四项至多写一项，两种指纹也不能同时写。认证在握手过程中完成，失败时握手中止，此后的密码、请求不会发出。
+
+<Callout type="info">
+使用指纹时，证书过期仍然通过认证；更换证书（或密钥）时需要同步修改配置。
+</Callout>
+
+### 场景限制
+
+| 字段 | `socks`、`trojan` | `hysteria2` | DNS `tls://` | DNS `https://` |
+|---|---|---|---|---|
+| `enabled` | 写了 `tls` 就必填 | 可不写，不能为 `false` | 同左 | 同左 |
+| `server-name` | 支持 | 支持 | 支持 | 支持 |
+| `alpn` | 支持；WebSocket 下只能是 `http/1.1` | 协议限制 | 暂不支持 | 暂不支持 |
+| `trusted-certificate`、两种指纹 | 支持 | 支持 | 支持 | 支持 |
+| `insecure: true` | 支持 | 支持 | 暂不支持 | 暂不支持 |
+| `client-fingerprint` | 支持 | 暂不支持 | 暂不支持 | 暂不支持 |
+| `ech` | 支持 | 暂不支持 | 暂不支持 | 暂不支持 |
+
+报错会注明原因属于“协议限制”（该协议本身不允许）还是“暂不支持”。
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `trojan` 写了 `tls` 但没写 `enabled` | `写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密` |
+| `enabled: false` 并写了其他字段 | `tls.enabled 是 false，不能再写别的 TLS 设置` |
+| 同时写两种认证方式 | `trusted-certificate 和 certificate-sha256 只能写一个（服务器身份四选一：……）` |
+| 指纹格式不对 | ``certificate-sha256: `…` 不是 SHA-256：要 64 个十六进制字符（字节之间可以用 : - 空格分隔），或者 44 个字符的标准 base64`` |
+| WebSocket 下 `alpn: h2` | ``alpn 里的 `h2` 用不了：WebSocket 现在只能跑在 http/1.1 上（HTTP/2 上的 WebSocket 暂不支持）`` |
+| `client-fingerprint: firefox` | ``不支持的 client-fingerprint `firefox`（现在只有 default 和 chrome；……）`` |
+| 写了 `ech` 但没写 `ech.enabled` | `写了 ech 就要写 ech.enabled（true 或 false）` |
+| `ech` 与 `insecure: true` 同时使用 | `ech 不能和 insecure 一起写（协议限制：ECH 被拒时要验证外层证书才能信服务器给的新配置）` |
+| `ech` 与证书指纹同时使用 | `ech 还不能和证书指纹一起写（暂不支持：……）` |
+| `ech.config` 与 `query-name` 或 `resolver` 同时写 | `写了 config 就不查 DNS，query-name 和 resolver 不能一起写` |
+| `server` 是 IP、未写 `server-name`，却开了 `ech` | ``query-name `203.0.113.10` 不是合法的域名`` |
+| DNS 服务器写 `insecure: true` | `https:// 上游 的 tls 还不支持 insecure（暂不支持）` |

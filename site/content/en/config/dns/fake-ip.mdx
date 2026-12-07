@@ -1,0 +1,168 @@
+# Fake IP and reverse mapping
+
+A DNS server with `type: fake-ip` answers application queries with addresses from a pool; when a connection is made to such an address, the core restores the domain and routes by it. `dns.reverse-mapping` remembers which domain each real IP in an answer belongs to, so that route rules can match on it. Both let connections whose target is an IP address, typically those captured by TUN, be routed by domain.
+
+## Structure
+
+```yaml
+dns:
+  servers:
+    - tag: fake                    # string, required
+      type: fake-ip                # fake-ip, required
+      inet4-range: 198.18.0.0/15   # IPv4 network, default unset
+      inet6-range: fc00::/18       # IPv6 network, default unset; at least one of the two
+  rules:
+    - match: { purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }   # a rule pointing to it
+      server: fake
+  final: local                     # cannot be the fake IP server
+  reverse-mapping: false           # boolean, default false
+
+limits:
+  fake-ip: 16384                   # maximum number of fake IP records
+  reverse-mapping: 4096            # maximum number of IPs remembered for reverse mapping
+```
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+The name of the server. Same rules as for [DNS servers](/en/config/dns/servers#tag).
+
+### type
+
+**Type**: `fake-ip` · **Default**: none · **Required**: yes
+
+Declares a fake IP server. A config can contain at most one. A fake IP server accepts only `tag`, `type`, `inet4-range` and `inet6-range`; `address`, `tls`, `detour` and `client-subnet` are rejected.
+
+### inet4-range
+
+**Type**: IPv4 network · **Default**: unset · **Required**: at least one of `inet4-range` and `inet6-range`
+
+The IPv4 address pool used for `A` queries. `198.18.0.0/15` is a common choice. Without it, `A` queries get an empty answer.
+
+### inet6-range
+
+**Type**: IPv6 network · **Default**: unset · **Required**: at least one of `inet4-range` and `inet6-range`
+
+The IPv6 address pool used for `AAAA` queries, for example `'fc00::/18'`. Without it, `AAAA` queries get an empty answer.
+
+Neither pool may overlap the following reserved networks, and each must contain assignable addresses (an IPv4 `/31` or `/32` is too small):
+
+`0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `224.0.0.0/3`, `::/8`, `64:ff9b::/96`, `fe80::/10`, `fec0::/10`, `ff00::/8`
+
+### reverse-mapping
+
+**Type**: boolean · **Default**: `false` · **Required**: no
+
+Set under `dns`. When `true`, every real IP returned to an application is recorded together with its domain. A later connection to that IP is matched against the domain conditions of route rules, including the domain entries of rule sets, using the recorded domain. See [How reverse mapping works](#how-reverse-mapping-works).
+
+## Examples
+
+### Fake IPs for TUN queries
+
+Application queries from `tun-in` get fake IPs; LAN domains and queries from other inbounds get real addresses:
+
+```yaml
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+    - tag: remote
+      address: https://1.1.1.1/dns-query
+      detour: proxy
+    - tag: fake
+      type: fake-ip
+      inet4-range: 198.18.0.0/15
+      inet6-range: fc00::/18
+  rules:
+    - match: { rule-set: private }
+      server: local
+    - match: { inbound: tun-in, purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
+      server: fake
+    - match: { purpose: node }
+      server: local
+  final: remote
+```
+
+Without the `inbound` condition, application queries from every inbound get fake IPs.
+
+### Routing TUN connections by domain without fake IPs
+
+Applications get real addresses, and connections are matched against route rules using the domain recovered by reverse mapping:
+
+```yaml
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+  reverse-mapping: true
+```
+
+## Notes
+
+### How fake IPs work
+
+```text
+App: look up example.com
+  → the rules select fake → answer 198.18.0.5, record 198.18.0.5 ↔ example.com
+App: connect to 198.18.0.5:443
+  → the target is in the pool; the record says example.com
+  → the target becomes example.com:443 and is routed by domain
+  → a proxy receives the domain and resolves it remotely;
+    a direct outbound resolves it only now
+```
+
+- There is a single pool and a single set of records for the whole core. A connection from any inbound whose target is in the pool has its domain restored.
+- A connection to an address in the pool with no record (the record was recycled, or the core restarted) is rejected.
+- Answers have a TTL of 30 seconds.
+- If an upstream returns a real address that falls inside the pool, the core does not pass it to the application and answers SERVFAIL.
+- The number of records is capped by `limits.fake-ip` (16384 on desktop, 4096 on iOS in hosted mode). At the cap, the least recently used record is recycled; if every record was used within the last 30 seconds, new queries get SERVFAIL. See [Limits](/en/config/limits).
+- The outbound mode does not affect fake IPs; addresses handed out before a mode switch still map back to their domains.
+
+### Rules that point to a fake IP server
+
+A rule whose `server` is a fake IP server must:
+
+1. Set `purpose: client`, with no other purpose. Fake IPs are only for applications; routing, direct dialing and node resolution need real addresses.
+2. Set `qtype`, using only `A`, `AAAA`, `HTTPS` and `SVCB`. `A` and `AAAA` get fake IPs; `HTTPS` and `SVCB` get an empty answer.
+
+`HTTPS` and `SVCB` records can carry hints with the server's real IP. Forwarding them upstream would let applications bypass the fake IP, so they should go to the fake IP server together with `A` and `AAAA`. If a fake IP server is declared and none of the rules pointing to it includes `HTTPS` (or `SVCB`), the core logs a warning at load time; the same happens when no rule points to it at all. The trade-off is that applications lose the ECH configuration and HTTP/3 hints those records carry.
+
+### Working with TUN
+
+Connections to fake IPs must enter the TUN interface for the core to receive them and restore the domain.
+
+- The pool must not overlap the TUN interface's network or its `route-exclude` networks; otherwise the config fails to load.
+- On desktop, enabling `auto-route` on a TUN inbound sends traffic for the pool into the interface. If no TUN inbound has `auto-route`, a warning is logged at load time and you need to route the pool to the interface yourself.
+- On iOS (hosted mode), when TUN does not enable `auto-route`, the App adds only the part of the pool that matches the address family of the interface to the tunnel routes, so only traffic to fake IPs is captured.
+- If an IPv6 pool is configured but the TUN interface has no IPv6 address, applications that receive a fake IPv6 address cannot connect and must fall back to IPv4; a warning is logged at load time.
+
+TUN fields are described in [TUN](/en/config/inbounds/tun).
+
+### How reverse mapping works
+
+A domain recovered by reverse mapping is only a hint for matching. The connection still targets the original IP; `ip-cidr` and other conditions, and the address the outbound actually dials, do not change. One IP, such as a CDN address, may serve many domains, so reverse mapping cannot prove which domain a connection was made for.
+
+- Only queries answered by the core's DNS are recorded. When an application uses its own encrypted DNS or a hard-coded IP, the `sniff` route rule can take the domain from the first packet instead; see [Rule actions](/en/config/route/actions#sniff).
+- Combined with fake IPs, queries that do not match the fake IP rule (such as LAN domains) get real addresses, and reverse mapping supplies their domains.
+- The number of remembered IPs is capped by `limits.reverse-mapping` (4096 on desktop, 1024 on iOS in hosted mode); the oldest entries are evicted first.
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| Two `type: fake-ip` servers | `最多一个 fake-ip 服务器` | At most one fake IP server |
+| Neither `inet4-range` nor `inet6-range` | `inet4-range、inet6-range 至少要写一个` | At least one pool is required |
+| `inet4-range: 127.0.0.0/16` | `127.0.0.0/16 和保留的网段 127.0.0.0/8 重叠，不能当假 IP` | The pool overlaps a reserved network |
+| `inet4-range: 198.18.0.0/31` | `198.18.0.0/31 里没有能发的地址` | The pool has no assignable addresses |
+| Fake IP server `fake` with `address` | `DNS 服务器 fake：fake-ip 不写 address` | A fake IP server takes no `address` |
+| Fake IP server `fake` with `detour` | `DNS 服务器 fake：fake-ip 不写 client-subnet、tls、detour` | A fake IP server takes no `client-subnet`, `tls` or `detour` |
+| Rule pointing to `fake` without `purpose: client` | `指向 fake-ip 的规则要写 purpose: client` | A rule pointing to a fake IP server needs `purpose: client` |
+| Rule pointing to `fake` with `qtype: [A, MX]` | `指向 fake-ip 的规则要写 qtype，只能是 A、AAAA、HTTPS、SVCB` | Such a rule needs `qtype`, limited to `A`, `AAAA`, `HTTPS`, `SVCB` |
+| `dns.final: fake` | `dns.final 不能是 fake-ip：内核自己的解析也会落到它` | `dns.final` cannot be a fake IP server; the core's own lookups also fall through to it |
+| `resolve: { server: fake }` on a direct outbound, or `server-resolver: fake` or `tls.ech.resolver: fake` on a node | ``DNS 服务器 `fake` 是 fake-ip，不能用来解析`` | A fake IP server cannot be used for resolution |
+| Pool `198.18.0.0/15`, `tun-in` with `address: 198.19.0.1/30` | `fake-ip 地址池 198.18.0.0/15 和入站 tun-in 的网卡网段 198.19.0.1/30 重叠` | The pool overlaps the network of TUN inbound `tun-in` |
+| Pool `198.18.0.0/15`, `tun-in` with `route-exclude: 198.0.0.0/8` | `入站 tun-in 的 route-exclude 198.0.0.0/8 和 fake-ip 地址池 198.18.0.0/15 重叠：发往假 IP 的流量必须进网卡` | `route-exclude` of `tun-in` overlaps the pool; traffic to fake IPs must enter the interface |

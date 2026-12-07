@@ -1,0 +1,3 @@
+export default {
+  wireguard: 'WireGuard'
+}

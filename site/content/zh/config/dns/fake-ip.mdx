@@ -1,0 +1,167 @@
+# 假 IP 与反查
+
+`type: fake-ip` 的 DNS 服务器为应用的查询分配地址池中的假 IP，连接假 IP 时内核换回域名再路由；`dns.reverse-mapping` 记录真实 IP 与域名的对应关系，供路由的域名条件使用。两者都用于让以 IP 为目标的连接（典型场景是 TUN）按域名分流。
+
+## 结构
+
+```yaml
+dns:
+  servers:
+    - tag: fake                    # 字符串，必填
+      type: fake-ip                # fake-ip，必填
+      inet4-range: 198.18.0.0/15   # IPv4 网段，默认不写
+      inet6-range: fc00::/18       # IPv6 网段，默认不写；与 inet4-range 至少写一个
+  rules:
+    - match: { purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }   # 指向假 IP 的规则
+      server: fake
+  final: local                     # 不能是假 IP 服务器
+  reverse-mapping: false           # 布尔，默认 false
+
+limits:
+  fake-ip: 16384                   # 假 IP 记录的条数上限
+  reverse-mapping: 4096            # 反查记录的 IP 个数上限
+```
+
+## 字段
+
+### tag
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+服务器的名字，规则同 [DNS 服务器](/zh/config/dns/servers#tag)。
+
+### type
+
+**类型**：`fake-ip`　**默认**：无　**必填**：是
+
+声明这台服务器是假 IP 服务器。整份配置最多一台。假 IP 服务器只能写 `tag`、`type`、`inet4-range`、`inet6-range`，不能写 `address`、`tls`、`detour`、`client-subnet`。
+
+### inet4-range
+
+**类型**：IPv4 网段　**默认**：不写　**必填**：与 `inet6-range` 至少写一个
+
+IPv4 地址池，`A` 查询从这里分配地址。常用 `198.18.0.0/15`。不写时，`A` 查询回答空结果。
+
+### inet6-range
+
+**类型**：IPv6 网段　**默认**：不写　**必填**：与 `inet4-range` 至少写一个
+
+IPv6 地址池，`AAAA` 查询从这里分配地址，例如 `'fc00::/18'`。不写时，`AAAA` 查询回答空结果。
+
+两个地址池都不能与以下保留网段重叠，网段中也必须有可分配的地址（IPv4 的 `/31`、`/32` 太小，不能用）：
+
+`0.0.0.0/8`、`127.0.0.0/8`、`169.254.0.0/16`、`224.0.0.0/3`、`::/8`、`64:ff9b::/96`、`fe80::/10`、`fec0::/10`、`ff00::/8`
+
+### reverse-mapping
+
+**类型**：布尔　**默认**：`false`　**必填**：否
+
+写在 `dns` 下。为 `true` 时，应用查询得到真实 IP 后，记录这个 IP 对应的域名；之后连接目标是这个 IP 时，用记录的域名匹配路由规则的域名条件（包括规则集的域名条目）。见[反查](#反查)。
+
+## 示例
+
+### TUN 的查询使用假 IP
+
+`tun-in` 的应用查询得到假 IP，局域网域名和其他入站的查询得到真实地址：
+
+```yaml
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+    - tag: remote
+      address: https://1.1.1.1/dns-query
+      detour: proxy
+    - tag: fake
+      type: fake-ip
+      inet4-range: 198.18.0.0/15
+      inet6-range: fc00::/18
+  rules:
+    - match: { rule-set: private }
+      server: local
+    - match: { inbound: tun-in, purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }
+      server: fake
+    - match: { purpose: node }
+      server: local
+  final: remote
+```
+
+去掉 `inbound` 条件后，所有入站的应用查询都使用假 IP。
+
+### 不用假 IP，按域名分流 TUN 的连接
+
+应用得到真实地址，连接时用反查得到的域名匹配路由规则：
+
+```yaml
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+  reverse-mapping: true
+```
+
+## 说明
+
+### 假 IP 的工作过程
+
+```text
+应用：查询 example.com
+  → 分流表命中 fake → 回答 198.18.0.5，记录 198.18.0.5 ↔ example.com
+应用：连接 198.18.0.5:443
+  → 目标在地址池中，查到 example.com
+  → 连接目标换成 example.com:443，按域名路由
+  → 交给代理时，域名交给远端解析；交给直连时，直连出站此时才解析
+```
+
+- 地址池和记录全局只有一份。连接无论来自哪个入站，目标在地址池中就换回域名。
+- 目标在地址池中、但查不到记录（记录已回收，或内核重启过）的连接被拒绝。
+- 回答的 TTL 为 30 秒。
+- 上游返回的真实地址落在地址池内时，内核不把它交给应用，回答 SERVFAIL。
+- 记录条数上限为 `limits.fake-ip`（桌面默认 16384，iOS（托管模式）默认 4096），达到上限时回收最久未使用的记录；所有记录都在 30 秒内使用过时，新查询回答 SERVFAIL。见[资源上限](/zh/config/limits)。
+- 出站模式不影响假 IP，切换模式前分配的假 IP 仍能换回域名。
+
+### 指向假 IP 的规则
+
+`server` 指向假 IP 服务器的规则必须同时满足：
+
+1. 写 `purpose: client`，且只有这一个值。假 IP 只回答应用的查询；路由判断、直连拨号、节点解析需要真实地址。
+2. 写 `qtype`，取值只能是 `A`、`AAAA`、`HTTPS`、`SVCB`。`A`、`AAAA` 得到假 IP；`HTTPS`、`SVCB` 回答空结果。
+
+`HTTPS`、`SVCB` 记录可能携带服务器真实 IP 的提示，转发给上游会使应用绕过假 IP，因此应与 `A`、`AAAA` 一起交给假 IP 服务器。声明了假 IP 服务器、而指向它的规则中没有一条包含 `HTTPS`（或 `SVCB`）时，加载配置给出警告；一条指向它的规则都没有时同样警告。代价是应用得不到这两类记录携带的 ECH 配置和 HTTP/3 提示。
+
+### 与 TUN 的关系
+
+发往假 IP 的连接必须进入 TUN 网卡，内核才能接收并换回域名。
+
+- 地址池不能与 TUN 网卡的网段重叠，也不能与 TUN 的 `route-exclude` 重叠，否则加载报错。
+- 桌面上，TUN 开启 `auto-route` 后发往地址池的流量进入网卡。没有任何 TUN 入站开启 `auto-route` 时，加载配置给出警告，需要自行把地址池路由到网卡。
+- iOS（托管模式）下，TUN 未开启 `auto-route` 时，App 只把地址池中与网卡地址同族的部分加入隧道路由，只接管发往假 IP 的流量。
+- 配置了 IPv6 地址池而 TUN 网卡没有 IPv6 地址时，得到假 IPv6 地址的应用无法连接，只能回退到 IPv4；加载配置给出警告。
+
+TUN 的字段见 [TUN](/zh/config/inbounds/tun)。
+
+### 反查
+
+反查得到的域名只作为匹配用的提示：连接目标仍是原来的 IP，`ip-cidr` 等条件和出站实际连接的地址都不变。同一个 IP（例如 CDN 地址）可能对应多个域名，反查无法确定连接对应的是哪一个。
+
+- 只有经过内核 DNS 的查询才会被记录。应用自行使用加密 DNS 或写死 IP 时，可以用路由规则的 `sniff` 从首包中取得域名，见[规则动作](/zh/config/route/actions#sniff)。
+- 与假 IP 同时使用时，未命中假 IP 规则的查询（如局域网域名）得到真实地址，由反查补充域名。
+- 记录的 IP 个数上限为 `limits.reverse-mapping`（桌面默认 4096，iOS（托管模式）默认 1024），达到上限时淘汰最早的记录。
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| 两台 `type: fake-ip` 服务器 | `最多一个 fake-ip 服务器` |
+| `inet4-range`、`inet6-range` 都不写 | `inet4-range、inet6-range 至少要写一个` |
+| `inet4-range: 127.0.0.0/16` | `127.0.0.0/16 和保留的网段 127.0.0.0/8 重叠，不能当假 IP` |
+| `inet4-range: 198.18.0.0/31` | `198.18.0.0/31 里没有能发的地址` |
+| `tag: fake` 的假 IP 服务器写 `address` | `DNS 服务器 fake：fake-ip 不写 address` |
+| `tag: fake` 的假 IP 服务器写 `detour` | `DNS 服务器 fake：fake-ip 不写 client-subnet、tls、detour` |
+| 指向 `fake` 的规则没写 `purpose: client` | `指向 fake-ip 的规则要写 purpose: client` |
+| 指向 `fake` 的规则写 `qtype: [A, MX]` | `指向 fake-ip 的规则要写 qtype，只能是 A、AAAA、HTTPS、SVCB` |
+| `dns.final: fake` | `dns.final 不能是 fake-ip：内核自己的解析也会落到它` |
+| 直连出站 `resolve: { server: fake }`，节点 `server-resolver: fake`，或节点 `tls.ech.resolver: fake` | ``DNS 服务器 `fake` 是 fake-ip，不能用来解析`` |
+| 地址池 `198.18.0.0/15`，`tun-in` 的 `address: 198.19.0.1/30` | `fake-ip 地址池 198.18.0.0/15 和入站 tun-in 的网卡网段 198.19.0.1/30 重叠` |
+| 地址池 `198.18.0.0/15`，`tun-in` 的 `route-exclude: 198.0.0.0/8` | `入站 tun-in 的 route-exclude 198.0.0.0/8 和 fake-ip 地址池 198.18.0.0/15 重叠：发往假 IP 的流量必须进网卡` |

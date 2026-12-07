@@ -1,0 +1,216 @@
+# Hysteria 2
+
+An outbound with `type: hysteria2` connects to a proxy server over the Hysteria 2 protocol, which runs on QUIC. It goes in `outbounds`.
+
+## Structure
+
+```yaml
+outbounds:
+  - tag: hk                       # string, required
+    type: hysteria2               # required
+    server: hk.example.com:443    # host:port, required
+    server-resolver: local        # DNS server tag; default: chosen by the DNS rules
+    password: your-password       # string, required
+    udp: true                     # boolean; default true
+    up: 50 mbps                   # bandwidth; default unset (probed)
+    down: 200 mbps                # bandwidth; default unset (probed by the server)
+    hop-ports: 20000-50000        # ports and ranges; default: no hopping
+    hop-interval: 30s             # duration; default 30s, minimum 5s
+    obfs:                         # mapping; default: no obfuscation
+      type: salamander            #   required
+      password: your-obfs-password  # string, required, at least 4 bytes
+    tls:                          # mapping; default: built-in roots, verified against the server host
+      server-name: hk.example.com
+    detour: jp                    # outbound tag; default: sent directly from this machine
+```
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+The name of the outbound, used by route rules, groups and other references. See [Syntax](/en/config/syntax#tag) for the naming rules.
+
+### server
+
+**Type**: `host:port` · **Default**: none · **Required**: yes
+
+The server address. The host is a domain name or an IP address; an IPv6 address goes in brackets (`'[2001:db8::10]:443'`). The port cannot be `0`. When `hop-ports` is set, this port is part of the hopping range.
+
+### server-resolver
+
+**Type**: DNS server tag · **Default**: chosen by the DNS rules · **Required**: no
+
+The DNS server that resolves `server` when it is a domain name. When unset, the server is chosen by the DNS rules with query purpose `node`. See [Outbounds](/en/config/outbounds). It cannot be a [fake IP server](/en/config/dns/fake-ip).
+
+### password
+
+**Type**: string · **Default**: none · **Required**: yes
+
+The authentication password. It cannot be empty or contain control characters such as line breaks. Quote it if it consists only of digits.
+
+### udp
+
+**Type**: boolean · **Default**: `true` · **Required**: no
+
+Whether UDP is forwarded through this node. If the server reports during authentication that it does not support UDP, UDP is not forwarded even when this is `true`.
+
+### up
+
+**Type**: bandwidth · **Default**: unset · **Required**: no
+
+Upload bandwidth in bits per second, for example `50 mbps`. See [Syntax](/en/config/syntax#bandwidth) for the format. It selects the congestion control for the upload direction:
+
+| `up` set | Server response | Upload behavior |
+|---|---|---|
+| No | Any | Probe the available bandwidth (BBR) |
+| Yes | Client should probe | Probe (BBR) |
+| Yes | No rate limit | Send at the fixed rate `up` |
+| Yes | States the rate it can receive | Send at the fixed rate of `up` or that rate, whichever is lower |
+
+At a fixed rate, packet loss does not reduce the sending rate. Setting `up` above the real link bandwidth only increases loss.
+
+### down
+
+**Type**: bandwidth · **Default**: unset · **Required**: no
+
+Download bandwidth. The server is asked to send at this rate. When unset, the server probes the bandwidth itself.
+
+### hop-ports
+
+**Type**: ports and ranges · **Default**: unset, no hopping · **Required**: no
+
+The port-hopping range: a comma-separated list of ports and inclusive ranges, such as `20000-50000` or `443,8443,9000-9100`. The port in `server` is added automatically. A connection starts on a random port from the range and moves to another random port every `hop-interval`. Ports are 1–65535, and the first port of a range cannot be greater than the second. A single port must be quoted (`hop-ports: "8443"`); otherwise YAML reads it as a number.
+
+### hop-interval
+
+**Type**: duration · **Default**: `30s` · **Required**: no
+
+How often to change ports. The minimum is `5s` and the smallest unit is seconds. Valid only together with `hop-ports`.
+
+### obfs
+
+**Type**: mapping · **Default**: unset, no obfuscation · **Required**: no
+
+Obfuscation of UDP packets so that they are not recognizable as QUIC. The server must use the same obfuscation.
+
+### obfs.type
+
+**Type**: `salamander` · **Default**: none · **Required**: yes
+
+The obfuscation method. `salamander` is the only one.
+
+### obfs.password
+
+**Type**: string · **Default**: none · **Required**: yes
+
+The obfuscation password, at least 4 bytes, matching the server. It is independent of `password`, which is used for authentication.
+
+### tls
+
+**Type**: mapping · **Default**: built-in root certificates, verified against the host in `server` · **Required**: no
+
+TLS settings for the QUIC handshake. See [TLS](/en/config/tls) for the fields. Hysteria 2 restricts them as follows:
+
+- `enabled` may be omitted and cannot be `false` (protocol limit: QUIC runs only on TLS 1.3).
+- `alpn` is not allowed (protocol limit: authentication is an HTTP/3 request, so the core always negotiates `h3`).
+- `client-fingerprint` and `ech` are not supported yet.
+
+The certificate is verified during the handshake. If verification fails, the handshake stops and `password` is never sent.
+
+### detour
+
+**Type**: outbound tag · **Default**: unset, sent directly from this machine · **Required**: no
+
+The outbound (node, group or endpoint) that carries the QUIC UDP packets. It must be able to forward UDP. It cannot be `null`.
+
+## Examples
+
+### Server with a self-signed certificate
+
+Authenticate the server by its certificate fingerprint, without checking the chain or the name:
+
+```yaml filename="config.yaml"
+dns:
+  servers:
+    - tag: local
+      address: udp://223.5.5.5
+  final: local
+
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+
+outbounds:
+  - tag: hk
+    type: hysteria2
+    server: 203.0.113.10:443
+    password: your-password
+    tls:
+      certificate-sha256: "ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89"
+
+route:
+  final: hk
+```
+
+See [TLS · certificate-sha256](/en/config/tls#certificate-sha256) for the fingerprint format.
+
+### Connect by IP, verify by domain name
+
+```yaml
+- tag: hk
+  type: hysteria2
+  server: 203.0.113.10:443
+  password: your-password
+  tls:
+    server-name: hy.example.com
+```
+
+### Fixed bandwidth
+
+For a link with known bandwidth, send at a fixed rate:
+
+```yaml
+- tag: hk
+  type: hysteria2
+  server: hy.example.com:443
+  password: your-password
+  up: 50 mbps
+  down: 200 mbps
+```
+
+### Port hopping and obfuscation
+
+```yaml
+- tag: hk
+  type: hysteria2
+  server: hy.example.com:443
+  password: your-password
+  hop-ports: 20000-50000
+  hop-interval: 1m
+  obfs:
+    type: salamander
+    password: your-obfs-password
+```
+
+## Notes
+
+- **Connection.** A node uses one QUIC connection at a time, opened when traffic first goes through the node. All TCP connections and UDP traffic share it: each TCP connection is a QUIC stream, and UDP uses QUIC datagrams. After the connection closes, it is reopened on next use. If a new TCP connection finds that the connection has just closed when opening its stream, it retries once on a new connection.
+- **Destination.** A domain-name destination is sent to the server unchanged and resolved there.
+- **Buffering.** `limits.quic-window` sets how much data each QUIC connection can buffer, which also caps the throughput of a single connection. See [Limits](/en/config/limits).
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `password: ""` | `password 不能为空` | `password` cannot be empty. |
+| `up: 50` (no unit) | ``带宽 `50` 要写成 50 mbps、1 gbps 这样（bps、kbps、mbps、gbps、tbps，比特每秒）`` | Bandwidth needs a unit in bits per second, such as `50 mbps`. |
+| `hop-interval` without `hop-ports` | `hop-interval 只有写了 hop-ports 才能写` | `hop-interval` requires `hop-ports`. |
+| `hop-interval: 2s` | `hop-interval 最短 5s` | The minimum `hop-interval` is 5s. |
+| `hop-ports: 8443` (unquoted) | ``invalid type: integer `8443`, expected a string`` | A single port must be quoted. |
+| `hop-ports: 500-400` | ``hop-ports 里的 `500-400` 前面的端口比后面的大`` | The first port of the range is greater than the second. |
+| `obfs` password shorter than 4 bytes | `obfs 的 password 至少 4 个字节` | The obfuscation password needs at least 4 bytes. |
+| `alpn` in `tls` | `hysteria2 的 tls 不能写 alpn（协议限制：……）` | `alpn` is not allowed for Hysteria 2 (protocol limit). |
+| `ech` in `tls` | `hysteria2 的 tls 还不支持 ech（暂不支持）` | ECH is not supported for Hysteria 2 yet. |

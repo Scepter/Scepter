@@ -1,0 +1,134 @@
+# SOCKS5
+
+An outbound with `type: socks` hands connections to an upstream SOCKS5 proxy server. It is listed under `outbounds`.
+
+## Structure
+
+```yaml
+outbounds:
+  - tag: upstream                 # string, required
+    type: socks                   # required
+    server: 127.0.0.1:7890        # host:port, required
+    server-resolver: local        # DNS server tag; default chosen by the DNS rules
+    username: alice               # string, 1–255 bytes; default no authentication; together with password
+    password: your-password       # string, 1–255 bytes; default no authentication; together with username
+    detour: hk                    # outbound tag; default dials from this host
+    tls:                          # mapping; default no encryption, see TLS
+      enabled: true               #   boolean, required when tls is present
+      server-name: proxy.example.com   # default: host of server
+    transport:                    # mapping; default none, see WebSocket transport
+      type: ws                    #   required
+      path: /                     #   default /
+```
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+Name of the outbound. See [Outbounds · tag](/en/config/outbounds#tag).
+
+### server
+
+**Type**: `host:port` · **Default**: none · **Required**: yes
+
+Address of the upstream SOCKS5 server. See [Outbounds · server](/en/config/outbounds#server).
+
+### server-resolver
+
+**Type**: DNS server tag · **Default**: chosen by the DNS rules · **Required**: no
+
+DNS server used to resolve `server` when it is a domain name. With dynamic ECH and no `tls.ech.resolver`, the ECH configuration is also queried through this field (only when written explicitly; also when `server` is an IP address). See [Outbounds · server-resolver](/en/config/outbounds#server-resolver).
+
+### username
+
+**Type**: string · **Default**: no authentication · **Required**: no
+
+Username for username/password authentication (RFC 1929), 1 to 255 bytes. Must be written together with `password`, or not at all.
+
+### password
+
+**Type**: string · **Default**: no authentication · **Required**: no
+
+Password for username/password authentication, 1 to 255 bytes. Must be written together with `username`, or not at all.
+
+### detour
+
+**Type**: outbound tag · **Default**: dial from this host · **Required**: no
+
+Connects to `server` through another outbound. See [Outbounds · detour](/en/config/outbounds#detour). Both the control connection and the UDP packets go through `detour`; if `detour` cannot carry UDP, UDP through this node is unavailable.
+
+### tls
+
+**Type**: mapping · **Default**: no encryption · **Required**: no
+
+Wraps SOCKS5 in TLS. When `tls` is present, `tls.enabled` is required. See [TLS](/en/config/tls) for the fields. The upstream server must use the same setup.
+
+### transport
+
+**Type**: mapping · **Default**: none · **Required**: no
+
+Adds a WebSocket layer between SOCKS5 and TLS (or plain TCP). See [WebSocket transport](/en/config/transport) for the fields.
+
+## Examples
+
+### A proxy program already running on this host
+
+```yaml
+outbounds:
+  - tag: upstream
+    type: socks
+    server: 127.0.0.1:7890
+```
+
+### Username and password
+
+```yaml
+outbounds:
+  - tag: upstream
+    type: socks
+    server: proxy.example.com:1080
+    username: alice
+    password: your-password
+```
+
+### Last hop of a proxy chain
+
+```yaml
+outbounds:
+  - tag: us
+    type: socks
+    server: 198.51.100.7:1080
+    detour: hk
+```
+
+Scepter connects to `hk` first and reaches `198.51.100.7:1080` through it.
+
+### Over TLS
+
+```yaml
+outbounds:
+  - tag: secure
+    type: socks
+    server: 203.0.113.5:1080
+    tls:
+      enabled: true
+      server-name: socks.example.com
+```
+
+When `server` is an IP address, `server-name` sets the SNI and the name used to verify the certificate.
+
+## Notes
+
+TCP connections use SOCKS5 `CONNECT`. UDP uses `UDP ASSOCIATE`: Scepter requests a UDP relay from the upstream over a control connection and sends all later packets to that relay; the UDP channel closes when the control connection closes. Domain destinations are written into the request as is, for both TCP and UDP, and resolved by the upstream.
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `username: alice` (no `password`) | `username 和 password 要一起写` | `username` and `password` must be written together |
+| `username: ""` | `username 要在 1 到 255 字节之间` | `username` must be 1 to 255 bytes |
+| `tls: { server-name: proxy.example.com }` | `写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密` | `tls` requires `enabled`; encryption is never decided implicitly |
+| `tls: { enabled: false, server-name: proxy.example.com }` | `tls.enabled 是 false，不能再写别的 TLS 设置` | With `enabled: false`, no other TLS field is allowed |
+| `detour: null` | `不能写成 null，不要这一项就别写` | Omit the field instead of writing `null` |

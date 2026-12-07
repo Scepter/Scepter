@@ -1,0 +1,216 @@
+import { Callout } from 'nextra/components'
+
+# 匹配条件
+
+路由规则中的 `match` 映射，规定哪些连接命中这条规则。写在 `route.rules` 的每一条规则里。
+
+## 结构
+
+```yaml
+route:
+  rules:
+    - match:
+        inbound: socks-in            # 入站 tag，一个或列表，默认不限
+        network: tcp                 # tcp、udp、icmp，一个或列表，默认不限
+        port: [80, 443]              # 端口号，一个或列表，默认不限
+        domain: +.example.com        # 域名，一个或列表，默认不限
+        domain-keyword: cdn          # 关键字，一个或列表，默认不限
+        domain-wildcard: '*.example.net'   # 通配符，一个或列表，默认不限
+        domain-regex: '^api\d+\.'    # 正则，一个或列表，默认不限
+        ip-cidr: 192.0.2.0/24        # 网段，一个或列表，默认不限
+        rule-set: cn                 # 规则集 tag，一个或列表，默认不限
+      outbound: proxy
+  final: direct
+```
+
+组合规则：
+
+- 不同条件之间为“且”，同一条件的列表内为“或”。
+- 例外：`domain`、`domain-keyword`、`domain-wildcard`、`domain-regex` 合为一个域名条件，四者之间为“或”，再与其他条件为“且”。
+- 未写的条件不参与判断；写成空列表 `[]` 与未写相同。`match: {}` 命中所有连接。
+- 只有一个值时可以不写成列表：`port: 443` 与 `port: [443]` 相同。
+
+```yaml
+match: { domain: +.example.com, domain-keyword: cdn, port: 443 }
+# （example.com 及其子域名  或  含 cdn）  且  端口为 443
+```
+
+## 字段
+
+### inbound
+
+**类型**：入站 tag，一个或列表　**默认**：不限　**必填**：否
+
+连接进入的入站。也可以写 WireGuard 端点的 tag，表示对端主动发起的流量。引用不存在的 tag 时加载报错。
+
+### network
+
+**类型**：`tcp`、`udp`、`icmp`，一个或列表　**默认**：不限　**必填**：否
+
+连接的网络类型。`icmp` 指 TUN 入站收到的 ICMP Echo 请求（ping），其他入站不产生 ICMP 连接。
+
+ICMP 会跳过写了 `port`、`override` 或 `action: hijack-dns` 的规则；只写 `network: icmp` 的规则与这三者同写时加载报错。`sniff` 只作用于 TCP 和 UDP，只写 `network: icmp` 的规则写 `sniff` 同样加载报错。
+
+### port
+
+**类型**：端口号，一个或列表　**默认**：不限　**必填**：否
+
+目标端口。不支持范围写法。ICMP 没有端口，写了 `port` 的规则不命中 ICMP。
+
+### domain
+
+**类型**：域名，一个或列表　**默认**：不限　**必填**：否
+
+目标域名的精确匹配或后缀匹配：
+
+| 值 | 命中 | 不命中 |
+|---|---|---|
+| `example.com` | `example.com` | `a.example.com` |
+| `+.example.com` | `example.com`、`a.b.example.com` | `badexample.com` |
+
+- `+.` 前缀表示该域名及其所有子域名，按标签边界比较。
+- 比较前，目标与配置值均转为小写并去掉末尾的点。
+- 不能含 `*`、`?`（通配应写在 `domain-wildcard`），不能有空标签（`a..com`、`.a.com`）。
+
+### domain-keyword
+
+**类型**：字符串，一个或列表　**默认**：不限　**必填**：否
+
+目标域名包含该字符串即命中。字面比较，不分大小写，可以跨越点：`le.co` 命中 `example.com`。配置值末尾的点保留，`*`、`?` 为普通字符。
+
+### domain-wildcard
+
+**类型**：通配模式，一个或列表　**默认**：不限　**必填**：否
+
+模式须匹配目标域名的全部内容。`*` 匹配任意多个字符（含零个），`?` 匹配一个字节，两者都可以匹配点。
+
+| 值 | 命中 | 不命中 |
+|---|---|---|
+| `'*.example.com'` | `a.example.com`、`a.b.example.com` | `example.com` |
+| `'img?.example.com'` | `img7.example.com` | `img10.example.com` |
+
+只能包含字母、数字和 `- _ . * ?`；不能以 `+.` 开头；不能有空标签。需要只匹配一层子域名时，使用 `domain-regex: '^[^.]+\.example\.com$'`。
+
+<Callout type="warning">
+以 `*` 开头的值在 YAML 中表示别名，必须加引号：`'*.example.com'`。
+</Callout>
+
+### domain-regex
+
+**类型**：正则表达式，一个或列表　**默认**：不限　**必填**：否
+
+目标域名匹配该正则即命中。
+
+- 不分大小写，不自动加 `^…$`：`api\d` 命中 `xapi3.example.com`。匹配整个域名需自行写 `^` 和 `$`。
+- `\d`、`\w` 只匹配 ASCII 字符。
+- 不支持环视、反向引用和 `\p` 类 Unicode 类别。
+- 原文最长 2 KiB，嵌套最多 64 层，编译后的规模上限为 64 KiB。超出时加载报错。
+- 建议用单引号书写，反斜杠无需转义。
+
+### ip-cidr
+
+**类型**：网段，一个或列表　**默认**：不限　**必填**：否
+
+目标 IP 落在任一网段内即命中。
+
+- 目标为 IP 时直接比较。
+- 目标为域名时，匹配到这一条才解析该域名（`purpose: route`），任意一个解析结果落在网段内即命中；解析失败时不命中。解析时机见[路由 · 域名的解析时机](/zh/config/route#域名的解析时机)。
+- 只查询网段中出现的地址族。
+
+### rule-set
+
+**类型**：规则集 tag，一个或列表　**默认**：不限　**必填**：否
+
+目标属于所列任一[规则集](/zh/config/rule-sets)即命中。
+
+- 先比较名单中的域名条目，任一命中即满足，不为此解析。
+- 域名条目均未命中且名单含网段时，按 `ip-cidr` 的方式解析后比较。
+- 名单只含域名条目时，目标为 IP 且没有可用域名的连接不命中。
+- `rule-set` 是独立的条件，与域名条件、`ip-cidr` 之间为“且”。
+- 引用未声明的规则集时加载报错。
+
+## 示例
+
+### 限定入站、协议和端口
+
+```yaml
+- match: { inbound: socks-in, network: tcp, port: [80, 443], domain: +.example.com }
+  outbound: proxy
+```
+
+### 拒绝 QUIC
+
+```yaml
+- match: { network: udp, port: 443 }
+  action: reject
+```
+
+只写 `port: 443` 时，TCP 443 也会被拒绝。
+
+### 两个条件取“或”
+
+不同条件之间固定为“且”。需要“域名或网段”时，写成两条相邻、去向相同的规则：
+
+```yaml
+- match: { domain: +.example.com }
+  outbound: proxy
+- match: { ip-cidr: 192.0.2.0/24 }
+  outbound: proxy
+```
+
+### 国际化域名
+
+国际化域名以 `xn--` 开头的 Punycode 形式书写。内核不做 Unicode 与 Punycode 之间的转换。
+
+```yaml
+- match: { domain: +.xn--fiqs8s }
+  outbound: direct
+```
+
+## 说明
+
+### 目标为 IP 时的域名条件
+
+写了域名条件的规则不命中目标为 IP 的连接，以下三种情况除外：
+
+| 情况 | 域名来源 | 连接目标 |
+|---|---|---|
+| 目标在[假 IP](/zh/config/dns/fake-ip) 地址池内 | 路由前由假 IP 换回 | 改为该域名 |
+| 开启 `dns.reverse-mapping`，且该 IP 出现在内核回答过的 DNS 应答中 | 反查 | 仍为原 IP |
+| 前面有[嗅探](/zh/config/route/actions#sniff)规则读出了域名 | 首包 | 仍为原 IP |
+
+后两种情况下，域名只用于比较域名条件和名单的域名条目，`ip-cidr` 仍按原 IP 比较。
+
+### 判断顺序
+
+同一条规则内，先判断不需要网络的条件：`network`、`inbound`、域名条件、`port`、名单的域名条目。其中任一不满足即跳过该规则；全部满足后，才为 `ip-cidr` 或名单的网段解析域名。为 `ip-cidr` 规则加上端口、入站等条件，可以减少不必要的解析。
+
+### 与 DNS 分流表的关系
+
+[DNS 分流表](/zh/config/dns/rules)的 `match` 同样包含 `inbound`、四个域名字段和 `rule-set`，写法与语义相同。DNS 选择上游时还没有 IP，因此分流表中的 `rule-set` 只比较名单的域名条目；分流表另有 `purpose`、`outbound`、`qtype` 三个条件。
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `domain: ''` | `不能是空的` |
+| `domain: 'a b.com'` | `不能有空白或控制字符` |
+| `domain: '*.example.com'` | `domain 里不能有 * 和 ?：通配符写在 domain-wildcard 里；要匹配字面的 *，用 domain-regex（比如 '^\*\.a\.com$'）` |
+| `domain: a..com` | `有空的标签（开头的点或连续的点）` |
+| `domain-wildcard: '+.example.com'` | `+. 是 domain 的写法，通配符里用 *` |
+| `domain-wildcard: '[ab].com'` | `不能有 '['：只能是字母、数字和 - _ . * ?` |
+| `domain-regex: '(a'` | `正则写法不对: …`（附正则库的错误说明） |
+| `inbound: tun-in`，`tun-in` 未声明 | ``规则引用了不存在的入站 `tun-in` `` |
+| `rule-set: cn`，`cn` 未声明 | `match.rule-set` 之下：``第 1 项：规则集 `cn` 不存在`` |
+| `match: { network: icmp, port: 80 }` | `network: icmp 不能和 port 一起写：ICMP 没有端口` |
+| `match: { network: icmp }` 配 `sniff` | `sniff 的 protocol 和规则的 network 对不上：tls、http 只对 tcp，quic 只对 udp` |
+
+报错指出规则序号、字段和第几项：
+
+```text
+Error: 第 2 条路由规则
+
+Caused by:
+    0: match.domain-wildcard 第 3 项 "[ab].com"
+    1: 不能有 '['：只能是字母、数字和 - _ . * ?
+```
