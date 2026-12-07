@@ -2,7 +2,7 @@
 
 配置范本：[config.yaml](../../config.yaml)（设计草稿：[config.yaml](config.yaml)）　出站模式：[mode.md](mode.md)　连接表：[connections.md](connections.md)
 
-路由规则命中后不交给出站，而是拒绝这条连接（UDP 是这个 flow）。用来拦广告、上报。（禁 QUIC 让浏览器回落到 TCP 要等以后有按 TCP/UDP 区分的匹配条件：现在写 `port: 443` 会连 TCP 的 443 一起拒绝。）
+路由规则命中后不交给出站，而是拒绝这条连接（UDP 是这个 flow）。用来拦广告、上报。（禁 QUIC 让浏览器回落到 TCP：写 `match: { network: udp, port: 443 }`，只写 `port: 443` 会连 TCP 的 443 一起拒绝。`network` 见 [icmp.md](icmp.md) 第 2 节。）
 
 ---
 
@@ -11,7 +11,7 @@
 | | 做法 |
 |---|---|
 | 写法 | 拒绝可以是规则的动作（`action: reject`，再选 `default` / `drop` / `reply`），也可以做成特殊出站（`REJECT`、`REJECT-DROP`，规则把流量交给它）。这里用规则动作（第 2 节） |
-| TCP | TUN 下首包就能判定时在 SYN 上判：明确拒绝回 RST，静默丢弃吞掉 SYN；socks 回失败（`0x01`）。另一种是先回 socks 成功、再立即 EOF，客户端看到的是"连上又断"，分不清是被拒绝还是远端出错 |
+| TCP | TUN 下首包就能判定时在 SYN 上判：明确拒绝回 RST，静默丢弃吞掉 SYN；socks 回失败（`0x02`，规则不允许）。另一种是先回 socks 成功、再立即 EOF，客户端看到的是"连上又断"，分不清是被拒绝还是远端出错 |
 | UDP | TUN 下明确拒绝回 ICMP 端口不可达，静默丢弃吞包；别的入站没法回包，客户端只看到没有回包 |
 | 防重试 | 同一条规则短时间内命中太多次（比如 30 秒内超过 50 次），明确拒绝自动变成静默丢弃 |
 | `reply` | 只对 ICMP Echo 有意义（ping 收到回复） |
@@ -34,7 +34,9 @@ route:
 - 和 `action: hijack-dns` 一样是终点，不能和 `outbound`、`override` 写在同一条（先改写再拒绝没有意义，要的话拆成两条）。
 - `final`、分组成员、DNS 的 detour 这些位置只能引用出站，不能写动作（出站本身叫 `reject` 是可以的）。
 
-**不做（以后再说）**：TUN 的 ICMP（ping）走规则和拒绝见 [icmp.md](icmp.md)；自动 reject→drop 和 `no-drop`（下面的等待上限、ICMP 限频已经管住了资源和发包量，不需要让一条规则因为别的客户端的命中次数临时改变语义）；ICMP Echo 的 `reply`（TUN 现在不处理 ICMP）；DNS 分流表的本地拒绝应答（第 7 节）。
+TUN 的 ICMP Echo（ping）也走规则和拒绝，见 [icmp.md](icmp.md)。
+
+**不做（以后再说）**：自动 reject→drop 和 `no-drop`（下面的等待上限、ICMP 限频已经管住了资源和发包量，不需要让一条规则因为别的客户端的命中次数临时改变语义）；ICMP Echo 的 `reply`（本地假回答，[icmp.md](icmp.md) 第 1 节）；DNS 分流表的本地拒绝应答（第 7 节）。
 
 ## 3. 和别的规则、出站模式的关系
 

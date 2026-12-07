@@ -42,6 +42,7 @@ iOS 上 App 经 IPC 拉取（[app-ipc.md](app-ipc.md) 第 6 节），以后的�
 | `resolved` | 路由时为了匹配 IP 规则解析到的地址（最多 8 个）和回答的 DNS 服务器。**不是实际连的 IP**：direct 拨号可能另外解析，代理节点在远端解析 |
 | `rule` | 命中的终点规则：用户规则写成 `#序号 条件`（序号按配置顺序，从 1 开始，不算内置规则），`final`，内置的 `system-dns` |
 | `chain` | 这一次选出的出站链：分组从外到内，最后是节点。劫持的 DNS 是 `hijack-dns`，被规则拒绝的是 `reject` / `reject(drop)`（[reject.md](reject.md) 第 7 节），路由失败时是空的 |
+| `via` | 节点经过的 detour 路径，每一跳写成 `分组/…/节点`，从近到远（`A.detour=B`、`B.detour=C` 时是 `[B, C]`，本机先连 C）；没有 detour 是空的。App 显示成「经过」（[layers.md](layers.md) 3.1） |
 | `upload` / `download` | 字节数，见第 3 节。`download` 为 `null` 表示没法算（共用通道的 UDP） |
 | `start` | 开始的墙钟（Unix 毫秒），只用来显示 |
 | `phase` | `connecting`（路由、拨号中）/ `active` / `closed` |
@@ -235,5 +236,5 @@ iOS 默认上限（TCP 192、UDP flow 2048）下最多约 56 KiB；日志一页�
 
 ## 9. 以后
 
-比 120 秒更长的流量历史、DNS 查询历史、嗅探、进程归属、HTTP / WebSocket 控制接口、
+比 120 秒更长的流量历史、DNS 查询历史、进程归属、HTTP / WebSocket 控制接口、
 共用通道的下行（要的话可以按通道显示"这个通道收到了多少"，不分到 flow）。

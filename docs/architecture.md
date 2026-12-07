@@ -63,37 +63,47 @@ UDP 没有连接，分两层：
 
 ```text
 src/
-├── lib.rs            对外只有 Config、Instance、Control 和 logs；内核边界写在模块注释里
-├── control.rs        运行中的控制接口：查看、切换分组，查看、关闭连接
+├── lib.rs            对外只有 Config、Instance、Control、logs 和资源管理的类型；内核边界写在模块注释里
+├── control.rs        运行中的控制接口：分组（查看、切换、测速）、出站模式、连接（查看、关闭）、流量、换网通知
 ├── logs.rs           最近日志的缓冲和 tracing Layer，宿主自己决定装不装
 ├── main.rs           命令行外壳
 ├── instance.rs       生命周期：启动、等待、停止
+├── mode.rs           出站模式：规则 / 全局 / 直连（docs/design/mode.md）
 ├── config/
 │   ├── mod.rs        YAML → 结构体，不做业务逻辑
-│   └── build.rs      结构体 → 运行时对象：解析引用、交叉检查，得到 Tunnel
+│   ├── plan.rs       分组的规划：成员、启动时的选择，启动和 App 的离线预览共用
+│   └── build.rs      结构体 → 运行时对象：解析引用、交叉检查、依赖环和深度，得到 Tunnel
 ├── session.rs        Address、Metadata（只放数据）、Dial（出站拨号要的信息）
 ├── domain.rs         域名匹配（精确、后缀、关键字、通配符、正则），路由和 DNS 分流表共用
 ├── rule.rs           路由规则和 DNS 分流表共有的条件（入站、域名）
 ├── ruleset.rs        规则集：具名的域名、网段名单，解析、索引（docs/design/rule-set.md）
-├── resource.rs       外部资源的来源（内联、资源目录下的文件），规则集用，以后订阅也用
+├── resource/         外部资源的来源：本地文件、远程下载（remote、http）、缓存目录（cache），规则集用，以后订阅也用
 ├── route.rs          匹配规则 → Action（只判断，不执行）
+├── sniff/            嗅探：从首包取域名（tls、http、quic），纯解析（docs/design/sniff.md）
 ├── tunnel/
 │   ├── mod.rs        执行 Action：连出站、转发、劫持 DNS；登记内核起的任务，停止时等它们结束
 │   ├── connections.rs  连接表：每条 TCP 连接、每个 UDP flow 一条记录，字节计数，关闭请求
+│   ├── history.rs    按秒的流量流水账（首页流量图）
+│   ├── echo.rs       ping（ICMP Echo）会话：按规则路由、转发、反向改写（docs/design/icmp.md）
+│   ├── rejects.rs    名额用完时被拒绝的计数和限频告警
 │   └── udp/
 │       ├── mod.rs    UdpSession：按来源分给映射，收回包；缓冲预算
 │       └── mapping.rs  一个来源的映射：按 flow 路由、按实际节点共用通道
 ├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 Packet（PacketSend / PacketRecv）、排队的包 Held
-├── protocol/         协议编解码，入站和出站共用（socks5、trojan）
-├── transport/        叠在任意流上的传输层：TLS（BoringSSL）、WebSocket 客户端，和代理协议无关
-├── platform/         跟操作系统打交道：TunDevice（收发 IP 包的网卡）、打开网卡、自动路由和系统 DNS、防回环（Network）
-├── inbound/          入站：`bind` 按配置监听；握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用；tun 把 IP 包变成连接和包）
-├── outbound/         出站：节点（direct、socks、trojan）、连到代理节点（server.rs）和分组（group.rs）
-├── health/           分组的健康检查：健康表、HTTP 测试（probe.rs）、调度器（scheduler.rs）
-└── dns/              分流表、缓存、报文、上游（udp）、fake-ip 地址池（fakeip）、real-ip 反查表（reverse）
+├── protocol/         协议编解码，入站和出站共用（socks5、trojan、hysteria2、h3）
+├── transport/        叠在任意流上的传输层：TLS（BoringSSL，tls_config 是共用的 tls 块）、WebSocket 客户端；quic/ 是 hysteria2 用的 QUIC 部件
+├── platform/         跟操作系统打交道：TunDevice（收发 IP 包的网卡）、打开网卡、自动路由和系统 DNS、防回环（Network）、默认网卡监控
+├── inbound/          入站：`bind` 按配置监听；握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用）
+│   └── tun/          把 IP 包变成连接和包；TCP 在 SYN 上判决（judge）、直通 WireGuard（through）、分片重组（frag）
+├── outbound/         出站：节点（direct、socks、trojan、hysteria2、wireguard）、连到代理节点（server.rs）、
+│                     节点的流（stack.rs：服务器 → TLS → 传输层）、分组（group.rs）、direct 的 ping（ping.rs）；
+│                     WireGuard 的用户态 TCP（wgstack.rs）、对端主动访问（wgaccept.rs）
+├── health/           分组的健康检查：健康表、HTTP / HTTPS 测试（probe.rs）、调度器（scheduler.rs）
+└── dns/              分流表、缓存、报文、上游（udp、tcp / tls 的 stream、https；pool 是连接池）、
+                      并发合并（flight）、ECH 配置（ech）、fake-ip 地址池（fakeip）、real-ip 反查表（reverse）
 ```
 
-功能来了再加文件，不提前建空目录。以后大概会有：`dns/` 下的 doh、hosts、`provider/`；`platform/` 里还会加 Android 的 protect（见 [platform.md](design/platform.md)）。
+功能来了再加文件，不提前建空目录。以后大概会有：`dns/` 下的 hosts、`provider/`；`platform/` 里还会加 Android 的 protect（见 [platform.md](design/platform.md)）。
 
 ---
 
@@ -125,7 +135,7 @@ src/
 
 ## 5. 以后的设计
 
-这些功能现在还没有，这里先写下边界，落地时照着做，不提前写代码。
+这里先写下各项功能的边界。已经实现的在小节里注明（5.1、5.2、5.3、5.6，5.4 的远程规则集，5.5 的 `override` 和嗅探）；还没做的落地时照着做，不提前写代码。
 
 ### 5.1 UDP
 
@@ -172,7 +182,7 @@ DNS 和出站互相依赖（解析节点要 DNS，DNS 走 detour 要出站），
 | 跨版本的状态 | 放在 `Tunnel` 外面，不随替换丢失：fake-ip 映射表、DNS 缓存、分组的选中项（按 id）、出站模式（[design/mode.md](design/mode.md)，现在在 `Router` 里）、全局额度（`limits` 的连接、映射名额和 UDP 缓冲预算，现在在 `Tunnel` 里）。地址或密码变了的节点，健康状态要重新测 |
 | 长寿命的 UDP 会话 | 一个 `UdpSession`（整个 TUN、一次 socks5 关联）可能比一次配置活得长，不能只在开始时取一次：新映射按当时的 `Tunnel` 建，已有的映射用到结束 |
 | 入站 | 第一版不随 provider 变化（[providers.md](design/providers.md) 第 3 节） |
-| 远程规则集 | 和 provider 共用资源层（下载、缓存、刷新），更新同样是换一整代（[rule-set.md](design/rule-set.md) 第 7 节） |
+| 远程规则集 | 和 provider 共用资源层（下载、缓存、刷新），更新同样是换一整代（[rule-set.md](design/rule-set.md) 第 7 节）。已实现的是前一半：运行中下载候选版本，下次启动才换上（`resource/remote.rs`）；运行中换一整代（rule-set.md 7.3）等热更新 |
 
 DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能换了地址，所以那时要改成用服务器的实际身份（地址 + detour）做 key。
 
@@ -204,7 +214,7 @@ DNS 缓存现在用服务器的 tag 做 key。热更新后同一个 tag 可能�
 | 修改项 | 改什么 | 要注意 |
 |---|---|---|
 | `override` | 目标 | 已实现。UDP 的 flow 仍按客户端原来的目标记（`tunnel/udp/mapping.rs`），独占一个通道，回包换回原来的目标。fake-ip 反查（路由之前，不是规则）换回域名的 flow 也这样 |
-| 嗅探（`sniff`） | 从 TLS SNI / HTTP Host 读出域名，补到连接上 | 要读客户端的数据，而 Router 拿不到流。到时要由 Tunnel 在路由前读好交给 Router，或者让 Router 能请求"读一下"；读到的数据还要原样交给出站 |
+| 嗅探（`sniff`） | 从 TLS SNI / HTTP Host / QUIC Initial 读出域名，补到连接上 | 已实现（[design/sniff.md](design/sniff.md)）。Router 拿不到流：命中 `sniff` 规则时返回 `Verdict::Sniff` 暂停，Tunnel 读首包嗅完再从下一条接着匹配；读到的数据原样交给出站 |
 | IPv4/IPv6 策略（README 待定第 10 条） | 这条连接解析时用哪种协议 | 改了以后，已有的解析结果是否作废（约定 3） |
 | 预先解析（`resolve`） | 立即解析目标，结果记到连接上 | 和惰性解析的关系：等于提前让 `Context` 解析一次，可以指定服务器 |
 
@@ -224,15 +234,13 @@ ping 走路由规则已经实现（[design/icmp.md](design/icmp.md)，`tunnel/ec
 | 现状 | 以后 |
 |---|---|
 | 客户端查询（`Dns::exchange`）不走缓存，每次都转发 | 缓存改成存完整报文，`exchange` 和 `resolve` 共用 |
-| 上游 UDP 应答被截断（TC）时原样交给客户端；即使客户端是通过 TCP 问的，它也只拿到截断的结果 | 上游支持 TCP 后，截断时改用 TCP 重查 |
 | 劫持的 TCP DNS 连接上一次只回答一个查询，按顺序来 | 需要时再并发 |
 | UDP 经过上游 socks5 时，每个会话、每个来源、每个出站单独做一次 UDP ASSOCIATE（多一条 TCP 控制连接） | 不打算跨来源共用：普通 socks5 的 UDP 回包不带客户端标识，没联系过的地址发来的包（EIF）分不出该给谁 |
 | UDP 的映射名额、缓冲预算全内核共用，不分客户端：一个客户端用很多源端口就能占满所有映射 | 有了用户/客户端的概念再按它分额度 |
 | ws 不传半关闭：本地关了写方向后，远端看不到 EOF。ws 自己给这之后的下行加了 120 秒空闲期限（[design/trojan.md](design/trojan.md) 3.1），要静默算两分钟以上才回复的服务会被断开 | 需要时做成可配置 |
 | hysteria2 的 TCP 本地关了写方向时不发 FIN（协议的参考实现的服务器收到 FIN 会把两个方向都关掉），做法同 ws（[design/hysteria2.md](design/hysteria2.md) 第 3 节） | 需要时加一个真发 FIN 的开关 |
-| hysteria2 还不能写 `detour`（外层 UDP 是本机的 socket，同 WireGuard 端点），见 [design/hysteria2.md](design/hysteria2.md) 第 7 节 | socket 层已经是自定义的，换成桥接下一跳的报文通道 |
 | 远端已经关了（direct 的 FIN、ws 的 close），本地客户端却一直不关也不写时，`copy_bidirectional` 的上行一直等在客户端的读上，连接占着名额。所有出站都一样 | 和上面的 TCP 空闲超时一起做 |
-| trojan 的请求头在连接时就单独发出（不等第一段数据合成一个 TLS 记录），多一个小记录 | 需要时等第一次写、再用计时器兜底 |
+| trojan 的请求头在连接时就单独发出（不等第一段数据合成一个 TLS 记录），多一个小记录；开了 ws early data 时已经和第一段数据一起发（[design/tls.md](design/tls.md) 第 4 节） | 需要时等第一次写、再用计时器兜底 |
 | TLS 只信任内置的 Mozilla 根证书（或者配置的 `trusted-certificate`、指纹），不跟随系统的信任设置（企业 CA） | 需要时接各平台的系统验证（Apple 的 SecTrust、Android 要宿主配合），见 [design/tls.md](design/tls.md) 1.1 |
 | `udp-buffer` 只管排队中的包。收包缓冲每个线程一块（`dial::with_scratch`）：报文通道先 `PacketRecv::ready` 等到可读，再 `try_recv` 收进这块缓冲、马上复制进排队的包，等待时不占缓冲。所以通道、socks5 关联、在途的 DNS 查询都不再各带一块 64 KiB（一个映射加一个 direct 独占通道约 8 KB；socks 通道还多一条控制连接）。trojan 通道读了一半的大帧（超过 2 KiB）先申请 `udp-buffer` 额度；TLS（rustls 的收发缓冲）、ws 的写缓冲（最多约 16 KiB，发完缩回 4 KiB）算连接本身的成本，不进预算：排队的包写进 TLS 层就还了额度，底层发不出去时积压在 TLS 库里 | trojan 通道的实际内存要在真机上测，必要时调小 `udp-channels` |
 | 内核自己的解析（路由、拨号）里相同的并发查询已经合并（`dns/flight.rs`），要上游回答的客户端查询（`Dns::exchange`）还是每个都原样转发，各占一个 `dns-inflight` 名额（fake-ip 在本地回答，不占） | 需要时按问题合并客户端查询（应答的 ID 要换回各自的） |

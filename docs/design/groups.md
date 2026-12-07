@@ -344,7 +344,7 @@ iOS：App 通过 `NETunnelProviderSession.sendProviderMessage` 发命令，扩�
 | 4 | UDP 通道总数上限；load-balance（轮询） | 读状态不前进；同一个 flow 多次发包只选一次 |
 | 5 | 分组规划；`preview_groups` / `scepter_config_groups`；App 链接静态库；离线显示和预选；选择文件的跨进程锁（7、7.1） | Rust：合法配置下，预览（`scepter_config_groups`）和运行时快照（`Control::groups`）的分组顺序（书写顺序）、种类、成员、初始选中、`ui` 逐项相同（无保存、成员删了、分组删了、嵌套、重复成员、16 层、NFC/NFD 两个不同 tag）；不合法的（`default` 写错加有效保存、没选中的成员成环、17 层、自动分组经过 load-balance）两条路径都拒绝；连续预览两次 load-balance 结果相同。跨进程：用同步点固定"App 提交在先""NE 取快照在先"两种顺序；两个进程改不同分组都保留；点击后配置被替换时放弃；在线切换后断开，预览显示新选择。App 的 link map 里没有 BoringSSL、tokio 运行时、TUN |
 
-以后：provider 查询成员、热更新时带过选中项、https 测试、UDP 探测、按网络（TCP/UDP）分别选、切换时中断已有连接、一致性哈希。
+以后：provider 查询成员、热更新时带过选中项、UDP 探测、按网络（TCP/UDP）分别选、切换时中断已有连接、一致性哈希。
 
 ---
 

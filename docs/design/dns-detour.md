@@ -15,7 +15,7 @@ dns:
     - { tag: g, address: tls://8.8.8.8, tls: { server-name: dns.google }, detour: hk }  # 经过节点 hk
 ```
 
-- `detour` 写出站的 tag：direct、socks、trojan 节点，或者分组。`detour: direct` 就是按 tag 找那个 direct 出站（和不写一样直连，
+- `detour` 写出站的 tag：direct、socks、trojan、hysteria2、WireGuard 节点，或者分组。`detour: direct` 就是按 tag 找那个 direct 出站（和不写一样直连，
   只是走它）。不写时用实例的 `Dialer` 直接发，不需要有名叫 direct 的出站。
 - 不存在的 tag 加载时报错；fake-ip 不能写 detour。上游地址还是只能写 IP（域名地址、bootstrap 以后再说）。
 - detour 失败（代理连不上、认证失败）就是这次查询失败，不退回直连。
@@ -55,8 +55,8 @@ dns:
 |---|---|
 | DNS 服务器 | `detour` 指向的出站 |
 | 分组 | 所有直接成员（包括没选中的） |
-| socks、trojan 节点 | `server` 是域名时解析它的 DNS 服务器：`server-resolver`，没写时按分流表选出的那台 |
-| trojan 节点，ECH 要查 DNS | `tls.ech.resolver`，没写时用写出来的 `server-resolver`，都没写时按分流表选出的那台。节点地址是 IP 时这条边也在 |
+| 有服务器的节点（socks、trojan、hysteria2、WireGuard） | `server` 是域名时解析它的 DNS 服务器：`server-resolver`，没写时按分流表选出的那台 |
+| 套 TLS 的节点（socks、trojan），ECH 要查 DNS | `tls.ech.resolver`，没写时用写出来的 `server-resolver`，都没写时按分流表选出的那台。节点地址是 IP 时这条边也在 |
 
   direct 节点没有边：经过它发 DNS 查询时，目标就是上游的 IP，不用解析。
 - 按分流表选的那两种边，查询是（节点域名或 ECH 查询名，`purpose=node`，`outbound=节点`，没有入站，没有 qtype）。

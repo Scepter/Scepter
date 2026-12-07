@@ -114,7 +114,7 @@ DNS 查询在 `Dns` 里加 `lookup_ech(server, name)`：复用 `Server::exchange
 - 写进缓存之前先让 BoringSSL 解析一遍候选，坏的去掉；全坏了就按"没有"缓存（最长 60 秒），不按正结果存一天。
 - 缓存（`dns/ech.rs`，和 A / AAAA 的分开）：键是（DNS 服务器、名字、端口、节点发的 ALPN）；按 TTL（CNAME 链和记录里最小的），TTL 0 只用这一次，最长 1 天；没有能用的配置负缓存，最长 60 秒；超时、SERVFAIL、截断不缓存；最多 256 条。换网后全部作废，换网前发出的查询回来也不写（代次在同一把锁里核对）。
 - 连节点和查 ECH 配置同时进行，两个都好了才握手。
-- 应答被截断（TC）：马上报一个能看出原因的错误（内核还没有 TCP 上游），不读半截的 key、不负缓存。注意 `dns::udp::exchange` 会把格式不对的应答丢掉接着等，截断要走现有的截断错误，否则用户最后只看到超时。
+- 应答被截断（TC）：不读半截的 key、不负缓存，和 A / AAAA 一样走通用的 `send`：UDP 上游截断后用 TCP 重查（[dns-transport.md](dns-transport.md)）；`tcp://`、`tls://`、`https://` 上游直接用。
 
 ### 3.2 严格：要么真用上 ECH，要么失败
 
@@ -128,7 +128,7 @@ DNS 查询在 `Dns` 里加 `lookup_ech(server, name)`：复用 `Server::exchange
 
 1. 接受时：用内层的 `server-name` 验证书。被拒时：BoringSSL 用配置里外层的 `public_name` 验证书（自带的验证会自动换名字；自定义验证要看 `get_ech_name_override`）。外层验证通过只说明可以信它给的新配置，这条连接不能再用。
 2. 只有**验证过的** `SSL_R_ECH_REJECTED`（按错误栈里的原因码认，`code() == SSL` 只是大类；证书验证失败、收到 alert 都不算）才取 `get_ech_retry_configs()`，新配置为空就不重试。关掉旧连接，用新配置重连**刚才连上的那个完整 `SocketAddr`**（IP、端口、IPv6 scope；经同一个节点的 `Dialer`，不重新解析：新解析出的 IP 可能是另一套配置），在同一个时限内重试一次。第一条连接上不发 ws / trojan 的任何字节。
-   接口：`transport/tls.rs` 一次只握一条已经连上的流，返回结构化的错误（`Retry(新配置)` / `Fatal`）；重拨由 `Trojan::open` 做（`Server` 加一个按地址重拨的方法）；ws 的延迟状态归 ws。
+   接口：`transport/tls.rs` 一次只握一条已经连上的流，返回结构化的错误（`Retry(新配置)` / `Fatal`）；重拨由 `Stack::open`（`outbound/stack.rs`，[layers.md](layers.md) 第 2 节）做（`Server::redial` 按地址重拨）；ws 的延迟状态归 ws。
 3. 第二次还被拒、新配置不能用、外层证书不对、别的 TLS 错误：这次连接失败。
 4. 新配置只用于这次重试，不写回缓存（DNS 的按 TTL 过期；写死的以配置为准）。以后要缓存时绑定来源、限制寿命。
 
@@ -153,7 +153,7 @@ transport:
 | 放什么 | `trojan 请求头 ∥ 第一次写的数据` 的前 `min(N, 总长)` 字节，URL 安全 base64、不补 `=`。剩下的 101 之后按顺序发。N 比请求头还短也要能用 |
 | 放哪 | 写了头名就放这个头里；没写就接在路径后面、查询串之前（常见约定） |
 | 响应 | 用 `Sec-WebSocket-Protocol` 送的话，允许服务器原样回一次这个值，或者不回；别的值、回多个都拒绝 |
-| 什么时候握手 | **开了 early data 才推迟**（默认的 0 照旧：connect 里就握完 ws、发出 trojan 头）。`Trojan::open` 照样先做完 TCP、TLS（含证书和 ECH），然后返回一个"延迟流"：拿着 TLS 流、trojan 头和时限，第一次写时才发 Upgrade |
+| 什么时候握手 | **开了 early data 才推迟**（默认的 0 照旧：connect 里就握完 ws、发出 trojan 头）。`Stack::open` 照样先做完 TCP、TLS（含证书和 ECH），然后返回一个"延迟流"：拿着 TLS 流、trojan 头和时限，第一次写时才发 Upgrade |
 | 服务器先说话 | 先来读的话起一个 300ms 的计时器，期间来了写就合在一起；到点只带 trojan 头发 Upgrade，SSH 这类的 banner 才回得来。`flush`、`shutdown` 也立即触发。不另起任务 |
 | 取消和错误 | 状态"等第一次写 → 握手中 → 建立 / 失败"存在流上，读、写、flush、shutdown 都推进它。接受了 n 个字节就返回 `Ok(n)`，之后的错误在下一次读写报；握手、101 之后发剩下部分、它的 flush 出的错都记成"失败"，之后一直报同一个错。发出带 early data 的 GET 后就不能自动重拨重放 |
 | 101 之后剩下的 | 之后的写排在它后面；读不等它：写堵住时（服务器先回数据、暂时不读上行），已经到了的下行照样交出去。读的时候顺带推进它和它的 flush，只读的调用方（服务器先说话、N 放不下整个请求头）也能把剩下的请求头发出去 |
@@ -175,11 +175,11 @@ transport:
 |---|---|---|
 | 1 | 换 BoringSSL：节点 TLS、https 健康检查、证书三种信任、ALPN、半关闭；rustls 只留在测试里 | 现有测试全过；名字校验的反例；纯 TLS 关了写方向后还能读；release 依赖树里没有 rustls；NE 体积；和独立实现的服务端互操作；以后在真机上测并发握手时的 `phys_footprint` |
 | 2 | ECH：写死的配置；严格模式（首包前拦住）、内外层证书、被拒后同 IP 重试一次 | BoringSSL 的 ECH 测试服务端：接受、旧 key 被拒后重试成功、外层证书错不重试、第二次被拒不再试、"格式对但不能用"的列表一个字节都不发 |
-| 3 | ECH：DNS HTTPS 记录（`resolver`、`query-name`、缓存、CNAME、截断报错） | 假 DNS 上游：多条记录、mandatory、TTL 0、负缓存、并发只查一次、网络变化 |
+| 3 | ECH：DNS HTTPS 记录（`resolver`、`query-name`、缓存、CNAME、截断） | 假 DNS 上游：多条记录、mandatory、TTL 0、负缓存、并发只查一次、网络变化 |
 | 4 | `client-fingerprint: chrome` | 抓 ClientHello 和固定版本的 Chrome 样本逐字段比：随机数、公钥、GREASE 的具体取值归一化，但保留 GREASE 的存在、位置和个数；只承诺冷握手（连续两次都 `session_reused == false`），不为此删掉样本里本该有的扩展；brotli 压缩证书的握手 |
 | 5 | ws early data | 服务端扣住 101：GET 里已经有 `trojan 头 ∥ 第一段数据`；N 小于 / 等于 / 大于头长；路径和头两种放法；服务器先说话 300ms；101 失败；UDP |
 
-推迟的：TLS 会话恢复、DNS 截断后用 TCP 重查、HTTPS 的 AliasMode、HPKE 不支持时换下一个 ECH 候选、延迟握手失败触发被动健康检查、其他格式的配置导入、更多指纹、系统根证书。
+推迟的：TLS 会话恢复、HTTPS 的 AliasMode、HPKE 不支持时换下一个 ECH 候选、延迟握手失败触发被动健康检查、其他格式的配置导入、更多指纹、系统根证书。
 
 ---
 

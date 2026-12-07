@@ -100,5 +100,5 @@ apple/Scepter/Policy/
 
 图标用系统的 SF Symbols，不带图标资源。分组图标仍是按名字着色的首字。
 
-`ScepterApp` 的 TabView 里有「策略」，隧道页只有配置和 VPN。部署目标 iOS 26（液态玻璃、
+`RootView` 用 `TunnelTabBar`（系统标签栏）放首页、策略、设置三页，外加一个单独的开始按钮。部署目标 iOS 26（液态玻璃、
 `scrollEdgeEffectStyle`）。

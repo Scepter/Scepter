@@ -83,6 +83,10 @@ GroupsSnapshot { run: RunInfo, revision: UInt64, groups: [...], mode: ModeState 
 ```
 TunnelResult = groups(GroupsSnapshot)
              | selected(snapshot: GroupsSnapshot?, saveError?)
+             | connections(run, page)          // 第 6 节
+             | closing(accepted)
+             | logs(process, page)
+             | traffic(run, page)
              | failure(TunnelFailure { kind, message })
 ```
 
@@ -101,8 +105,7 @@ App 自己产生的失败也用同一个类型：
 |---|---|---|---|
 | `unsent` | `sendProviderMessage` 同步抛错：系统没开始发送 | 暂时性，重试 | **没有执行**，告诉用户没发出去 |
 | `transport` | 回调 `nil`（"扩展没有回复"）、本地超时 | 暂时性，重试 | **结果未知**，按 5.5 处理 |
-
-`sendProviderMessage` 抛出 `NEVPNError.configurationStale` 时，另外重读一次 VPN 配置（5.2）。
+| `staleConfiguration` | `sendProviderMessage` 抛出 `NEVPNError.configurationStale`：没发出去，VPN 配置过时了 | 重读一次 VPN 配置（5.2）后重试 | **没有执行**，同 `unsent` |
 
 ### 3.4 现在的命令
 
@@ -257,11 +260,16 @@ App 用 `os.Logger`（subsystem `com.zayrick.scepter`，category `ipc`）记每�
 | `apple/Shared/TunnelIPC.swift` | 协议：信封、请求、回复、`RunInfo`、快照、错误 |
 | `apple/Shared/SharedLock.swift` | 共享锁，App 的后台时间门、扩展的等锁期限（`DeadlineGate`） |
 | `apple/Shared/Groups.swift` | 分组的数据类型、选择文件 |
+| `apple/Shared/Mode.swift` | 出站模式（[mode.md](mode.md)） |
+| `apple/Shared/AppGroup.swift`、`LogFile.swift` | App Group 的标识和文件路径；日志文件的写入和读取 |
 | `apple/PacketTunnel/PacketTunnelProvider.swift` | 扩展端：运行身份、消息处理 |
 | `apple/Scepter/TunnelController.swift` | App 端：manager、生命周期、请求函数、启动结果、策略的同步、命令和待确认的选择、提示 |
 | `apple/Scepter/ScepterApp.swift` | 前后台切换时调 `resume()` / `enterBackground()` |
 | `apple/Shared/Connections.swift` | 连接表、日志缓冲的数据类型 |
 | `apple/Scepter/Poller.swift` | 页面看得见时定时拉（第 6 节第 3 条） |
 | `apple/Scepter/ConnectionFeed.swift`、`LogFeed.swift` | 连接页、日志页的数据：游标、拼接、关闭命令 |
+| `apple/Scepter/ConnectionsView.swift`、`LogView.swift` | 连接页、日志页（日志有「实时」「文件」两个来源） |
+| `apple/Scepter/GroupPreview.swift` | 隧道没运行时按配置算出分组和出站模式、预选写文件（[groups.md](groups.md) 7.1） |
+| `apple/Scepter/Home/HomeWarnings.swift` | 首页警告（`HomeWarning.collect`，5.6） |
 | `apple/Scepter/TrafficFeed.swift`、`Home/HomeTraffic.swift` | 首页的速度和流量图 |
 | `apple/Scepter/TunnelToggle.swift`、`TunnelTabBar.swift`、`RootView.swift` | 标签栏的开始按钮：样子和动作、在切换前否决选中、启动结果弹窗 |

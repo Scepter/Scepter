@@ -2,7 +2,7 @@
 
 状态：A1 已实现（`tunnel/echo.rs`、`outbound/ping.rs`；Windows 的 direct ping 还不支持，回不可达）；TUN 的 TCP 在 SYN 上路由、拒绝也已实现（`inbound/tun/judge.rs`，同步快路径 + 异步续判）。　相关：[reject.md](reject.md)　[endpoint.md](endpoint.md)　[tun.md](tun.md)　[mode.md](mode.md)
 
-现在 TUN 收到 ICMP 直接丢掉（`inbound/tun/packet.rs` 只认 TCP、UDP），开了 `auto-route` 后 ping 不通。这篇让 ping（ICMP Echo）也走路由规则：出口能承载就真的发出去，不能就明确告诉客户端，规则也可以拒绝它。
+这篇之前 TUN 收到 ICMP 直接丢掉（`inbound/tun/packet.rs` 只认 TCP、UDP），开了 `auto-route` 后 ping 不通。这篇让 ping（ICMP Echo）也走路由规则：出口能承载就真的发出去，不能就明确告诉客户端，规则也可以拒绝它。
 
 ICMP 只会从 TUN 进来：socks5 只有 CONNECT 和 UDP ASSOCIATE，direct 入站只监听 TCP、UDP。以后的 endpoint 双向版（[endpoint.md](endpoint.md) B2）是第二个来源。
 
@@ -82,7 +82,7 @@ route:
 
 ## 6. 首包判决：TUN 的包级 flow
 
-Echo 没有协议栈可以交，只能在包这一层处理：第一个包路由，按 flow 转发，回包反向改写。这就是 TUN 包级 flow 的骨架，Echo 是第一个用户；以后 TUN 的 TCP、UDP 直通 WireGuard（[endpoint.md](endpoint.md) B1a，iOS 的主路径）也用它。所以 A1 按通用的首包判决来做，只是第一版只有 Echo 走它，TCP、UDP 还走现在的路径。
+Echo 没有协议栈可以交，只能在包这一层处理：第一个包路由，按 flow 转发，回包反向改写。这就是 TUN 包级 flow 的骨架，Echo 是第一个用户；以后 TUN 的 TCP、UDP 直通 WireGuard（[endpoint.md](endpoint.md) B1a，iOS 的主路径）也用它。所以 A1 按通用的首包判决来做，第一版只有 Echo 走它。后来 TUN 的 TCP 也在 SYN 上判决（`inbound/tun/judge.rs`），直通 WireGuard 的 TCP 走包级 flow（`inbound/tun/through.rs`）；UDP 还走普通的 UDP 映射。
 
 **同一套 Router，首包时有三种情况：**
 

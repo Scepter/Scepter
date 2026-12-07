@@ -14,7 +14,7 @@
 | `tls://`（DoT） | 做 | TCP 的分帧加现有的 BoringSSL `Connector` |
 | `https://`（DoH） | 做，只用 HTTP/1.1 | 手写一个有界的 HTTP/1.1 读取（`httparse` 解析头），连接池和 DoT 共用。RFC 8484 只是**推荐** h2，主流公共 DoH（Cloudflare、Google、阿里、腾讯）都接受 h1。h2（多路复用）等真机测过排队延迟再决定，`h2` 依赖要占 NE 体积 |
 | DoQ、DoH3 | 推迟 | 没有 QUIC 栈。等代理协议也需要 QUIC 时一起选 |
-| `detour`（查询本身走代理） | 推迟 | DNS 在出站之前建好，出站又引用 DNS（`server-resolver`、ECH），要先做依赖图和环检测；父查询占着名额再让节点解析也会自锁。单独一期 |
+| `detour`（查询本身走代理） | 这一版推迟，后来单独一期做了 | DNS 在出站之前建好，出站又引用 DNS（`server-resolver`、ECH），要先做依赖图和环检测；父查询占着名额再让节点解析也会自锁。见 [dns-detour.md](dns-detour.md) |
 | 上游地址写域名（bootstrap） | 推迟 | 同上。这一版用 `tls.server-name` 解决"IP 拨号、按域名验证书"的常见需求 |
 | HTTP `Age` 扣减 TTL | 做 | RFC 8484 5.1 要求，POST 也不例外，见第 6 节 |
 
@@ -53,7 +53,7 @@ dns:
 - `tls`（只有 `tls://`、`https://` 能写）：和节点同一个块（[tls.md](tls.md) 第 6 节），能写 `server-name`、`trusted-certificate`、`certificate-sha256`、`public-key-sha256`；`enabled` 可以不写，写 `false` 报错。
   不写 `server-name` 时按 IP 校验证书（IP SAN）、不发 SNI。`insecure`、`alpn`、`client-fingerprint`、`ech` 暂不支持（6.3 节）。
 - 拒绝：userinfo、fragment、端口 0、明文 scheme 带路径或 `tls`、未知 scheme（错误里列出四种）。
-- `detour`、`bootstrap` 不是字段，写了就是未知字段报错（`deny_unknown_fields`），不会静默直连。
+- `bootstrap` 不是字段，写了就是未知字段报错（`deny_unknown_fields`），不会静默直连。（这一版 `detour` 也不是字段，后来由 [dns-detour.md](dns-detour.md) 加上。）
 
 ---
 
