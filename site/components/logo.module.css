@@ -1,0 +1,9 @@
+.brand {
+  color: #1c46de;
+}
+
+:global(.dark) .brand {
+  color: #2d5bf0;
+  --logo-back: #8daaff;
+  --logo-back-opacity: 0.55;
+}
