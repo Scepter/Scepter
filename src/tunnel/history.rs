@@ -81,8 +81,13 @@ impl History {
                 && now >= born
                 && (now - born) / 1000 == pending.second.load(Ordering::Acquire)
             {
-                pending.upload.fetch_add(upload, Ordering::Relaxed);
-                pending.download.fetch_add(download, Ordering::Relaxed);
+                // 转发路径上每次只记一个方向：为 0 的那个不碰，少一次原子操作
+                if upload != 0 {
+                    pending.upload.fetch_add(upload, Ordering::Relaxed);
+                }
+                if download != 0 {
+                    pending.download.fetch_add(download, Ordering::Relaxed);
+                }
                 return;
             }
         }
