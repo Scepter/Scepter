@@ -87,12 +87,12 @@ Node(trojan) ─ server.rs: 连到节点（server-resolver → Happy Eyeballs，
 - trojan 没有成功应答：`connect` 成功只说明连上了节点、握完了手。密码错误、目标连不上要到读写时才发现（服务器关连接或者回落到网站）。健康检查读状态行，能发现这种情况。
 - 整个过程在 Tunnel 的 10 秒拨号时限里。
 
-**半关闭。** `copy_bidirectional` 一个方向读到 EOF 时会 shutdown 另一端的写方向，然后继续转发另一个方向。
+**半关闭。** 转发（`tunnel/relay.rs`，语义同 `copy_bidirectional`）一个方向读到 EOF 时会 shutdown 另一端的写方向，然后继续转发另一个方向。
 
 | 传输 | `poll_shutdown` |
 |---|---|
 | 只有 TLS | 发 close_notify，关 TCP 的写方向。服务器读到 EOF，另一个方向照常 |
-| ws | **只 flush，不发 close 帧。** ws 没有半关闭：服务器（gorilla/websocket、Go 的 ws 库）收到 close 会回 close 然后不再发数据，另一个方向还没收完的就丢了。连接 drop 时直接断开底层 |
+| ws | **关掉整个连接。** ws 没有半关闭：把已经写的发完，发状态码 1000 的 close 帧，关底层的写方向；之后读是 EOF，不等对方回 close。连接 drop 时直接断开底层 |
 
 只有 TLS 时，两个方向分别关闭是 TLS 1.3 的语义；TLS 1.2 的对端收到 close_notify 后可能丢掉还没发的数据。
 

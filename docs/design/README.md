@@ -362,6 +362,7 @@ iOS 的 Network Extension 只有约 50 MB 内存，用"受限环境"一列（`Li
 | `fake-ip` | 16384 | 4096 | fake-ip 映射条数（一个域名一条，A、AAAA 共用，一条两三百字节），满了回收最久没用的；还不超过地址池能发的地址数 | 不能是 0 |
 | `reverse-mapping` | 4096 | 1024 | real-ip 反查记多少个 IP，满了挤掉最早的 | 不能是 0 |
 | `quic-window` | `16MiB` | `4MiB` | 每条 QUIC 连接（hysteria2）最多缓冲多少收到还没读走的数据，发送方向没确认的数据同样多；单个流是它的四分之一。也是吞吐上限（窗口 / RTT），见 [hysteria2.md](hysteria2.md) 第 5 节 | 不少于 `256KiB` |
+| `relay-buffer` | `32KiB` | `16KiB` | TCP 转发每个方向的缓冲上限。从 8 KiB 起步，一次读满就翻倍到上限，连续几次没数据可读缩回 8 KiB（`tunnel/relay.rs`），只有正在大量传输的连接用到这么大。回环实测直连每 GB 的 CPU：8/16/32/64 KiB 是 0.55/0.35/0.23/0.20 秒；TLS 的下行在 16 KiB 就到顶（一条记录最大 16 KiB） | `8KiB` 到 `1MiB` |
 
 时长写 `30s`、`5m`、`1h`，大小写 `KiB`、`MiB`、`GiB`；不带单位、单位写错、字段名写错都在加载时报错。
 

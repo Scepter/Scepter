@@ -20,6 +20,7 @@ limits:
   reverse-mapping: 4096      # positive integer, default 4096 (iOS 1024)
   probes: 4                  # positive integer, default 4 (iOS 2)
   quic-window: 16MiB         # size, at least 256KiB, default 16MiB (iOS 4MiB)
+  relay-buffer: 32KiB        # size, 8KiB–1MiB, default 32KiB (iOS 16KiB)
 ```
 
 ## Defaults
@@ -109,6 +110,14 @@ Maximum number of group health checks running at once. Each check is one HTTP re
 
 Per QUIC connection (Hysteria 2), the maximum amount of received data not yet read by the application; the same bound applies to unacknowledged sent data. A single stream gets a quarter of it. Peak throughput of one connection is about the window divided by the round-trip time: `4MiB` at a 100 ms round trip is about 300 Mbit/s.
 
+### relay-buffer
+
+**Type**: size, `8KiB` to `1MiB` · **Default**: `32KiB`, iOS `16KiB` · **Required**: no
+
+Maximum buffer per direction when relaying a TCP connection. The buffer starts at 8 KiB and doubles each time a read fills it, up to this limit; after several reads in a row find no data, it shrinks back to 8 KiB. Only connections that are moving a lot of data use the full size; idle and interactive connections stay at 8 KiB.
+
+A larger buffer means fewer reads and writes per gigabyte and lower CPU use. Gains above `32KiB` are small, and the download direction of TLS connections (such as Trojan) stops benefiting at `16KiB`.
+
 ## Examples
 
 ### LAN gateway
@@ -161,5 +170,6 @@ At a limit, the core drops new connections or new packets; existing connections 
 | `udp-buffer: 8MB` | ``大小 `8MB` 要写成 512KiB、8MiB 这样`` | A size needs a binary unit, like 512KiB, 8MiB |
 | `udp-buffer: 32KiB` | `limits.udp-buffer 至少要 64KiB，否则大的 UDP 包永远排不进去` | Must be at least 64KiB, or large UDP packets can never be queued |
 | `quic-window: 128KiB` | `limits.quic-window 至少要 256KiB` | Must be at least 256KiB |
+| `relay-buffer: 4KiB` | `limits.relay-buffer 要在 8KiB 到 1MiB 之间` | Must be between 8KiB and 1MiB |
 | `fake-ip: 2000000` | `limits.fake-ip 最多 1048576` | At most 1048576 |
 | `dns-cache: null` | `不能写成 null，不要这一项就别写` | Cannot be null; omit the field instead |

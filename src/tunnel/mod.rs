@@ -14,6 +14,7 @@ mod connections;
 mod echo;
 mod history;
 mod rejects;
+mod relay;
 mod udp;
 
 pub use self::connections::{ConnectionInfo, ConnectionPage, Reason};
@@ -92,6 +93,8 @@ pub struct Tunnel {
     system_dns_concurrency: usize,
     /// TCP 连接的名额，每条连接拿一个，结束时还回来。
     tcp_connections: Arc<Semaphore>,
+    /// TCP 转发每个方向的缓冲最大多少（`limits.relay-buffer`，relay.rs）。
+    relay_buffer: usize,
     /// 同时在等的 `reject: drop` TCP 连接（它们还各占着一个 `tcp_connections` 名额），满了改成立即拒绝。
     drop_waits: Arc<Semaphore>,
     /// 被规则拒绝的次数（TCP 按连接，UDP 按判决）和其中 `drop` 的次数，见 [`Stats`](crate::Stats)。
@@ -262,6 +265,7 @@ impl Tunnel {
             udp_timeout: limits.udp_timeout,
             system_dns_concurrency: limits.dns_inflight.saturating_mul(2),
             tcp_connections: Arc::new(Semaphore::new(limits.tcp_connections)),
+            relay_buffer: limits.relay_buffer,
             drop_waits: Arc::new(Semaphore::new(drop_wait_limit(limits.tcp_connections))),
             route_rejects: AtomicU64::new(0),
             route_drops: AtomicU64::new(0),
@@ -870,7 +874,7 @@ impl Tunnel {
         let result = match peer {
             // 一边关闭写方向后，另一个方向继续转发，直到两边都结束
             Peer::Remote(mut remote) => tokio::select! {
-                copied = tokio::io::copy_bidirectional(&mut client, &mut remote) => copied.map(drop),
+                copied = relay::copy_bidirectional(&mut client, &mut remote, self.relay_buffer) => copied.map(drop),
                 () = self.reset_signal() => {
                     conn.end(Reason::NetworkChanged);
                     return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "网络变了，关闭连接"));

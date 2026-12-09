@@ -570,6 +570,10 @@ pub(super) fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
     if limits.quic_window < 256 << 10 {
         bail!("limits.quic-window 至少要 256KiB");
     }
+    // 下限是起步的大小；上限防止写错单位（每条连接两个方向各一个）
+    if !(8 << 10..=1 << 20).contains(&limits.relay_buffer) {
+        bail!("limits.relay-buffer 要在 8KiB 到 1MiB 之间");
+    }
     Ok(())
 }
 

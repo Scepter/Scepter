@@ -1269,6 +1269,9 @@ pub struct LimitsConfig {
     /// 每条 QUIC 连接（hysteria2）最多缓冲多少收到、应用还没读走的数据，发送方向还没确认的数据同样多；
     /// 单个流是它的四分之一。也是吞吐的上限：窗口 / RTT。
     pub quic_window: usize,
+    /// TCP 转发每个方向的缓冲最大多少。从 8 KiB 起步，一次读满了就翻倍到这个大小，空闲时缩回去（tunnel/relay.rs）：
+    /// 越大每 GB 的系统调用越少、越省 CPU，只有正在大量传输的连接才用到这么大。
+    pub relay_buffer: usize,
 }
 
 impl Default for LimitsConfig {
@@ -1286,6 +1289,7 @@ impl Default for LimitsConfig {
             fake_ip: 16384,
             reverse_mapping: 4096,
             quic_window: 16 << 20,
+            relay_buffer: 32 << 10,
         }
     }
 }
@@ -1304,7 +1308,7 @@ impl LimitsConfig {
             dns_cache: 512,
             // 太小时一批新域名的连接要排队；在途查询不占收包缓冲，再大主要是上游的压力
             dns_inflight: 32,
-            // 每条约 20 KiB（两个方向各 8 KiB 转发缓冲）
+            // 每条约 20 KiB（两个方向各 8 KiB 转发缓冲；大量传输时缓冲变大，见 relay_buffer）
             tcp_connections: 192,
             // 一个映射加一个 direct 通道约 8 KiB；socks 节点的通道还多一条控制连接
             udp_channels: 768,
@@ -1315,6 +1319,8 @@ impl LimitsConfig {
             reverse_mapping: 1024,
             // 100ms RTT 下约 300 Mbit/s；连接很少（一个节点一条），这是最坏情况的内存
             quic_window: 4 << 20,
+            // 再大加密协议也不再省 CPU（TLS 一条记录最大 16 KiB）；192 条连接都在大量传输时最多约 6 MiB
+            relay_buffer: 16 << 10,
         }
     }
 }
@@ -1348,6 +1354,8 @@ struct LimitsInput {
     reverse_mapping: Option<usize>,
     #[serde(default, deserialize_with = "present_size")]
     quic_window: Option<usize>,
+    #[serde(default, deserialize_with = "present_size")]
+    relay_buffer: Option<usize>,
 }
 
 impl From<LimitsInput> for LimitsConfig {
@@ -1373,6 +1381,7 @@ impl LimitsInput {
             fake_ip: self.fake_ip.unwrap_or(defaults.fake_ip),
             reverse_mapping: self.reverse_mapping.unwrap_or(defaults.reverse_mapping),
             quic_window: self.quic_window.unwrap_or(defaults.quic_window),
+            relay_buffer: self.relay_buffer.unwrap_or(defaults.relay_buffer),
         }
     }
 }
