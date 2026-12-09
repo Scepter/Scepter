@@ -369,7 +369,7 @@ async fn answer_dns(
 }
 
 /// 把一个回包交给会话，返回交出去了没有。不等待：队列满了或者预算不够就丢，UDP 本来就可能丢包。
-/// 会话已经关闭时也丢掉，映射马上会被取消。
+/// 会话已经关闭时也丢掉，映射马上会被取消。先占队列的位置再复制：队列满时（过载）不白复制一遍。
 fn deliver(
     replies: &mpsc::Sender<Reply>,
     tunnel: &Tunnel,
@@ -377,24 +377,25 @@ fn deliver(
     from: Address,
     data: &[u8],
 ) -> bool {
+    let slot = match replies.try_reserve() {
+        Ok(slot) => slot,
+        Err(TrySendError::Full(())) => {
+            tunnel.reject(Reject::UdpReplyQueue);
+            return false;
+        }
+        Err(TrySendError::Closed(())) => return false,
+    };
     let Some(data) = Held::new(&tunnel.udp_buffer, data) else {
         tunnel.reject(Reject::UdpBuffer);
         return false;
     };
-    let reply = Reply {
+    slot.send(Reply {
         client,
         from,
         kind: ReplyKind::Data,
         data,
-    };
-    match replies.try_send(reply) {
-        Ok(()) => true,
-        Err(TrySendError::Full(_)) => {
-            tunnel.reject(Reject::UdpReplyQueue);
-            false
-        }
-        Err(TrySendError::Closed(_)) => false,
-    }
+    });
+    true
 }
 
 #[cfg(test)]
@@ -407,15 +408,18 @@ mod tests {
         "127.0.0.1:1".parse().unwrap()
     }
 
-    /// 预算按字节算，包丢掉时还回去。
+    /// 预算按字节算（小包最少按 MIN_PACKET_CHARGE 算），包丢掉时还回去。
     #[test]
     fn budget_is_returned() {
-        let budget = Arc::new(tokio::sync::Semaphore::new(10));
-        let held = Held::new(&budget, &[0; 8]).unwrap();
-        assert!(Held::new(&budget, &[0; 3]).is_none(), "超出预算");
-        assert!(Held::new(&budget, &[0; 2]).is_some());
-        drop(held);
-        assert_eq!(budget.available_permits(), 10);
+        let min = dial::MIN_PACKET_CHARGE;
+        let budget = Arc::new(tokio::sync::Semaphore::new(2 * min + 100));
+        let small = Held::new(&budget, &[0; 8]).unwrap();
+        assert_eq!(budget.available_permits(), min + 100, "空包、小包也占预算");
+        let big = Held::new(&budget, &vec![0; min + 50]).unwrap();
+        assert_eq!(budget.available_permits(), 50, "大包按实际长度");
+        assert!(Held::new(&budget, &[0; 1]).is_none(), "超出预算");
+        drop((small, big));
+        assert_eq!(budget.available_permits(), 2 * min + 100);
     }
 
     fn tunnel(extra: &str) -> Arc<Tunnel> {
@@ -438,7 +442,7 @@ route: {{ final: direct }}
         let from = Address::Ip(addr());
         deliver(&tx, &tunnel, addr(), from.clone(), &[1; 100]);
         deliver(&tx, &tunnel, addr(), from.clone(), &[2; 100]);
-        assert_eq!(tunnel.stats().udp_buffer, 100);
+        assert_eq!(tunnel.stats().udp_buffer, dial::MIN_PACKET_CHARGE);
         assert_eq!(tunnel.stats().udp_reply_queue_rejects, 1);
         assert_eq!(rx.try_recv().unwrap().data(), [1; 100]);
         assert!(rx.try_recv().is_err());
@@ -509,7 +513,10 @@ route: {{ final: direct }}",
         let mut query = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7];
         query.extend_from_slice(b"example\x03com\x00\x00\x01\x00\x01");
         session.submit_dns(addr(), "172.19.0.2:53".parse().unwrap(), &query);
-        assert_eq!(tunnel.stats().udp_buffer, query.len());
+        assert_eq!(
+            tunnel.stats().udp_buffer,
+            query.len().max(dial::MIN_PACKET_CHARGE)
+        );
         assert_eq!(
             tunnel.stats().upload,
             query.len() as u64,

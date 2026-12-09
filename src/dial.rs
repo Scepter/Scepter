@@ -99,7 +99,17 @@ impl Budget {
 /// 不预留到最长（263 字节）：空位不算预算，每个排队的包都带着它，队列满的时候加起来不少。
 pub const HEADROOM: usize = 64;
 
-/// 排队中的一个 UDP 包，带着它占着的 `limits.udp-buffer` 预算（只按数据算），丢掉时还回去。
+/// 一个排队的 UDP 包最少按多少字节算预算（[`Held`]）：除了数据，每个包还占着前面的空位、`Vec` 和队列的槽位，
+/// 只按数据算的话，空包、小包不占预算，加深的队列（每个映射 256 个、每个会话 1024 个）排满了也不受
+/// `limits.udp-buffer` 约束。大包照实际长度算，`udp-buffer` 至少 64 KiB 的检查不受影响。
+pub const MIN_PACKET_CHARGE: usize = 256;
+
+/// 一个包按多少字节算预算。
+fn charge(len: usize) -> usize {
+    len.max(MIN_PACKET_CHARGE)
+}
+
+/// 排队中的一个 UDP 包，带着它占着的 `limits.udp-buffer` 预算（按数据算，最少 [`MIN_PACKET_CHARGE`]），丢掉时还回去。
 /// 数据前面可以留出空位（[`HEADROOM`]），代理协议原地加上包头，不用再复制一遍数据。
 pub struct Held {
     buf: Vec<u8>,
@@ -118,7 +128,7 @@ impl Held {
 
     /// 同 [`new`](Self::new)，数据前面留出 `headroom` 字节的空位。
     pub fn with_headroom(budget: &Arc<Semaphore>, data: &[u8], headroom: usize) -> Option<Self> {
-        let len = u32::try_from(data.len()).ok()?;
+        let len = u32::try_from(charge(data.len())).ok()?;
         let _budget = budget.clone().try_acquire_many_owned(len).ok()?;
         let mut buf = Vec::with_capacity(headroom + data.len());
         buf.resize(headroom, 0);
@@ -163,8 +173,12 @@ impl Held {
         }
         self.buf.truncate(self.start + len);
         self.buf.shrink_to_fit();
-        // 预算只按数据算（见 with_headroom），分出多余的部分丢掉就还回去了
-        drop(self._budget.split(data - len));
+        // 按截短后的长度重新算（见 with_headroom），分出多余的部分丢掉就还回去了
+        let keep = charge(len);
+        let held = self._budget.num_permits();
+        if held > keep {
+            drop(self._budget.split(held - keep));
+        }
     }
 
     /// 在数据前面加上 `head`。空位不够时挪一次数据。会覆盖 [`set_quote`](Self::set_quote) 存的包头。
@@ -684,10 +698,10 @@ mod tests {
         );
     }
 
-    /// 预算只按数据算；加包头不挪数据，空位不够时也对。
+    /// 预算按数据算（小包最少 MIN_PACKET_CHARGE），空位不算；加包头不挪数据，空位不够时也对。
     #[test]
     fn held_prepend() {
-        let budget = Arc::new(Semaphore::new(10));
+        let budget = Arc::new(Semaphore::new(MIN_PACKET_CHARGE + 6));
         let mut held = Held::with_headroom(&budget, b"data", 4).unwrap();
         assert_eq!(budget.available_permits(), 6);
         held.prepend(b"hd");
@@ -696,14 +710,14 @@ mod tests {
         assert_eq!(held.data(), b"xyzhddata");
         assert!(Held::new(&budget, &[0; 7]).is_none(), "超出预算");
         drop(held);
-        assert_eq!(budget.available_permits(), 10);
+        assert_eq!(budget.available_permits(), MIN_PACKET_CHARGE + 6);
     }
 
     /// 原包包头存在空位里、不算预算；放不下就不存；加了代理协议的包头（原地或者挪数据）后就没有了，
     /// 数据只有包头和载荷。
     #[test]
     fn held_quote() {
-        let budget = Arc::new(Semaphore::new(100));
+        let budget = Arc::new(Semaphore::new(MIN_PACKET_CHARGE + 96));
         let mut held = Held::with_headroom(&budget, b"data", 8).unwrap();
         assert_eq!(held.quote(), None);
         assert!(!held.set_quote(&[1; 9]), "空位放不下");
@@ -722,7 +736,7 @@ mod tests {
         assert_eq!(held.quote(), None, "挪数据后也没有了");
         assert_eq!(held.data(), b"longheaddata");
         drop(held);
-        assert_eq!(budget.available_permits(), 100);
+        assert_eq!(budget.available_permits(), MIN_PACKET_CHARGE + 96);
     }
 
     #[test]

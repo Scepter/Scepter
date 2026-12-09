@@ -72,7 +72,7 @@ Only packets sent by the client reset the timer; received packets do not. Applic
 
 **Type**: size, at least `64KiB` · **Default**: `8MiB`, iOS `1MiB` · **Required**: no
 
-Maximum total bytes of queued UDP packets (not yet sent, or not yet delivered to the inbound). Packets arriving beyond the limit are dropped.
+Maximum total bytes of queued UDP packets (not yet sent, or not yet delivered to the inbound). Packets arriving beyond the limit are dropped. Each packet counts as at least 256 bytes.
 
 ### dns-cache
 
