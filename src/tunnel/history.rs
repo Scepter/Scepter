@@ -3,9 +3,14 @@
 //! 每次计数（[`Connections`](super::connections::Connections) 的总量入口）顺手把字节记进当前这一秒的桶，
 //! 不起定时器：没有流量的秒里没有计数，读出来就是 0（真的是 0，不是缺数据），锁屏空闲时不为它唤醒。
 //!
-//! 写和读都在锁里取时间：读的人拿到锁时取的"现在这一秒"之前的秒都已经定稿，之后才拿到锁的写入
-//! 取到的时间不会更早（时钟单调），只能记进现在这一秒或者更晚，不会改写已经交给宿主的秒。
+//! 读的人拿到锁时取的"现在这一秒"之前的秒都已经定稿，之后的写入不会改写已经交给宿主的秒。
+//!
+//! 写在转发路径上，每次读写 socket 都调：同一秒里的写入只做两次原子加，记进"这一秒"的累加器（[`Pending`]），
+//! 不拿锁。以前每次都拿一把全局锁，多条连接同时大量传输时都排在这把锁上。秒号变了（每秒一次）、有人读的时候
+//! 才拿锁把累加器并进环形表：累加器的那一秒还没交给宿主就并进那一秒，已经交出去了就并进现在这一秒
+//! （跨秒那一刻少量字节可能记到下一秒，但不会改写定稿的秒）。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
@@ -17,6 +22,17 @@ const SLOTS: usize = WINDOW as usize + 1;
 
 pub struct History {
     ring: Mutex<Ring>,
+    pending: Pending,
+}
+
+/// 还没并进环形表的这一秒的字节。只在锁里改 `second` 和 `born`。
+struct Pending {
+    /// 秒号的原点（同 [`Ring::born`]），还没有时是 `u64::MAX`：那时都走拿锁的路径。
+    born: AtomicU64,
+    /// 累加器记的是哪一秒，还没有时是 `u64::MAX`。
+    second: AtomicU64,
+    upload: AtomicU64,
+    download: AtomicU64,
 }
 
 /// 一次读取的结果，见 [`History::read`]。
@@ -34,23 +50,67 @@ pub struct Window {
 
 impl Default for History {
     fn default() -> Self {
+        let born = continuous_ms();
         History {
             ring: Mutex::new(Ring {
-                born: continuous_ms(),
+                born,
                 ..Ring::default()
             }),
+            pending: Pending {
+                born: AtomicU64::new(born.unwrap_or(u64::MAX)),
+                second: AtomicU64::new(u64::MAX),
+                upload: AtomicU64::new(0),
+                download: AtomicU64::new(0),
+            },
         }
     }
 }
 
 impl History {
-    /// 记一笔。转发路径上调，只拿一下锁、取一次时间。
+    /// 记一笔。转发路径上调：取一次时间，同一秒里只做原子加（见模块注释）。
     pub fn record(&self, upload: u64, download: u64) {
         if upload == 0 && download == 0 {
             return;
         }
+        let now = continuous_ms();
+        let pending = &self.pending;
+        if let Some(now) = now {
+            let born = pending.born.load(Ordering::Relaxed);
+            // 时间比原点早（不会真的发生）、跨秒了都走拿锁的路径，由 advance 保证秒号不往回走
+            if born != u64::MAX
+                && now >= born
+                && (now - born) / 1000 == pending.second.load(Ordering::Acquire)
+            {
+                pending.upload.fetch_add(upload, Ordering::Relaxed);
+                pending.download.fetch_add(download, Ordering::Relaxed);
+                return;
+            }
+        }
         let mut ring = self.lock();
-        let (second, _) = ring.advance(continuous_ms());
+        let (second, _) = ring.advance(now);
+        self.flush(&mut ring, second);
+        ring.add(second, upload, download);
+        // 只有 advance 真的取到了这一刻（时间没往回走）才让快速路径接着用这一秒
+        if let Some(born) = ring.born {
+            pending.born.store(born, Ordering::Relaxed);
+        }
+        pending.second.store(second, Ordering::Release);
+    }
+
+    /// 把累加器并进环形表（在锁里调），`current` 是现在正在记的秒。累加器的秒已经交给宿主时并进 `current`。
+    fn flush(&self, ring: &mut Ring, current: u64) {
+        let pending = &self.pending;
+        let upload = pending.upload.swap(0, Ordering::Relaxed);
+        let download = pending.download.swap(0, Ordering::Relaxed);
+        if upload == 0 && download == 0 {
+            return;
+        }
+        let second = pending.second.load(Ordering::Relaxed);
+        let second = if second != u64::MAX && second >= ring.finalized && second <= current {
+            second
+        } else {
+            current
+        };
         ring.add(second, upload, download);
     }
 
@@ -59,6 +119,9 @@ impl History {
     pub fn read(&self, since: Option<u64>) -> Window {
         let mut ring = self.lock();
         let (to, sampled_ms) = ring.advance(continuous_ms());
+        self.flush(&mut ring, to);
+        // `to` 之前的秒交出去了，之后并进来的累加器不能再记进它们
+        ring.finalized = ring.finalized.max(to);
         Window {
             sampled_ms,
             ..ring.window(to, since)
@@ -77,6 +140,8 @@ struct Ring {
     born: Option<u64>,
     /// 取到过的最大的时间（这次运行开始后的毫秒）。
     latest_ms: u64,
+    /// 读过的最大的 `to`：它之前的秒已经交给宿主，不能再改。
+    finalized: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +165,7 @@ impl Default for Ring {
             slots: [EMPTY; SLOTS],
             born: None,
             latest_ms: 0,
+            finalized: 0,
         }
     }
 }
@@ -192,7 +258,9 @@ impl History {
     /// 所有槽里记着的字节（不管是哪一秒的）。
     #[cfg(test)]
     pub(crate) fn recorded(&self) -> (u64, u64) {
-        let ring = self.lock();
+        let mut ring = self.lock();
+        let (second, _) = ring.advance(continuous_ms());
+        self.flush(&mut ring, second);
         ring.slots
             .iter()
             .filter(|s| s.second != u64::MAX)
@@ -279,14 +347,31 @@ mod tests {
         let history = History::default();
         history.record(0, 0);
         history.record(7, 70);
-        // 记进了某一秒的槽（测试可能刚好跨秒，所以不看是哪一秒）；0 字节的不碰锁也不记
+        history.record(3, 30);
+        // 记进了某一秒的槽（测试可能刚好跨秒，所以只看总数）；0 字节的不碰锁也不记
+        assert_eq!(history.recorded(), (10, 100));
         let ring = history.lock();
-        let used: Vec<_> = ring.slots.iter().filter(|s| s.second != u64::MAX).collect();
-        assert_eq!(used.len(), 1);
-        assert_eq!((used[0].upload, used[0].download), (7, 70));
         // 读到的范围一定在这次运行开始之后，而且不含正在记的秒
         let to = ring.latest_ms / 1000;
         assert!(ring.window(to, None).buckets.iter().all(|b| b[0] < to));
+    }
+
+    /// 累加器的那一秒已经交给宿主（读过的 `to` 比它大）时并进现在这一秒，不改写定稿的秒；还没交出去就记回那一秒。
+    #[test]
+    fn pending_never_rewrites_finalized_seconds() {
+        let history = History::default();
+        let mut ring = history.lock();
+        ring.finalized = 10;
+        let set = |second: u64, upload: u64| {
+            history.pending.second.store(second, Ordering::Relaxed);
+            history.pending.upload.store(upload, Ordering::Relaxed);
+        };
+        set(5, 3);
+        history.flush(&mut ring, 12);
+        set(11, 4);
+        history.flush(&mut ring, 12);
+        let (_, _, buckets) = read(&ring, 13, Some(0));
+        assert_eq!(buckets, vec![[11, 4, 0], [12, 3, 0]]);
     }
 
     #[test]
