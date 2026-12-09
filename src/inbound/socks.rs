@@ -119,6 +119,8 @@ async fn associate(
     let idle = tokio::time::sleep(timeout);
     tokio::pin!(idle);
     loop {
+        // 等任意一边就绪；醒来后两个方向各处理一批（见下面），不管是被哪边唤醒的
+        let mut readable = false;
         tokio::select! {
             () = &mut idle => bail!("UDP 关联空闲超时"),
             // 控制连接上不该再有数据，有也丢掉；读到结束或出错就结束关联
@@ -127,52 +129,59 @@ async fn associate(
                 Ok(_) => {}
                 Err(e) => return Err(e.into()),
             },
+            reply = session.recv() => send_reply(&socket, &mut packet, reply),
             ready = socket.readable() => {
                 ready?;
-                let mut active = false;
-                let received = dial::drain_udp(&socket, dial::READ_BATCH, |data, source| {
-                    // 只收这个客户端的包，否则谁都能借这个端口往外发。端口不校验，原因见 Request
-                    if source.ip().to_canonical() != client_ip {
-                        tracing::debug!("丢掉 {source} 发来的包：不是 {peer}");
-                        return;
-                    }
-                    match socks5::decode_udp(data) {
-                        Ok((dst, start)) => {
-                            session.submit(source, dst, &data[start..]);
-                            active = true;
-                        }
-                        Err(e) => tracing::debug!("丢掉 {source} 发来的坏包: {e}"),
-                    }
-                })?;
-                if active {
-                    idle.as_mut().reset(Instant::now() + timeout);
-                }
-                // 收满一批可能还有：让出一次，socket 一直可读时也不霸占这个线程
-                if received == dial::READ_BATCH {
-                    tokio::task::yield_now().await;
-                }
-            }
-            reply = session.recv() => {
-                let mut send = |reply: Reply| {
-                    // socks5 没有逐包的失败回复（也不会收到：这里交的包不带原包包头）
-                    if reply.kind != ReplyKind::Data {
-                        return;
-                    }
-                    // 编不进 socks5 的回包（来源是超过 255 字节的域名）只丢这一个，关联照常
-                    if let Err(e) = socks5::encode_udp(&mut packet, &reply.from, reply.data()) {
-                        tracing::debug!("回包编不成 socks5: {e}");
-                        return;
-                    }
-                    // 不等 socket 可写：发送缓冲满了就丢，免得在这里卡住、处理不了控制连接和客户端的包
-                    if let Err(e) = dial::udp_send_now(&socket, &packet, Some(reply.client)) {
-                        tracing::debug!("发回 {} 失败: {e}", reply.client);
-                    }
-                };
-                send(reply);
-                // 和收包一样一次处理一批（UdpSession::drain_replies）
-                session.drain_replies(dial::READ_BATCH - 1, send);
+                readable = true;
             }
         }
+        // 两个方向一样按批处理：只照顾一边的话过载时另一边饿死。只处理客户端的包时回包排满丢掉
+        // （客户端 1.8 Gbps 时只回了 0.27）；只先发回包时，回包一个个来的协议（trojan）总在被回包唤醒，
+        // 客户端的包在内核里溢出
+        session.drain_replies(dial::READ_BATCH, |reply| {
+            send_reply(&socket, &mut packet, reply)
+        });
+        if !readable && !dial::recv_ready(&socket) {
+            continue;
+        }
+        let mut active = false;
+        let received = dial::drain_udp(&socket, dial::READ_BATCH, |data, source| {
+            // 只收这个客户端的包，否则谁都能借这个端口往外发。端口不校验，原因见 Request
+            if source.ip().to_canonical() != client_ip {
+                tracing::debug!("丢掉 {source} 发来的包：不是 {peer}");
+                return;
+            }
+            match socks5::decode_udp(data) {
+                Ok((dst, start)) => {
+                    session.submit(source, dst, &data[start..]);
+                    active = true;
+                }
+                Err(e) => tracing::debug!("丢掉 {source} 发来的坏包: {e}"),
+            }
+        })?;
+        if active {
+            idle.as_mut().reset(Instant::now() + timeout);
+        }
+        // 收满一批可能还有：让出一次，socket 一直可读时也不霸占这个线程
+        if received == dial::READ_BATCH {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// 发回一个回包。socks5 没有逐包的失败回复（也不会收到：这里交的包不带原包包头）。
+fn send_reply(socket: &UdpSocket, packet: &mut Vec<u8>, reply: Reply) {
+    if reply.kind != ReplyKind::Data {
+        return;
+    }
+    // 编不进 socks5 的回包（来源是超过 255 字节的域名）只丢这一个，关联照常
+    if let Err(e) = socks5::encode_udp(packet, &reply.from, reply.data()) {
+        tracing::debug!("回包编不成 socks5: {e}");
+        return;
+    }
+    // 不等 socket 可写：发送缓冲满了就丢，免得在这里卡住、处理不了控制连接和客户端的包
+    if let Err(e) = dial::udp_send_now(socket, packet, Some(reply.client)) {
+        tracing::debug!("发回 {} 失败: {e}", reply.client);
     }
 }
 

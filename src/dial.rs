@@ -319,6 +319,13 @@ fn broken(why: &str) -> io::Error {
     )
 }
 
+/// `socket` 现在是不是可读（按 tokio 记着的就绪状态，不发系统调用）。用在循环里被别的事件唤醒时顺手看一眼：
+/// 会把可读的唤醒登记成空的，所以调用方之后必须回到 `readable()` 上等（重新登记）。
+pub fn recv_ready(socket: &UdpSocket) -> bool {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    socket.poll_recv_ready(&mut cx).is_ready()
+}
+
 /// socket 可读之后调用：不等待地收最多 `batch` 个包，每个交给 `f(数据, 发送方)`，数据在线程共用的缓冲上
 /// （[`with_scratch`]），`f` 返回前要处理完。没有包了就提前返回。返回收了几次（包括被对方拒绝的错误，
 /// 见 [`udp_reset`]），等于 `batch` 说明可能还有，调用方让出一次再收。

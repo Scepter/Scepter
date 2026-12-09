@@ -32,9 +32,9 @@ use crate::dns::Via;
 use crate::session::Address;
 
 /// 每个映射最多排多少个还没处理的包，满了就丢。
-const MAPPING_QUEUE: usize = 32;
+const MAPPING_QUEUE: usize = 256;
 /// 每个会话最多排多少个还没交给入站的回包。
-const REPLY_QUEUE: usize = 64;
+const REPLY_QUEUE: usize = 1024;
 
 /// 发回给客户端的一个包。入站发完、丢掉它时，它占着的缓冲预算还回去。
 pub struct Reply {

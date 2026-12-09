@@ -72,39 +72,46 @@ async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> a
     let dst = Address::from_ip(local.ip(), local.port());
     let mut session = tunnel.udp_session(tag.clone());
     loop {
+        // 两个方向各处理一批，原因同 socks 入站
+        let mut readable = false;
         tokio::select! {
+            reply = session.recv() => send_reply(&socket, reply),
             ready = socket.readable() => {
-                let received = ready.and_then(|()| {
-                    dial::drain_udp(&socket, dial::READ_BATCH, |data, source| {
-                        session.submit(source, dst.clone(), data);
-                    })
-                });
-                match received {
-                    // 收满一批可能还有：让出一次，socket 一直可读时也不霸占这个线程
-                    Ok(n) if n == dial::READ_BATCH => tokio::task::yield_now().await,
-                    Ok(_) => {}
-                    // 和接受 TCP 连接出错一样，不让整个入站退出
-                    Err(e) => {
-                        tracing::warn!("入站 {tag} 收 UDP 包失败: {e}");
-                        tokio::time::sleep(ACCEPT_ERROR_DELAY).await;
-                    }
+                if let Err(e) = ready {
+                    tracing::warn!("入站 {tag} 收 UDP 包失败: {e}");
+                    tokio::time::sleep(ACCEPT_ERROR_DELAY).await;
+                    continue;
                 }
-            }
-            reply = session.recv() => {
-                let send = |reply: Reply| {
-                    // 普通 socket 上没法回 ICMP（也不会收到：这里交的包不带原包包头）
-                    if reply.kind != ReplyKind::Data {
-                        return;
-                    }
-                    // 不等 socket 可写：发送缓冲满了就丢，原因同 socks 入站
-                    if let Err(e) = dial::udp_send_now(&socket, reply.data(), Some(reply.client)) {
-                        tracing::debug!("发回 {} 失败: {e}", reply.client);
-                    }
-                };
-                send(reply);
-                // 和收包一样一次处理一批（UdpSession::drain_replies）
-                session.drain_replies(dial::READ_BATCH - 1, send);
+                readable = true;
             }
         }
+        session.drain_replies(dial::READ_BATCH, |reply| send_reply(&socket, reply));
+        if !readable && !dial::recv_ready(&socket) {
+            continue;
+        }
+        let received = dial::drain_udp(&socket, dial::READ_BATCH, |data, source| {
+            session.submit(source, dst.clone(), data);
+        });
+        match received {
+            // 收满一批可能还有：让出一次，socket 一直可读时也不霸占这个线程
+            Ok(n) if n == dial::READ_BATCH => tokio::task::yield_now().await,
+            Ok(_) => {}
+            // 和接受 TCP 连接出错一样，不让整个入站退出
+            Err(e) => {
+                tracing::warn!("入站 {tag} 收 UDP 包失败: {e}");
+                tokio::time::sleep(ACCEPT_ERROR_DELAY).await;
+            }
+        }
+    }
+}
+
+/// 发回一个回包。普通 socket 上没法回 ICMP（也不会收到：这里交的包不带原包包头）。
+fn send_reply(socket: &UdpSocket, reply: Reply) {
+    if reply.kind != ReplyKind::Data {
+        return;
+    }
+    // 不等 socket 可写：发送缓冲满了就丢，原因同 socks 入站
+    if let Err(e) = dial::udp_send_now(socket, reply.data(), Some(reply.client)) {
+        tracing::debug!("发回 {} 失败: {e}", reply.client);
     }
 }
