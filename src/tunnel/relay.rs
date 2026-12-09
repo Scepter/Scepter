@@ -2,13 +2,15 @@
 //! 另一个方向接着转发，两个方向都结束才返回；任一方向出错马上返回。
 //!
 //! 和 tokio 的不同在缓冲大小：tokio 每个方向固定 8 KiB，连接活多久占多久。这里每个方向从 [`START`] 起步，
-//! 一次读满了（在大量传输）就翻倍，到 `limits.relay-buffer` 为止；连续 [`SHRINK_AFTER`] 次读的时候没数据可读
-//! （空闲、交互式），缩回 [`START`]。内存跟着正在大量传输的连接数走，不跟着总连接数走。
+//! 一次读满了（在大量传输）就翻倍，到 `limits.relay-buffer` 为止；[`IDLE_SHRINK`] 里一次都没读到数据就缩回
+//! [`START`]，记住长到过多大，下次一读满直接回到那么大。内存跟着正在大量传输的连接数走，不跟着总连接数走：
+//! 一阵突发之后两端都静默的连接一秒后只留 [`START`]。
 //!
 //! 缓冲越大，每 GB 的读写系统调用越少。回环上实测（docs/design/README.md 的 `relay-buffer`）：
 //! 直连 32→64→128→256 KiB 每 GB 的 CPU 0.23→0.18→0.15→0.13 秒。读端一次只交出一部分时（TLS 一次一条
 //! 16 KiB 的记录）接着读满再写（[`Direction::fill_more`]），所以 TLS 也跟着受益。
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -20,11 +22,12 @@ pub const START: usize = 8 * 1024;
 /// 一次读到这么多以上才试着接着读（[`Direction::fill_more`]）：交互式的小消息读完就写，
 /// 多读一次必然落空，白白多一次系统调用、拉高往返延迟。
 const FILL_MIN: usize = 4096;
+/// 长大了的缓冲多久没读到数据就还掉（缩回 [`START`]）。不能一读空就还：多条流抢 CPU 时每条流都常常读空一下，
+/// 马上还的话大缓冲反复释放、重新分配（新分配的内存还要缺页），实测 8 流吞吐掉 16–23%、每 GB 的 CPU 多 35–49%。
+/// 也不能数"连续读空几次"：一阵突发之后两端都静默时只会读空一次，之后没人来 poll，缓冲就一直留着。
+const IDLE_SHRINK: std::time::Duration = std::time::Duration::from_secs(1);
 /// 接着读连续落空时，最多隔多少次读才再试（2、4……64 次，指数退避）。
 const MAX_FILL_BACKOFF: u32 = 6;
-/// 连续这么多次读的时候没数据可读，缓冲缩回 [`START`]。不在一次等待后马上缩：大量传输时也会偶尔读空一下，
-/// 马上缩的话缓冲会在两个大小之间来回分配。
-const SHRINK_AFTER: u32 = 4;
 
 /// 双向转发 `a` 和 `b`，每个方向的缓冲最大 `max` 字节（不小于 [`START`]）。返回两个方向各转发了多少字节。
 pub async fn copy_bidirectional<A, B>(a: &mut A, b: &mut B, max: usize) -> io::Result<(u64, u64)>
@@ -32,16 +35,49 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    let mut a_to_b = Direction::new(max);
-    let mut b_to_a = Direction::new(max);
-    std::future::poll_fn(|cx| {
-        let a_to_b = a_to_b.poll(cx, a, b)?;
-        let b_to_a = b_to_a.poll(cx, b, a)?;
+    let mut both = Both::new(max);
+    std::future::poll_fn(|cx| both.poll(cx, a, b)).await
+}
+
+/// 两个方向。每次轮流先 poll 哪个：两个方向共用任务的协作式预算，总先 poll 同一个的话，
+/// 它一直有数据时会把预算用光，另一个方向（比如大量上传时反向的小消息）一直轮不到。
+struct Both {
+    a_to_b: Direction,
+    b_to_a: Direction,
+    flip: bool,
+}
+
+impl Both {
+    fn new(max: usize) -> Self {
+        Both {
+            a_to_b: Direction::new(max),
+            b_to_a: Direction::new(max),
+            flip: false,
+        }
+    }
+
+    fn poll<A, B>(
+        &mut self,
+        cx: &mut Context<'_>,
+        a: &mut A,
+        b: &mut B,
+    ) -> Poll<io::Result<(u64, u64)>>
+    where
+        A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+        B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    {
+        self.flip = !self.flip;
+        let (a_to_b, b_to_a) = if self.flip {
+            let x = self.a_to_b.poll(cx, a, b)?;
+            (x, self.b_to_a.poll(cx, b, a)?)
+        } else {
+            let y = self.b_to_a.poll(cx, b, a)?;
+            (self.a_to_b.poll(cx, a, b)?, y)
+        };
         let a_to_b = ready!(a_to_b);
         let b_to_a = ready!(b_to_a);
         Poll::Ready(Ok((a_to_b, b_to_a)))
-    })
-    .await
+    }
 }
 
 /// 一个方向：读 → 写完 → 再读；读到 EOF 后 flush、shutdown 写端。
@@ -55,8 +91,15 @@ struct Direction {
     read_done: bool,
     /// 写过还没 flush（读要等的时候先 flush，免得数据卡在写端的缓冲里）。
     need_flush: bool,
-    /// 连续几次读的时候没数据可读。
-    idle_reads: u32,
+    /// 空闲时缩回 [`START`] 前长到过多大：下次一读满直接回到这么大。
+    peak: usize,
+    /// 读到过几次数据（[`IDLE_SHRINK`] 的计时器到点时看期间有没有读到过，不用每次读都取时间）。
+    reads: u64,
+    /// 缓冲长大了、读到要等时挂上的计时器（见 [`IDLE_SHRINK`]），和挂上时的 `reads`。
+    idle_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    reads_at_arm: u64,
+    /// 接着读（[`fill_more`](Self::fill_more)）时出的错：已经读到的先写出去，下次读时再报。
+    deferred: Option<io::Error>,
     /// 上一次读满了缓冲：这次的数据写完后换成大一倍的。
     grow: bool,
     /// 接着读连续落空了几次，和还要跳过几次读才再试（见 [`MAX_FILL_BACKOFF`]）。
@@ -82,7 +125,11 @@ impl Direction {
             amt: 0,
             read_done: false,
             need_flush: false,
-            idle_reads: 0,
+            peak: START,
+            reads: 0,
+            idle_timer: None,
+            reads_at_arm: 0,
+            deferred: None,
             grow: false,
             fill_misses: 0,
             fill_skip: 0,
@@ -117,19 +164,22 @@ impl Direction {
     ///
     /// 读端是普通 socket 时，一次读通常已经拿走了所有到了的数据，多读一次会落空：连续落空就隔几次读再试
     /// （指数退避），一读到就恢复每次都试。
-    fn fill_more<R>(&mut self, cx: &mut Context<'_>, r: &mut R) -> io::Result<()>
+    ///
+    /// 出错时已经读到的照样写出去，错误留到下一次读（[`deferred`](Self::deferred)）。
+    fn fill_more<R>(&mut self, cx: &mut Context<'_>, r: &mut R)
     where
         R: AsyncRead + Unpin + ?Sized,
     {
         let before = self.cap;
-        let result = self.fill(cx, r);
-        if self.cap > before || self.read_done {
+        if let Err(e) = self.fill(cx, r) {
+            self.deferred = Some(e);
+        }
+        if self.cap > before || self.read_done || self.deferred.is_some() {
             self.fill_misses = 0;
         } else {
             self.fill_misses = (self.fill_misses + 1).min(MAX_FILL_BACKOFF);
             self.fill_skip = (1 << self.fill_misses) - 1;
         }
-        result
     }
 
     fn fill<R>(&mut self, cx: &mut Context<'_>, r: &mut R) -> io::Result<()>
@@ -154,6 +204,35 @@ impl Direction {
         Ok(())
     }
 
+    /// 读到要等时调：缓冲长大了就挂上（或者看一下）[`IDLE_SHRINK`] 的计时器。到点时期间一次都没读到数据，
+    /// 缓冲还掉、缩回 [`START`]（记住长到过多大）；读到过就再等一个周期。计时器到点会唤醒任务，不需要别的事件。
+    fn poll_idle_shrink(&mut self, cx: &mut Context<'_>) {
+        if self.buf.len() <= START {
+            self.idle_timer = None;
+            return;
+        }
+        loop {
+            let Some(timer) = &mut self.idle_timer else {
+                self.idle_timer = Some(Box::pin(tokio::time::sleep(IDLE_SHRINK)));
+                self.reads_at_arm = self.reads;
+                continue;
+            };
+            if timer.as_mut().poll(cx).is_pending() {
+                return;
+            }
+            if self.reads == self.reads_at_arm {
+                self.peak = self.peak.max(self.buf.len());
+                self.buf = vec![0; START];
+                self.idle_timer = None;
+                return;
+            }
+            timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + IDLE_SHRINK);
+            self.reads_at_arm = self.reads;
+        }
+    }
+
     /// 转发到读端 EOF、写端 flush 完。
     fn poll_copy<R, W>(
         &mut self,
@@ -167,6 +246,9 @@ impl Direction {
     {
         loop {
             if self.pos == self.cap && !self.read_done {
+                if let Some(e) = self.deferred.take() {
+                    return Poll::Ready(Err(e));
+                }
                 self.pos = 0;
                 self.cap = 0;
                 // 协作式让出（同 tokio 的 copy）：两端一直就绪时也不霸占线程
@@ -183,12 +265,12 @@ impl Direction {
                             self.read_done = true;
                         } else {
                             self.cap = n;
-                            self.idle_reads = 0;
+                            self.reads += 1;
                             if n >= FILL_MIN && n < self.buf.len() {
                                 if self.fill_skip > 0 {
                                     self.fill_skip -= 1;
                                 } else {
-                                    self.fill_more(cx, r)?;
+                                    self.fill_more(cx, r);
                                 }
                             }
                             // 读满了：下一次用大一倍的（这次的数据写完、换缓冲时才换，见下面）
@@ -199,10 +281,8 @@ impl Direction {
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => {
-                        self.idle_reads = self.idle_reads.saturating_add(1);
-                        if self.idle_reads >= SHRINK_AFTER && self.buf.len() > START {
-                            self.buf = vec![0; START];
-                        }
+                        // 没数据可读：大的缓冲空闲够久才还（见 IDLE_SHRINK）
+                        self.poll_idle_shrink(cx);
                         if self.need_flush {
                             ready!(Pin::new(&mut *w).poll_flush(cx))?;
                             self.need_flush = false;
@@ -225,7 +305,9 @@ impl Direction {
             }
             if self.grow {
                 self.grow = false;
-                self.buf = vec![0; (self.buf.len() * 2).min(self.max)];
+                // 空闲前长到过更大的，直接回到那么大（大量传输时偶尔读空一下，不用再一级级翻倍）
+                let next = (self.buf.len() * 2).max(self.peak).min(self.max);
+                self.buf = vec![0; next];
             }
             if self.read_done {
                 ready!(Pin::new(&mut *w).poll_flush(cx))?;
@@ -239,6 +321,7 @@ impl Direction {
 mod tests {
     use super::*;
     use std::task::Waker;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// 一边关了写方向，另一个方向照常转发；两个方向都结束才返回，返回各自的字节数。
@@ -372,26 +455,104 @@ mod tests {
         assert!(writes.0.iter().all(|&n| n == START), "{:?}", writes.0);
     }
 
-    /// 一直读满就翻倍到上限；连续几次没数据可读缩回起步的大小，一次不缩。
-    #[test]
-    fn grows_and_shrinks() {
-        let mut cx = Context::from_waker(Waker::noop());
+    /// 一直读满就翻倍到上限；读空了先留着，空闲满 IDLE_SHRINK 才缩回起步的大小（期间读到过就不缩），
+    /// 下次一读满直接回到长到过的大小。
+    #[tokio::test(start_paused = true)]
+    async fn grows_shrinks_and_regrows() {
+        let poll = |dir: &mut Direction, source: &mut Source| {
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(dir.poll(&mut cx, source, &mut Sink).is_pending());
+        };
         let mut dir = Direction::new(64 << 10);
-        // 8K、16K、32K 各读满一次后到 64K
+        // 8K、16K、32K 各读满一次后到 64K，再读满一次，然后没数据可读
         let mut source = Source { full: 5 };
-        assert!(dir.poll(&mut cx, &mut source, &mut Sink).is_pending());
-        assert_eq!(dir.buf.len(), 64 << 10);
+        poll(&mut dir, &mut source);
         assert_eq!(dir.amt, (8 + 16 + 32 + 64 + 64) << 10);
-        // 第一次 poll 最后读空了一次，再空 SHRINK_AFTER - 2 次还不缩，下一次缩
-        for _ in 2..SHRINK_AFTER {
-            assert!(dir.poll(&mut cx, &mut source, &mut Sink).is_pending());
-            assert_eq!(dir.buf.len(), 64 << 10, "没数据可读的次数还不够，不缩");
-        }
-        assert!(dir.poll(&mut cx, &mut source, &mut Sink).is_pending());
-        assert_eq!(dir.buf.len(), START);
-        // 读到数据就重新计数
+        assert_eq!(dir.buf.len(), 64 << 10, "读空一下不还");
+        // 快到点时又读到一次：重新计时
+        tokio::time::advance(IDLE_SHRINK - Duration::from_millis(100)).await;
         source.full = 1;
-        assert!(dir.poll(&mut cx, &mut source, &mut Sink).is_pending());
-        assert_eq!(dir.idle_reads, 1);
+        poll(&mut dir, &mut source);
+        tokio::time::advance(Duration::from_millis(200)).await;
+        poll(&mut dir, &mut source);
+        assert_eq!(dir.buf.len(), 64 << 10, "期间读到过，不还");
+        tokio::time::advance(IDLE_SHRINK).await;
+        poll(&mut dir, &mut source);
+        assert_eq!(dir.buf.len(), START, "空闲够久就还掉");
+        // 又有数据：起步的缓冲读满一次就回到 64K
+        let before = dir.amt;
+        source.full = 2;
+        poll(&mut dir, &mut source);
+        assert_eq!(dir.amt - before, (8 + 64) << 10);
+    }
+
+    /// 读到 4 KiB 后接着读出错：读到的先写出去，再报错。
+    #[tokio::test]
+    async fn fill_error_keeps_prefix() {
+        struct ThenFail(bool);
+        impl AsyncRead for ThenFail {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.0 {
+                    return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                }
+                self.0 = true;
+                buf.put_slice(&[3; FILL_MIN]);
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut dir = Direction::new(START);
+        let mut writes = Writes::default();
+        let e = std::future::poll_fn(|cx| dir.poll(cx, &mut ThenFail(false), &mut writes))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(writes.0, vec![FILL_MIN]);
+    }
+
+    /// 两端一直有数据：两个方向轮流先 poll，都能推进（不会一个方向把协作式预算用光、另一个一直轮不到）。
+    #[tokio::test]
+    async fn both_directions_progress() {
+        struct Busy;
+        impl AsyncRead for Busy {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let n = buf.remaining();
+                buf.put_slice(&vec![4; n]);
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for Busy {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut both = Both::new(START);
+        for _ in 0..4 {
+            // 每次 poll 是新的一轮协作式预算（像任务被重新调度）
+            let _ = std::future::poll_fn(|cx| {
+                let _ = both.poll(cx, &mut Busy, &mut Busy);
+                Poll::Ready(())
+            })
+            .await;
+            tokio::task::yield_now().await;
+        }
+        assert!(both.a_to_b.amt > 0 && both.b_to_a.amt > 0);
     }
 }

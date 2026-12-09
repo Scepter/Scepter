@@ -114,7 +114,7 @@ Per QUIC connection (Hysteria 2), the maximum amount of received data not yet re
 
 **Type**: size, `8KiB` to `1MiB` · **Default**: `256KiB`, iOS `16KiB` · **Required**: no
 
-Maximum buffer per direction when relaying a TCP connection. The buffer starts at 8 KiB and doubles each time a read fills it, up to this limit; after several reads in a row find no data, it shrinks back to 8 KiB. Only connections that are moving a lot of data use the full size; idle and interactive connections stay at 8 KiB.
+Maximum buffer per direction when relaying a TCP connection. The buffer starts at 8 KiB and doubles each time a read fills it, up to this limit; after a second without data, it shrinks back to 8 KiB. Only connections that are moving a lot of data use the full size; idle and interactive connections stay at 8 KiB.
 
 A larger buffer means fewer reads and writes per gigabyte and lower CPU use. Only fast connections where a single read returns that much data fill it; links up to 1 Gbit/s rarely go past `64KiB`. Lower it when memory is tight.
 
