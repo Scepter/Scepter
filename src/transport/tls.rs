@@ -37,9 +37,10 @@ impl<S> TlsStream<S> {
     }
 }
 
-/// 一次合并写多少字节，超过就先等发出去。四条满的 TLS 记录。
-const COALESCE_LIMIT: usize = 64 * 1024;
-/// 合并缓冲发完后最多留多少容量（交互式的小写入不用每次分配）。
+/// 一次合并写多少字节，超过就先等发出去：四条满的 TLS 记录（每条 16 KiB 明文加最多 256 字节的头和校验）。
+const COALESCE_LIMIT: usize = 4 * (16 * 1024 + 256);
+/// flush 时合并缓冲最多留多少容量（交互式的小写入不用每次分配）。大量传输期间缓冲留着反复用，
+/// 转发方读不到新数据、flush 时（空闲）才还掉。
 const KEEP_COALESCE_CAPACITY: usize = 4 * 1024;
 
 /// TLS 下面的写合并层：BIO 的写都先追加进缓冲，[`TlsStream`] 在每次 `poll_write`、`poll_read`、flush、
@@ -48,11 +49,16 @@ const KEEP_COALESCE_CAPACITY: usize = 4 * 1024;
 /// 语义上和直接写的区别只在 socket 写满时：数据先留在缓冲里，`poll_write` 照样返回已接受（之前是 Pending）。
 /// 留下的数据在下一次写、读、flush 时接着发；读的时候也发，所以"写完请求就只读回复"的调用方
 /// 也会在 socket 可写时被唤醒、把请求发出去，不会卡住。握手时 BoringSSL 每轮消息后都会 flush。
+///
+/// 待发的字节不超过 [`COALESCE_LIMIT`] 加一次 BIO 写（BoringSSL 一次最多交一条记录左右）：
+/// 发出去的前缀在追加前腾掉，缓冲不会随累计流量变长。
 pub struct Coalesce<S> {
     inner: S,
     buf: Vec<u8>,
     /// `buf[pos..]` 还没发出去。
     pos: usize,
+    /// 发的时候出过错：之后的读没有进展时报告它（不然只读的调用方可能一直等），写都直接报它。
+    error: Option<(io::ErrorKind, String)>,
 }
 
 impl<S: fmt::Debug> fmt::Debug for Coalesce<S> {
@@ -67,26 +73,47 @@ impl<S: AsyncWrite + Unpin> Coalesce<S> {
             inner,
             buf: Vec::new(),
             pos: 0,
+            error: None,
         }
     }
 
-    /// 把缓冲发完。
+    fn error(&self) -> Option<io::Error> {
+        self.error
+            .as_ref()
+            .map(|(kind, msg)| io::Error::new(*kind, msg.clone()))
+    }
+
+    /// 把缓冲发完。发完不还缓冲（见 [`KEEP_COALESCE_CAPACITY`]）。
     fn poll_drain(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if let Some(e) = self.error() {
+            return Poll::Ready(Err(e));
+        }
         while self.pos < self.buf.len() {
-            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.buf[self.pos..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            let n = match Pin::new(&mut self.inner).poll_write(cx, &self.buf[self.pos..]) {
+                Poll::Ready(Ok(0)) => Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Poll::Ready(Ok(n)) => Ok(n),
+                Poll::Ready(Err(e)) => Err(e),
+                Poll::Pending => return Poll::Pending,
+            };
+            match n {
+                Ok(n) => self.pos += n,
+                Err(e) => {
+                    self.error = Some((e.kind(), e.to_string()));
+                    return Poll::Ready(Err(e));
+                }
             }
-            self.pos += n;
         }
-        // 发完就还掉大的缓冲：很多连接大量传输过、之后空闲时不能每条都留着 64 KiB（iOS 内存紧）
-        if self.buf.capacity() > KEEP_COALESCE_CAPACITY {
-            self.buf = Vec::new();
-        } else {
-            self.buf.clear();
-        }
+        self.buf.clear();
         self.pos = 0;
         Poll::Ready(Ok(()))
+    }
+
+    /// 发完以后还掉大的缓冲（空闲时调）。
+    fn release(&mut self) {
+        if self.pos == self.buf.len() && self.buf.capacity() > KEEP_COALESCE_CAPACITY {
+            self.buf = Vec::new();
+            self.pos = 0;
+        }
     }
 }
 
@@ -107,9 +134,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Coalesce<S> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        // 攒满了先发：发不出去就 Pending（BoringSSL 会拿同一条记录重试）
+        if let Some(e) = this.error() {
+            return Poll::Ready(Err(e));
+        }
+        // 攒满了先发：发不出去就 Pending（BoringSSL 会拿同样的内容重试）
         if this.buf.len() - this.pos + data.len() > COALESCE_LIMIT {
             ready!(this.poll_drain(cx))?;
+        }
+        // 已经发出去的前缀腾掉再追加，缓冲长度只跟着待发的字节走
+        if this.pos > 0 {
+            this.buf.drain(..this.pos);
+            this.pos = 0;
         }
         this.buf.extend_from_slice(data);
         Poll::Ready(Ok(data.len()))
@@ -118,23 +153,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Coalesce<S> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.poll_drain(cx))?;
+        this.release();
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.poll_drain(cx))?;
+        this.release();
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
 impl<S: AsyncWrite + Unpin> TlsStream<S> {
-    /// 试着把合并层里的发出去。发不完不算错（留着下次发，已经登记了可写的唤醒），出错时返回错误。
-    fn try_drain(&mut self, cx: &mut TaskContext<'_>) -> io::Result<()> {
-        match self.0.get_mut().poll_drain(cx) {
-            Poll::Ready(Err(e)) => Err(e),
-            _ => Ok(()),
-        }
+    /// 试着把合并层里的发出去。发不完不算错（留着下次发，已经登记了可写的唤醒）；出错记在合并层里。
+    fn try_drain(&mut self, cx: &mut TaskContext<'_>) {
+        let _ = self.0.get_mut().poll_drain(cx);
     }
 }
 
@@ -144,11 +178,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        // 留在合并层里的先发（见 Coalesce）。发送出错不挡读：对方可能发完回复就关了，
-        // 回复照样交出去，写的错误留给下一次写、flush
-        let _ = self.try_drain(cx);
+        // 留在合并层里的先发（见 Coalesce）。发送出错不挡读：对方可能发完回复就关了，回复照样交出去；
+        // 读没有进展时才报写的错误，免得只读的调用方一直等
+        self.try_drain(cx);
         let before = buf.filled().len();
-        ready!(Pin::new(&mut self.0).poll_read(cx, buf))?;
+        if Pin::new(&mut self.0).poll_read(cx, buf)?.is_pending() {
+            return match self.0.get_ref().error() {
+                Some(e) => Poll::Ready(Err(e)),
+                None => Poll::Pending,
+            };
+        }
         if buf.filled().len() == before
             && buf.remaining() > 0
             && !close_notify_received(self.0.ssl())
@@ -176,9 +215,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let n = ready!(Pin::new(&mut self.0).poll_write(cx, buf))?;
-        // 这次封出的记录攒在合并层里，一起发。发不完留着；出错的话数据已经接受了，错误留给下一次读写
-        // （合并层的写端坏了，下一次 drain 还会报）
-        let _ = self.try_drain(cx);
+        // 这次封出的记录攒在合并层里，一起发。发不完留着；出错的话数据已经接受了，错误记在合并层里，
+        // 下一次读写报告
+        self.try_drain(cx);
         Poll::Ready(Ok(n))
     }
 
@@ -884,6 +923,9 @@ fn context(
     quic: bool,
 ) -> anyhow::Result<SslContext> {
     let mut builder = SslContextBuilder::new(SslMethod::tls()).context("TLS 设置")?;
+    // 写到一半 WANT_WRITE 时，BoringSSL 默认要求拿同一个地址的缓冲重试。下层是写合并层（Coalesce）、
+    // 上层也是 TLS（经 TLS 的 detour）时，上层的合并缓冲追加、整理时会换地址，内容前缀不变：允许它
+    builder.set_mode(boring::ssl::SslMode::ACCEPT_MOVING_WRITE_BUFFER);
     let min = if quic {
         SslVersion::TLS1_3
     } else {
@@ -1239,6 +1281,82 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    /// 底层每次只收一部分、之后马上又写不动（短写）：缓冲长度只跟着待发的字节走，不随累计流量变长。
+    #[test]
+    fn coalesce_bounded_under_short_writes() {
+        struct Short {
+            turn: bool,
+        }
+        impl AsyncWrite for Short {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut TaskContext<'_>,
+                data: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.turn = !self.turn;
+                if self.turn {
+                    Poll::Ready(Ok(data.len().min(512)))
+                } else {
+                    Poll::Pending
+                }
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+        let mut c = Coalesce::new(Short { turn: false });
+        let mut peak = 0;
+        for _ in 0..1000 {
+            let _ = Pin::new(&mut c).poll_write(&mut cx, &[1; 1024]);
+            let _ = c.poll_drain(&mut cx);
+            peak = peak.max(c.buf.len());
+        }
+        assert!(peak <= COALESCE_LIMIT + 1024, "缓冲长到了 {peak}");
+    }
+
+    /// 写端出错后，只读的调用方在读不到东西时拿到这个错误，而不是一直等。
+    #[test]
+    fn coalesce_reports_write_error() {
+        struct Broken;
+        impl AsyncWrite for Broken {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut TaskContext<'_>,
+                _: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+        let mut c = Coalesce::new(Broken);
+        assert!(matches!(
+            Pin::new(&mut c).poll_write(&mut cx, b"req"),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(matches!(c.poll_drain(&mut cx), Poll::Ready(Err(_))));
+        assert_eq!(c.error().map(|e| e.kind()), Some(io::ErrorKind::BrokenPipe));
+        assert!(matches!(
+            Pin::new(&mut c).poll_write(&mut cx, b"x"),
+            Poll::Ready(Err(_))
+        ));
     }
 
     /// 几次写（BoringSSL 一条记录一次）攒在一起，drain 时一次写给底层；底层写不动、又攒满了时 Pending。
