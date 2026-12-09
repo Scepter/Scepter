@@ -6,7 +6,8 @@
 //! （空闲、交互式），缩回 [`START`]。内存跟着正在大量传输的连接数走，不跟着总连接数走。
 //!
 //! 缓冲越大，每 GB 的读写系统调用越少。回环上实测（docs/design/README.md 的 `relay-buffer`）：
-//! 直连 8→16→32→64 KiB 每 GB 的 CPU 0.55→0.35→0.23→0.20 秒；TLS 的下行在 16 KiB 就到顶（一条 TLS 记录最大 16 KiB）。
+//! 直连 32→64→128→256 KiB 每 GB 的 CPU 0.23→0.18→0.15→0.13 秒。读端一次只交出一部分时（TLS 一次一条
+//! 16 KiB 的记录）接着读满再写（[`Direction::fill_more`]），所以 TLS 也跟着受益。
 
 use std::io;
 use std::pin::Pin;
@@ -16,6 +17,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// 每个方向一开始的缓冲（和 tokio 的默认值一样）。也是 `limits.relay-buffer` 的下限。
 pub const START: usize = 8 * 1024;
+/// 一次读到这么多以上才试着接着读（[`Direction::fill_more`]）：交互式的小消息读完就写，
+/// 多读一次必然落空，白白多一次系统调用、拉高往返延迟。
+const FILL_MIN: usize = 4096;
+/// 接着读连续落空时，最多隔多少次读才再试（2、4……64 次，指数退避）。
+const MAX_FILL_BACKOFF: u32 = 6;
 /// 连续这么多次读的时候没数据可读，缓冲缩回 [`START`]。不在一次等待后马上缩：大量传输时也会偶尔读空一下，
 /// 马上缩的话缓冲会在两个大小之间来回分配。
 const SHRINK_AFTER: u32 = 4;
@@ -53,6 +59,9 @@ struct Direction {
     idle_reads: u32,
     /// 上一次读满了缓冲：这次的数据写完后换成大一倍的。
     grow: bool,
+    /// 接着读连续落空了几次，和还要跳过几次读才再试（见 [`MAX_FILL_BACKOFF`]）。
+    fill_misses: u32,
+    fill_skip: u32,
     state: State,
 }
 
@@ -75,6 +84,8 @@ impl Direction {
             need_flush: false,
             idle_reads: 0,
             grow: false,
+            fill_misses: 0,
+            fill_skip: 0,
             state: State::Copying,
         }
     }
@@ -99,6 +110,48 @@ impl Direction {
                 State::Done => return Poll::Ready(Ok(self.amt)),
             }
         }
+    }
+
+    /// 读到数据后，缓冲还有空位就接着读（不等）：读端一次只交出一部分时（TLS 一次最多一条 16 KiB 的记录）
+    /// 攒满了再写，少一半写的系统调用。读端要等了就先写已有的；读到 EOF 记下来，写完再结束。
+    ///
+    /// 读端是普通 socket 时，一次读通常已经拿走了所有到了的数据，多读一次会落空：连续落空就隔几次读再试
+    /// （指数退避），一读到就恢复每次都试。
+    fn fill_more<R>(&mut self, cx: &mut Context<'_>, r: &mut R) -> io::Result<()>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        let before = self.cap;
+        let result = self.fill(cx, r);
+        if self.cap > before || self.read_done {
+            self.fill_misses = 0;
+        } else {
+            self.fill_misses = (self.fill_misses + 1).min(MAX_FILL_BACKOFF);
+            self.fill_skip = (1 << self.fill_misses) - 1;
+        }
+        result
+    }
+
+    fn fill<R>(&mut self, cx: &mut Context<'_>, r: &mut R) -> io::Result<()>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        while self.cap < self.buf.len() {
+            let mut buf = ReadBuf::new(&mut self.buf[self.cap..]);
+            match Pin::new(&mut *r).poll_read(cx, &mut buf) {
+                Poll::Ready(Ok(())) => {
+                    let n = buf.filled().len();
+                    if n == 0 {
+                        self.read_done = true;
+                        break;
+                    }
+                    self.cap += n;
+                }
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Pending => break,
+            }
+        }
+        Ok(())
     }
 
     /// 转发到读端 EOF、写端 flush 完。
@@ -131,8 +184,15 @@ impl Direction {
                         } else {
                             self.cap = n;
                             self.idle_reads = 0;
+                            if n >= FILL_MIN && n < self.buf.len() {
+                                if self.fill_skip > 0 {
+                                    self.fill_skip -= 1;
+                                } else {
+                                    self.fill_more(cx, r)?;
+                                }
+                            }
                             // 读满了：下一次用大一倍的（这次的数据写完、换缓冲时才换，见下面）
-                            if n == self.buf.len() && self.buf.len() < self.max {
+                            if self.cap == self.buf.len() && self.buf.len() < self.max {
                                 self.grow = true;
                             }
                         }
@@ -261,6 +321,55 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    /// 每次只交出 4 KiB、一直就绪的读端：攒满缓冲再写，一次写 8 KiB 而不是两次 4 KiB。
+    struct Trickle;
+
+    impl AsyncRead for Trickle {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let n = buf.remaining().min(FILL_MIN);
+            buf.put_slice(&vec![2; n]);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Default)]
+    struct Writes(Vec<usize>);
+
+    impl AsyncWrite for Writes {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.push(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn fills_before_writing() {
+        let mut dir = Direction::new(START);
+        let mut writes = Writes::default();
+        // 两端一直就绪：靠协作式预算让出，poll 一次就够看
+        let _ = std::future::poll_fn(|cx| {
+            let _ = dir.poll(cx, &mut Trickle, &mut writes);
+            Poll::Ready(())
+        })
+        .await;
+        assert!(!writes.0.is_empty());
+        assert!(writes.0.iter().all(|&n| n == START), "{:?}", writes.0);
     }
 
     /// 一直读满就翻倍到上限；连续几次没数据可读缩回起步的大小，一次不缩。

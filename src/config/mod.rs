@@ -1289,7 +1289,8 @@ impl Default for LimitsConfig {
             fake_ip: 16384,
             reverse_mapping: 4096,
             quic_window: 16 << 20,
-            relay_buffer: 32 << 10,
+            // 一次读读得满才会长大：真实网络上（千兆以内）socket 里很少攒到这么多，只在真正高吞吐时用到
+            relay_buffer: 256 << 10,
         }
     }
 }
@@ -1319,7 +1320,7 @@ impl LimitsConfig {
             reverse_mapping: 1024,
             // 100ms RTT 下约 300 Mbit/s；连接很少（一个节点一条），这是最坏情况的内存
             quic_window: 4 << 20,
-            // 再大加密协议也不再省 CPU（TLS 一条记录最大 16 KiB）；192 条连接都在大量传输时最多约 6 MiB
+            // 手机的链路用不到更大的；192 条连接都在大量传输时最多约 6 MiB
             relay_buffer: 16 << 10,
         }
     }
