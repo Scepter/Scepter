@@ -448,29 +448,35 @@ async fn network_change_reconnects() {
     instance.stop().await;
 }
 
-/// 本地关了写方向：不发 FIN（服务器不会因此关掉下行），之后到的回复照样收到。
+/// 本地关了写方向：整条流关掉（同 sing-box 的客户端）。目标收到 EOF，客户端这边的连接马上结束，
+/// 不会因为目标等客户端先关而一直占着连接名额。
 #[tokio::test]
-async fn half_close_keeps_downstream() {
+async fn shutdown_closes_stream() {
     let hy = hysteria2::start(Options::default()).await;
     let (port, _instance) = client(&hy, "").await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (target_eof, saw_eof) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let (mut s, _) = listener.accept().await.unwrap();
-        let mut req = [0u8; 3];
-        s.read_exact(&mut req).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        s.write_all(b"late reply").await.unwrap();
+        // 等客户端先关（像开着 keep-alive 的服务器）
+        let mut req = Vec::new();
+        s.read_to_end(&mut req).await.unwrap();
+        let _ = target_eof.send(req);
     });
     let mut stream = connect(port, addr).await.unwrap();
     stream.write_all(b"req").await.unwrap();
     stream.shutdown().await.unwrap();
-    let mut got = [0u8; 10];
-    tokio::time::timeout(TIMEOUT, stream.read_exact(&mut got))
+    let req = tokio::time::timeout(TIMEOUT, saw_eof)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&got, b"late reply");
+    assert_eq!(req, b"req");
+    let mut rest = Vec::new();
+    tokio::time::timeout(TIMEOUT, stream.read_to_end(&mut rest))
+        .await
+        .expect("客户端这边的连接没有结束")
+        .unwrap();
 }
 
 /// 在运行时外面直接 drop 实例（宿主用 block_on 启动、回到普通线程释放）：不 panic，连接关掉。

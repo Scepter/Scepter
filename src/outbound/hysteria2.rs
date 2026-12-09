@@ -25,7 +25,7 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
 
 use super::server::{Server, Via, outer_path, packet_picked, target_error};
 use super::{Picked, Runtime};
@@ -62,8 +62,6 @@ const MAX_AUTH_RESPONSE: usize = 64 * 1024;
 const CHANNEL_QUEUE: usize = 64;
 /// 收到的 datagram 最多排几个（quinn 里），按字节算的上限。
 const DATAGRAM_QUEUE_BYTES: usize = 256 * 1024;
-/// 本地关了写方向之后，下行多久没有数据就结束（同 ws，docs/design/hysteria2.md 第 3 节）。
-const SHUTDOWN_IDLE: Duration = Duration::from_secs(120);
 /// 跳端口时开新外层的时限（经 detour 时下一跳可能要握手）。超时就接着用现在的。
 const HOP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTTP/3 的 GOAWAY 帧：服务器不再接受新请求，新的流要换连接。
@@ -350,7 +348,7 @@ impl Hysteria2 {
             send,
             recv,
             rest,
-            shutdown_idle: None,
+            closed: false,
             _conn: conn.clone(),
         }))
     }
@@ -1353,7 +1351,8 @@ struct TcpStream {
     _conn: Arc<Conn>,
     /// 和服务器的回答一起读到的目标数据。
     rest: Bytes,
-    shutdown_idle: Option<Pin<Box<Sleep>>>,
+    /// 本地关了写方向，整条流已经关掉（[`AsyncWrite::poll_shutdown`]）：之后读到的是 EOF。
+    closed: bool,
 }
 
 impl AsyncRead for TcpStream {
@@ -1363,33 +1362,16 @@ impl AsyncRead for TcpStream {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // 整条流关掉了：下行不再转发（EOF），转发的另一个方向随之结束
+        if this.closed {
+            return Poll::Ready(Ok(()));
+        }
         if !this.rest.is_empty() {
             let n = this.rest.len().min(out.remaining());
             out.put_slice(&this.rest.split_to(n));
             return Poll::Ready(Ok(()));
         }
-        let before = out.filled().len();
-        let result = Pin::new(&mut this.recv).poll_read(cx, out);
-        match &result {
-            Poll::Ready(Ok(())) if out.filled().len() > before => {
-                if let Some(idle) = &mut this.shutdown_idle {
-                    idle.as_mut().reset(Instant::now() + SHUTDOWN_IDLE);
-                }
-            }
-            Poll::Pending => {
-                // 本地关了写方向之后，下行太久没数据就结束（见 SHUTDOWN_IDLE）
-                if let Some(idle) = &mut this.shutdown_idle
-                    && idle.as_mut().poll(cx).is_ready()
-                {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "关了写方向之后下行太久没有数据",
-                    )));
-                }
-            }
-            _ => {}
-        }
-        result
+        Pin::new(&mut this.recv).poll_read(cx, out)
     }
 }
 
@@ -1399,8 +1381,8 @@ impl AsyncWrite for TcpStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        // 关了写方向（没真的发 FIN）之后不能再写
-        if self.shutdown_idle.is_some() {
+        // 整条流关掉之后不能再写
+        if self.closed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "已经关了写方向",
@@ -1416,12 +1398,17 @@ impl AsyncWrite for TcpStream {
         Poll::Ready(Ok(()))
     }
 
-    /// 不发 FIN：协议的参考实现的服务器在任一方向结束时就关掉两个方向，
-    /// 发 FIN 会截断目标还没发完的回复（docs/design/hysteria2.md 第 3 节）。流 drop 时才结束（quinn 发 FIN）。
+    /// 不做半关闭，整条流关掉：发 FIN、不再收（STOP_SENDING），之后读到 EOF（docs/design/hysteria2.md 第 3 节）。
+    /// 协议的参考实现的服务器在任一方向结束时本来就关掉两个方向；只关写方向的话，要等目标先关的连接
+    /// （客户端关了、目标还开着 keep-alive）会一直占着连接名额。代价是关了写方向后才回复的服务收不到回复。
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.shutdown_idle.is_none() {
-            this.shutdown_idle = Some(Box::pin(tokio::time::sleep(SHUTDOWN_IDLE)));
+        if !this.closed {
+            this.closed = true;
+            this.rest = Bytes::new();
+            // 流已经被对方关了时报错，不用管
+            let _ = this.send.finish();
+            let _ = this.recv.stop(0u32.into());
         }
         Poll::Ready(Ok(()))
     }

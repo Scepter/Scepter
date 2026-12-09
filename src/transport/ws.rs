@@ -9,9 +9,9 @@
 //! - 读：二进制帧和它的续帧的载荷按顺序原样交出，不按消息聚合，载荷直接读进调用方的缓冲；
 //!   ping 回 pong（发完还 flush 底层，TLS 这类有缓冲的流不 flush 就不会发出去）；收到 close 回一个 close，
 //!   之后读是 EOF、写报错。帧之间底层 EOF 也当成 EOF（有的服务器不发 close 直接断），帧中间是错误。
-//! - 关闭写方向（`poll_shutdown`）只 flush，不发 close 帧：WebSocket 没有半关闭，服务器收到 close
-//!   会回 close 并且不再发数据，另一个方向还没收完的就丢了。连接 drop 时不发 close 帧，底层直接断开
-//!   （docs/design/trojan.md 3.1）。
+//! - 关闭写方向（`poll_shutdown`）就是关掉整个连接：WebSocket 没有半关闭。发 close 帧，之后读是 EOF，
+//!   再关底层的写方向。只关写方向、等下行的话，要等客户端先关的服务（客户端关了、服务器还开着 keep-alive）
+//!   和客户端互相等，这条连接一直占着 TCP 名额。连接 drop 时不发 close 帧，底层直接断开（docs/design/trojan.md 3.1）。
 //! - 读和写共用内部状态（读的时候也会推进 pong、close 的发送），所以一条流只能在一个任务里用
 //!   （`copy_bidirectional`、UDP 通道的收包任务都是这样），不能拆给两个任务。
 
@@ -36,11 +36,8 @@ const MAX_FRAME_PAYLOAD: usize = 16 * 1024;
 const MAX_CONTROL_PAYLOAD: usize = 125;
 /// 每次从底层读多少字节进读缓冲（帧头、控制帧）。
 const READ_CHUNK: usize = 1024;
-/// 本地关了写方向（`poll_shutdown`）之后，下行多久没有数据就结束连接。
-/// ws 传不了半关闭（见模块注释），远端看不到 EOF：要等 EOF 才回复的服务会和客户端互相等，
-/// 中间没有 CDN 回收空闲连接时，这条连接一直占着 TCP 名额。收到数据就重新计时，ping、pong 不算。
-/// 代价是关了写方向后要静默计算两分钟以上才回复的服务会被提前断开（docs/design/trojan.md 3.1）。
-const SHUTDOWN_IDLE: Duration = Duration::from_secs(120);
+/// 本地关闭时 close 帧的状态码：1000，正常关闭。
+const CLOSE_NORMAL: [u8; 2] = 1000u16.to_be_bytes();
 /// 写缓冲发完后最多留多少容量，大的写过后缩回来：UDP 通道很多时每个都留 16 KiB 太多。
 const KEEP_WRITE_CAPACITY: usize = 4 * 1024;
 
@@ -192,7 +189,6 @@ pub async fn connect_early<S: AsyncRead + AsyncWrite + Unpin>(
         pong: None,
         close: Close::Open,
         write_error: None,
-        shutdown_idle: None,
     })
 }
 
@@ -297,16 +293,14 @@ pub struct WsStream<S> {
     close: Close,
     /// 接受了数据之后底层写失败，下一次 write / flush 报告，之后一直报告。
     write_error: Option<(io::ErrorKind, String)>,
-    /// 本地关了写方向之后的下行空闲期限，见 [`SHUTDOWN_IDLE`]。
-    shutdown_idle: Option<Pin<Box<Sleep>>>,
 }
 
 /// 关闭握手。
 enum Close {
     Open,
-    /// 收到了 close，要回一个（载荷是回给对方的状态码）。
+    /// 要发一个 close（载荷是状态码）：收到了对方的 close 要回，或者本地关闭（`poll_shutdown`）。
     Reply(Vec<u8>),
-    /// 回了 close。
+    /// 发了 close。
     Sent,
 }
 
@@ -470,7 +464,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             return Err(io::Error::new(*kind, msg.clone()));
         }
         if !matches!(self.close, Close::Open) {
-            return Err(broken("对方关闭了 WebSocket"));
+            return Err(broken("WebSocket 已经关闭"));
         }
         Ok(())
     }
@@ -509,20 +503,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let result = this.poll_read_inner(cx, out);
-        // 本地关了写方向之后，下行太久没有数据就结束（见 SHUTDOWN_IDLE）。只在真要等的时候才看：
-        // 已经到了的数据、EOF 先交出去，接收方暂停读一阵也不会把它们截掉
-        if result.is_pending()
-            && let Some(idle) = &mut this.shutdown_idle
-            && idle.as_mut().poll(cx).is_ready()
-        {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "关闭写方向后太久没有收到数据",
-            )));
-        }
-        result
+        self.get_mut().poll_read_inner(cx, out)
     }
 }
 
@@ -580,10 +561,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                     this.read = ReadState::Data {
                         remaining: remaining - n as u64,
                     };
-                    // 收到了数据，期限重新算（ping、pong 不算）
-                    if let Some(idle) = &mut this.shutdown_idle {
-                        idle.as_mut().reset(Instant::now() + SHUTDOWN_IDLE);
-                    }
                     return Poll::Ready(Ok(()));
                 }
                 ReadState::Header => {
@@ -678,12 +655,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
-    /// 不发 close 帧，只把已经写的发完，见模块注释。之后下行开始计空闲期限（[`SHUTDOWN_IDLE`]）。
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.shutdown_idle.is_none() {
-            self.shutdown_idle = Some(Box::pin(tokio::time::sleep(SHUTDOWN_IDLE)));
+    /// 关掉整个连接（见模块注释）：发 close 帧（对方先发了 close 时就是回的那个），之后读是 EOF，
+    /// 发完再关底层的写方向。不等对方回 close。
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if matches!(this.close, Close::Open) {
+            this.close = Close::Reply(CLOSE_NORMAL.to_vec());
         }
-        self.poll_flush(cx)
+        this.eof = true;
+        // 写方向已经坏了就不再发 close，直接关底层
+        if this.write_error.is_none() {
+            ready!(this.poll_drain(cx))?;
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -988,7 +972,6 @@ impl Random {
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
-    use tokio::time::Instant;
 
     /// 按组异或和逐字节（RFC 6455 5.3 的写法）结果一样，各种长度（含不满一组的尾巴）都对。
     #[test]
@@ -1244,56 +1227,61 @@ mod tests {
         }
     }
 
-    /// 本地关了写方向后，下行 SHUTDOWN_IDLE 没有数据就结束；收到数据重新计时，ping 不算。
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_idle() {
+    /// 本地关闭写方向就是关掉整个连接：先发完已经写的，再发状态码 1000 的 close，底层也关写方向；
+    /// 之后读是 EOF（还没读的下行不再交出），写报错。
+    #[tokio::test]
+    async fn shutdown_closes() {
         let (client, server) = tokio::io::duplex(4096);
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             let (_, mut s) = accept(server).await;
-            while let Some(out) = rx.recv().await {
-                s.get_mut().write_all(&out).await.unwrap();
-            }
-            std::future::pending::<()>().await;
-        });
-        let mut ws = connect(client, &request()).await.unwrap();
-        ws.shutdown().await.unwrap();
-        let start = Instant::now();
-        let mut buf = [0u8; 16];
-        // 100 秒时来一个数据帧：期限从这里重新算
-        tokio::time::sleep(Duration::from_secs(100)).await;
-        tx.send(frame(true, OP_BINARY, b"x")).await.unwrap();
-        assert_eq!(ws.read(&mut buf).await.unwrap(), 1);
-        // 之后只有 ping，不续期
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        tx.send(frame(true, OP_PING, b"")).await.unwrap();
-        let e = ws.read(&mut buf).await.unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(start.elapsed().as_secs(), 100 + 120);
-    }
-
-    /// 已经到了的数据不会因为接收方暂停读超过期限被截掉。
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_idle_keeps_buffered() {
-        let (client, server) = tokio::io::duplex(4096);
-        tokio::spawn(async move {
-            let (_, mut s) = accept(server).await;
+            // 下行还有数据：关闭后不再交给客户端
             s.get_mut()
-                .write_all(&frame(true, OP_BINARY, b"0123456789"))
+                .write_all(&frame(true, OP_BINARY, b"late"))
                 .await
                 .unwrap();
-            std::future::pending::<()>().await;
+            let data = read_frame(&mut s).await;
+            let close = read_frame(&mut s).await;
+            // close 之后底层是 EOF
+            let mut rest = Vec::new();
+            s.read_to_end(&mut rest).await.unwrap();
+            (data, close, rest)
         });
         let mut ws = connect(client, &request()).await.unwrap();
+        ws.write_all(b"req").await.unwrap();
         ws.shutdown().await.unwrap();
-        let mut buf = [0u8; 4];
-        ws.read_exact(&mut buf).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(121)).await;
-        let mut rest = [0u8; 6];
-        ws.read_exact(&mut rest).await.unwrap();
-        assert_eq!(&rest, b"456789");
-        let e = ws.read(&mut buf).await.unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        let mut buf = [0u8; 16];
+        assert_eq!(ws.read(&mut buf).await.unwrap(), 0);
+        let e = ws.write_all(b"more").await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+        let (data, close, rest) = server.await.unwrap();
+        assert_eq!(data, (OP_BINARY, b"req".to_vec()));
+        assert_eq!(close, (OP_CLOSE, CLOSE_NORMAL.to_vec()));
+        assert!(rest.is_empty());
+    }
+
+    /// 对方先发了 close 时，关闭回的是对方的状态码，不再多发一个 close。
+    #[tokio::test]
+    async fn shutdown_after_peer_close() {
+        let (client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let (_, mut s) = accept(server).await;
+            s.get_mut()
+                .write_all(&frame(true, OP_CLOSE, &[0x03, 0xe9]))
+                .await
+                .unwrap();
+            let mut rest = Vec::new();
+            s.read_to_end(&mut rest).await.unwrap();
+            rest
+        });
+        let mut ws = connect(client, &request()).await.unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(ws.read(&mut buf).await.unwrap(), 0);
+        ws.shutdown().await.unwrap();
+        let rest = server.await.unwrap();
+        // 只有一个回给对方的 close（1001）：2 字节头 + 4 字节掩码 + 2 字节状态码
+        assert_eq!(rest.len(), 8);
+        let (op, payload) = read_frame(&mut &rest[..]).await;
+        assert_eq!((op, payload), (OP_CLOSE, vec![0x03, 0xe9]));
     }
 
     /// 状态码不能出现在线上的 close、原因不是 UTF-8、长度没用最短写法：协议错误。
