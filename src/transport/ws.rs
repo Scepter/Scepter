@@ -31,7 +31,11 @@ use tokio::time::{Instant, Sleep};
 /// 握手的响应头最长多少字节。
 const MAX_RESPONSE_HEAD: usize = 8 * 1024;
 /// 一个帧最多带多少数据。更长的写入分成几次（`poll_write` 返回实际写了多少）。
-const MAX_FRAME_PAYLOAD: usize = 16 * 1024;
+/// 整个帧（2 字节头、2 字节长度、4 字节掩码，加载荷）正好是一条 TLS 记录的上限 16 KiB：TLS 每条记录写一次底层，
+/// 载荷取满 16 KiB 的话每帧多出一条 8 字节的记录、多一次系统调用，8 流上传时 `sendto` 次数翻倍。
+const MAX_FRAME_PAYLOAD: usize = 16 * 1024 - 8;
+/// 一次 `poll_write` 最多接受多少字节（编成几个帧一起发）。
+const WRITE_BATCH: usize = 4 * MAX_FRAME_PAYLOAD;
 /// 控制帧（ping、pong、close）的载荷最长 125 字节（RFC 6455 5.5）。
 const MAX_CONTROL_PAYLOAD: usize = 125;
 /// 每次从底层读多少字节进读缓冲（帧头、控制帧）。
@@ -636,8 +640,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let n = buf.len().min(MAX_FRAME_PAYLOAD);
-        this.encode(OP_BINARY, &buf[..n])?;
+        // 一次编几个帧（最多 WRITE_BATCH 字节）：底层是 TLS 时几条记录一起写（tls.rs 的写合并），少几次系统调用
+        let n = buf.len().min(WRITE_BATCH);
+        for chunk in buf[..n].chunks(MAX_FRAME_PAYLOAD) {
+            this.encode(OP_BINARY, chunk)?;
+        }
         // 先试着发一下，发不完留在缓冲里，下次写或 flush 时接着发。这 n 个字节已经接受了，
         // 这里出错也返回 Ok(n)，错误留给下一次 write / flush，免得调用方重试时发两遍
         if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
