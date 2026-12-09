@@ -20,7 +20,7 @@ pub use self::connections::{ConnectionInfo, ConnectionPage, Reason};
 pub(crate) use self::connections::{Handle, Registration};
 
 pub use self::echo::{EchoEvent, EchoRequest, EchoSession};
-pub use self::udp::{ReplyKind, UdpSession, unreachable_allowed};
+pub use self::udp::{Reply, ReplyKind, UdpSession, unreachable_allowed};
 
 use std::fmt;
 use std::io;

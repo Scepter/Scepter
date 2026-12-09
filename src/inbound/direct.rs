@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use super::ACCEPT_ERROR_DELAY;
 use crate::dial;
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::{ReplyKind, Tunnel};
+use crate::tunnel::{Reply, ReplyKind, Tunnel};
 
 pub struct Listener {
     tcp: TcpListener,
@@ -91,14 +91,19 @@ async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> a
                 }
             }
             reply = session.recv() => {
-                // 普通 socket 上没法回 ICMP（也不会收到：这里交的包不带原包包头）
-                if reply.kind != ReplyKind::Data {
-                    continue;
-                }
-                // 不等 socket 可写：发送缓冲满了就丢，原因同 socks 入站
-                if let Err(e) = dial::udp_send_now(&socket, reply.data(), Some(reply.client)) {
-                    tracing::debug!("发回 {} 失败: {e}", reply.client);
-                }
+                let send = |reply: Reply| {
+                    // 普通 socket 上没法回 ICMP（也不会收到：这里交的包不带原包包头）
+                    if reply.kind != ReplyKind::Data {
+                        return;
+                    }
+                    // 不等 socket 可写：发送缓冲满了就丢，原因同 socks 入站
+                    if let Err(e) = dial::udp_send_now(&socket, reply.data(), Some(reply.client)) {
+                        tracing::debug!("发回 {} 失败: {e}", reply.client);
+                    }
+                };
+                send(reply);
+                // 和收包一样一次处理一批（UdpSession::drain_replies）
+                session.drain_replies(dial::READ_BATCH - 1, send);
             }
         }
     }

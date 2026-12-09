@@ -196,6 +196,22 @@ impl UdpSession {
         }));
     }
 
+    /// 不等待，把已经排着的回包再取最多 `limit` 个交给 `f`，返回取了几个。
+    ///
+    /// 入站收客户端的包是一次一批（[`dial::READ_BATCH`]），回包也要按批取：每次唤醒只取一个的话，
+    /// 两边都忙时回包只分到约 1/批量 的处理机会，回包队列很快排满，过载时几乎全丢。
+    pub fn drain_replies(&mut self, limit: usize, mut f: impl FnMut(Reply)) -> usize {
+        let mut n = 0;
+        while n < limit {
+            let Ok(reply) = self.reply_rx.try_recv() else {
+                break;
+            };
+            f(reply);
+            n += 1;
+        }
+        n
+    }
+
     /// 取一个要发回客户端的包。可以在等待中途取消。
     pub async fn recv(&mut self) -> Reply {
         loop {

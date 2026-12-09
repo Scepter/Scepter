@@ -12,7 +12,7 @@ use crate::dial;
 use crate::protocol::socks5;
 use crate::route::RejectMethod;
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::{ReplyKind, Tunnel};
+use crate::tunnel::{Reply, ReplyKind, Tunnel};
 
 /// 从连上来到读出目标地址，最多等多久。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -153,19 +153,24 @@ async fn associate(
                 }
             }
             reply = session.recv() => {
-                // socks5 没有逐包的失败回复（也不会收到：这里交的包不带原包包头）
-                if reply.kind != ReplyKind::Data {
-                    continue;
-                }
-                // 编不进 socks5 的回包（来源是超过 255 字节的域名）只丢这一个，关联照常
-                if let Err(e) = socks5::encode_udp(&mut packet, &reply.from, reply.data()) {
-                    tracing::debug!("回包编不成 socks5: {e}");
-                    continue;
-                }
-                // 不等 socket 可写：发送缓冲满了就丢，免得在这里卡住、处理不了控制连接和客户端的包
-                if let Err(e) = dial::udp_send_now(&socket, &packet, Some(reply.client)) {
-                    tracing::debug!("发回 {} 失败: {e}", reply.client);
-                }
+                let mut send = |reply: Reply| {
+                    // socks5 没有逐包的失败回复（也不会收到：这里交的包不带原包包头）
+                    if reply.kind != ReplyKind::Data {
+                        return;
+                    }
+                    // 编不进 socks5 的回包（来源是超过 255 字节的域名）只丢这一个，关联照常
+                    if let Err(e) = socks5::encode_udp(&mut packet, &reply.from, reply.data()) {
+                        tracing::debug!("回包编不成 socks5: {e}");
+                        return;
+                    }
+                    // 不等 socket 可写：发送缓冲满了就丢，免得在这里卡住、处理不了控制连接和客户端的包
+                    if let Err(e) = dial::udp_send_now(&socket, &packet, Some(reply.client)) {
+                        tracing::debug!("发回 {} 失败: {e}", reply.client);
+                    }
+                };
+                send(reply);
+                // 和收包一样一次处理一批（UdpSession::drain_replies）
+                session.drain_replies(dial::READ_BATCH - 1, send);
             }
         }
     }
