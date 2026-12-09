@@ -235,6 +235,7 @@ ping 走路由规则已经实现（[design/icmp.md](design/icmp.md)，`tunnel/ec
 |---|---|
 | 客户端查询（`Dns::exchange`）不走缓存，每次都转发 | 缓存改成存完整报文，`exchange` 和 `resolve` 共用 |
 | 劫持的 TCP DNS 连接上一次只回答一个查询，按顺序来 | 需要时再并发 |
+| UDP 每个包一次系统调用（收 `recvfrom`、发 `sendto`），QUIC（hysteria2）也是每个包一次。回环上客户端发得比转发快时，瓶颈是映射任务逐包 `sendto`（实测每秒约 8.4 万个包），回环上按 2 Gbit/s 发 1200 字节的包、目标回显时，direct 收回约 0.5–0.6 Gbit/s；500 Mbit/s 以内不丢包 | 可选：Apple 平台用 `recvmsg_x` / `sendmsg_x` 一次收发一批（Linux 对应 `recvmmsg` / `sendmmsg`，是公开接口）。代价：Apple 的这两个是未公开的内核接口，ABI 可能随系统变，要按系统调用号调用（不引用私有符号）、调用失败时退回逐包收发；在 Network Extension 里对未 connect 的 socket 批量收可能收不到，要另行验证。iOS 经 App Store 分发，有审核风险，不开；macOS 不经 App Store 分发，以后可以只在 macOS 上开 |
 | UDP 经过上游 socks5 时，每个会话、每个来源、每个出站单独做一次 UDP ASSOCIATE（多一条 TCP 控制连接） | 不打算跨来源共用：普通 socks5 的 UDP 回包不带客户端标识，没联系过的地址发来的包（EIF）分不出该给谁 |
 | UDP 的映射名额、缓冲预算全内核共用，不分客户端：一个客户端用很多源端口就能占满所有映射 | 有了用户/客户端的概念再按它分额度 |
 | ws、hysteria2 不传半关闭：本地关了写方向就关掉整个连接（[design/trojan.md](design/trojan.md) 3.1、[design/hysteria2.md](design/hysteria2.md) 第 3 节），关了写方向之后才回复的服务收不到回复。只关写方向、等下行的话，要等客户端先关的服务会让连接一直占着名额 | 真遇到需要半关闭的服务再看 |
