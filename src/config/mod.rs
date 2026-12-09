@@ -1289,8 +1289,9 @@ impl Default for LimitsConfig {
             fake_ip: 16384,
             reverse_mapping: 4096,
             quic_window: 16 << 20,
-            // 一次读读得满才会长大：真实网络上（千兆以内）socket 里很少攒到这么多，只在真正高吞吐时用到
-            relay_buffer: 256 << 10,
+            // 桌面按 2.5 Gbit/s 算（出口的常见上限）：每 100 微秒攒下约 31 KB，64 KiB 够用；再大只在回环上省 CPU，
+            // 真实链路用不到，却抬高最坏情况的内存
+            relay_buffer: 64 << 10,
         }
     }
 }

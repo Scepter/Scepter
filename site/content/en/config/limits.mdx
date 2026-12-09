@@ -20,7 +20,7 @@ limits:
   reverse-mapping: 4096      # positive integer, default 4096 (iOS 1024)
   probes: 4                  # positive integer, default 4 (iOS 2)
   quic-window: 16MiB         # size, at least 256KiB, default 16MiB (iOS 4MiB)
-  relay-buffer: 256KiB       # size, 8KiB–1MiB, default 256KiB (iOS 16KiB)
+  relay-buffer: 64KiB        # size, 8KiB–1MiB, default 64KiB (iOS 16KiB)
 ```
 
 ## Defaults
@@ -112,11 +112,11 @@ Per QUIC connection (Hysteria 2), the maximum amount of received data not yet re
 
 ### relay-buffer
 
-**Type**: size, `8KiB` to `1MiB` · **Default**: `256KiB`, iOS `16KiB` · **Required**: no
+**Type**: size, `8KiB` to `1MiB` · **Default**: `64KiB`, iOS `16KiB` · **Required**: no
 
 Maximum buffer per direction when relaying a TCP connection. The buffer starts at 8 KiB and doubles each time a read fills it, up to this limit; after a second without data, it shrinks back to 8 KiB. Only connections that are moving a lot of data use the full size; idle and interactive connections stay at 8 KiB.
 
-A larger buffer means fewer reads and writes per gigabyte and lower CPU use. Only fast connections where a single read returns that much data fill it; links up to 1 Gbit/s rarely go past `64KiB`. Lower it when memory is tight.
+A larger buffer means fewer reads and writes per gigabyte and lower CPU use. Only fast connections where a single read returns that much data fill it; the default is sized for a 2.5 Gbit/s uplink, and larger values rarely help on real links. Lower it when memory is tight.
 
 ## Examples
 
