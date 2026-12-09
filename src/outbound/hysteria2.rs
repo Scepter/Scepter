@@ -349,6 +349,7 @@ impl Hysteria2 {
             recv,
             rest,
             closed: false,
+            stopped: false,
             _conn: conn.clone(),
         }))
     }
@@ -1351,8 +1352,10 @@ struct TcpStream {
     _conn: Arc<Conn>,
     /// 和服务器的回答一起读到的目标数据。
     rest: Bytes,
-    /// 本地关了写方向，整条流已经关掉（[`AsyncWrite::poll_shutdown`]）：之后读到的是 EOF。
+    /// 本地关了写方向（[`AsyncWrite::poll_shutdown`]）：之后已经到了的数据照样交出，读到要等时停止接收、交出 EOF。
     closed: bool,
+    /// 已经停止接收（STOP_SENDING），之后读都是 EOF。
+    stopped: bool,
 }
 
 impl AsyncRead for TcpStream {
@@ -1362,8 +1365,7 @@ impl AsyncRead for TcpStream {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        // 整条流关掉了：下行不再转发（EOF），转发的另一个方向随之结束
-        if this.closed {
+        if this.stopped {
             return Poll::Ready(Ok(()));
         }
         if !this.rest.is_empty() {
@@ -1371,7 +1373,15 @@ impl AsyncRead for TcpStream {
             out.put_slice(&this.rest.split_to(n));
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut this.recv).poll_read(cx, out)
+        let result = Pin::new(&mut this.recv).poll_read(cx, out);
+        // 本地关了写方向：已经到了的照样交出，读到要等了就不再收（STOP_SENDING）、交出 EOF，
+        // 转发的另一个方向随之结束（见 poll_shutdown）
+        if this.closed && result.is_pending() {
+            this.stopped = true;
+            let _ = this.recv.stop(0u32.into());
+            return Poll::Ready(Ok(()));
+        }
+        result
     }
 }
 
@@ -1398,17 +1408,16 @@ impl AsyncWrite for TcpStream {
         Poll::Ready(Ok(()))
     }
 
-    /// 不做半关闭，整条流关掉：发 FIN、不再收（STOP_SENDING），之后读到 EOF（docs/design/hysteria2.md 第 3 节）。
-    /// 协议的参考实现的服务器在任一方向结束时本来就关掉两个方向；只关写方向的话，要等目标先关的连接
+    /// 不做半关闭，整条流关掉（docs/design/hysteria2.md 第 3 节）：发 FIN；之后读交出已经到了的数据，
+    /// 读到要等时停止接收（STOP_SENDING）、交出 EOF，不等对方。
+    /// 协议的参考实现的服务器在任一方向结束时本来就关掉两个方向；只关写方向、一直等下行的话，要等目标先关的连接
     /// （客户端关了、目标还开着 keep-alive）会一直占着连接名额。代价是关了写方向后才回复的服务收不到回复。
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if !this.closed {
             this.closed = true;
-            this.rest = Bytes::new();
             // 流已经被对方关了时报错，不用管
             let _ = this.send.finish();
-            let _ = this.recv.stop(0u32.into());
         }
         Poll::Ready(Ok(()))
     }

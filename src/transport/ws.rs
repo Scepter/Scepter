@@ -193,6 +193,7 @@ pub async fn connect_early<S: AsyncRead + AsyncWrite + Unpin>(
         pong: None,
         close: Close::Open,
         write_error: None,
+        closing: false,
     })
 }
 
@@ -297,6 +298,8 @@ pub struct WsStream<S> {
     close: Close,
     /// 接受了数据之后底层写失败，下一次 write / flush 报告，之后一直报告。
     write_error: Option<(io::ErrorKind, String)>,
+    /// 本地关闭了（`poll_shutdown`）：已经到了的数据照样交出，读到要等时就是 EOF。
+    closing: bool,
 }
 
 /// 关闭握手。
@@ -507,7 +510,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.get_mut().poll_read_inner(cx, out)
+        let this = self.get_mut();
+        let result = this.poll_read_inner(cx, out);
+        // 本地关闭后：已经到了的照样交出，读到要等了就结束，不等对方（见 poll_shutdown）
+        if this.closing && result.is_pending() {
+            this.eof = true;
+            return Poll::Ready(Ok(()));
+        }
+        result
     }
 }
 
@@ -531,7 +541,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             {
                 return Poll::Ready(Err(e));
             }
-            if this.eof || out.remaining() == 0 {
+            if this.eof {
+                // 收到对方的 close：回的 close 发出去、flush 完才交出 EOF。先交 EOF 的话转发方不再读这个方向，
+                // 本地客户端又不写也不关时，就再没人来推进它，回的 close 一直留在缓冲里
+                let replying = matches!(this.close, Close::Reply(_))
+                    || this.flush_control
+                    || this.wpos < this.wbuf.len();
+                if replying && this.write_error.is_none() {
+                    return Poll::Pending;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if out.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
             match this.read {
@@ -642,8 +663,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         }
         // 一次编几个帧（最多 WRITE_BATCH 字节）：底层是 TLS 时几条记录一起写（tls.rs 的写合并），少几次系统调用
         let n = buf.len().min(WRITE_BATCH);
+        let before = this.wbuf.len();
         for chunk in buf[..n].chunks(MAX_FRAME_PAYLOAD) {
-            this.encode(OP_BINARY, chunk)?;
+            // 编到一半出错（取掩码的随机数失败）：这次一个字节都不算接受，编好的几帧也撤掉
+            if let Err(e) = this.encode(OP_BINARY, chunk) {
+                this.wbuf.truncate(before);
+                return Poll::Ready(Err(e));
+            }
         }
         // 先试着发一下，发不完留在缓冲里，下次写或 flush 时接着发。这 n 个字节已经接受了，
         // 这里出错也返回 Ok(n)，错误留给下一次 write / flush，免得调用方重试时发两遍
@@ -662,14 +688,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
-    /// 关掉整个连接（见模块注释）：发 close 帧（对方先发了 close 时就是回的那个），之后读是 EOF，
-    /// 发完再关底层的写方向。不等对方回 close。
+    /// 关掉整个连接（见模块注释）：发 close 帧（对方先发了 close 时就是回的那个），发完再关底层的写方向。
+    /// 不等对方回 close：之后读交出已经到了的数据，读到要等时就是 EOF。
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if matches!(this.close, Close::Open) {
             this.close = Close::Reply(CLOSE_NORMAL.to_vec());
         }
-        this.eof = true;
+        this.closing = true;
         // 写方向已经坏了就不再发 close，直接关底层
         if this.write_error.is_none() {
             ready!(this.poll_drain(cx))?;
@@ -1235,35 +1261,78 @@ mod tests {
     }
 
     /// 本地关闭写方向就是关掉整个连接：先发完已经写的，再发状态码 1000 的 close，底层也关写方向；
-    /// 之后读是 EOF（还没读的下行不再交出），写报错。
+    /// 之后已经到了的下行照样交出，读到要等时是 EOF（不等对方），写报错。
     #[tokio::test]
     async fn shutdown_closes() {
         let (client, server) = tokio::io::duplex(4096);
+        let (sent, arrived) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (_, mut s) = accept(server).await;
-            // 下行还有数据：关闭后不再交给客户端
+            // 关闭前已经到了的下行：关闭后照样交给客户端
             s.get_mut()
                 .write_all(&frame(true, OP_BINARY, b"late"))
                 .await
                 .unwrap();
+            sent.send(()).unwrap();
             let data = read_frame(&mut s).await;
             let close = read_frame(&mut s).await;
-            // close 之后底层是 EOF
+            // close 之后底层是 EOF。服务器不回 close，也不关：客户端不等它
             let mut rest = Vec::new();
             s.read_to_end(&mut rest).await.unwrap();
             (data, close, rest)
         });
         let mut ws = connect(client, &request()).await.unwrap();
         ws.write_all(b"req").await.unwrap();
+        arrived.await.unwrap();
+        tokio::task::yield_now().await;
         ws.shutdown().await.unwrap();
-        let mut buf = [0u8; 16];
-        assert_eq!(ws.read(&mut buf).await.unwrap(), 0);
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), ws.read_to_end(&mut got))
+            .await
+            .expect("关闭后读要很快结束")
+            .unwrap();
+        assert_eq!(got, b"late");
         let e = ws.write_all(b"more").await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
         let (data, close, rest) = server.await.unwrap();
         assert_eq!(data, (OP_BINARY, b"req".to_vec()));
         assert_eq!(close, (OP_CLOSE, CLOSE_NORMAL.to_vec()));
         assert!(rest.is_empty());
+    }
+
+    /// 对方发了 close、回的 close 一时发不出去（底层写满）：先不交出 EOF，发出去以后才交，
+    /// 免得转发方不再读这个方向后没人推进它。
+    #[tokio::test]
+    async fn peer_close_reply_flushed_before_eof() {
+        let (client, server) = tokio::io::duplex(1024);
+        let (go, can_read) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (_, mut s) = accept(server).await;
+            s.get_mut()
+                .write_all(&frame(true, OP_CLOSE, &[0x03, 0xe8]))
+                .await
+                .unwrap();
+            // 先不读，让客户端的写堵住
+            can_read.await.unwrap();
+            let data = read_frame(&mut s).await;
+            let close = read_frame(&mut s).await;
+            (data.1.len(), close)
+        });
+        let mut ws = connect(client, &request()).await.unwrap();
+        // 比底层缓冲大的一帧：发不完，回的 close 排在它后面
+        ws.write_all(&[9; 4000]).await.unwrap();
+        let mut buf = [0u8; 16];
+        let early = tokio::time::timeout(Duration::from_millis(100), ws.read(&mut buf)).await;
+        assert!(early.is_err(), "回的 close 还没发出去就交出了 EOF");
+        go.send(()).unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(5), ws.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
+        let (len, close) = server.await.unwrap();
+        assert_eq!(len, 4000);
+        assert_eq!(close, (OP_CLOSE, vec![0x03, 0xe8]));
     }
 
     /// 对方先发了 close 时，关闭回的是对方的状态码，不再多发一个 close。

@@ -479,6 +479,35 @@ async fn shutdown_closes_stream() {
         .unwrap();
 }
 
+/// 回复到了以后客户端才关写方向：回复照样读到，目标开着连接不关时也马上 EOF（不等目标）。
+/// 回复和本地 FIN 同时到达 hy2 流这一层的时序（关闭后照样交出流里已经到了的数据）在这里卡不准，没有覆盖。
+#[tokio::test]
+async fn shutdown_keeps_arrived_reply() {
+    let hy = hysteria2::start(Options::default()).await;
+    let (port, _instance) = client(&hy, "").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut req = [0u8; 3];
+        s.read_exact(&mut req).await.unwrap();
+        s.write_all(b"reply").await.unwrap();
+        // 不关：像开着 keep-alive 的服务器
+        std::future::pending::<()>().await;
+    });
+    let mut stream = connect(port, addr).await.unwrap();
+    stream.write_all(b"req").await.unwrap();
+    // 等回复经过节点到了本地
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stream.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(TIMEOUT, stream.read_to_end(&mut got))
+        .await
+        .expect("关闭后读要很快结束")
+        .unwrap();
+    assert_eq!(got, b"reply");
+}
+
 /// 在运行时外面直接 drop 实例（宿主用 block_on 启动、回到普通线程释放）：不 panic，连接关掉。
 #[test]
 fn drop_outside_runtime() {
