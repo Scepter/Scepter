@@ -11,6 +11,7 @@ use std::fmt::{self, Write as _};
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use ipnet::IpNet;
 use serde::Deserialize;
 
@@ -396,8 +397,13 @@ impl Rule {
             .iter()
             .map(|s| s.families())
             .fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1));
+        let common = Common::new(&m.inbound, m.domains())?;
+        for (i, net) in m.ip_cidr.iter().enumerate() {
+            crate::ruleset::check_net(net)
+                .with_context(|| format!("match.ip-cidr 第 {} 项 {net}", i + 1))?;
+        }
         Ok(Rule {
-            common: Common::new(&m.inbound, m.domains())?,
+            common,
             network: m.network.clone(),
             port: m.port.clone(),
             ip_cidr: m.ip_cidr.clone(),

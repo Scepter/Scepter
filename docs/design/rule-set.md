@@ -72,7 +72,7 @@ entries:
 inline: { domain: [vpn.example, +.office.example], ip-cidr: 192.0.2.0/24 }
 ```
 
-- **字段**：`domain`、`domain-keyword`、`domain-wildcard`、`domain-regex`、`ip-cidr`，写法和语义同 `match` 里的同名字段（[domain-match.md](domain-match.md)）：`domain` 的 `+.` 开头是后缀、单独的 `.` 是 DNS 的根；`ip-cidr` 要写前缀长度（单个地址写 `/32`、`/128`），主机位按掩码规整，地址和前缀长度的写法要严格（IPv4 不能有前导 0，前缀长度不能有前导 0）。
+- **字段**：`domain`、`domain-keyword`、`domain-wildcard`、`domain-regex`、`ip-cidr`，写法和语义同 `match` 里的同名字段（[domain-match.md](domain-match.md)）：`domain` 的 `+.` 开头是后缀、单独的 `.` 是 DNS 的根；`ip-cidr` 要写前缀长度（单个地址写 `/32`、`/128`），主机位按掩码规整，地址和前缀长度的写法要严格（IPv4 不能有前导 0，前缀长度不能有前导 0）；不能整个落在 IPv4 映射的 IPv6 地址（`::ffff:0:0/96`）里：连接目标的 IP 一构造就换成了 IPv4，DNS 也不要 AAAA 里的映射地址，这样的网段永远不会命中，还让规则为它给每个新域名多查一次 AAAA，所以报错，提示对应的 IPv4 网段（`match` 里的 `ip-cidr` 一样；只是一部分落在里面的，比如 `::/0`，照常用）。
 - 每个字段可以写一个值或一个列表，顺序任意，每个字段最多写一次；文件里写成 `[]` 是零项，配置里的 `inline` 不能写 `[]`（和配置里别的列表一样，没有就不写）。整份名单至少要有一项。条目顺序无关，重复的去掉。
 - **`entries` 里任何一项命中就算**（集合里的条目之间都是"或"）。这和 `match` 不一样：`match` 里域名条件和 `ip-cidr` 是"且"。所以叫 `entries` 而不是 `match`，从规则里搬一段过来时要想清楚。
 - 不认识的字段报错：写 `port`、`network`、`inbound` 这类条件不行，名单只回答"目标在不在里面"。
@@ -390,7 +390,7 @@ rule-sets:
 | `DOMAIN-KEYWORD` | `domain-keyword` | 非 ASCII（末尾的点保留，关键字的点照样算） |
 | `DOMAIN-WILDCARD` | `domain-wildcard` | 末尾有点、有 `[a-z0-9-_.*?]` 以外的字符、非 ASCII |
 | `DOMAIN-REGEX` | `domain-regex` | 超过 2 KiB；Rust 正则不支持的写法（环视、反向引用、`\p{…}`、原子组）；字符类减法 `[a-z-[aeiou]]`（.NET 风格的正则里是减法，Rust 正则里是并集） |
-| `IP-CIDR`、`IP-CIDR6` | `ip-cidr` | 地址、前缀长度不合法（同 3.1 的严格写法） |
+| `IP-CIDR`、`IP-CIDR6` | `ip-cidr` | 地址、前缀长度不合法（同 3.1 的严格写法）；整个落在 IPv4 映射地址 `::ffff:0:0/96` 里的（内核报错，第 3 节） |
 | 裸网段（ASN） | `ip-cidr` | 裸地址补 `/32`、`/128` |
 | 其他类型（`PROCESS-NAME`、`DST-PORT`、`AND`……） | — | 全部跳过，按类型计数 |
 

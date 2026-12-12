@@ -525,7 +525,7 @@ impl Builder {
 }
 
 /// `地址/前缀长度`，写法要严格：地址用标准库解析（IPv4 不能有前导 0，IPv6 的 `::` 至少省略一段），
-/// 前缀长度是不带前导 0 的十进制。主机位按掩码规整。
+/// 前缀长度是不带前导 0 的十进制。主机位按掩码规整。不能整个是 IPv4 映射地址（[`check_net`]）。
 fn cidr(value: &str) -> anyhow::Result<IpNet> {
     let Some((addr, prefix)) = value.split_once('/') else {
         bail!("要写成 网段/前缀长度（单个地址写 /32、/128）");
@@ -539,7 +539,26 @@ fn cidr(value: &str) -> anyhow::Result<IpNet> {
     let Some(len) = len else {
         bail!("前缀长度要是 0–{max}（不能有前导 0）");
     };
-    Ok(IpNet::new(addr, len).expect("前缀长度检查过").trunc())
+    let net = IpNet::new(addr, len).expect("前缀长度检查过").trunc();
+    check_net(&net)?;
+    Ok(net)
+}
+
+/// 网段不能整个落在 IPv4 映射的 IPv6 地址（`::ffff:0:0/96`）里。连接目标的 IP 一构造就换成了 IPv4
+/// （`Address::from_ip`），DNS 也不要 AAAA 里的映射地址，这样的网段永远不会命中，还让规则为了它
+/// 给每个新域名多查一次 AAAA。写错就报错（不悄悄当成 IPv4：`::ffff:0:0/96` 换过去就是所有 IPv4 地址），
+/// 提示对应的 IPv4 网段。只是一部分落在里面的（比如 `::/0`）照常用。路由规则的 `ip-cidr` 也用它检查。
+pub(crate) fn check_net(net: &IpNet) -> anyhow::Result<()> {
+    if let IpNet::V6(v6) = net
+        && v6.prefix_len() >= 96
+        && let Some(v4) = v6.network().to_ipv4_mapped()
+    {
+        let v4 = ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96).expect("不超过 32");
+        bail!(
+            "这是 IPv4 映射的 IPv6 网段，永远不会命中（连接和解析结果里的这种地址都已经换成 IPv4）：要匹配 IPv4 就写成 {v4}"
+        );
+    }
+    Ok(())
 }
 
 /// 文件读到哪了。
@@ -1119,7 +1138,20 @@ mod tests {
             let e = error(&doc(&[&format!("ip-cidr {bad}")]));
             assert!(e.contains("第 4 行") && e.contains("ip-cidr"), "{bad}: {e}");
         }
-        assert!(set(&["ip-cidr ::ffff:1.2.3.0/120"]).families() == (false, true));
+        // IPv4 映射的 IPv6 网段永远不会命中：报错，提示 IPv4 的写法；只是一部分落在里面的照常用
+        for (mapped, v4) in [
+            ("::ffff:1.2.3.0/120", "1.2.3.0/24"),
+            ("::ffff:0:0/96", "0.0.0.0/0"),
+            ("::ffff:10.0.0.1/128", "10.0.0.1/32"),
+        ] {
+            let e = error(&doc(&[&format!("ip-cidr {mapped}")]));
+            assert!(
+                e.contains("第 4 行") && e.contains("IPv4 映射") && e.contains(v4),
+                "{e}"
+            );
+        }
+        assert_eq!(set(&["ip-cidr ::/0"]).families(), (false, true));
+        assert_eq!(set(&["ip-cidr ::ffff:0:0/95"]).families(), (false, true));
         assert!(set(&["ip-cidr 0.0.0.0/0"]).contains_ip("1.1.1.1".parse().unwrap()));
     }
 

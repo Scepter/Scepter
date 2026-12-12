@@ -473,12 +473,13 @@ fn check_tun_address(address: &[IpNet]) -> anyhow::Result<()> {
             bail!("address 里 IPv4、IPv6 各最多写一个");
         }
         let ip = net.addr();
-        // 链路本地地址也不行：发往网卡下一个地址的包会被当成链路本地的包丢掉
-        let link_local = match ip {
+        // 链路本地地址也不行：发往网卡下一个地址的包会被当成链路本地的包丢掉。
+        // IPv4 映射的 IPv6 地址只在主机内部用（RFC 4291 2.5.5.2），不能当网卡地址
+        let special = match ip {
             IpAddr::V4(a) => a.is_link_local(),
-            IpAddr::V6(a) => a.is_unicast_link_local(),
+            IpAddr::V6(a) => a.is_unicast_link_local() || a.to_ipv4_mapped().is_some(),
         };
-        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || link_local {
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || special {
             bail!("网卡地址 {ip} 要是普通的单播地址");
         }
         if tun_peer(net).is_none() {
@@ -827,6 +828,15 @@ route: {route}"
         assert!(e.contains("domain-wildcard"), "{e}");
         assert!(rule("{ domain-keyword: '' }").is_err());
         assert!(rule("{ domain-glob: a }").is_err(), "不认识的字段");
+        // IPv4 映射的 IPv6 网段永远不会命中（目标、解析结果里的这种地址都换成了 IPv4）
+        let e = error("{ ip-cidr: ['fd00::/8', '::ffff:192.168.0.0/112'] }");
+        assert!(
+            e.contains("第 2 条路由规则")
+                && e.contains("match.ip-cidr 第 2 项 ::ffff:192.168.0.0/112")
+                && e.contains("192.168.0.0/16"),
+            "{e}"
+        );
+        assert!(rule("{ ip-cidr: ['::/0', '10.0.0.0/8'] }").is_ok());
     }
 
     /// 嗅探规则（docs/design/sniff.md 第 2 节）：动作里只能写嗅探的字段；协议要和 network 对得上；时限有上下限。
@@ -1748,6 +1758,7 @@ route: {{ final: direct }}"
         assert!(check_tun_address(&[]).is_err());
         assert!(check_tun_address(&[net("169.254.0.1/30")]).is_err());
         assert!(check_tun_address(&[net("fe80::1/126")]).is_err());
+        assert!(check_tun_address(&[net("::ffff:10.0.0.1/126")]).is_err());
         let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
         assert_eq!(tun_peer(&net("172.19.0.1/30")), ip("172.19.0.2"));
         assert_eq!(tun_peer(&net("fdfe::1/126")), ip("fdfe::2"));
