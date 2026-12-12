@@ -9,7 +9,8 @@
 //! 1. 处理到期的计时器；
 //! 2. 收包（现在的外层和跳端口前的外层轮流，一轮最多 [`RECV_BATCH`] 个），直接交给 `Endpoint` 和 `Connection`；
 //! 3. 处理协议事件（流可读、可写、被对方停止、开流名额、连接断了……）和 `Endpoint` 的事件；
-//!    对方单向流上的数据交给 [`Handler`]（HTTP/3 的控制流里有没有 GOAWAY）；
+//!    对方单向流上的数据交给 [`Handler`]（HTTP/3 的控制流里有没有 GOAWAY）。可写了的流在这之后再交
+//!    （同时到的 GOAWAY 优先），最久没交过数据的先交：连接的发送窗口满着时，腾出的空间轮流给各条流；
 //! 4. 处理应用提交的：关连接、流上写的数据和结束、放弃、停止接收、datagram、开流（有名额才开；GOAWAY 先于名额）；
 //! 5. 把收到的流数据搬进各流的接收队列（有界预读，见 [`stream`]），收到的 datagram 交给 [`Handler`]；
 //! 6. 发包：上次没发出去的先发，再一个个取 `poll_transmit` 发出（一轮最多 [`SEND_BATCH`] 个）。
@@ -18,7 +19,8 @@
 //! 8. 设下一次的计时器；还有活没干完（收发到了上限）就马上再来一轮，否则等事件。
 //!
 //! 关连接（应用要关、对方关了、空闲超时）以后马上拒绝新的提交、叫醒所有等着的，接着把关闭发完
-//! （quinn-proto 的 closing/draining，约三个 PTO），最多 [`DRAIN_LIMIT`]，然后退出、放掉 socket。
+//! （quinn-proto 的 closing/draining：RFC 9000 10.2 的约三个 PTO，迟到的包照样回 CONNECTION_CLOSE），
+//! 然后退出、放掉 socket。实例停止、换网时（[`Task::close_soon`]）最多再跑 [`DRAIN_LIMIT`]。
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -26,7 +28,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -41,7 +43,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Sleep;
 
 use super::crypto::HandshakeData;
-use super::socket::{Outer, Sockets};
+use super::socket::{self, Outer, Sockets};
 use super::stream::{self, Limits, RecvEnd, Stream, StreamError};
 
 /// 一轮最多收多少个包、发多少个包，之后让出（别的任务、别的连接也有机会跑），马上再来。
@@ -51,8 +53,8 @@ const SEND_BATCH: usize = 32;
 const DATAGRAM_BATCH: usize = 64;
 /// 应用交来、驱动还没取走的 datagram 最多占多少字节，满了丢新的（同 UDP）。
 const DATAGRAM_QUEUE: usize = 256 * 1024;
-/// 连接关了（不管谁关的）以后最多再跑多久把关闭发完：RFC 9000 10.2 建议 closing/draining 维持约三个 PTO，
-/// 但实例停止、换网时不能被断了网的连接拖住。
+/// 实例停止、换网时（[`Task::close_soon`]）连接最多再跑多久把关闭发完。平时按 RFC 9000 10.2 排空约三个 PTO
+/// （quinn-proto 的计时器），路径的 RTT 大时要好几秒；停止、换网时不能被断了网的连接拖住。
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 /// 跳端口时开新外层的时限（经 detour 时下一跳可能要握手）。超时就接着用现在的。
 const HOP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -165,9 +167,9 @@ fn now() -> Instant {
 pub(crate) struct Shared {
     inbox: Mutex<Inbox>,
     status: watch::Sender<Status>,
-    /// 所有流接收队列里的字节（预读额度，见 [`Limits::prefetch`]）。
+    /// 所有流的接收队列合起来占的额度（字节数加每块的开销，见 [`Limits::prefetch`]）。
     prefetched: AtomicUsize,
-    /// 现在能发的 datagram 最大多少（0 是不能发）。路径 MTU 变了驱动会更新。
+    /// 现在能发的 datagram 最大多少（0 是不能发）。路径 MTU 变了驱动会更新，连接断了以后不再变。
     max_datagram: AtomicUsize,
     /// 应用拿着的 [`Connection`] 个数（每条流也拿着一个）：都放掉了连接就关。
     handles: AtomicUsize,
@@ -184,6 +186,8 @@ struct Inbox {
     datagram_bytes: usize,
     /// 要关连接（错误码）。
     close: Option<VarInt>,
+    /// 关了以后最多再跑 [`DRAIN_LIMIT`]（[`Task::close_soon`]）。
+    hurry: bool,
     /// 连接断了：不再接受提交。
     error: Option<ConnectionError>,
     /// 驱动在等（每轮取走待办时登记）。
@@ -273,10 +277,7 @@ impl Drop for Connection {
 
 impl Connection {
     /// 开始建连：起驱动的任务（在里面握手），返回句柄和任务（关了、排空了它就结束）。
-    pub fn connect(
-        config: Config,
-        handler: Box<dyn Handler>,
-    ) -> io::Result<(Connection, JoinHandle<()>)> {
+    pub fn connect(config: Config, handler: Box<dyn Handler>) -> io::Result<(Connection, Task)> {
         let peer = config.sockets.peer();
         let mut endpoint = Endpoint::new(
             Arc::new(config.endpoint),
@@ -308,6 +309,8 @@ impl Connection {
             opens: [VecDeque::new(), VecDeque::new()],
             readable: Vec::new(),
             moving: Vec::new(),
+            writable: Vec::new(),
+            handed_seq: 0,
             notified: Vec::new(),
             datagrams: VecDeque::new(),
             wakers: Vec::new(),
@@ -332,7 +335,10 @@ impl Connection {
             dead: false,
             max_datagram: 0,
         };
-        let task = tokio::spawn(driver.run());
+        let task = Task {
+            join: tokio::spawn(driver.run()),
+            shared: Arc::downgrade(&shared),
+        };
         Ok((Connection { shared }, task))
     }
 
@@ -399,6 +405,7 @@ impl Connection {
     }
 
     /// 现在能发的 datagram 最大多少字节，不能发（对方不收、还没握手完）是 None。
+    /// 连接断了以后还是断之前的值：这时发由 [`send_datagram`](Self::send_datagram) 报连接断了。
     pub fn max_datagram_size(&self) -> Option<usize> {
         match self.shared.max_datagram.load(Ordering::Relaxed) {
             0 => None,
@@ -439,7 +446,7 @@ impl Connection {
         });
     }
 
-    /// 应用读走（或丢掉）了 `n` 字节预读的数据。
+    /// 应用读走（或丢掉）了占 `n` 额度的预读的数据。
     pub(super) fn prefetch_release(&self, n: usize) {
         if n > 0 {
             self.shared.prefetched.fetch_sub(n, Ordering::Relaxed);
@@ -489,6 +496,37 @@ impl Drop for Opening<'_> {
     }
 }
 
+/// 一条连接的驱动任务：等它退出；实例停止、换网时让它限时退出（[`close_soon`](Self::close_soon)）。
+/// 它不算连接的句柄，拿着它不拦着没人用的连接关掉。
+pub struct Task {
+    join: JoinHandle<()>,
+    shared: Weak<Shared>,
+}
+
+impl Task {
+    /// 关掉连接（还没关的话），之后最多再跑 [`DRAIN_LIMIT`] 把关闭发完就退出；已经在正常关、正在排空的也一样。
+    /// 实例停止、换网时用：不能被断了网（或者 RTT 很大）的连接拖住。
+    pub fn close_soon(&self, code: VarInt) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.submit(|inbox| {
+                if inbox.error.is_none() {
+                    inbox.close.get_or_insert(code);
+                }
+                inbox.hurry = true;
+            });
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.join.is_finished()
+    }
+
+    /// 等它退出。
+    pub fn join(self) -> JoinHandle<()> {
+        self.join
+    }
+}
+
 // ---- 驱动 ----
 
 struct Driver {
@@ -508,6 +546,10 @@ struct Driver {
     /// quinn-proto 里有数据要搬的流（去重标志是 `Entry::readable`），和正在处理的那一批。
     readable: Vec<StreamId>,
     moving: Vec<StreamId>,
+    /// quinn-proto 有空间了的流（去重标志是 `Entry::writable`），见 `service_writable`。
+    writable: Vec<StreamId>,
+    /// 交给 quinn-proto 数据的次数，给 `Entry::served` 编号。
+    handed_seq: u64,
     /// 从待办名单取来的流和 datagram（和名单里的交换，容量留着重用）。
     notified: Vec<Arc<stream::Shared>>,
     datagrams: VecDeque<Bytes>,
@@ -531,7 +573,7 @@ struct Driver {
     goaway: bool,
     /// quinn-proto 里还有收到的 datagram 没交给 handler。
     datagrams_pending: bool,
-    /// 连接关了以后最晚什么时候退出。
+    /// 最晚什么时候退出（[`Task::close_soon`] 设的）。
     deadline: Option<Instant>,
     /// 外层坏了：没法再收发，马上退出。
     dead: bool,
@@ -554,6 +596,10 @@ struct Entry {
     shared: Arc<stream::Shared>,
     /// 在 `readable` 名单里。
     readable: bool,
+    /// 在 `writable` 名单里。
+    writable: bool,
+    /// 上一次交给 quinn-proto 数据时的序号（`Driver::handed_seq`），没交过是 0：可写的流按它轮流交。
+    served: u64,
     /// 接收方向在 quinn-proto 里已经结束了（读到了结尾或 RESET，或者停止了）。本地开的单向流一开始就是。
     rx_done: bool,
 }
@@ -604,7 +650,10 @@ impl Driver {
             }
         }
         self.handle_events();
+        // 对方单向流（GOAWAY）先于交数据：同一轮里到的 GOAWAY 和新的信用，GOAWAY 优先（没交出去的请求放弃）
         self.read_uni();
+        // 先于应用新交来的：被挡着的流先轮到
+        self.service_writable();
         self.take_inbox(cx);
         self.open_pending();
         self.move_readable();
@@ -704,8 +753,8 @@ impl Driver {
                 Event::ConnectionLost { reason } => self.fail(reason),
                 Event::DatagramReceived => self.datagrams_pending = true,
                 Event::Stream(StreamEvent::Readable { id }) => self.on_readable(id),
-                // quinn-proto 有空间了：接着交这条流的数据
-                Event::Stream(StreamEvent::Writable { id }) => self.service(id),
+                // quinn-proto 有空间了：记下，事件处理完再交（见 service_writable）
+                Event::Stream(StreamEvent::Writable { id }) => self.on_writable(id),
                 Event::Stream(StreamEvent::Stopped { id, error_code }) => {
                     self.on_stopped(id, error_code);
                 }
@@ -754,6 +803,42 @@ impl Driver {
             entry.readable = true;
             self.readable.push(id);
         }
+    }
+
+    fn on_writable(&mut self, id: StreamId) {
+        if let Some(entry) = self.streams.get_mut(&id)
+            && !entry.writable
+        {
+            entry.writable = true;
+            self.writable.push(id);
+        }
+    }
+
+    /// 交 quinn-proto 有空间了的流的数据：最久没交过数据的先交。
+    ///
+    /// 连接的发送窗口满着时（上行比应用写得慢），被挡住的流都在 quinn-proto 的一个名单里，
+    /// 有空间时它在 `poll` 里把它们全报成可写——前提是报的过程中没有人写（写了空间就又没了，剩下的不再报）。
+    /// 所以事件处理完再交，按上次交出数据的先后排：每次腾出的一点空间轮流给各条流。
+    /// quinn-proto 的名单是后进先出，在事件里直接交的话空间总是给最后被挡住的那条，别的几乎不动。
+    ///
+    /// 报成可写的流这时都还有自己的额度，所以一条流有数据却一个字节都没交出去，就是连接的额度用完了：
+    /// 剩下的不用再取出它们的数据、放回去，交一个空的给 quinn-proto，它照样记下这条流在等，有空间时再报
+    /// （空的交得进去说明其实还有空间，就照常交）。
+    fn service_writable(&mut self) {
+        let mut ids = std::mem::take(&mut self.writable);
+        ids.sort_unstable_by_key(|id| (self.streams.get(id).map_or(0, |e| e.served), *id));
+        let mut exhausted = false;
+        for id in ids.drain(..) {
+            let Some(entry) = self.streams.get_mut(&id) else {
+                continue;
+            };
+            entry.writable = false;
+            if exhausted && self.conn.send_stream(id).write_chunks(&mut []).is_err() {
+                continue;
+            }
+            exhausted = self.service(id);
+        }
+        self.writable = ids;
     }
 
     /// 对方不再收这条流（STOP_SENDING）：没交出去的数据丢掉，写的一方报错；按 RFC 9000 3.5 回 RESET_STREAM。
@@ -817,11 +902,14 @@ impl Driver {
                 open.complete(Err(OpenError::Goaway), &mut self.wakers);
             }
             // 开了流、但请求一个字节都还没交出去（流控挡着）的也放弃：服务器不会处理它了，调用方换连接。
-            // 两个方向都关掉（对方要是因为 STREAM_DATA_BLOCKED 知道了这条流，它也能收回名额）
+            // 两个方向都关掉（对方要是因为 STREAM_DATA_BLOCKED 知道了这条流，它也能收回名额）。
+            // 只放弃双向流：请求在双向流上；本地开的单向流是 HTTP/3 的控制流一类，GOAWAY 不管它们，
+            // 关了控制流反而是连接错误（它也没有接收方向可停）
             let wakers = &mut self.wakers;
             let abandoned: Vec<StreamId> = self
                 .streams
                 .iter()
+                .filter(|(id, _)| id.dir() == Dir::Bi)
                 .filter_map(|(id, e)| e.shared.abandon_unsent(wakers).then_some(*id))
                 .collect();
             for id in abandoned {
@@ -837,7 +925,7 @@ impl Driver {
 
     /// 取走应用提交的东西（先登记 waker 再取：取完之后的提交一定会叫醒驱动）。
     fn take_inbox(&mut self, cx: &mut Context<'_>) {
-        let (opens, close) = {
+        let (opens, close, hurry) = {
             let mut inbox = self.shared.inbox();
             match &inbox.waker {
                 Some(w) if w.will_wake(cx.waker()) => {}
@@ -846,10 +934,18 @@ impl Driver {
             std::mem::swap(&mut inbox.streams, &mut self.notified);
             std::mem::swap(&mut inbox.datagrams, &mut self.datagrams);
             inbox.datagram_bytes = 0;
-            (std::mem::take(&mut inbox.opens), inbox.close.take())
+            (
+                std::mem::take(&mut inbox.opens),
+                inbox.close.take(),
+                std::mem::take(&mut inbox.hurry),
+            )
         };
         if let Some(code) = close {
             self.close(code);
+        }
+        if hurry {
+            let limit = now() + DRAIN_LIMIT;
+            self.deadline = Some(self.deadline.map_or(limit, |d| d.min(limit)));
         }
         for open in opens {
             let queue = &mut self.opens[open.dir as usize];
@@ -904,6 +1000,8 @@ impl Driver {
                 Entry {
                     shared: shared.clone(),
                     readable: false,
+                    writable: false,
+                    served: 0,
                     rx_done: open.dir == Dir::Uni,
                 },
             );
@@ -921,9 +1019,10 @@ impl Driver {
     }
 
     /// 处理一条流上应用要做的事（写的数据、结束、放弃、停止接收、drop），quinn-proto 那边可写了也走这里。
-    fn service(&mut self, id: StreamId) {
+    /// 返回 true 是这条流有数据，却一个字节都没交出去就被 quinn-proto 挡住了。
+    fn service(&mut self, id: StreamId) -> bool {
         let Some(entry) = self.streams.get(&id) else {
-            return;
+            return false;
         };
         let shared = entry.shared.clone();
         let work = shared.take_work(&mut self.chunks);
@@ -931,6 +1030,7 @@ impl Driver {
 
         // 发送方向
         let mut handed = 0;
+        let mut blocked = false;
         let mut fin_sent = false;
         let mut error = None;
         if let Some(code) = work.reset {
@@ -939,7 +1039,13 @@ impl Driver {
             self.chunks.clear();
             error = Some(StreamError::Closed);
         } else if self.error.is_none() {
-            (handed, error) = self.write(id);
+            (handed, blocked, error) = self.write(id);
+            if handed > 0 {
+                self.handed_seq += 1;
+                if let Some(entry) = self.streams.get_mut(&id) {
+                    entry.served = self.handed_seq;
+                }
+            }
             if error.is_none() && self.chunks.is_empty() && work.fin {
                 match self.conn.send_stream(id).finish() {
                     Ok(()) | Err(FinishError::ClosedStream) => fin_sent = true,
@@ -976,14 +1082,17 @@ impl Driver {
         if work.dropped {
             self.forget_if_done(id);
         }
+        blocked && handed == 0
     }
 
     /// 把 `self.chunks` 交给 quinn-proto，交出去的从里面去掉（交了一部分的块留下没交的部分）。
-    /// 返回交了多少字节，和之后写都要报的错（对方 STOP_SENDING 时已经按 RFC 9000 3.5 回了 RESET_STREAM）。
-    fn write(&mut self, id: StreamId) -> (usize, Option<StreamError>) {
+    /// 返回交了多少字节、是不是被挡住了（quinn-proto 记下了这条流在等），和之后写都要报的错
+    /// （对方 STOP_SENDING 时已经按 RFC 9000 3.5 回了 RESET_STREAM）。
+    fn write(&mut self, id: StreamId) -> (usize, bool, Option<StreamError>) {
         let mut handed = 0;
         let mut done = 0;
         let mut send = self.conn.send_stream(id);
+        let mut blocked = false;
         let mut error = None;
         while done < self.chunks.len() {
             match send.write_chunks(&mut self.chunks[done..]) {
@@ -995,7 +1104,10 @@ impl Driver {
                     }
                 }
                 // quinn-proto 记下了这条流在等，有空间时给 Writable
-                Err(WriteError::Blocked) => break,
+                Err(WriteError::Blocked) => {
+                    blocked = true;
+                    break;
+                }
                 Err(WriteError::Stopped(code)) => {
                     let _ = send.reset(code);
                     error = Some(StreamError::Stopped(code));
@@ -1008,7 +1120,7 @@ impl Driver {
             }
         }
         self.chunks.drain(..done);
-        (handed, error)
+        (handed, blocked, error)
     }
 
     /// 这一轮收到了数据的流：搬进接收队列。
@@ -1038,34 +1150,43 @@ impl Driver {
         let allowed = if all {
             usize::MAX
         } else {
-            let Some((room, waiting)) = shared.rx_room(limits.recv) else {
+            let Some((room, waiting)) = shared.rx_begin(limits.recv) else {
                 return;
             };
-            if waiting {
-                // 读的一方在等：不受合计预读的限制，一条流不读不会让别的流饿死
-                room
+            let used = self.shared.prefetched.load(Ordering::Relaxed);
+            let left = limits.prefetch.saturating_sub(used);
+            // 读的一方在等：合计的额度用完了也保底搬一小块，别的流的预读不会让它饿死
+            room.min(if waiting {
+                left.max(limits.grant())
             } else {
-                let used = self.shared.prefetched.load(Ordering::Relaxed);
-                room.min(limits.prefetch.saturating_sub(used))
-            }
+                left
+            })
         };
-        let mut moved = 0;
+        // 搬来的占了多少额度：每块的字节数加 CHUNK_COST（见 stream 模块）
+        let mut cost = 0;
         let mut end = None;
         let mut limited = false;
-        if allowed == 0 {
+        if allowed <= stream::CHUNK_COST {
             limited = true;
         } else {
             match self.conn.recv_stream(id).read(true) {
                 Ok(mut chunks) => {
                     loop {
-                        if moved >= allowed {
+                        // 下一块连同它的开销要放得下
+                        let max = allowed.saturating_sub(cost + stream::CHUNK_COST);
+                        if max == 0 {
                             limited = true;
                             break;
                         }
-                        match chunks.next(allowed - moved) {
+                        match chunks.next(max) {
                             Ok(Some(chunk)) => {
-                                moved += chunk.bytes.len();
-                                self.chunks.push(chunk.bytes);
+                                cost += chunk.bytes.len() + stream::CHUNK_COST;
+                                // 短的块复制出来：包里别的帧早就交出去了，不为它拿着整块收包缓冲
+                                self.chunks.push(if chunk.bytes.len() < socket::COPY_BELOW {
+                                    Bytes::copy_from_slice(&chunk.bytes)
+                                } else {
+                                    chunk.bytes
+                                });
                             }
                             Ok(None) => {
                                 end = Some(RecvEnd::Fin);
@@ -1088,8 +1209,8 @@ impl Driver {
         if end.is_some() {
             entry.rx_done = true;
         }
-        self.shared.prefetched.fetch_add(moved, Ordering::Relaxed);
-        let dropped = shared.rx_push(&mut self.chunks, moved, limited, end, &mut self.wakers);
+        self.shared.prefetched.fetch_add(cost, Ordering::Relaxed);
+        let dropped = shared.rx_push(&mut self.chunks, cost, limited, end, &mut self.wakers);
         self.prefetch_release(dropped);
     }
 
@@ -1271,7 +1392,7 @@ impl Driver {
         false
     }
 
-    /// 关连接：发 CONNECTION_CLOSE，等着的都失败，最多再跑 [`DRAIN_LIMIT`] 把关闭发完。
+    /// 关连接：发 CONNECTION_CLOSE，等着的都失败，接着把关闭发完（见模块说明）。
     fn close(&mut self, code: VarInt) {
         if self.error.is_some() {
             return;
@@ -1298,7 +1419,6 @@ impl Driver {
         }
         tracing::debug!("QUIC 连接结束: {error}");
         self.error = Some(error.clone());
-        self.deadline = Some(now() + DRAIN_LIMIT);
         let (opens, datagrams, notified) = {
             let mut inbox = self.shared.inbox();
             inbox.error = Some(error.clone());
@@ -1325,8 +1445,8 @@ impl Driver {
             entry.shared.fail(&lost, &mut self.wakers);
         }
         self.readable.clear();
+        self.writable.clear();
         self.handler.closed();
-        self.shared.max_datagram.store(0, Ordering::Relaxed);
         self.shared.status.send_modify(|s| s.error = Some(error));
     }
 }
@@ -1362,7 +1482,7 @@ impl Connection {
         std::mem::take(&mut self.shared.inbox().streams)
     }
 
-    /// 测试用：所有流接收队列里一共有多少字节。
+    /// 测试用：所有流的接收队列合起来占的额度。
     pub(super) fn prefetched(&self) -> usize {
         self.shared.prefetched.load(Ordering::Relaxed)
     }

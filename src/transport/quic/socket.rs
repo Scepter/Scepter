@@ -34,9 +34,16 @@ pub enum Outer {
 pub const OBFS_OVERHEAD: u16 = SALT_LEN as u16;
 
 /// 收包缓冲多大：对方的 QUIC 包不超过我们在传输参数里给的 1472 字节（`max_udp_payload_size` 的默认值），
-/// 混淆时再加盐。每个包一块，直接交给 quinn-proto（流的数据就是这块缓冲的切片，不再复制）；
-/// 取 1536 是分配器本来就会给的大小，大小和实际收到的包差不多，quinn-proto 按包长记的内存不会差太多。
-const RECV_BUFFER: usize = 1536;
+/// 混淆时再加盐。每个包收进一块，长的包连缓冲直接交给 quinn-proto（流的数据就是这块缓冲的切片，不再复制），
+/// 短的见 [`COPY_BELOW`]。取 1536 是分配器本来就会给的大小。
+pub(super) const RECV_BUFFER: usize = 1536;
+
+/// 比这短的数据复制一份正好大小的，不拿着整块收包缓冲：收到的短包（ACK 一类），搬进流的接收队列的短块（见 driver）。
+/// 这样一块数据钉住的缓冲最多是它的两倍（一个包一块缓冲时；以后批量收包把几个包收进一块缓冲，要重新考虑）。
+/// quinn-proto 按包长记它拿着的内存，据此决定什么时候整理收到的乱序数据，短包要是拿着整块缓冲，
+/// 它记的比实际少得多（30 字节的包占着 1536 字节）。复制的都是短的，花不了多少；收包缓冲留着收下一个包，
+/// 分配次数和不复制一样。
+pub(super) const COPY_BELOW: usize = RECV_BUFFER / 2;
 
 /// 一个外层一次最多连着处理多少个要丢掉的包（ICMP 报错、解不开的混淆包、来源不对的包），满了先让出。
 const MAX_DISCARDS: usize = 16;
@@ -190,6 +197,12 @@ impl Sockets {
                         .spare
                         .get_or_insert_with(|| BytesMut::with_capacity(RECV_BUFFER));
                     match recv_udp(socket, cx, buf)? {
+                        // 短包复制出来，收包缓冲留着下次用（见 COPY_BELOW）
+                        Some(()) if buf.len() < COPY_BELOW => {
+                            let packet = BytesMut::from(&buf[..]);
+                            buf.clear();
+                            packet
+                        }
                         Some(()) => self.spare.take().expect("刚收进去"),
                         None => return Ok(Received::Empty),
                     }
@@ -492,7 +505,27 @@ mod tests {
         assert_eq!(first.iter().filter(|&&c| c == b'o').count(), 3, "{first:?}");
     }
 
+    /// 短的包（ACK 一类）复制一份正好大小的交出去，收包缓冲留着收下一个；长的包直接交出收包缓冲。
+    #[tokio::test]
+    async fn short_packets_get_exact_buffers() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(addr).await.unwrap();
+        let to = client.local_addr().unwrap();
+        let mut sockets = Sockets::new(Outer::Udp(client), addr, None);
+        server.send_to(&[1; 40], to).await.unwrap();
+        server.send_to(&[2; 1400], to).await.unwrap();
+        let short = recv(&mut sockets).await.unwrap();
+        assert_eq!(&short[..], &[1; 40]);
+        assert_eq!(short.capacity(), 40, "短的包拿着整块收包缓冲");
+        let long = recv(&mut sockets).await.unwrap();
+        assert_eq!(&long[..], &[2; 1400]);
+        assert!(long.capacity() >= RECV_BUFFER / 2);
+    }
+
     /// 连到一个没人听的端口：ICMP 端口不可达只当丢了一个包，socket 照样能收后面的包。
+    /// 这里只造得出端口不可达；别的错误码怎么分见 [`transient_error_codes`]。
     #[tokio::test]
     async fn icmp_errors_are_transient() {
         let closed = {
@@ -509,5 +542,28 @@ mod tests {
         // 没有包可收，也不报错
         let got = tokio::time::timeout(Duration::from_millis(100), recv(&mut sockets)).await;
         assert!(got.is_err(), "{got:?}");
+    }
+
+    /// 已经 connect 的 socket 收包时报的 ICMP 一类错误（端口、主机、网络不可达，网络断了，包太大）
+    /// 只算之前某个包没送到；socket 本身的错误才算外层坏了。
+    #[cfg(unix)]
+    #[test]
+    fn transient_error_codes() {
+        for code in [
+            libc::ECONNREFUSED,
+            libc::ECONNRESET,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::ENETDOWN,
+            libc::EHOSTDOWN,
+            libc::EMSGSIZE,
+        ] {
+            let e = io::Error::from_raw_os_error(code);
+            assert!(transient(&e), "{e} 应当只算丢了一个包");
+        }
+        for code in [libc::EBADF, libc::ENOTSOCK, libc::EINVAL, libc::ENOTCONN] {
+            let e = io::Error::from_raw_os_error(code);
+            assert!(!transient(&e), "{e} 是 socket 坏了");
+        }
     }
 }
