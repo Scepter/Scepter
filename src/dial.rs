@@ -596,12 +596,13 @@ impl Dialer {
     }
 
     /// 建一个不限定对方的 UDP socket，能和任何地址收发。本地端口由系统随机分配。
-    /// `to` 是主要发往的地址（只给一个 flow 用的通道），None 是发往哪里都行，[`Protect`] 按它挑网卡。
+    /// `to` 是主要发往的地址，None 是发往哪里都行，[`Protect`] 按它挑网卡。
     ///
     /// 用双栈 socket：IPv4、IPv6 共用一个本地端口，发往哪种地址都不用再挑 socket。IPv4 地址收发时
     /// 是 `::ffff:a.b.c.d` 的形式。Windows 上 IPv6 socket 默认只收发 IPv6，所以要显式关掉 IPV6_V6ONLY。
     /// 本机不支持 IPv6、或者双栈 socket 保护不了（比如 Windows 上网卡关了 IPv6，绑不上）时，
     /// 退回只有 IPv4 的 socket；返回值说明是不是双栈。
+    /// 不能 connect：Apple 上双栈 socket connect 过一种协议的地址后，再也收不到另一种协议的包（断开了也一样）。
     pub async fn udp_unconnected(&self, to: Option<SocketAddr>) -> io::Result<(UdpSocket, bool)> {
         match udp_dual_stack() {
             Ok(socket) => match self.protect(SockRef::from(&socket), to) {
@@ -610,15 +611,23 @@ impl Dialer {
             },
             Err(e) => tracing::debug!("建不了双栈 UDP socket，只用 IPv4: {e}"),
         }
-        let socket = udp_bind(false).await?;
+        let socket = udp_bind(false)?;
         self.protect(SockRef::from(&socket), to)?;
         Ok((socket, false))
     }
 
+    /// 建一个发往 `to` 的 UDP socket：和 `to` 同一种协议，本地端口由系统随机分配，按 `to` 保护（[`Protect`]）。
+    /// 不 connect：调用方要 connect 时自己 connect，connect 不上也还能用 sendto。不等待，可以在同步代码里调用
+    /// （要在 tokio 运行时里）。
+    pub fn udp_to(&self, to: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = udp_bind(to.is_ipv6())?;
+        self.protect(SockRef::from(&socket), Some(to))?;
+        Ok(socket)
+    }
+
     /// 建一个只和 `server` 通信的 UDP socket。本地端口由系统随机分配。
     pub async fn udp(&self, server: SocketAddr) -> io::Result<UdpSocket> {
-        let socket = udp_bind(server.is_ipv6()).await?;
-        self.protect(SockRef::from(&socket), Some(server))?;
+        let socket = self.udp_to(server)?;
         // connect 之后只会收到这个地址发来的包
         socket.connect(server).await?;
         Ok(socket)
@@ -722,8 +731,10 @@ pub fn configure_tcp(stream: &TcpStream) {
 /// 默认只有 9216 字节（`net.inet.udp.maxdgram`），更大的包 `sendto` 直接报 EMSGSIZE。
 const UDP_SEND_BUFFER: usize = MAX_PACKET;
 
-/// 桌面上 UDP socket 的接收缓冲至少多大：约是 2.5 Gbit/s 下 3 毫秒的包，收包的任务被调度耽搁一下也不丢。
-/// 手机上用系统默认的，不多占内核内存。
+/// 桌面上 UDP socket 的接收缓冲要调到多大：约是 2.5 Gbit/s 下 3 毫秒的包，收包的任务被调度耽搁一下也不丢。
+/// macOS（默认 768 KiB）、Windows 上设得上。Linux 上内核不报错，只把它截到 `net.core.rmem_max`（默认 208 KiB）：
+/// 内核把设的值翻倍，多出的一份留给每个包的记账开销，所以默认配置下读回来是 416 KiB，能放的数据约 208 KiB，
+/// 只有要的五分之一；要更大得调大这个 sysctl。手机上用系统默认的，不多占内核内存。
 #[cfg(desktop)]
 const UDP_RECV_BUFFER: usize = 1 << 20;
 
@@ -762,6 +773,60 @@ pub fn udp_reset(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::ConnectionReset
 }
 
+/// connect 过的 UDP socket 收发时报的这个错，是之前发出的某个包引起的 ICMP 错误：对方端口没开、主机或网络不可达、
+/// 包太大（路径 MTU 变小）、被禁止、参数错误……只说明那个包没送到，socket 还能用。错误挂在 socket 上，
+/// 报在下一次收包或者发包上（发包时这次的包没发出去），报一次就清掉。没 connect 的 socket 只有 Windows 报
+/// （[`udp_reset`]，也算在这里）。只认这些：别的错误可能一直报下去，当成可以忽略的话收包会空转。
+pub fn udp_icmp_error(e: &io::Error) -> bool {
+    use io::ErrorKind::{ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable};
+    matches!(
+        e.kind(),
+        ConnectionRefused | ConnectionReset | HostUnreachable | NetworkUnreachable
+    ) || e.raw_os_error().is_some_and(icmp_errno)
+}
+
+/// [`udp_icmp_error`] 里 `ErrorKind` 分不出来的错误码。
+fn icmp_errno(code: i32) -> bool {
+    #[cfg(unix)]
+    {
+        // Linux：主机被隔离
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if code == libc::ENONET {
+            return true;
+        }
+        // 主机不在、包太大、被禁止（Linux 的 IPv6；EPERM 不算，它可能是一直有的限制）、参数错误、协议不可达
+        matches!(
+            code,
+            libc::EHOSTDOWN | libc::EMSGSIZE | libc::EACCES | libc::EPROTO | libc::ENOPROTOOPT
+        )
+    }
+    // WSAENETRESET：TTL 过期
+    #[cfg(windows)]
+    {
+        code == 10052
+    }
+}
+
+/// 断开 connect 过的 UDP socket（`ipv6`：是 IPv6 的 socket），之后又能发往、收到这种协议的任何地址。
+/// 写法是 connect 到地址族为 AF_UNSPEC 的地址（Apple 上这时会报错，但已经断开了，所以不看结果），
+/// Windows 上是 connect 到全零的地址。Linux 上断开会放掉系统分配的本地端口（之后的包从新分配的端口发出），
+/// 还会清掉 SO_BINDTODEVICE；保护 socket（[`Protect`]）在 Linux 上用的是 SO_MARK，不受影响。
+pub fn udp_disconnect(socket: &UdpSocket, ipv6: bool) {
+    #[cfg(unix)]
+    let unspecified = {
+        let _ = ipv6;
+        let len = size_of::<libc::sockaddr>() as socket2::socklen_t;
+        // SAFETY: 全零的存储就是地址族为 AF_UNSPEC 的地址，长度没超出存储
+        unsafe { socket2::SockAddr::new(socket2::SockAddrStorage::zeroed(), len) }
+    };
+    #[cfg(windows)]
+    let unspecified = socket2::SockAddr::from(match ipv6 {
+        true => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        false => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+    });
+    let _ = SockRef::from(socket).connect(&unspecified);
+}
+
 fn udp_dual_stack() -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_only_v6(false)?;
@@ -772,13 +837,15 @@ fn udp_dual_stack() -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
-async fn udp_bind(ipv6: bool) -> io::Result<UdpSocket> {
+fn udp_bind(ipv6: bool) -> io::Result<UdpSocket> {
     let local: SocketAddr = if ipv6 {
         (Ipv6Addr::UNSPECIFIED, 0).into()
     } else {
         (Ipv4Addr::UNSPECIFIED, 0).into()
     };
-    let socket = UdpSocket::bind(local).await?;
+    let socket = std::net::UdpSocket::bind(local)?;
+    socket.set_nonblocking(true)?;
+    let socket = UdpSocket::from_std(socket)?;
     configure_udp(&socket);
     Ok(socket)
 }
@@ -902,6 +969,59 @@ mod tests {
             for _ in 0..2 {
                 let (n, _) = peer.recv_from(&mut buf).await.unwrap();
                 assert!(buf[..n] == data[..], "收到 {n} 字节");
+            }
+        }
+    }
+
+    /// 断开 connect 过的 UDP socket 之后，它又能发往、收到任何地址，也能再 connect。
+    /// Linux 上断开会换本地端口，所以先发包，对方回到它看到的地址。
+    #[tokio::test]
+    async fn udp_disconnect_dissolves() {
+        let (a, b) = (
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        );
+        let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        let socket = Dialer::default().udp(a_addr).await.unwrap();
+        udp_disconnect(&socket, false);
+        assert_eq!(
+            socket.peer_addr().unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        udp_send_now(&socket, b"x", Some(b_addr)).unwrap();
+        let mut buf = [0u8; 4];
+        let (_, seen) = b.recv_from(&mut buf).await.unwrap();
+        b.send_to(b"y", seen).await.unwrap();
+        let (_, from) = socket.recv_from(&mut buf).await.unwrap();
+        assert_eq!(from, b_addr);
+        socket.connect(a_addr).await.unwrap();
+        udp_send_now(&socket, b"z", None).unwrap();
+        assert_eq!(a.recv(&mut buf).await.unwrap(), 1);
+    }
+
+    /// 认得出之前的包引起的 ICMP 错误；别的错误（可能一直报下去）不认。
+    #[test]
+    fn icmp_errors() {
+        use io::ErrorKind::*;
+        for kind in [
+            ConnectionRefused,
+            ConnectionReset,
+            HostUnreachable,
+            NetworkUnreachable,
+        ] {
+            assert!(udp_icmp_error(&kind.into()), "{kind:?}");
+        }
+        for kind in [WouldBlock, NotConnected, PermissionDenied, Other] {
+            assert!(!udp_icmp_error(&kind.into()), "{kind:?}");
+        }
+        #[cfg(unix)]
+        {
+            let code = |c| io::Error::from_raw_os_error(c);
+            for c in [libc::EMSGSIZE, libc::EHOSTDOWN, libc::EACCES, libc::EPROTO] {
+                assert!(udp_icmp_error(&code(c)), "{c}");
+            }
+            for c in [libc::EPERM, libc::ENOBUFS, libc::EBADF, libc::ENOTCONN] {
+                assert!(!udp_icmp_error(&code(c)), "{c}");
             }
         }
     }

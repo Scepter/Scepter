@@ -125,6 +125,48 @@ route:
     assert_eq!(&buf[..n], b"over udp");
 }
 
+/// 端口转发的 flow（目标被 override 改写过）独占一个通道，上面的回包都当成入站地址发来的交给客户端。
+/// 所以通道只收后端发来的包：别人往通道的外部端口发的包不能冒充后端的回包。
+#[tokio::test]
+async fn forward_ignores_other_senders() {
+    let dns = server(fake_dns).await;
+    // 同一个端口号的 TCP 也占着：free_port 只避开 TCP 占着的端口
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = UdpSocket::bind(reserved.local_addr().unwrap())
+        .await
+        .unwrap();
+    let port = free_port().await;
+    let text = format!(
+        "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
+inbounds: [{{ tag: fwd-in, type: direct, listen: '127.0.0.1:{port}' }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route:
+  rules: [{{ match: {{ inbound: fwd-in }}, action: {{ type: route, outbound: direct, override: '{}' }} }}]
+  final: direct",
+        backend.local_addr().unwrap()
+    );
+    let _instance = start(&text).await;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"hello", ("127.0.0.1", port)).await.unwrap();
+    let mut buf = [0u8; 16];
+    let (n, outer) = tokio::time::timeout(TIMEOUT, backend.recv_from(&mut buf))
+        .await
+        .expect("后端没收到转发的包")
+        .unwrap();
+    assert_eq!(&buf[..n], b"hello");
+    // 别人先往通道的外部端口发，后端后回
+    let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    stranger.send_to(b"spoof", outer).await.unwrap();
+    backend.send_to(b"reply", outer).await.unwrap();
+    let (n, from) = tokio::time::timeout(TIMEOUT, client.recv_from(&mut buf))
+        .await
+        .expect("等回包超时")
+        .unwrap();
+    assert_eq!(from.port(), port, "回包从入站端口发回");
+    assert_eq!(&buf[..n], b"reply");
+}
+
 /// 只写 override 的规则改写目标后继续匹配：后面的 `port: 53` 规则看到的是新目标，把它劫持成 DNS。
 /// 先改写再劫持，就是这样拆成两条写。
 #[tokio::test]
