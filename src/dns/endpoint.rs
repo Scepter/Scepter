@@ -23,11 +23,6 @@ impl Scheme {
             Scheme::Https => 443,
         }
     }
-
-    /// 要不要 TLS（能不能写 `tls` 设置）。
-    pub fn encrypted(self) -> bool {
-        matches!(self, Scheme::Tls | Scheme::Https)
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -1401,35 +1401,8 @@ fn upstream(
 ) -> anyhow::Result<Kind> {
     let addr = endpoint.addr;
     let stream = |protocol| stream::Upstream::new(addr, dialer.clone(), protocol);
-    if config.is_some() && !endpoint.scheme.encrypted() {
-        bail!("只有 tls://、https:// 能写 tls");
-    }
-    let default = TlsConfig::default();
-    let scheme = match endpoint.scheme {
-        Scheme::Https => "https",
-        _ => "tls",
-    };
-    // 明文的上游不会走到用 trust 的分支，按 tls:// 检查默认设置也不会出错
-    let settings = tls_config::settings(config.unwrap_or(&default), Scene::Dns { scheme })
-        .context("tls")?
-        .expect("加密 DNS 的 TLS 不能关");
-    // 不写 server-name 时按 IP 校验证书、不发 SNI
-    let name = match settings.server_name {
-        Some(name) => name.to_owned(),
-        None => addr.ip().to_string(),
-    };
-    let trust = settings.trust;
-    let connector = |alpn: &str, http1_only| {
-        tls::Connector::new(
-            trust,
-            &name,
-            &[alpn.to_owned()],
-            http1_only,
-            tls::Fingerprint::Default,
-        )
-        .context("tls")
-    };
-    Ok(match endpoint.scheme {
+    let kind = match endpoint.scheme {
+        Scheme::Udp | Scheme::Tcp if config.is_some() => bail!("只有 tls://、https:// 能写 tls"),
         Scheme::Udp => Kind::Udp {
             addr,
             dialer: dialer.clone(),
@@ -1439,34 +1412,55 @@ fn upstream(
             upstream: stream(stream::Protocol::Tcp),
             encrypted: false,
         },
-        // RFC 7858 3.2 没有规定 ALPN，"dot" 是 IANA 登记的；服务器不选也行
-        Scheme::Tls => Kind::Stream {
-            upstream: stream(stream::Protocol::Tls(connector("dot", false)?)),
+        Scheme::Tls | Scheme::Https => Kind::Stream {
+            upstream: stream(encrypted(endpoint, config)?),
             encrypted: true,
         },
-        Scheme::Https => {
-            // Host 头：和 SNI 同一个名字（IPv6 加方括号），端口不是 443 时带上
-            let name = name.trim_end_matches('.');
-            let mut host = match name.parse::<IpAddr>() {
-                Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
-                _ => name.to_owned(),
-            };
-            if addr.port() != 443 {
-                host = format!("{host}:{}", addr.port());
-            }
-            let target = https::Target {
-                host,
-                path: endpoint.path.clone(),
-            };
-            Kind::Stream {
-                upstream: stream(stream::Protocol::Https(
-                    connector("http/1.1", true)?,
-                    target,
-                )),
-                encrypted: true,
-            }
-        }
-    })
+    };
+    Ok(kind)
+}
+
+/// `tls://`、`https://` 的协议：按 `tls` 设置（没写用默认的）建 TLS 连接器，DoH 再加上 Host 头和路径。
+fn encrypted(endpoint: &Endpoint, config: Option<&TlsConfig>) -> anyhow::Result<stream::Protocol> {
+    let addr = endpoint.addr;
+    let https = endpoint.scheme == Scheme::Https;
+    let default = TlsConfig::default();
+    let scheme = if https { "https" } else { "tls" };
+    let settings = tls_config::settings(config.unwrap_or(&default), Scene::Dns { scheme })
+        .context("tls")?
+        .expect("加密 DNS 的 TLS 不能关");
+    // 不写 server-name 时按 IP 校验证书、不发 SNI
+    let name = match settings.server_name {
+        Some(name) => name.to_owned(),
+        None => addr.ip().to_string(),
+    };
+    // RFC 7858 3.2 没有规定 ALPN，"dot" 是 IANA 登记的，服务器不选也行；DoH 只用 HTTP/1.1
+    let alpn = if https { "http/1.1" } else { "dot" };
+    let connector = tls::Connector::new(
+        settings.trust,
+        &name,
+        &[alpn.to_owned()],
+        https,
+        tls::Fingerprint::Default,
+    )
+    .context("tls")?;
+    if !https {
+        return Ok(stream::Protocol::Tls(connector));
+    }
+    // Host 头：和 SNI 同一个名字（IPv6 加方括号），端口不是 443 时带上
+    let name = name.trim_end_matches('.');
+    let mut host = match name.parse::<IpAddr>() {
+        Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
+        _ => name.to_owned(),
+    };
+    if addr.port() != 443 {
+        host = format!("{host}:{}", addr.port());
+    }
+    let target = https::Target {
+        host,
+        path: endpoint.path.clone(),
+    };
+    Ok(stream::Protocol::Https(connector, target))
 }
 
 fn find(servers: &HashMap<String, Arc<Server>>, tag: &str) -> anyhow::Result<Arc<Server>> {
