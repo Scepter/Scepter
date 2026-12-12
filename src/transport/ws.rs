@@ -3,9 +3,12 @@
 //! 不用 tungstenite：它按消息收发（每个消息一个 `Vec`，默认每连接预分配 128 KiB 读缓冲），还要再包一层
 //! 才能当流用；我们只需要"一端写进去的字节，另一端按顺序读出来"，帧边界没有意义。
 //!
-//! - 写：每次 `poll_write` 编成一个二进制帧（客户端发的帧必须加掩码），帧进了内部缓冲就返回字节数，
-//!   下一次写之前先把它发完：同一条流继续被驱动时，接受过的字节不会重复编码，也不会丢。
-//!   之后底层写失败由下一次 write / flush 报告。取消或底层出错时线上仍可能留下半个帧，这条流就不能再用了。
+//! - 写：写进来的数据编成二进制帧（客户端发的帧必须加掩码）放进内部缓冲就返回字节数。帧按满帧切
+//!   （见 [`MAX_FRAME_PAYLOAD`]，一帧正好一条 TLS 记录），不满一帧的尾巴先不封口，之后的写把它补满，
+//!   flush、shutdown 时才封口：大量传输时不会每次写都多出一个小帧、一条小记录。封好的帧在下一次写之前、
+//!   或者 flush 时发出去，发完才接新的：同一条流继续被驱动时，接受过的字节不会重复编码，也不会丢。
+//!   所以写完要 flush 才保证发出（转发方读到要等时都会 flush）。之后底层写失败由下一次 write / flush 报告。
+//!   取消或底层出错时线上仍可能留下半个帧，这条流就不能再用了。
 //! - 读：二进制帧和它的续帧的载荷按顺序原样交出，不按消息聚合，载荷直接读进调用方的缓冲；
 //!   ping 回 pong（发完还 flush 底层，TLS 这类有缓冲的流不 flush 就不会发出去）；收到 close 回一个 close，
 //!   之后读是 EOF、写报错。帧之间底层 EOF 也当成 EOF（有的服务器不发 close 直接断），帧中间是错误。
@@ -18,6 +21,7 @@
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -30,11 +34,13 @@ use tokio::time::{Instant, Sleep};
 
 /// 握手的响应头最长多少字节。
 const MAX_RESPONSE_HEAD: usize = 8 * 1024;
-/// 一个帧最多带多少数据。更长的写入分成几次（`poll_write` 返回实际写了多少）。
-/// 整个帧（2 字节头、2 字节长度、4 字节掩码，加载荷）正好是一条 TLS 记录的上限 16 KiB：TLS 每条记录写一次底层，
-/// 载荷取满 16 KiB 的话每帧多出一条 8 字节的记录、多一次系统调用，8 流上传时 `sendto` 次数翻倍。
+/// 一个帧最多带多少数据。整个帧（2 字节头、2 字节长度、4 字节掩码，加载荷）正好是一条 TLS 记录的上限 16 KiB：
+/// TLS 按 16 KiB 切记录，帧再长一点就多出一条小记录，多封一次、多一次写底层。
 const MAX_FRAME_PAYLOAD: usize = 16 * 1024 - 8;
-/// 一次 `poll_write` 最多接受多少字节（编成几个帧一起发）。
+/// 数据帧的帧头有多长（载荷 126 字节以上，长度占 2 字节）。没封口的帧先按这么长留位置。
+const FRAME_HEAD: usize = 8;
+/// 写缓冲最多攒多少载荷（没封口的帧加上这次写的），多的 `poll_write` 不接（返回实际接了多少）。
+/// 四个满帧：底层是 TLS 时正好是写合并（tls.rs）一次发出去的四条记录。
 const WRITE_BATCH: usize = 4 * MAX_FRAME_PAYLOAD;
 /// 控制帧（ping、pong、close）的载荷最长 125 字节（RFC 6455 5.5）。
 const MAX_CONTROL_PAYLOAD: usize = 125;
@@ -42,7 +48,8 @@ const MAX_CONTROL_PAYLOAD: usize = 125;
 const READ_CHUNK: usize = 1024;
 /// 本地关闭时 close 帧的状态码：1000，正常关闭。
 const CLOSE_NORMAL: [u8; 2] = 1000u16.to_be_bytes();
-/// 写缓冲发完后最多留多少容量，大的写过后缩回来：UDP 通道很多时每个都留 16 KiB 太多。
+/// flush 发完后写缓冲最多留多少容量：交互式的小写入不用每次分配；大的还掉（空闲的连接、很多 UDP 通道不白占），
+/// 下一批一次分配到位，不逐帧翻倍。大量传输时转发方读不到新数据才 flush，期间缓冲一直复用。
 const KEEP_WRITE_CAPACITY: usize = 4 * 1024;
 
 const OP_CONTINUATION: u8 = 0x0;
@@ -171,22 +178,7 @@ pub async fn connect_early<S: AsyncRead + AsyncWrite + Unpin>(
     check_response(&buf[..end], &key, protocol)?;
     buf.drain(..end);
     buf.shrink_to(READ_CHUNK);
-    Ok(WsStream {
-        inner: stream,
-        random,
-        read: ReadState::Header,
-        rbuf: buf,
-        rpos: 0,
-        fragmented: false,
-        eof: false,
-        wbuf: Vec::new(),
-        wpos: 0,
-        flush_control: false,
-        pong: None,
-        close: Close::Open,
-        write_error: None,
-        closing: false,
-    })
+    Ok(WsStream::established(stream, random, buf))
 }
 
 /// 检查响应（RFC 6455 4.1）：`HTTP/1.1 101`，`Upgrade: websocket`，`Connection` 里有 `Upgrade`，
@@ -280,9 +272,13 @@ pub struct WsStream<S> {
     fragmented: bool,
     /// 读方向结束了（收到 close，或者在帧之间底层 EOF），之后读都返回 EOF。
     eof: bool,
-    /// 编好、还没发完的帧（`wpos` 之前的已经发出）。
+    /// 写缓冲：`wbuf[wpos..wend]` 是封好、还没发出去的帧（`wpos` 之前的已经发出）；`wend` 之后是还没封口的
+    /// 数据帧（有 `open` 时）：前 [`FRAME_HEAD`] 个字节留给帧头，后面是已经加了掩码的载荷。
     wbuf: Vec<u8>,
     wpos: usize,
+    wend: usize,
+    /// 没封口的数据帧的掩码，None 是没有这样的帧。
+    open: Option<[u8; 4]>,
     /// 写缓冲里有控制帧（pong、close）：发完后还要 flush 底层，否则可能留在 TLS 的缓冲里。
     flush_control: bool,
     /// 要回的 pong 的载荷，写缓冲空了就编进去。只回最新的一个（RFC 6455 5.5.3 允许）。
@@ -359,24 +355,57 @@ fn parse_head(buf: &[u8]) -> io::Result<Option<FrameHead>> {
     }))
 }
 
-/// 给 `data` 加掩码（从掩码的第 0 个字节开始）。按 8 字节一组异或：逐字节做每 GB 要 0.24 秒 CPU，
+/// 把 `data` 加上掩码（从掩码的第 0 个字节开始）追加到 `buf` 后面：复制和异或一遍做完，直接写进还没用的容量，
+/// 不先复制再原地异或（那样数据要多读写一遍，也不先清零）。按 8 字节一组异或：逐字节做每 GB 要 0.24 秒 CPU，
 /// 按组做快约 30 倍（编译器能向量化）。
-fn apply_mask(data: &mut [u8], mask: [u8; 4]) {
+fn extend_masked(buf: &mut Vec<u8>, data: &[u8], mask: [u8; 4]) {
+    buf.reserve(data.len());
     let wide = u64::from_ne_bytes([
         mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
     ]);
-    let (chunks, rest) = data.as_chunks_mut::<8>();
-    for chunk in chunks {
-        *chunk = (u64::from_ne_bytes(*chunk) ^ wide).to_ne_bytes();
+    let spare = &mut buf.spare_capacity_mut()[..data.len()];
+    let (dst, dst_rest) = spare.as_chunks_mut::<8>();
+    let (src, src_rest) = data.as_chunks::<8>();
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = (u64::from_ne_bytes(*s) ^ wide)
+            .to_ne_bytes()
+            .map(MaybeUninit::new);
     }
     // 整组的长度是 4 的倍数，剩下的仍从掩码的第 0 个字节开始
-    for (byte, m) in rest.iter_mut().zip(mask.iter().cycle()) {
-        *byte ^= m;
+    for ((d, s), m) in dst_rest.iter_mut().zip(src_rest).zip(mask.iter().cycle()) {
+        d.write(s ^ m);
     }
+    let len = buf.len() + data.len();
+    // SAFETY: 上面两个循环把 spare 的前 data.len() 个字节都写过了
+    unsafe { buf.set_len(len) };
 }
 
 fn broken(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, what.to_string())
+}
+
+impl<S> WsStream<S> {
+    /// 握完手的流。`rbuf` 是读响应头时多读的字节。
+    fn established(inner: S, random: Random, rbuf: Vec<u8>) -> Self {
+        WsStream {
+            inner,
+            random,
+            read: ReadState::Header,
+            rbuf,
+            rpos: 0,
+            fragmented: false,
+            eof: false,
+            wbuf: Vec::new(),
+            wpos: 0,
+            wend: 0,
+            open: None,
+            flush_control: false,
+            pong: None,
+            close: Close::Open,
+            write_error: None,
+            closing: false,
+        }
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
@@ -396,7 +425,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         Poll::Ready(Ok(n > 0))
     }
 
-    /// 把写缓冲里的帧发完；缓冲空了就编要回的控制帧接着发。发过控制帧的话最后 flush 底层。
+    /// 把封好的帧发完；发完了再编要回的控制帧接着发，发过控制帧的话最后 flush 底层。没封口的帧不发
+    /// （等补满或者 flush），除非要回控制帧：控制帧排在已经接受的数据后面，那时先把它封上。
     /// 出错时记进 `write_error`：不管是写、flush 还是读的时候顺带发（pong、close）出的错，
     /// 之后的写和 flush 都报它，读的时候也不再往底层写。
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -409,62 +439,124 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
 
     fn poll_drain_inner(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
-            if self.wpos == self.wbuf.len() {
-                self.wbuf.clear();
+            if self.wpos < self.wend {
+                let sealed = &self.wbuf[self.wpos..self.wend];
+                let n = ready!(Pin::new(&mut self.inner).poll_write(cx, sealed))?;
+                if n == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                self.wpos += n;
+                continue;
+            }
+            // 封好的都发完了：腾掉发出去的，剩下没封口的帧（最多一帧）挪到开头
+            if self.wpos > 0 {
+                self.wbuf.drain(..self.wpos);
                 self.wpos = 0;
-                if self.wbuf.capacity() > KEEP_WRITE_CAPACITY {
-                    self.wbuf.shrink_to(KEEP_WRITE_CAPACITY);
-                }
-                // close 优先：回了 close 之后什么都不再发
-                if let Close::Reply(payload) = &self.close {
-                    let payload = payload.clone();
-                    self.encode(OP_CLOSE, &payload)?;
-                    self.close = Close::Sent;
-                    self.pong = None;
-                    self.flush_control = true;
-                    continue;
-                }
-                if let Some(payload) = self.pong.take() {
-                    self.encode(OP_PONG, &payload)?;
-                    self.flush_control = true;
-                    continue;
-                }
-                if self.flush_control {
-                    ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
-                    self.flush_control = false;
-                }
-                return Poll::Ready(Ok(()));
+                self.wend = 0;
             }
-            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.wbuf[self.wpos..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            let control = matches!(self.close, Close::Reply(_)) || self.pong.is_some();
+            if control && self.open.is_some() {
+                self.seal();
+                continue;
             }
-            self.wpos += n;
+            // close 优先：回了 close 之后什么都不再发
+            if let Close::Reply(payload) = &self.close {
+                let payload = payload.clone();
+                self.encode_control(OP_CLOSE, &payload)?;
+                self.close = Close::Sent;
+                self.pong = None;
+                self.flush_control = true;
+                continue;
+            }
+            if let Some(payload) = self.pong.take() {
+                self.encode_control(OP_PONG, &payload)?;
+                self.flush_control = true;
+                continue;
+            }
+            if self.flush_control {
+                ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+                self.flush_control = false;
+            }
+            return Poll::Ready(Ok(()));
         }
     }
 
-    /// 编一个帧追加到写缓冲（加掩码）。
-    fn encode(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
-        let mut mask = [0u8; 4];
-        self.random.fill(&mut mask)?;
-        let buf = &mut self.wbuf;
-        buf.reserve(14 + payload.len());
-        buf.push(0x80 | opcode);
-        match payload.len() {
-            n if n < 126 => buf.push(0x80 | n as u8),
-            n if n <= usize::from(u16::MAX) => {
-                buf.push(0x80 | 126);
-                buf.extend_from_slice(&(n as u16).to_be_bytes());
-            }
-            n => {
-                buf.push(0x80 | 127);
-                buf.extend_from_slice(&(n as u64).to_be_bytes());
+    /// 没封口的帧里已经有多少载荷。
+    fn open_len(&self) -> usize {
+        match self.open {
+            Some(_) => self.wbuf.len() - self.wend - FRAME_HEAD,
+            None => 0,
+        }
+    }
+
+    /// 把 `data` 编进数据帧：先补没封口的帧，满一帧就封口，剩下的开新帧接着放；最后不满一帧的留着不封口。
+    /// `data` 加上没封口的帧里已有的不超过 [`WRITE_BATCH`]。
+    fn append(&mut self, mut data: &[u8]) -> io::Result<()> {
+        let frames = (self.open_len() + data.len()).div_ceil(MAX_FRAME_PAYLOAD)
+            - usize::from(self.open.is_some());
+        // 新帧的掩码先取好：取不到（随机数出错）时缓冲还没动过，这次一个字节都不算接受
+        let mut masks = [0u8; 4 * (WRITE_BATCH / MAX_FRAME_PAYLOAD)];
+        let masks = &mut masks[..4 * frames];
+        self.random.fill(masks)?;
+        let mut masks = masks.as_chunks::<4>().0.iter();
+        // 一次留够：每个新帧还要帧头
+        self.wbuf.reserve(data.len() + frames * FRAME_HEAD);
+        while !data.is_empty() {
+            let mask = match self.open {
+                Some(mask) => mask,
+                None => {
+                    let mask = *masks.next().expect("按帧数取好了");
+                    self.wbuf.extend_from_slice(&[0; FRAME_HEAD]);
+                    self.open = Some(mask);
+                    mask
+                }
+            };
+            let filled = self.open_len();
+            let n = data.len().min(MAX_FRAME_PAYLOAD - filled);
+            // 接着加掩码：载荷的第 i 个字节异或掩码的第 i % 4 个
+            let mut phased = mask;
+            phased.rotate_left(filled % 4);
+            extend_masked(&mut self.wbuf, &data[..n], phased);
+            data = &data[n..];
+            if filled + n == MAX_FRAME_PAYLOAD {
+                self.seal();
             }
         }
-        buf.extend_from_slice(&mask);
-        let start = buf.len();
-        buf.extend_from_slice(payload);
-        apply_mask(&mut buf[start..], mask);
+        Ok(())
+    }
+
+    /// 给没封口的帧写上帧头，它就可以发了。载荷不到 126 字节时帧头只有 6 字节（RFC 6455 5.2：长度要用最短的写法），
+    /// 载荷往前挪 2 字节。
+    fn seal(&mut self) {
+        let Some([m0, m1, m2, m3]) = self.open.take() else {
+            return;
+        };
+        let start = self.wend;
+        let len = self.wbuf.len() - start - FRAME_HEAD;
+        if len < 126 {
+            self.wbuf.copy_within(start + FRAME_HEAD.., start + 6);
+            self.wbuf.truncate(self.wbuf.len() - 2);
+            let head = [0x80 | OP_BINARY, 0x80 | len as u8, m0, m1, m2, m3];
+            self.wbuf[start..start + 6].copy_from_slice(&head);
+        } else {
+            // 一帧最多 MAX_FRAME_PAYLOAD，两个字节的长度放得下
+            let [l0, l1] = (len as u16).to_be_bytes();
+            let head = [0x80 | OP_BINARY, 0x80 | 126, l0, l1, m0, m1, m2, m3];
+            self.wbuf[start..start + FRAME_HEAD].copy_from_slice(&head);
+        }
+        self.wend = self.wbuf.len();
+    }
+
+    /// 编一个控制帧（载荷最多 125 字节）追加到写缓冲。只在没有没封口的帧时调。
+    fn encode_control(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
+        let mut mask = [0u8; 4];
+        self.random.fill(&mut mask)?;
+        self.wbuf.reserve(6 + payload.len());
+        self.wbuf
+            .extend_from_slice(&[0x80 | opcode, 0x80 | payload.len() as u8]);
+        self.wbuf.extend_from_slice(&mask);
+        extend_masked(&mut self.wbuf, payload, mask);
+        self.wend = self.wbuf.len();
         Ok(())
     }
 
@@ -531,14 +623,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
     ) -> Poll<io::Result<()>> {
         let this = self;
         loop {
-            // 顺手发出要回的 pong、close。发不出去（底层写满）不影响读，等下次；
-            // 出错的话写方向坏了（记进 write_error，之后的写也报它），读也没必要继续
+            // 顺手发出要回的 pong、close 和封好的帧（没封口的不发，等写或 flush）。发不出去（底层写满）不影响读，
+            // 等下次；出错的话写方向坏了（记进 write_error，之后的写也报它），读也没必要继续
             // 写方向已经报过错（write_error），就不再往下写了，只读
             if this.write_error.is_none()
                 && (this.pong.is_some()
                     || matches!(this.close, Close::Reply(_))
                     || this.flush_control
-                    || this.wpos < this.wbuf.len())
+                    || this.wpos < this.wend)
                 && let Poll::Ready(Err(e)) = this.poll_drain(cx)
             {
                 return Poll::Ready(Err(e));
@@ -548,7 +640,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                 // 本地客户端又不写也不关时，就再没人来推进它，回的 close 一直留在缓冲里
                 let replying = matches!(this.close, Close::Reply(_))
                     || this.flush_control
-                    || this.wpos < this.wbuf.len();
+                    || this.wpos < this.wend;
                 if replying && this.write_error.is_none() {
                     return Poll::Pending;
                 }
@@ -656,26 +748,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         this.check_write()?;
-        // 上一个帧发完了才接新的
+        // 之前封好的帧先发出去，发完才接新的：写缓冲最多攒一批（背压），接受过的字节不会重复编码
         ready!(this.poll_drain(cx))?;
-        // 发上一个帧期间可能处理了对方的 close
+        // 发的时候可能处理了对方的 close
         this.check_write()?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        // 一次编几个帧（最多 WRITE_BATCH 字节）：底层是 TLS 时几条记录一起写（tls.rs 的写合并），少几次系统调用
-        let n = buf.len().min(WRITE_BATCH);
-        let before = this.wbuf.len();
-        for chunk in buf[..n].chunks(MAX_FRAME_PAYLOAD) {
-            // 编到一半出错（取掩码的随机数失败）：这次一个字节都不算接受，编好的几帧也撤掉
-            if let Err(e) = this.encode(OP_BINARY, chunk) {
-                this.wbuf.truncate(before);
-                return Poll::Ready(Err(e));
-            }
-        }
-        // 先试着发一下，发不完留在缓冲里，下次写或 flush 时接着发。这 n 个字节已经接受了，
-        // 这里出错也返回 Ok(n)，错误（已经记在 write_error 里）留给下一次 write / flush，免得调用方重试时发两遍
-        let _ = this.poll_drain(cx);
+        // 没封口的帧加上这次的最多一批。大量传输时一次写正好攒满几个整帧，下一次写之前整批发出去
+        // （底层是 TLS 时几条记录一次写出，见 tls.rs 的写合并），不满一帧的尾巴留给后面的写补满
+        let n = buf.len().min(WRITE_BATCH - this.open_len());
+        this.append(&buf[..n])?;
         Poll::Ready(Ok(n))
     }
 
@@ -684,7 +767,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         if let Some((kind, msg)) = &this.write_error {
             return Poll::Ready(Err(io::Error::new(*kind, msg.clone())));
         }
+        // 不满一帧的也封口：写过的都要发出去
+        this.seal();
         ready!(this.poll_drain(cx))?;
+        // 这一批发完了，大的写缓冲还掉（见 KEEP_WRITE_CAPACITY）
+        if this.wbuf.capacity() > KEEP_WRITE_CAPACITY {
+            this.wbuf = Vec::new();
+        }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -1009,21 +1098,167 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
 
+    /// 加（去）掩码，逐字节照 RFC 6455 5.3 的写法，不和实现共用代码。
+    fn unmask(data: &[u8], mask: [u8; 4]) -> Vec<u8> {
+        data.iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i % 4])
+            .collect()
+    }
+
     /// 按组异或和逐字节（RFC 6455 5.3 的写法）结果一样，各种长度（含不满一组的尾巴）都对。
     #[test]
     fn mask_matches_bytewise() {
         let mask = [0x12, 0x34, 0x56, 0x78];
         for len in 0..40 {
             let data: Vec<u8> = (0..len as u8).map(|i| i.wrapping_mul(37)).collect();
-            let mut fast = data.clone();
-            apply_mask(&mut fast, mask);
-            let slow: Vec<u8> = data
-                .iter()
-                .enumerate()
-                .map(|(i, b)| b ^ mask[i % 4])
-                .collect();
-            assert_eq!(fast, slow, "长度 {len}");
+            // 追加在已有的数据后面（不从缓冲开头写）
+            let mut fast = vec![9u8; 3];
+            extend_masked(&mut fast, &data, mask);
+            assert_eq!(fast[..3], [9; 3]);
+            assert_eq!(fast[3..], unmask(&data, mask), "长度 {len}");
         }
+    }
+
+    /// 底层：记下每次写了什么、flush 了几次；`blocked` 时写不动（Pending）。读一直 Pending。
+    #[derive(Default)]
+    struct Wire {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+        blocked: bool,
+    }
+
+    impl AsyncRead for Wire {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Wire {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.blocked {
+                return Poll::Pending;
+            }
+            self.writes.push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 底层一次写里的帧：（opcode，载荷）。每次写底层的都是整帧。
+    async fn frames_in(write: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut rest = write;
+        let mut frames = Vec::new();
+        while !rest.is_empty() {
+            frames.push(read_frame(&mut rest).await);
+        }
+        frames
+    }
+
+    /// 大量传输（一次写 64 KiB、中间不 flush）：帧都是满的（一帧正好一条 TLS 记录），不会每次写多出一个小帧；
+    /// 只有 flush 时封口的最后一帧不满。每次写底层最多一批四帧，写缓冲不超过一批。数据原样到达。
+    #[tokio::test]
+    async fn frames_stay_full_until_flush() {
+        let mut ws = WsStream::established(Wire::default(), Random::default(), Vec::new());
+        let data: Vec<u8> = (0..10 * 65536u32)
+            .map(|i| (i * 7 + i / 251) as u8)
+            .collect();
+        for chunk in data.chunks(65536) {
+            ws.write_all(chunk).await.unwrap();
+            assert!(ws.wbuf.len() <= 4 * (FRAME_HEAD + MAX_FRAME_PAYLOAD));
+        }
+        ws.flush().await.unwrap();
+        let mut payload = Vec::new();
+        let mut sizes = Vec::new();
+        for write in &ws.inner.writes {
+            let frames = frames_in(write).await;
+            assert!(frames.len() <= 4, "一次写底层 {} 帧", frames.len());
+            for (op, p) in frames {
+                assert_eq!(op, OP_BINARY);
+                sizes.push(p.len());
+                payload.extend(p);
+            }
+        }
+        assert!(payload == data, "数据不一致");
+        let (last, full) = sizes.split_last().unwrap();
+        assert!(full.iter().all(|&n| n == MAX_FRAME_PAYLOAD), "{sizes:?}");
+        assert_eq!(*last, data.len() % MAX_FRAME_PAYLOAD);
+    }
+
+    /// 不满一帧的先不发，flush 时一起发：几次奇数长度的小写入进同一帧，掩码接得上；
+    /// 载荷不到 126 字节时长度用一个字节写（最短的写法）。
+    #[tokio::test]
+    async fn small_writes_go_out_on_flush() {
+        let mut ws = WsStream::established(Wire::default(), Random::default(), Vec::new());
+        let mut sent = Vec::new();
+        for (i, n) in [1usize, 3, 5, 7, 2].into_iter().enumerate() {
+            let part = vec![i as u8 + 1; n];
+            ws.write_all(&part).await.unwrap();
+            sent.extend(part);
+        }
+        assert!(ws.inner.writes.is_empty(), "flush 之前不发");
+        ws.flush().await.unwrap();
+        assert_eq!(ws.inner.writes.len(), 1);
+        let wire = &ws.inner.writes[0];
+        assert_eq!(usize::from(wire[1] & 0x7f), sent.len());
+        assert_eq!(frames_in(wire).await, [(OP_BINARY, sent)]);
+        assert!(ws.inner.flushes > 0, "底层也要 flush");
+    }
+
+    /// 有没封口的数据时要回 pong：数据先封口发出去，pong 排在它后面。
+    #[tokio::test]
+    async fn pong_follows_pending_data() {
+        let mut ws = WsStream::established(Wire::default(), Random::default(), Vec::new());
+        ws.write_all(b"abc").await.unwrap();
+        ws.pong = Some(b"p".to_vec());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut buf = [0u8; 4];
+        let mut read = ReadBuf::new(&mut buf);
+        assert!(Pin::new(&mut ws).poll_read(&mut cx, &mut read).is_pending());
+        let wire = ws.inner.writes.concat();
+        assert_eq!(
+            frames_in(&wire).await,
+            [(OP_BINARY, b"abc".to_vec()), (OP_PONG, b"p".to_vec())]
+        );
+    }
+
+    /// 底层写不动时最多接一批（四个满帧），之后 Pending；flush 发完后大的写缓冲还掉。
+    #[tokio::test]
+    async fn write_buffer_is_bounded_and_released() {
+        let wire = Wire {
+            blocked: true,
+            ..Default::default()
+        };
+        let mut ws = WsStream::established(wire, Random::default(), Vec::new());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let data = vec![5u8; 1 << 20];
+        let mut accepted = 0;
+        while let Poll::Ready(Ok(n)) = Pin::new(&mut ws).poll_write(&mut cx, &data[accepted..]) {
+            accepted += n;
+        }
+        assert_eq!(accepted, WRITE_BATCH);
+        assert_eq!(ws.wbuf.len(), 4 * (FRAME_HEAD + MAX_FRAME_PAYLOAD));
+        ws.inner.blocked = false;
+        ws.flush().await.unwrap();
+        let sent: usize = ws.inner.writes.iter().map(Vec::len).sum();
+        assert_eq!(sent, 4 * (FRAME_HEAD + MAX_FRAME_PAYLOAD));
+        assert!(ws.wbuf.capacity() <= KEEP_WRITE_CAPACITY, "发完不还大缓冲");
     }
 
     /// 随机数不是常量：连续两批不一样，也不全是 0（随机源坏了最先是这个样子）。跨过一次补池。
@@ -1098,8 +1333,7 @@ mod tests {
         r.read_exact(&mut mask).await.unwrap();
         let mut payload = vec![0u8; len as usize];
         r.read_exact(&mut payload).await.unwrap();
-        apply_mask(&mut payload, mask);
-        (head[0] & 0x0f, payload)
+        (head[0] & 0x0f, unmask(&payload, mask))
     }
 
     fn request() -> Request {
