@@ -7,7 +7,7 @@ use anyhow::bail;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
-use super::server::{Server, Via, packet_picked, target_error};
+use super::server::{Via, packet_picked, target_error};
 use super::stack::{Stack, StackConfig};
 use crate::config::{Secret, SocksOutboundConfig};
 use crate::dial::{
@@ -20,7 +20,6 @@ use crate::session::Address;
 /// 上游 socks5 代理（无认证或用户名密码认证；CONNECT 和 UDP ASSOCIATE）。
 /// 控制连接可以套 TLS、传输层，可以经过 detour（docs/design/layers.md）。
 pub struct Socks {
-    server: Server,
     stack: Stack,
     auth: Option<Auth>,
 }
@@ -51,42 +50,26 @@ impl Socks {
             }
             _ => bail!("username 和 password 要一起写"),
         };
-        let server = Server::new(
-            &config.server,
-            config.server_resolver.as_deref(),
-            &config.tag,
-            dns,
-            dialer,
-        )?;
         let stack = Stack::new(
             StackConfig {
+                server: &config.server,
                 tls: config.tls.as_ref(),
                 transport: config.transport.as_ref(),
                 server_resolver: config.server_resolver.as_deref(),
                 node: &config.tag,
             },
-            &server,
             dns,
+            dialer,
         )?;
-        Ok(Socks {
-            server,
-            stack,
-            auth,
-        })
+        Ok(Socks { stack, auth })
     }
 
-    /// 连这个节点要问的 DNS 服务器，见 [`Node::dns_deps`](super::Node::dns_deps)。
-    pub fn dns_deps(&self) -> Vec<(String, String)> {
-        self.server
-            .resolver()
-            .map(|(how, tag)| (how.to_owned(), tag.to_owned()))
-            .into_iter()
-            .chain(self.stack.dns_deps())
-            .collect()
+    pub fn stack(&self) -> &Stack {
+        &self.stack
     }
 
     pub async fn connect(&self, via: Via<'_>, dst: &Address, dns: &Dns) -> io::Result<Stream> {
-        let (mut stream, _) = self.stack.open(&self.server, via, dns, Vec::new()).await?;
+        let (mut stream, _) = self.stack.open(via, dns, Vec::new()).await?;
         handshake(&mut stream, self.auth.as_ref(), socks5::CMD_CONNECT, dst).await?;
         Ok(stream)
     }
@@ -101,7 +84,7 @@ impl Socks {
         dns: &Dns,
         budget: &Budget,
     ) -> io::Result<Packet> {
-        let (mut control, server) = self.stack.open(&self.server, via, dns, Vec::new()).await?;
+        let (mut control, server) = self.stack.open(via, dns, Vec::new()).await?;
         // 我们还不知道自己会从哪个地址发 UDP 包，按 RFC 1928 第 6 节填 0.0.0.0:0
         let unknown = Address::Ip((Ipv4Addr::UNSPECIFIED, 0).into());
         let relay = match handshake(
@@ -130,7 +113,7 @@ impl Socks {
         };
         match via {
             Via::Local => {
-                let socket = Arc::new(self.server.udp(relay).await?);
+                let socket = Arc::new(self.stack.server().udp(relay).await?);
                 let send = SocksSend {
                     socket: socket.clone(),
                     head: Vec::new(),

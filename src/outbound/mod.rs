@@ -161,6 +161,43 @@ pub struct Node {
     detour_target: OnceLock<WeakOutbound>,
 }
 
+/// 节点能向上转发什么、转发时要下一跳（detour）提供什么（docs/design/layers.md 第 4 节）。
+/// 只看本地的实现和配置：服务器那边支不支持要到连上才知道。build 按它检查 detour 链（config/graph.rs）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Carriage {
+    /// 转发 TCP 要下一跳提供什么。每个节点都能转发 TCP。
+    pub tcp: Lower,
+    /// 转发 UDP 要下一跳提供什么；`None` 是不转发 UDP（配置里关掉了）。
+    pub udp: Option<Lower>,
+}
+
+/// 对下一跳的要求：`stream` 要它能转发 TCP（承载流），`packet` 要它能转发 UDP（承载报文）。
+/// 没有 detour 时由本机 socket 提供，两样都有。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lower {
+    pub stream: bool,
+    pub packet: bool,
+}
+
+impl Lower {
+    pub const NONE: Lower = Lower {
+        stream: false,
+        packet: false,
+    };
+    pub const STREAM: Lower = Lower {
+        stream: true,
+        packet: false,
+    };
+    pub const PACKET: Lower = Lower {
+        stream: false,
+        packet: true,
+    };
+    pub const BOTH: Lower = Lower {
+        stream: true,
+        packet: true,
+    };
+}
+
 enum Kind {
     Direct(Direct),
     Socks(Socks),
@@ -294,10 +331,36 @@ impl Node {
     }
 
     /// 有运行状态的话是它（WireGuard 端点另外登记）：随换网 reset、随停止回收。
+    /// 新加有连接、后台任务的协议要在这里登记，所以不用通配。
     pub fn runtime(&self) -> Option<Arc<dyn Runtime>> {
         match &self.kind {
             Kind::Hysteria2(o) => Some(o.clone()),
-            _ => None,
+            Kind::Direct(_) | Kind::Socks(_) | Kind::Trojan(_) | Kind::WireGuard(_) => None,
+        }
+    }
+
+    /// 能转发什么、要下一跳提供什么，见 [`Carriage`]。
+    pub fn carriage(&self) -> Carriage {
+        let (tcp, udp) = match &self.kind {
+            Kind::Direct(_) => (Lower::NONE, Some(Lower::NONE)),
+            // UDP ASSOCIATE：控制连接是流，中继的包是报文
+            Kind::Socks(_) => (Lower::STREAM, Some(Lower::BOTH)),
+            // UDP 也封在流里
+            Kind::Trojan(o) => (Lower::STREAM, o.udp().then_some(Lower::STREAM)),
+            // 都在 QUIC 上，关了 UDP 也一样要报文
+            Kind::Hysteria2(o) => (Lower::PACKET, o.udp().then_some(Lower::PACKET)),
+            Kind::WireGuard(_) => (Lower::PACKET, Some(Lower::PACKET)),
+        };
+        Carriage { tcp, udp }
+    }
+
+    fn check_udp(&self) -> io::Result<()> {
+        match self.carriage().udp {
+            Some(_) => Ok(()),
+            None => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("出站 {} 没有开 UDP", self.tag),
+            )),
         }
     }
 
@@ -335,8 +398,8 @@ impl Node {
     pub fn dns_deps(&self) -> Vec<(String, String)> {
         match &self.kind {
             Kind::Direct(_) => Vec::new(),
-            Kind::Socks(o) => o.dns_deps(),
-            Kind::Trojan(o) => o.dns_deps(),
+            Kind::Socks(o) => o.stack().dns_deps(),
+            Kind::Trojan(o) => o.stack().dns_deps(),
             Kind::Hysteria2(o) => o.dns_deps(),
             Kind::WireGuard(o) => o.dns_deps(),
         }
@@ -354,13 +417,12 @@ impl Node {
         first: &Address,
         budget: &Budget,
     ) -> io::Result<Packet> {
+        // 关掉了 UDP 的节点：DNS 的 detour 直接建通道，不经过 packet_targets，这里也要拒绝
+        self.check_udp()?;
         match &self.kind {
             Kind::Direct(o) => o.connect_packet(to).await,
             Kind::Socks(o) => o.connect_packet(via, dns, budget).await,
-            // 关掉了 UDP 的节点：DNS 的 detour 直接建通道，不经过 packet_targets，这里也要拒绝
-            Kind::Trojan(o) if !o.udp() => Err(udp_disabled(&self.tag)),
             Kind::Trojan(o) => o.connect_packet(via, dns, first, budget).await,
-            Kind::Hysteria2(o) if !o.udp() => Err(udp_disabled(&self.tag)),
             Kind::Hysteria2(o) => o.connect_packet(via, dns, budget).await,
             Kind::WireGuard(o) => o.connect_packet(via, dns).await,
         }
@@ -369,14 +431,12 @@ impl Node {
     /// 一个 UDP flow 的包可以发往哪些地址，按优先顺序，至少一个。direct 要先把域名解析成 IP；
     /// 代理原样把域名交给上游。
     pub async fn packet_targets(&self, dial: Dial<'_>, dns: &Dns) -> io::Result<Vec<Address>> {
+        // 关掉了 UDP 的节点在这里就拒绝，不占通道名额、不握手
+        self.check_udp()?;
         match &self.kind {
             Kind::Direct(o) => o.packet_targets(&self.tag, dial, dns).await,
-            Kind::Socks(_) => Ok(vec![dial.dst.clone()]),
-            // 关掉了 UDP 的节点在这里就拒绝，不占通道名额、不握手
-            Kind::Trojan(o) if !o.udp() => Err(udp_disabled(&self.tag)),
-            Kind::Trojan(_) => Ok(vec![dial.dst.clone()]),
-            Kind::Hysteria2(o) if !o.udp() => Err(udp_disabled(&self.tag)),
-            Kind::Hysteria2(_) => Ok(vec![dial.dst.clone()]),
+            // 代理原样把域名交给上游
+            Kind::Socks(_) | Kind::Trojan(_) | Kind::Hysteria2(_) => Ok(vec![dial.dst.clone()]),
             Kind::WireGuard(o) => {
                 let ip = o.resolve_target(dial, dns, None).await?;
                 Ok(vec![Address::from_ip(ip, dial.dst.port())])
@@ -411,8 +471,4 @@ impl Picked {
             .connect_packet(self.via(), dns, to, first, budget)
             .await
     }
-}
-
-fn udp_disabled(tag: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, format!("出站 {tag} 没有开 UDP"))
 }

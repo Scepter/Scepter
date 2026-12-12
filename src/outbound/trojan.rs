@@ -14,7 +14,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::io::poll_read_buf;
 
-use super::server::{Server, Via};
+use super::server::Via;
 use super::stack::{Stack, StackConfig};
 use crate::config::TrojanOutboundConfig;
 use crate::dial::{Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Stream};
@@ -23,7 +23,6 @@ use crate::protocol::trojan::{self, KEY_LEN, UdpHead};
 use crate::session::Address;
 
 pub struct Trojan {
-    server: Server,
     /// 密码算出的 key，不留明文。
     key: [u8; KEY_LEN],
     udp: bool,
@@ -31,40 +30,22 @@ pub struct Trojan {
 }
 
 impl Trojan {
-    /// 连这个节点要问的 DNS 服务器和它是怎么来的：`server` 是域名时解析它的，要从 DNS 查 ECH 时查 ECH 的。
-    /// 见 [`Node::dns_deps`](super::Node::dns_deps)。
-    pub fn dns_deps(&self) -> Vec<(String, String)> {
-        self.server
-            .resolver()
-            .map(|(how, tag)| (how.to_owned(), tag.to_owned()))
-            .into_iter()
-            .chain(self.stack.dns_deps())
-            .collect()
-    }
-
     pub fn new(config: &TrojanOutboundConfig, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
         if config.password.expose().is_empty() {
             bail!("password 不能为空");
         }
-        let server = Server::new(
-            &config.server,
-            config.server_resolver.as_deref(),
-            &config.tag,
-            dns,
-            dialer,
-        )?;
         let stack = Stack::new(
             StackConfig {
+                server: &config.server,
                 tls: Some(&config.tls),
                 transport: config.transport.as_ref(),
                 server_resolver: config.server_resolver.as_deref(),
                 node: &config.tag,
             },
-            &server,
             dns,
+            dialer,
         )?;
         Ok(Trojan {
-            server,
             key: trojan::key(config.password.expose()),
             udp: config.udp,
             stack,
@@ -75,7 +56,6 @@ impl Trojan {
         self.udp
     }
 
-    #[cfg(test)]
     pub fn stack(&self) -> &Stack {
         &self.stack
     }
@@ -121,7 +101,7 @@ impl Trojan {
     async fn open(&self, via: Via<'_>, dns: &Dns, cmd: u8, dst: &Address) -> io::Result<Stream> {
         let mut header = Vec::with_capacity(trojan::MAX_HEADER);
         trojan::write_header(&mut header, &self.key, cmd, dst)?;
-        let (stream, _) = self.stack.open(&self.server, via, dns, header).await?;
+        let (stream, _) = self.stack.open(via, dns, header).await?;
         Ok(stream)
     }
 }

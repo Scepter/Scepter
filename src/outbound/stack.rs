@@ -1,7 +1,8 @@
-//! 节点的流：连到服务器 →（可选）TLS →（可选）传输层，各个流式代理协议共用，见 docs/design/layers.md 第 2 节。
+//! 流式代理节点的下层：服务器地址 → 连接（本机或经 detour）→（可选）TLS →（可选）传输层，
+//! 各个流式代理协议共用，见 docs/design/layers.md 第 2 节。
 //!
 //! 协议（socks、trojan……）只管自己的握手：拿到 [`Stack::open`] 给的流，写自己的请求头、读应答。
-//! 套不套 TLS、套哪种传输层、经不经过 detour，都和协议无关。
+//! 服务器怎么解析、套不套 TLS、套哪种传输层、经不经过 detour，都和协议无关。
 
 use std::fmt;
 use std::io;
@@ -15,13 +16,14 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::server::{Server, Via};
 use crate::config::{EchConfig, TlsConfig, TransportConfig, WsConfig};
-use crate::dial::Stream;
+use crate::dial::{Dialer, Stream};
 use crate::dns::{Dns, Purpose, Query};
 use crate::transport::tls_config::{self, Scene};
 use crate::transport::{tls, ws};
 
-/// 一个节点的 TLS 和传输层设置，build 时建好。
+/// 一个流式节点的服务器、TLS 和传输层，build 时建好。
 pub struct Stack {
+    server: Server,
     tls: Option<NodeTls>,
     ws: Option<Arc<ws::Request>>,
 }
@@ -49,6 +51,8 @@ enum EchSource {
 
 /// 节点在配置里的设置，建 [`Stack`] 用。
 pub struct StackConfig<'a> {
+    /// `host:port`。
+    pub server: &'a str,
     pub tls: Option<&'a TlsConfig>,
     pub transport: Option<&'a TransportConfig>,
     pub server_resolver: Option<&'a str>,
@@ -57,7 +61,14 @@ pub struct StackConfig<'a> {
 }
 
 impl Stack {
-    pub fn new(config: StackConfig<'_>, server: &Server, dns: &Dns) -> anyhow::Result<Self> {
+    pub fn new(config: StackConfig<'_>, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
+        let server = Server::new(
+            config.server,
+            config.server_resolver,
+            config.node,
+            dns,
+            dialer,
+        )?;
         let has_ws = matches!(config.transport, Some(TransportConfig::Ws(_)));
         let settings = match config.tls {
             None => None,
@@ -80,15 +91,26 @@ impl Stack {
                 Some(node_tls(settings, &server_name, ws.is_some(), &config, dns).context("tls")?)
             }
         };
-        Ok(Stack { tls, ws })
+        Ok(Stack { server, tls, ws })
     }
 
-    /// 连这个节点要额外问的 DNS 服务器：要从 DNS 查 ECH 时查 ECH 的（服务器地址的解析另算，见 [`Server::resolver`]）。
-    pub fn dns_deps(&self) -> Option<(String, String)> {
-        match self.tls.as_ref().and_then(|t| t.ech.as_ref()) {
+    pub fn server(&self) -> &Server {
+        &self.server
+    }
+
+    /// 连这个节点要问的 DNS 服务器：`server` 是域名时解析它的，要从 DNS 查 ECH 时查 ECH 的。
+    /// 见 [`Node::dns_deps`](super::Node::dns_deps)。
+    pub fn dns_deps(&self) -> Vec<(String, String)> {
+        let ech = match self.tls.as_ref().and_then(|t| t.ech.as_ref()) {
             Some(EchSource::Dns { server, how, .. }) => Some((how.clone(), server.tag.clone())),
             _ => None,
-        }
+        };
+        self.server
+            .resolver()
+            .map(|(how, tag)| (how.to_owned(), tag.to_owned()))
+            .into_iter()
+            .chain(ech)
+            .collect()
     }
 
     /// 有 ws 传输层时它的请求设置。
@@ -97,16 +119,16 @@ impl Stack {
         self.ws.as_ref()
     }
 
-    /// 经 `via` 连到 `server`，握完 TLS 和传输层，写出 `prefix`（协议的首段，可以是空的）并 flush，返回之后透传的流
+    /// 经 `via` 连到服务器，握完 TLS 和传输层，写出 `prefix`（协议的首段，可以是空的）并 flush，返回之后透传的流
     /// 和连上的服务器地址。ws early data 时握手推迟到第一次写，`prefix` 和第一段数据一起进 Upgrade 请求
     /// （docs/design/tls.md 第 4 节）。
     pub async fn open(
         &self,
-        server: &Server,
         via: Via<'_>,
         dns: &Dns,
         prefix: Vec<u8>,
     ) -> io::Result<(Stream, SocketAddr)> {
+        let server = &self.server;
         let (lower, addr): (Stream, _) = match &self.tls {
             None => server.connect(via, dns).await?,
             Some(tls) => match &tls.ech {
@@ -760,6 +782,7 @@ route: { final: x }";
         .unwrap();
         let deps = Trojan::new(&config, &dns, &Dialer::default())
             .unwrap()
+            .stack()
             .dns_deps();
         assert_eq!(
             deps,
@@ -904,7 +927,7 @@ route: { final: x }";
         // socks 的动态 ECH 也要算进 DNS 依赖（检查环用）
         let s = socks("tls: { enabled: true, ech: { enabled: true, resolver: d } }").unwrap();
         assert_eq!(
-            s.dns_deps(),
+            s.stack().dns_deps(),
             [
                 ("server-resolver".to_owned(), "d".to_owned()),
                 ("tls.ech.resolver".to_owned(), "d".to_owned())
@@ -946,6 +969,7 @@ route: { final: x }";
             let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&yaml).unwrap();
             Trojan::new(&config, &dns, &Dialer::default())
                 .unwrap()
+                .stack()
                 .dns_deps()
                 .into_iter()
                 .map(|(how, tag)| format!("{how} -> {tag}"))
@@ -972,6 +996,7 @@ route: { final: x }";
         .unwrap();
         let picked: Vec<_> = Trojan::new(&config, &dns, &Dialer::default())
             .unwrap()
+            .stack()
             .dns_deps()
             .into_iter()
             .map(|(how, tag)| format!("{how} -> {tag}"))
