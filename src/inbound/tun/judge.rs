@@ -474,7 +474,7 @@ impl Judge {
                     return Out::Drop;
                 }
                 // 分转换端口、改写 SYN 交给系统栈
-                let Some(port) = side.nat.forward(flow, true) else {
+                let Some(port) = side.nat.allocate(flow) else {
                     drop(handoff);
                     conn.fail(&"转换端口用完了");
                     return Out::Drop;

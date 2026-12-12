@@ -66,24 +66,22 @@ impl Nat {
         }
     }
 
-    /// 客户端发出的包：返回改写用的端口。只有 SYN 能建新的转换，别的包找不到就返回 None（丢掉）；
-    /// 重传的 SYN 拿到同一个端口，由系统协议栈去重。端口都占满时也返回 None。
+    /// 判决通过的新连接的 SYN（judge.rs）：返回这个连接的转换端口，没有就分一个，端口都占满时返回 None。
+    /// 只有这里会建转换：别的包（包括带 RST 的 SYN）只能查已有的（[`forward`](Self::forward)），
+    /// 不经判决就占不了端口。
     ///
     /// 客户端可能用同一对地址重新连（比如固定了本地端口），新的 SYN 落在空着的旧转换上：
     /// 从现在重新算空闲，否则它可能排在队头，在监听接受之前就被换给别的连接。
-    pub fn forward(&self, flow: Flow, syn: bool) -> Option<u16> {
+    pub fn allocate(&self, flow: Flow) -> Option<u16> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         if let Some(&port) = inner.ports.get(&flow) {
             let entry = inner.entries.get_mut(&port).expect("两张表一致");
-            if syn && !entry.open {
+            if !entry.open {
                 entry.since = now;
                 inner.queue(port, now);
             }
             return Some(port);
-        }
-        if !syn {
-            return None;
         }
         let port = inner.allocate(now)?;
         inner.ports.insert(flow, port);
@@ -98,6 +96,12 @@ impl Nat {
         // 一直没被接受的转换也要能回收，所以建立时就排队
         inner.queue(port, now);
         Some(port)
+    }
+
+    /// 客户端发出的包（判决的 SYN 之外的，包括重传的 SYN）：返回改写用的端口。只查已有的转换，
+    /// 找不到返回 None（丢掉），不会新建。
+    pub fn forward(&self, flow: Flow) -> Option<u16> {
+        self.inner.lock().unwrap().ports.get(&flow).copied()
     }
 
     /// 只读：这个连接现在有没有转换（端口），监听是不是正接受着它。不新建、不续期。
@@ -199,14 +203,16 @@ mod tests {
         }
     }
 
+    /// 只有判决过的 SYN 建转换，别的包只查；重传的 SYN 拿到同一个端口。
     #[test]
-    fn syn_creates_and_retransmit_reuses() {
+    fn only_allocate_creates() {
         let nat = Nat::new();
-        assert_eq!(nat.forward(flow(1), false), None);
-        let port = nat.forward(flow(1), true).unwrap();
-        assert_eq!(nat.forward(flow(1), true), Some(port));
-        assert_eq!(nat.forward(flow(1), false), Some(port));
-        assert_ne!(nat.forward(flow(2), true), Some(port));
+        assert_eq!(nat.forward(flow(1)), None);
+        assert_eq!(nat.forward(flow(1)), None, "查不会新建");
+        let port = nat.allocate(flow(1)).unwrap();
+        assert_eq!(nat.allocate(flow(1)), Some(port));
+        assert_eq!(nat.forward(flow(1)), Some(port));
+        assert_ne!(nat.allocate(flow(2)), Some(port));
         assert_eq!(nat.back(port), Some(flow(1)));
         assert_eq!(nat.back(port.wrapping_sub(1)), None);
     }
@@ -215,58 +221,58 @@ mod tests {
     async fn reuse_only_idle_and_closed() {
         let nat = Arc::new(Nat::with_ports(1..=3));
         for i in 1..=3 {
-            assert_eq!(nat.forward(flow(i), true), Some(i));
+            assert_eq!(nat.allocate(flow(i)), Some(i));
         }
         let (_, open) = nat.open(1).unwrap();
         // 端口满了，没有空闲够久的
-        assert_eq!(nat.forward(flow(10), true), None);
+        assert_eq!(nat.allocate(flow(10)), None);
 
         // 空闲够久，但端口 1 的连接还开着，跳过它用端口 2
         tokio::time::advance(IDLE + Duration::from_secs(1)).await;
-        assert_eq!(nat.forward(flow(11), true), Some(2));
+        assert_eq!(nat.allocate(flow(11)), Some(2));
         assert_eq!(nat.back(2), Some(flow(11)));
         // 旧的转换已经删掉了
-        assert_eq!(nat.forward(flow(2), false), None);
+        assert_eq!(nat.forward(flow(2)), None);
 
         // 端口 1 的连接结束后重新排队，排在端口 3、2 后面；还要再空闲够久
         drop(open);
-        assert_eq!(nat.forward(flow(12), true), Some(3));
-        assert_eq!(nat.forward(flow(13), true), None);
+        assert_eq!(nat.allocate(flow(12)), Some(3));
+        assert_eq!(nat.allocate(flow(13)), None);
         tokio::time::advance(IDLE + Duration::from_secs(1)).await;
-        assert_eq!(nat.forward(flow(13), true), Some(2));
-        assert_eq!(nat.forward(flow(14), true), Some(1));
+        assert_eq!(nat.allocate(flow(13)), Some(2));
+        assert_eq!(nat.allocate(flow(14)), Some(1));
     }
 
     /// 迟到的包不续期：队头的端口一直有包经过，也照样回收，不会把表判满。
     #[tokio::test(start_paused = true)]
     async fn late_packets_do_not_extend() {
         let nat = Arc::new(Nat::with_ports(1..=2));
-        assert_eq!(nat.forward(flow(1), true), Some(1));
-        assert_eq!(nat.forward(flow(2), true), Some(2));
+        assert_eq!(nat.allocate(flow(1)), Some(1));
+        assert_eq!(nat.allocate(flow(2)), Some(2));
         tokio::time::advance(IDLE + Duration::from_secs(1)).await;
         assert_eq!(nat.back(1), Some(flow(1)));
-        assert_eq!(nat.forward(flow(1), false), Some(1));
-        assert_eq!(nat.forward(flow(3), true), Some(1));
+        assert_eq!(nat.forward(flow(1)), Some(1));
+        assert_eq!(nat.allocate(flow(3)), Some(1));
 
         // 被接受过又结束的端口，从结束时开始算，排在刚分出去的端口 1 后面
         let (_, open) = nat.open(2).unwrap();
         drop(open);
-        assert_eq!(nat.forward(flow(4), true), None);
+        assert_eq!(nat.allocate(flow(4)), None);
         tokio::time::advance(IDLE + Duration::from_secs(1)).await;
-        assert_eq!(nat.forward(flow(4), true), Some(1));
-        assert_eq!(nat.forward(flow(5), true), Some(2));
+        assert_eq!(nat.allocate(flow(4)), Some(1));
+        assert_eq!(nat.allocate(flow(5)), Some(2));
     }
 
     /// 有空闲够久的旧端口时先回收它，不用新端口：表不会一直变大。
     #[tokio::test(start_paused = true)]
     async fn reclaims_before_fresh() {
         let nat = Arc::new(Nat::with_ports(1..=3));
-        assert_eq!(nat.forward(flow(1), true), Some(1));
+        assert_eq!(nat.allocate(flow(1)), Some(1));
         tokio::time::advance(IDLE + Duration::from_secs(1)).await;
-        assert_eq!(nat.forward(flow(2), true), Some(1));
-        assert_eq!(nat.forward(flow(1), false), None, "旧的转换删掉了");
+        assert_eq!(nat.allocate(flow(2)), Some(1));
+        assert_eq!(nat.forward(flow(1)), None, "旧的转换删掉了");
         // 队头不够久时才用新端口
-        assert_eq!(nat.forward(flow(3), true), Some(2));
+        assert_eq!(nat.allocate(flow(3)), Some(2));
         assert_eq!(nat.inner.lock().unwrap().entries.len(), 2);
     }
 
@@ -274,13 +280,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn new_syn_on_idle_entry_restarts() {
         let nat = Arc::new(Nat::with_ports(1..=2));
-        assert_eq!(nat.forward(flow(1), true), Some(1));
-        assert_eq!(nat.forward(flow(2), true), Some(2));
+        assert_eq!(nat.allocate(flow(1)), Some(1));
+        assert_eq!(nat.allocate(flow(2)), Some(2));
         tokio::time::advance(IDLE + Duration::from_secs(1)).await;
-        assert_eq!(nat.forward(flow(1), true), Some(1));
+        assert_eq!(nat.allocate(flow(1)), Some(1));
         // 端口 1 刚重新开始空闲，回收的是端口 2
-        assert_eq!(nat.forward(flow(3), true), Some(2));
-        assert_eq!(nat.forward(flow(4), true), None);
+        assert_eq!(nat.allocate(flow(3)), Some(2));
+        assert_eq!(nat.allocate(flow(4)), None);
         assert_eq!(nat.back(1), Some(flow(1)));
     }
 }

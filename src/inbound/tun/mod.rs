@@ -336,7 +336,8 @@ impl Stack {
             client: p.src,
             dst: p.dst,
         };
-        let Some(port) = side.nat.forward(flow, p.is_syn(buf)) else {
+        // 只查已有的转换：新建只在判决通过的 SYN 上（judge.rs），带 RST 的 SYN 之类的包建不了
+        let Some(port) = side.nat.forward(flow) else {
             return false;
         };
         p.rewrite_tcp(buf, SocketAddr::new(side.peer, port), listener);
@@ -2324,6 +2325,29 @@ route: {{ final: direct }}"
         host.send(syn(listener, nat, true)).await;
         let (p, _) = host.next().await;
         assert_eq!((p.src, p.dst), (target, client));
+    }
+
+    /// 只有判决过的 SYN 能分转换端口：带 RST 的 SYN 找不到转换就丢掉，不会建一个占着端口；
+    /// 同一个连接后面的包也就没有转换。正常的 SYN 照常判、照常改写。
+    #[tokio::test]
+    async fn only_judged_syn_allocates() {
+        let unused = v4([127, 0, 0, 1], 9);
+        let mut host = Host::start(unused, unused).await;
+        let client = v4(CLIENT, 5003);
+        let target = v4([1, 2, 3, 4], 443);
+        let mut syn_rst = Vec::new();
+        PacketBuilder::ipv4(CLIENT, [1, 2, 3, 4], 64)
+            .tcp(5003, 443, 1000, 65535)
+            .syn()
+            .rst()
+            .write(&mut syn_rst, &[])
+            .unwrap();
+        host.send(syn_rst).await;
+        host.send(syn(client, target, true)).await;
+        host.quiet(Duration::from_millis(200)).await;
+        host.send(syn(client, target, false)).await;
+        let (p, _) = host.next().await;
+        assert_eq!((p.dst.port(), p.src.ip()), (host.port, IpAddr::from(PEER)));
     }
 
     /// 包流：一次交进来的包在一轮里处理完，写出的包整批交给宿主；一轮最多 [`ROUND_EVENTS`] 个，多的下一轮。
