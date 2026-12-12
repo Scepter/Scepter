@@ -78,6 +78,7 @@ route:
 - 解析**对端外层域名**是 `purpose=node`，用 `server-resolver` 或分流表；"DNS 经过它 → 它又靠这个 DNS 解析对端"加入现有的依赖图判环（[dns-detour.md](dns-detour.md) 第 3 节）。
 - 外层 UDP 默认从受保护的物理网卡直接发出（像 direct 一样经 `Protect`）；写了 `detour` 时经那个出站的报文通道发出，
   路径一次运行选一次，和 `listen-port` 不能同时写（[layers.md](layers.md) 第 8.3 节）。
+- 本机的外层 socket 调大内核缓冲：桌面收发各 4 MiB，手机收 2 MiB、发 1 MiB（系统默认 macOS 收约 768 KiB、发 9 KiB，Linux 约 208 KiB）。所有内层流共用这一个 socket，对端一次可以发出所有内层窗口加起来那么多，收包任务一时没跟上时由内核接住，不整批丢掉再等内层 TCP 超时重传（最少 1 秒）。手机上内核缓冲不算进扩展进程的内存。
 
 ## 5. 流量怎么走
 

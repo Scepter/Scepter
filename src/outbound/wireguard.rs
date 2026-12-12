@@ -61,6 +61,13 @@ const PORTS: Range<u16> = 32768..61000;
 const MAX_ECHO: usize = 4096;
 /// 每秒处理多少个握手包后开始要求 cookie（同 boringtun device）。
 const HANDSHAKE_RATE_LIMIT: u64 = 100;
+/// 外层 socket 的收、发缓冲（内核里的）。所有内层流共用这一个 socket：对端一次能发出所有内层 TCP 窗口加起来那么多，
+/// 收包任务一时没跟上（被别的任务占着、机器忙）时由内核先接住，不在内核里整批丢掉（丢了要等内层 TCP 重传，
+/// 超时重传最少 1 秒）。系统默认太小：macOS 收约 768 KiB、发 9 KiB，Linux 约 208 KiB（Linux 上还受 `rmem_max`、
+/// `wmem_max` 限制，设不到这么大就是系统的上限）。桌面按 2.5 Gbit/s 留十几毫秒；手机上内核缓冲不算进扩展进程的内存，
+/// 按 1 Gbit/s 留十几毫秒的收包、发包少一些（发出的包由自己的驱动、拥塞控制控制节奏）。
+const OUTER_RECV_BUFFER: usize = if cfg!(desktop) { 4 << 20 } else { 2 << 20 };
+const OUTER_SEND_BUFFER: usize = if cfg!(desktop) { 4 << 20 } else { 1 << 20 };
 
 /// 一个 WireGuard 端点，见模块说明。出站节点 `Kind::WireGuard` 持有它。
 pub struct WireGuard {
@@ -572,6 +579,7 @@ impl WireGuard {
                     }
                     None => self.dialer.udp_unconnected(None).await?,
                 };
+                size_outer_buffers(&socket);
                 let socket = Arc::new(socket);
                 let inbox = Inbox::Udp(socket.clone());
                 (Outer::Udp { socket, dual_stack }, inbox)
@@ -1437,6 +1445,21 @@ fn listen(dialer: &Dialer, port: u16) -> io::Result<(UdpSocket, bool)> {
     Ok((UdpSocket::from_std(socket.into())?, dual_stack))
 }
 
+/// 调大外层 socket 的收发缓冲（[`OUTER_RECV_BUFFER`]、[`OUTER_SEND_BUFFER`]）。超过系统上限的
+/// （macOS 上大于 `kern.ipc.maxsockbuf` 会报错）减半再试；都设不上就用系统默认的，不影响收发。
+fn size_outer_buffers(socket: &UdpSocket) {
+    use socket2::SockRef;
+    let socket = SockRef::from(socket);
+    let mut recv = OUTER_RECV_BUFFER;
+    while socket.set_recv_buffer_size(recv).is_err() && recv > 256 << 10 {
+        recv /= 2;
+    }
+    let mut send = OUTER_SEND_BUFFER;
+    while socket.set_send_buffer_size(send).is_err() && send > 256 << 10 {
+        send /= 2;
+    }
+}
+
 /// 内层包的目标 IP。
 /// IP 头里写的长度超过实际长度的（截断了的）不算：补零后长度检查会被骗过去。
 fn destination(packet: &[u8]) -> Option<IpAddr> {
@@ -2006,6 +2029,28 @@ route: {{ final: wg }}",
         for task in wg.shutdown() {
             let _ = task.await;
         }
+    }
+
+    /// 外层 socket 的内核缓冲调大了（macOS 上正好是要的大小；Linux 上受系统上限，至少不比默认的小）。
+    #[tokio::test]
+    async fn outer_socket_buffers() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = socket2::SockRef::from(&socket);
+        let (recv, send) = (
+            sock.recv_buffer_size().unwrap(),
+            sock.send_buffer_size().unwrap(),
+        );
+        size_outer_buffers(&socket);
+        assert!(sock.recv_buffer_size().unwrap() >= recv);
+        assert!(sock.send_buffer_size().unwrap() >= send);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            (
+                sock.recv_buffer_size().unwrap(),
+                sock.send_buffer_size().unwrap()
+            ),
+            (OUTER_RECV_BUFFER, OUTER_SEND_BUFFER)
+        );
     }
 
     /// 经 detour 时本机没有监听端口：detour 和 listen-port 不能同时写。
