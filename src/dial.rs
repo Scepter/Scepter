@@ -635,42 +635,69 @@ impl Dialer {
     pub async fn tcp_any(
         &self,
         ips: &[IpAddr],
-        mut late: Option<Late>,
+        late: Option<Late>,
         port: u16,
     ) -> io::Result<TcpStream> {
-        let mut queue = VecDeque::from(interleave(ips));
-        let mut attempts = Attempts::default();
-        let mut error = None;
-        loop {
-            if attempts.0.is_empty() {
-                match queue.pop_front() {
-                    Some(ip) => attempts.start(self, SocketAddr::new(ip, port)),
-                    // 全部失败，返回最后一个错误
-                    None if late.is_none() => {
-                        return Err(error.unwrap_or_else(|| {
-                            io::Error::new(io::ErrorKind::NotFound, "没有能连的 IP")
-                        }));
-                    }
-                    None => {}
+        race(ips, late, port, |addr| self.tcp(addr)).await
+    }
+}
+
+/// [`Dialer::tcp_any`] 的竞速：`connect` 连一个地址。单独拿出来，计时可以用假的连接测。
+async fn race<'a, T, F>(
+    ips: &[IpAddr],
+    mut late: Option<Late>,
+    port: u16,
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>> + Send + 'a,
+{
+    let mut queue = VecDeque::from(interleave(ips));
+    let mut attempts = Attempts(Vec::new());
+    let mut error = None;
+    // 下一个尝试最晚什么时候开始：上一个开始之后 ATTEMPT_DELAY（RFC 8305 第 5 节）。只在开始新的尝试时重新定：
+    // 晚到的解析结果、别的尝试失败都不让它从头计时，否则一种协议不通的网络上下一个尝试会被一推再推
+    let delay = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(delay);
+    // 马上开始下一个：第一个，或者刚有一个尝试失败了
+    let mut start = true;
+    loop {
+        if start || attempts.0.is_empty() {
+            start = false;
+            match queue.pop_front() {
+                Some(ip) => {
+                    attempts
+                        .0
+                        .push(Box::pin(connect(SocketAddr::new(ip, port))));
+                    delay
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + ATTEMPT_DELAY);
                 }
+                // 全部失败，返回最后一个错误
+                None if attempts.0.is_empty() && late.is_none() => {
+                    return Err(error.unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "没有能连的 IP")
+                    }));
+                }
+                None => {}
             }
-            tokio::select! {
-                result = attempts.next(), if !attempts.0.is_empty() => match result {
-                    // 返回时其余还在进行的尝试跟着 attempts 一起丢掉
-                    Ok(stream) => return Ok(stream),
-                    // 下一轮开始下一个
-                    Err(e) => error = Some(e),
-                },
-                _ = tokio::time::sleep(ATTEMPT_DELAY), if !queue.is_empty() => {
-                    let ip = queue.pop_front().expect("刚检查过不为空");
-                    attempts.start(self, SocketAddr::new(ip, port));
+        }
+        tokio::select! {
+            result = attempts.next(), if !attempts.0.is_empty() => match result {
+                // 返回时其余还在进行的尝试跟着 attempts 一起丢掉
+                Ok(stream) => return Ok(stream),
+                // 不等计时，马上开始下一个
+                Err(e) => {
+                    error = Some(e);
+                    start = true;
                 }
-                found = arrive(&mut late) => {
-                    late = None;
-                    // 晚到的是另一种协议，从它开始和剩下的交替
-                    let rest: Vec<_> = found.into_iter().chain(queue).collect();
-                    queue = interleave(&rest).into();
-                }
+            },
+            () = &mut delay, if !queue.is_empty() => start = true,
+            found = arrive(&mut late) => {
+                late = None;
+                // 晚到的是另一种协议，从它开始和剩下的交替
+                let rest: Vec<_> = found.into_iter().chain(queue).collect();
+                queue = interleave(&rest).into();
             }
         }
     }
@@ -785,16 +812,11 @@ async fn arrive(late: &mut Option<Late>) -> Vec<IpAddr> {
 }
 
 /// 同时进行的连接尝试。在调用方的 future 里轮询，不另开任务：连接被取消（比如停止内核）时它们一起结束。
-#[derive(Default)]
-struct Attempts<'a>(Vec<Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + 'a>>>);
+struct Attempts<'a, T>(Vec<Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>>);
 
-impl<'a> Attempts<'a> {
-    fn start(&mut self, dialer: &'a Dialer, addr: SocketAddr) {
-        self.0.push(Box::pin(dialer.tcp(addr)));
-    }
-
+impl<T> Attempts<'_, T> {
     /// 等下一个结束的尝试。尝试最多几个，每次唤醒都挨个查一遍就行。
-    async fn next(&mut self) -> io::Result<TcpStream> {
+    async fn next(&mut self) -> io::Result<T> {
         poll_fn(|cx| {
             for i in 0..self.0.len() {
                 if let Poll::Ready(result) = self.0[i].as_mut().poll(cx) {
@@ -1043,6 +1065,58 @@ mod tests {
         let expected = vec![ip("::1"), ip("1.1.1.1"), ip("::2"), ip("::3")];
         assert_eq!(interleave(&input), expected);
         assert_eq!(interleave(&[]), Vec::<IpAddr>::new());
+    }
+
+    /// 假的连接：连 `ip` 时怎么样。Ok、Err 都在给定的毫秒后出结果，None 是一直连不上（黑洞）。
+    fn fake(plan: &[(IpAddr, Option<Result<u64, u64>>)], addr: SocketAddr) -> FakeConnect {
+        let outcome = plan.iter().find(|(ip, _)| *ip == addr.ip()).unwrap().1;
+        Box::pin(async move {
+            match outcome {
+                None => std::future::pending().await,
+                Some(Ok(ms)) => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    Ok(addr)
+                }
+                Some(Err(ms)) => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    Err(io::ErrorKind::ConnectionRefused.into())
+                }
+            }
+        })
+    }
+
+    type FakeConnect = Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>>;
+
+    /// RFC 8305：下一个尝试在上一个开始后 ATTEMPT_DELAY 开始，晚到的解析结果不让它重新计时；
+    /// 某个尝试失败了，下一个马上开始，不管还有没有别的在连。
+    #[tokio::test(start_paused = true)]
+    async fn attempt_timing() {
+        let v6 = |n| IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, n]);
+        let v4 = |n| IpAddr::from([192, 0, 2, n]);
+        let ms = Duration::from_millis;
+
+        // IPv6 是黑洞，A 记录 200ms 时才到：IPv4 在 250ms 开始，不是 450ms
+        let plan = [(v6(1), None), (v4(1), Some(Ok(0)))];
+        let late: Late = Box::pin(async move {
+            tokio::time::sleep(ms(200)).await;
+            vec![v4(1)]
+        });
+        let start = tokio::time::Instant::now();
+        let got = race(&[v6(1)], Some(late), 443, |a| fake(&plan, a)).await;
+        assert_eq!(got.unwrap().ip(), v4(1));
+        assert_eq!(start.elapsed(), ms(250));
+
+        // 第一个是黑洞；第二个 250ms 开始，100ms 后被拒绝：第三个在 350ms 马上开始，不是 600ms
+        let plan = [(v6(1), None), (v4(1), Some(Err(100))), (v6(2), Some(Ok(0)))];
+        let start = tokio::time::Instant::now();
+        let got = race(&[v6(1), v6(2), v4(1)], None, 443, |a| fake(&plan, a)).await;
+        assert_eq!(got.unwrap().ip(), v6(2));
+        assert_eq!(start.elapsed(), ms(350));
+
+        // 都失败：返回最后一个错误
+        let plan = [(v4(1), Some(Err(10))), (v4(2), Some(Err(20)))];
+        let got = race(&[v4(1), v4(2)], None, 443, |a| fake(&plan, a)).await;
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
     }
 
     /// 手上的 IP 都连不上时，等晚到的解析结果，用它连上。
