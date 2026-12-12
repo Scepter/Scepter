@@ -135,7 +135,7 @@ struct Rejected {
 /// 判决：交给系统栈的（出站、劫持、拒绝），或者直通 WireGuard（端点，真实的远端地址）。
 enum Decision {
     Target(Target),
-    Through(Arc<WireGuard>, SocketAddr),
+    Through(Arc<WireGuard>, crate::outbound::wireguard::Run, SocketAddr),
 }
 
 type Routing = Pin<Box<dyn Future<Output = (Metadata, io::Result<Decision>)> + Send>>;
@@ -427,7 +427,7 @@ impl Judge {
             return rst(stack, syn, &p);
         }
         let target = match decision {
-            Ok(Decision::Through(wg, remote)) => {
+            Ok(Decision::Through(wg, run, remote)) => {
                 // 直通也占一个 TCP 名额（和交给系统栈的一样受 tcp-connections 限制）
                 if self.through.half_open_full() {
                     conn.fail(&"握手中的直通连接太多");
@@ -440,6 +440,7 @@ impl Judge {
                 };
                 let open = Open {
                     wg,
+                    run,
                     remote,
                     conn,
                     permit,
@@ -615,14 +616,15 @@ async fn decide(
         return Ok(Decision::Target(target));
     };
     let resolve = async {
-        wg.prepare_for(picked.via(), tunnel.dns()).await?;
+        // 直通的连接绑在核对过路径的这次运行上（inbound/tun/through.rs）
+        let run = wg.prepare_for(picked.via(), tunnel.dns()).await?;
         let ip = wg.echo_target(meta.dial(), tunnel.dns(), v6).await?;
-        io::Result::Ok(SocketAddr::new(ip, meta.dst.port()))
+        io::Result::Ok((run, SocketAddr::new(ip, meta.dst.port())))
     };
-    let remote = tokio::time::timeout_at(deadline, resolve)
+    let (run, remote) = tokio::time::timeout_at(deadline, resolve)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "准备 WireGuard 超时"))??;
-    Ok(Decision::Through(wg, remote))
+    Ok(Decision::Through(wg, run, remote))
 }
 
 impl Drop for Judge {

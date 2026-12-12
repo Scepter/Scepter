@@ -10,7 +10,9 @@
 //!   两边都发过 FIN 后每个包续一次收尾期（迟到的包、重传的 FIN 还能过去）；任一边发了 RST 也进收尾，
 //!   但之后两边还在正常收发的话说明那个 RST 不在接收窗口里、被对方丢了，撤销收尾。
 //!   握手从第一个 SYN 起算超时，建立后空闲太久结束。
-//! - 中途结束（宿主关闭、空闲、握手超时、换网）时给两边各发一个 RST：序号用对方最近确认到的位置
+//! - 每条连接绑在判决时核对过路径的那次 WireGuard 运行上（[`Run`]）：运行结束（换网、外层断了）后它的包发不出去，
+//!   也不会发进之后新启动的运行；下一次清理时给客户端发 RST 结束它，客户端重连时按新的运行重新判。
+//! - 中途结束（宿主关闭、空闲、握手超时、换网、运行结束）时给两边各发一个 RST：序号用对方最近确认到的位置
 //!   （对方发的包里最大的 ACK），这样 RST 落在对方的接收窗口里（RFC 5961）。握手期间给客户端回 RST|ACK。
 //! - 每条连接占一个 `tcp-connections` 名额；握手没完成的另有上限。fake-ip 的映射有流量时续期。
 
@@ -26,6 +28,7 @@ use super::nat::Flow;
 use super::packet::{self, Packet};
 use crate::dns::Lease;
 use crate::outbound::WireGuard;
+use crate::outbound::wireguard::Run;
 use crate::tunnel::{Reason, Registration};
 
 /// 握手（从第一个 SYN 起）最多等多久。
@@ -44,6 +47,8 @@ const QUEUE: usize = 256;
 /// 一条直通的连接。
 struct Conn {
     wg: Arc<WireGuard>,
+    /// 判决时核对过路径的那次运行，包只经它发。
+    run: Run,
     /// 端点给的本地端口。
     port: u16,
     /// 内层的本端地址（端点地址 + 端口）。
@@ -91,6 +96,8 @@ pub struct Through {
 /// 新建一条直通要的东西。
 pub struct Open {
     pub wg: Arc<WireGuard>,
+    /// 判决时准备好、核对过路径的那次运行（[`WireGuard::prepare_for`]）。
+    pub run: Run,
     pub remote: SocketAddr,
     pub conn: Registration,
     pub permit: OwnedSemaphorePermit,
@@ -133,6 +140,7 @@ impl Through {
     pub fn open(&mut self, flow: Flow, open: Open, syn: &mut [u8]) -> Option<Vec<u8>> {
         let Open {
             wg,
+            run,
             remote,
             mut conn,
             permit,
@@ -164,6 +172,7 @@ impl Through {
             flow,
             Conn {
                 wg,
+                run,
                 port,
                 local: SocketAddr::new(local_ip, port),
                 remote,
@@ -222,7 +231,7 @@ impl Through {
         }
         p.rewrite_tcp(buf, c.local, c.remote);
         p.clamp_mss(buf, mss(mtu, c.remote));
-        match c.wg.send_ip(&buf[..p.len]) {
+        match c.run.send_ip(&buf[..p.len]) {
             Ok(()) => c.conn.handle().upload(payload),
             Err(e) => tracing::debug!("{} → {} 发进 WireGuard 失败: {e}", flow.client, flow.dst),
         }
@@ -281,9 +290,23 @@ impl Through {
         Some(packet)
     }
 
-    /// 清掉收尾完的、握手超时的、空闲太久的、被宿主关闭的连接；返回要写回网卡的 RST。
+    /// 清掉收尾完的、握手超时的、空闲太久的、被宿主关闭的、运行已经结束的连接；返回要写回网卡的 RST。
     pub fn expire(&mut self, now: Instant) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
+        // 运行结束了（外层断了、被停掉）：这条连接的包再也发不出去，也不能发进之后新启动的运行，给客户端 RST
+        let ended: Vec<Flow> = self
+            .flows
+            .iter()
+            .filter(|(_, c)| !c.run.is_alive())
+            .map(|(flow, _)| *flow)
+            .collect();
+        for flow in ended {
+            out.extend(self.abort(flow));
+            if let Some(mut c) = self.take(flow) {
+                c.conn
+                    .fail(&"WireGuard 的这次运行结束了（外层断了或者停止）");
+            }
+        }
         let done: Vec<(Flow, Reason)> = self
             .flows
             .iter()
@@ -333,7 +356,7 @@ impl Through {
         if let Some(seq) = c.remote_ack
             && let Some(rst) = packet::tcp_rst_seq(c.local, c.remote, seq)
         {
-            let _ = c.wg.send_ip(&rst);
+            let _ = c.run.send_ip(&rst);
         }
         match c.client_ack {
             Some(seq) => packet::tcp_rst_seq(c.original, c.client, seq),
@@ -343,19 +366,27 @@ impl Through {
     }
 
     fn remove(&mut self, flow: Flow, reason: Reason) {
-        let Some(mut c) = self.flows.remove(&flow) else {
+        let Some(mut c) = self.take(flow) else {
             return;
         };
-        if !c.established {
-            self.half_open -= 1;
-        }
-        self.by_port.remove(&(c.wg.id(), c.port));
-        c.wg.close_tcp(c.port, &self.tx);
         match reason {
             Reason::Error => c.conn.fail(&"握手没完成"),
             Reason::Done if !c.established => {}
             reason => c.conn.end(reason),
         }
+    }
+}
+
+impl Through {
+    /// 从表里摘掉一条连接：还端口、改半开计数。连接表的记录跟着返回的连接结束，结束原因由调用方写。
+    fn take(&mut self, flow: Flow) -> Option<Conn> {
+        let c = self.flows.remove(&flow)?;
+        if !c.established {
+            self.half_open -= 1;
+        }
+        self.by_port.remove(&(c.wg.id(), c.port));
+        c.wg.close_tcp(c.port, &self.tx);
+        Some(c)
     }
 }
 
@@ -430,4 +461,95 @@ fn later(current: Option<u32>, new: u32) -> u32 {
 fn mss(mtu: usize, remote: SocketAddr) -> u16 {
     let headers = if remote.is_ipv4() { 40 } else { 60 };
     u16::try_from(mtu.saturating_sub(headers)).unwrap_or(u16::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use etherparse::PacketBuilder;
+    use tokio::sync::Semaphore;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::outbound::ping::EchoBackend;
+    use crate::outbound::Via;
+    use crate::outbound::wireguard::fake;
+    use crate::session::{Address, Metadata, Network};
+
+    /// 直通的连接绑在判决时那次运行上：运行作废（换网、外层断了）后又有人启动了新的运行，这条连接的包不能发进
+    /// 新的运行（它的 detour 路径可能不一样，没检查过）；下一次清理给客户端 RST，连接表记成出错结束。
+    #[tokio::test]
+    async fn flow_stays_on_its_run() {
+        let mut peer = fake::Peer::new().await;
+        let config = Config::parse(&format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: direct, type: direct }}]
+{}route: {{ final: wg }}",
+            fake::endpoint(peer.addr())
+        ))
+        .unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let wg = tunnel.endpoints().pop().unwrap();
+        let run = wg.prepare_for(Via::Local, tunnel.dns()).await.unwrap();
+        let client: SocketAddr = "172.19.0.2:8000".parse().unwrap();
+        let dst: SocketAddr = "10.77.0.9:80".parse().unwrap();
+        let flow = Flow { client, dst };
+        let tcp = |seq: u32, syn: bool| {
+            let mut builder =
+                PacketBuilder::ipv4([172, 19, 0, 2], [10, 77, 0, 9], 64).tcp(8000, 80, seq, 65535);
+            builder = if syn { builder.syn() } else { builder.ack(1) };
+            let mut packet = Vec::new();
+            builder.write(&mut packet, &[]).unwrap();
+            packet
+        };
+        let mut through = Through::new();
+        let meta = Metadata::new("tun".into(), Network::Tcp, client, Address::Ip(dst));
+        let open = Open {
+            wg: wg.clone(),
+            run,
+            remote: dst,
+            conn: tunnel.open_record(&meta),
+            permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            lease: None,
+        };
+        let mut syn = tcp(100, true);
+        assert!(through.open(flow, open, &mut syn).is_none());
+        let first = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+            .await
+            .unwrap();
+        assert!(packet::parse(&first).unwrap().is_pure_syn(&first));
+
+        // 这次运行作废，之后又准备了一次（别的连接要用）：现在是新的运行
+        wg.reset();
+        wg.prepare(tunnel.dns()).await.unwrap();
+        let mut ack = tcp(101, false);
+        let p = packet::parse(&ack).unwrap();
+        assert!(matches!(through.client(flow, &mut ack, &p), Client::Done));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), peer.recv())
+                .await
+                .is_err(),
+            "旧连接的包发进了新的运行"
+        );
+
+        let rsts = through.expire(Instant::now());
+        assert_eq!(rsts.len(), 1);
+        let p = packet::parse(&rsts[0]).unwrap();
+        assert!(p.is_rst(&rsts[0]));
+        assert_eq!((p.src, p.dst), (dst, client), "RST 发给客户端");
+        assert!(through.is_empty());
+        let records = tunnel.connections().read(0, 64, false).connections;
+        let record = records.iter().find(|c| c.network == Network::Tcp).unwrap();
+        assert_eq!(record.reason, Some(Reason::Error));
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("运行结束")),
+            "{record:?}"
+        );
+        for task in wg.shutdown() {
+            let _ = task.await;
+        }
+    }
 }

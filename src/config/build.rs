@@ -296,7 +296,7 @@ fn build_outbounds(
         built.insert(c.tag().to_string(), Outbound::Node(Arc::new(node)));
     }
     for c in &config.endpoints {
-        let node = Node::endpoint(c, dns, dialer, budget)?;
+        let node = Node::endpoint(c, dns, dialer, &config.limits, budget)?;
         built.insert(c.tag().to_string(), Outbound::Node(Arc::new(node)));
     }
     // selector 手动测试用的默认测试条件，所有 selector 共用一份

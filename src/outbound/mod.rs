@@ -243,11 +243,13 @@ impl Node {
         config: &EndpointConfig,
         dns: &Arc<Dns>,
         dialer: &Dialer,
+        limits: &LimitsConfig,
         budget: &Budget,
     ) -> anyhow::Result<Self> {
         let (kind, detour) = match config {
             EndpointConfig::Wireguard(c) => (
-                WireGuard::new(c, dns, dialer, budget).map(|wg| Kind::WireGuard(Arc::new(wg))),
+                WireGuard::new(c, dns, dialer, limits, budget)
+                    .map(|wg| Kind::WireGuard(Arc::new(wg))),
                 &c.detour,
             ),
         };

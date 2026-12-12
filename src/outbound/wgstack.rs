@@ -3,11 +3,15 @@
 //!
 //! 每个运行中的端点一个 smoltcp 接口（只有 TCP），第一次用时才建：
 //! - 设备是两个队列：隧道交回来的内层包进收包队列，smoltcp 要发的包出发送队列、由驱动任务加密发出去。
-//! - 驱动任务在有包进来、有连接读写、到了 smoltcp 要的时间时推一次接口。
-//! - 每条连接一个 smoltcp socket，收发缓冲各 [`BUFFER`]（受限环境下的连接数由 `tcp-connections` 管）。
+//! - 驱动任务在有包进来、有连接读写、到了 smoltcp 要的时间（或者在关的连接的期限）时推一次接口，
+//!   都没有就一直睡，不定时醒。隧道交回来的包一次取一批
+//!   （最多 [`BATCH`] 个）再推：推一次要把所有连接过一遍，一批只推一次，同一条连接收到的几段也只回一个确认。
+//! - 每条连接一个 smoltcp socket，收发缓冲建连时按栈里的连接数定（[`buffer_size`]）：连接少时给大的，
+//!   窗口缩放跟着生效，单条连接不被窗口卡住吞吐；连接越多新连接的越小，所有连接加起来有界。
 //!   对外是 [`WgStream`]（`AsyncRead` + `AsyncWrite`），读写时唤醒驱动。
 //! - 连接 drop 时正常关闭（FIN），[`CLOSE_WAIT`] 内没关完就 RST，关完了删掉 socket、还回端口。
 //!   [`WgStream::reset`] 直接 RST。RST 发出去了才删（发送队列满时最多再等 [`RST_WAIT`]）。
+//!   在关的连接还占着收发缓冲，条数有硬上限（[`WireGuard::tcp_closing`]），满了最早进来的那条直接删掉。
 //!
 //! 端点停止（换网、内核停止）时驱动任务被取消、接口丢掉，还开着的连接读写报错。
 
@@ -28,22 +32,24 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::wireguard::{TcpReturn, WireGuard};
+use super::wireguard::{Run, TcpReturn, WireGuard};
 
-/// 每条连接的收发缓冲各多大。
-const BUFFER: usize = 32 * 1024;
+/// 每条连接的收发缓冲最小多大（栈里连接多时新连接拿到的）。
+const MIN_BUFFER: usize = 32 << 10;
+/// 栈里的 socket 少于这么多时，新连接的收发缓冲给最大的（[`WireGuard::tcp_buffer`]），之后 socket 数每翻一倍减半。
+const FULL_SIZE_SOCKETS: usize = 4;
 /// 连接 drop 后最多等多久正常关完，过了就 RST。
 const CLOSE_WAIT: Duration = Duration::from_secs(30);
 /// 收发队列最多几个包（满了丢，TCP 会重传）。
 const QUEUE: usize = 512;
-/// 驱动最多隔多久推一次（smoltcp 没说要更早时）。
-const MAX_DELAY: Duration = Duration::from_secs(1);
+/// 驱动一次最多取几个隧道交回来的包，再推一次接口。
+const BATCH: usize = 64;
+/// 发送队列用完后留着多大的缓冲（字节）下一轮接着用，多出来的还回去：一阵突发之后不一直占着。
+const OUTBOX_KEEP: usize = 64 << 10;
 /// 发出去的数据多久没被确认就放弃这条连接（对端没了、隧道断了）。
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(120);
 /// 空闲多久发一次 TCP 保活（配合上面的超时发现对端没了）。
 const KEEPALIVE: Duration = Duration::from_secs(60);
-/// 在关闭的连接最多几条，满了 RST 最早的。
-const MAX_CLOSING: usize = 256;
 /// RST 发不出去（发送队列一直满）时最多再留这么久，过了不等，直接删。
 const RST_WAIT: Duration = Duration::from_secs(5);
 
@@ -56,6 +62,18 @@ pub struct Stack {
     wake: Notify,
     /// 隧道交回来的内层 TCP 包（按本地端口分派给这里）。
     tx: TcpReturn,
+    /// 协议栈属于哪次运行：包只经这次运行发，运行结束后不会发进之后新启动的运行。
+    run: Run,
+    /// 协议栈的时间从这里起算（单调时钟）。smoltcp 自己的 `Instant::now()` 读系统墙上时间，
+    /// 系统时间一调，重传、超时、保活的计时全乱。
+    epoch: Instant,
+    /// 每条连接的收发缓冲最大多大（[`WireGuard::tcp_buffer`]）。
+    max_buffer: usize,
+    /// 在关的连接最多几条（[`WireGuard::tcp_closing`]）。
+    max_closing: usize,
+    /// 驱动推了几次接口（测试看空闲时醒没醒）。
+    #[cfg(test)]
+    polls: std::sync::atomic::AtomicU64,
 }
 
 struct Inner {
@@ -64,32 +82,108 @@ struct Inner {
     device: Queues,
     /// socket → 端点分的本地端口。
     ports: HashMap<SocketHandle, u16>,
-    /// 已经 drop、在关闭的连接，和最多等到什么时候。
-    closing: HashMap<SocketHandle, Instant>,
+    /// 已经 drop、在关闭的连接。
+    closing: HashMap<SocketHandle, Closing>,
+    /// 在关的连接被挤掉时（[`Inner::evict`]）空出的本地端口，驱动下一轮还给端点（drop 里拿不到端点）。
+    released: Vec<u16>,
     /// 交给协议栈监听过的端口（驱动退出时还回去）。
     listen_ports: std::collections::HashSet<u16>,
+}
+
+/// 一条在关的连接。
+struct Closing {
+    /// 什么时候开始关的：满了先挤掉最早的。
+    since: Instant,
+    /// 最多等到什么时候（之后 RST）。
+    until: Instant,
+}
+
+impl Inner {
+    /// 新来一条在关的连接（`handle`，最多等到 `until`）。已经有 `max` 条时先把最早开始关的那条直接删掉：
+    /// 不等它关完、也不等 RST 发出去，缓冲马上还回去；对端再发包过来，协议栈找不到连接会回 RST。
+    fn start_closing(&mut self, handle: SocketHandle, until: Instant, max: usize) {
+        if self.closing.len() >= max
+            && let Some(oldest) = self
+                .closing
+                .iter()
+                .min_by_key(|(_, c)| c.since)
+                .map(|(h, _)| *h)
+        {
+            self.evict(oldest);
+        }
+        let since = Instant::now();
+        self.closing.insert(handle, Closing { since, until });
+    }
+
+    /// 删掉一条在关的连接，端口留给驱动还。
+    fn evict(&mut self, handle: SocketHandle) {
+        self.closing.remove(&handle);
+        self.sockets.remove(handle);
+        if let Some(port) = self.ports.remove(&handle) {
+            self.released.push(port);
+        }
+    }
 }
 
 /// smoltcp 的设备：两个队列。
 struct Queues {
     rx: VecDeque<Vec<u8>>,
-    tx: Vec<Vec<u8>>,
+    tx: Outbox,
     mtu: usize,
 }
 
+/// smoltcp 要发的包：一个接一个放在同一块缓冲里，不每个包分配一次。驱动推完接口拿走它、换一个空的进去，
+/// 发完清空了下一轮再换回来，缓冲一直复用。
+#[derive(Default)]
+struct Outbox {
+    data: Vec<u8>,
+    /// 每个包在 `data` 里结束的位置。
+    ends: Vec<usize>,
+}
+
+impl Outbox {
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// 放进一个 `len` 字节的包，`fill` 写它的内容。
+    fn push<R>(&mut self, len: usize, fill: impl FnOnce(&mut [u8]) -> R) -> R {
+        let start = self.data.len();
+        self.data.resize(start + len, 0);
+        let result = fill(&mut self.data[start..]);
+        self.ends.push(self.data.len());
+        result
+    }
+
+    fn packets(&self) -> impl Iterator<Item = &[u8]> {
+        let starts = std::iter::once(0).chain(self.ends.iter().copied());
+        starts
+            .zip(&self.ends)
+            .map(|(start, &end)| &self.data[start..end])
+    }
+
+    /// 清空（发完了）。突发时长大的缓冲缩回 [`OUTBOX_KEEP`]。
+    fn clear(&mut self) {
+        self.data.clear();
+        self.ends.clear();
+        self.data.shrink_to(OUTBOX_KEEP);
+    }
+}
+
 impl Stack {
-    /// 建一个接口（本端地址是端点的地址），起驱动任务，返回它和驱动任务。
-    pub fn start(wg: &Arc<WireGuard>) -> (Arc<Stack>, JoinHandle<()>) {
+    /// 在 `run` 这次运行上建一个接口（本端地址是端点的地址），起驱动任务，返回它和驱动任务。
+    pub fn start(wg: &Arc<WireGuard>, run: Run) -> (Arc<Stack>, JoinHandle<()>) {
         let mut device = Queues {
             rx: VecDeque::new(),
-            tx: Vec::new(),
+            tx: Outbox::default(),
             mtu: wg.mtu(),
         };
         let mut config = Config::new(HardwareAddress::Ip);
         let mut seed = [0u8; 8];
         let _ = getrandom::fill(&mut seed);
         config.random_seed = u64::from_le_bytes(seed);
-        let mut iface = Interface::new(config, &mut device, smoltcp::time::Instant::now());
+        let epoch = Instant::now();
+        let mut iface = Interface::new(config, &mut device, since(epoch));
         iface.update_ip_addrs(|addrs| {
             for local in [
                 wg.local_for(IpAddr::V4([0, 0, 0, 0].into())),
@@ -110,11 +204,18 @@ impl Stack {
                 device,
                 ports: HashMap::new(),
                 closing: HashMap::new(),
+                released: Vec::new(),
                 listen_ports: Default::default(),
             }),
             dead: std::sync::atomic::AtomicBool::new(false),
             wake: Notify::new(),
             tx,
+            run,
+            epoch,
+            max_buffer: wg.tcp_buffer(),
+            max_closing: wg.tcp_closing(),
+            #[cfg(test)]
+            polls: Default::default(),
         });
         // 守卫在任务外建好再交进去：驱动在第一次运行前就被取消时也会标成停止、还端口
         let guard = DriverGuard {
@@ -133,6 +234,13 @@ impl Stack {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// 新建一个 socket，收发缓冲按栈里现在的 socket 数定（[`buffer_size`]）。缓冲在锁外分配：
+    /// 分配器复用旧的大块时 calloc 要把整块清零。
+    fn new_socket(&self) -> tcp::Socket<'static> {
+        let sockets = self.lock().sockets.iter().count();
+        new_socket(buffer_size(sockets, self.max_buffer))
+    }
+
     /// 在隧道里连 `remote`：等到连上（或者被拒绝）。调用方限时。
     pub async fn connect(
         self: &Arc<Self>,
@@ -146,6 +254,7 @@ impl Stack {
             )
         })?;
         let port = wg.open_tcp(self.tx.clone(), remote)?;
+        let mut socket = self.new_socket();
         let handle = {
             let mut inner = self.lock();
             // 停止和加 socket 在同一把锁下判断：驱动的守卫已经清过了的话，这个端口和 socket 没人管
@@ -154,7 +263,6 @@ impl Stack {
                 wg.close_tcp(port, &self.tx);
                 return Err(aborted());
             }
-            let mut socket = new_socket();
             let Inner { iface, sockets, .. } = &mut *inner;
             let connected = socket.connect(
                 iface.context(),
@@ -195,7 +303,7 @@ impl Stack {
         local: IpAddr,
         port: u16,
     ) -> io::Result<WgStream> {
-        let mut socket = new_socket();
+        let mut socket = self.new_socket();
         socket
             .listen(IpListenEndpoint {
                 addr: Some(local.into()),
@@ -269,12 +377,29 @@ impl Stack {
     }
 }
 
-/// 一个 TCP socket：收发缓冲各 [`BUFFER`]，不攒小包（代理的流要的是延迟），有超时和保活。
-fn new_socket() -> tcp::Socket<'static> {
+/// 新连接的收发缓冲各多大：栈里已经有 `sockets` 个 socket（连着的、在监听的、在关的都占着缓冲）。
+/// 少于 [`FULL_SIZE_SOCKETS`] 个时给 `max`，之后 socket 数每翻一倍减半，不小于 [`MIN_BUFFER`]。
+///
+/// 缓冲就是窗口，单条连接的吞吐不超过 窗口 / RTT，可 smoltcp 的缓冲建好就不能再变：给大了，并发多时内存跟着连接数涨
+/// （下载过的连接整个接收环都会被写到）；给小了，单条连接在真实链路上很慢。按建连时的连接数定，同时只有几条连接时
+/// 每条都有大窗口，并发多时所有连接的缓冲加起来比每条都给 [`MIN_BUFFER`] 时多不了多少
+/// （`max` 是 1 MiB 时每个方向多约 10 MiB，见 docs/design/endpoint.md 第 5 节）。
+fn buffer_size(sockets: usize, max: usize) -> usize {
+    let halvings = match sockets / FULL_SIZE_SOCKETS {
+        0 => 0,
+        n => n.ilog2() + 1,
+    };
+    max.checked_shr(halvings).unwrap_or(0).max(MIN_BUFFER)
+}
+
+/// 一个 TCP socket：收发缓冲各 `buffer`，不攒小包（代理的流要的是延迟），有超时和保活。
+/// 拥塞控制用 CUBIC：外层 UDP 不管拥塞，不限住在途量的话，窗口多大就一次灌多少进隧道。
+fn new_socket(buffer: usize) -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; BUFFER]),
-        tcp::SocketBuffer::new(vec![0; BUFFER]),
+        tcp::SocketBuffer::new(vec![0; buffer]),
+        tcp::SocketBuffer::new(vec![0; buffer]),
     );
+    socket.set_congestion_control(tcp::CongestionControl::Cubic);
     socket.set_nagle_enabled(false);
     socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(1)));
     socket.set_timeout(Some(smoltcp::time::Duration::from_secs(
@@ -303,6 +428,7 @@ impl Drop for DriverGuard {
             inner.sockets.get_mut::<tcp::Socket>(handle).abort();
         }
         let mut ports: Vec<u16> = inner.ports.drain().map(|(_, p)| p).collect();
+        ports.append(&mut inner.released);
         ports.extend(inner.listen_ports.drain());
         drop(inner);
         if let Some(wg) = self.wg.upgrade() {
@@ -316,47 +442,74 @@ impl Drop for DriverGuard {
 /// 驱动任务：推接口，把要发的包加密发出去，清掉关完的连接。
 async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) {
     let (stack, wg) = (guard.stack.clone(), guard.wg.clone());
+    // 隧道交回来的一批包；推完接口后要发的包（和设备的发送队列轮换）
+    let mut received = Vec::with_capacity(BATCH);
+    let mut out = Outbox::default();
+    // 一直用这一个计时器，每轮改时间；不用醒的时候不等它
+    let sleep = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(sleep);
     loop {
-        let (out, delay, released) = {
+        #[cfg(test)]
+        stack
+            .polls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (wake_at, released) = {
             let mut inner = stack.lock();
-            let now = smoltcp::time::Instant::now();
+            let now = since(stack.epoch);
             let Inner {
                 iface,
                 sockets,
                 device,
                 ports,
                 closing,
+                released,
                 ..
             } = &mut *inner;
+            for (_, _, packet) in received.drain(..) {
+                if device.rx.len() < QUEUE {
+                    device.rx.push_back(packet);
+                }
+            }
             iface.poll(now, device, sockets);
             // 关完了的删掉；关太久的 RST（下一次推的时候发出去，发出去了再删掉）
             let deadline = Instant::now();
-            let mut released = Vec::new();
-            closing.retain(|&handle, until| {
+            let mut released = std::mem::take(released);
+            closing.retain(|&handle, c| {
                 let socket = sockets.get_mut::<tcp::Socket>(handle);
                 // abort 之后 smoltcp 发出 RST 才忘掉对端；发送队列满了这一轮没发出去的，留到下一轮
                 let rst_pending =
                     socket.state() == tcp::State::Closed && socket.remote_endpoint().is_some();
                 let done = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
-                if done && !(rst_pending && deadline < *until + RST_WAIT) {
+                if done && !(rst_pending && deadline < c.until + RST_WAIT) {
                     sockets.remove(handle);
                     if let Some(port) = ports.remove(&handle) {
                         released.push(port);
                     }
                     return false;
                 }
-                if deadline >= *until {
+                if deadline >= c.until {
                     socket.abort();
                 }
                 true
             });
-            let out = std::mem::take(&mut device.tx);
-            let delay = iface
-                .poll_delay(now, sockets)
-                .map(|d| Duration::from_micros(d.total_micros()))
-                .unwrap_or(MAX_DELAY)
-                .min(MAX_DELAY);
-            (out, delay, released)
+            // 上一轮发完清空的换进去，这一轮要发的换出来
+            std::mem::swap(&mut device.tx, &mut out);
+            // 下一次什么时候推：smoltcp 要的时间（重传、确认、保活……），在关的连接的期限（到了 RST，
+            // RST 一直发不出去的再等 RST_WAIT）。都没有（栈里没有要计时的 socket）就不定时醒
+            let smoltcp = iface.poll_at(now, sockets).map(|at| {
+                stack.epoch + Duration::from_micros(u64::try_from(at.total_micros()).unwrap_or(0))
+            });
+            let closing = closing
+                .values()
+                .map(|c| {
+                    if deadline < c.until {
+                        c.until
+                    } else {
+                        c.until + RST_WAIT
+                    }
+                })
+                .min();
+            (smoltcp.into_iter().chain(closing).min(), released)
         };
         let Some(wg) = wg.upgrade() else {
             return;
@@ -364,22 +517,20 @@ async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) 
         for port in released {
             wg.close_tcp(port, &stack.tx);
         }
-        for packet in &out {
-            if let Err(e) = wg.send_ip(packet) {
+        for packet in out.packets() {
+            if let Err(e) = stack.run.send_ip(packet) {
                 tracing::trace!("WireGuard 的 TCP 包发不出去: {e}");
             }
         }
+        out.clear();
         drop(wg);
+        if let Some(at) = wake_at {
+            sleep.as_mut().reset(at);
+        }
         tokio::select! {
-            packet = rx.recv() => {
-                let Some((_, _, packet)) = packet else { return };
-                let mut inner = stack.lock();
-                if inner.device.rx.len() < QUEUE {
-                    inner.device.rx.push_back(packet);
-                }
-            }
+            n = rx.recv_many(&mut received, BATCH) => if n == 0 { return },
             () = stack.wake.notified() => {}
-            () = tokio::time::sleep(delay) => {}
+            () = &mut sleep, if wake_at.is_some() => {}
         }
     }
 }
@@ -442,13 +593,17 @@ impl AsyncRead for WgStream {
             this.fin_seen = true;
         }
         if socket.can_recv() {
+            // 读之前窗口已经不到一半：读完窗口可能翻倍，smoltcp 这时要发窗口更新（对端可能正停着等它），
+            // 让驱动推一次。窗口还大的时候不用：确认里本来就带着窗口，推一次只是白白把所有连接过一遍
+            let window_was_small = socket.recv_queue() * 2 > socket.recv_capacity();
             let n = socket
                 .recv_slice(buf.initialize_unfilled())
                 .map_err(|e| io::Error::other(e.to_string()))?;
             buf.advance(n);
             drop(inner);
-            // 腾出了接收窗口：让驱动发窗口更新
-            this.stack.wake.notify_one();
+            if window_was_small {
+                this.stack.wake.notify_one();
+            }
             return Poll::Ready(Ok(()));
         }
         if !socket.may_recv() {
@@ -530,29 +685,16 @@ impl Drop for WgStream {
             inner.closing.remove(&self.handle);
             return;
         }
-        if self.reset {
+        let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
+        let until = if self.reset {
             // 驱动下一次发出 RST、清掉
-            inner.sockets.get_mut::<tcp::Socket>(self.handle).abort();
-            inner.closing.insert(self.handle, Instant::now());
-            drop(inner);
-            self.stack.wake.notify_one();
-            return;
-        }
-        inner.sockets.get_mut::<tcp::Socket>(self.handle).close();
-        // 在关闭的太多了：RST 最早的（驱动下一次清掉）
-        if inner.closing.len() >= MAX_CLOSING
-            && let Some(oldest) = inner
-                .closing
-                .iter()
-                .min_by_key(|(_, t)| **t)
-                .map(|(h, _)| *h)
-        {
-            inner.sockets.get_mut::<tcp::Socket>(oldest).abort();
-            inner.closing.insert(oldest, Instant::now());
-        }
-        inner
-            .closing
-            .insert(self.handle, Instant::now() + CLOSE_WAIT);
+            socket.abort();
+            Instant::now()
+        } else {
+            socket.close();
+            Instant::now() + CLOSE_WAIT
+        };
+        inner.start_closing(self.handle, until, self.stack.max_closing);
         drop(inner);
         self.stack.wake.notify_one();
     }
@@ -590,15 +732,18 @@ impl RxToken for Rx {
     }
 }
 
-struct Tx<'a>(&'a mut Vec<Vec<u8>>);
+struct Tx<'a>(&'a mut Outbox);
 
 impl TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut packet = vec![0u8; len];
-        let result = f(&mut packet);
-        self.0.push(packet);
-        result
+        self.0.push(len, f)
     }
+}
+
+/// 协议栈的时间：从 `epoch` 起过了多久。
+fn since(epoch: Instant) -> smoltcp::time::Instant {
+    let elapsed = epoch.elapsed();
+    smoltcp::time::Instant::from_micros(i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX))
 }
 
 fn aborted() -> io::Error {
@@ -606,4 +751,459 @@ fn aborted() -> io::Error {
         io::ErrorKind::ConnectionAborted,
         "WireGuard 停了（换网或者停止）",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use etherparse::{PacketBuilder, TcpOptionElement};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::config::Config as ScepterConfig;
+    use crate::dial::{Budget, Dialer};
+    use crate::inbound::tun::packet;
+    use crate::outbound::ping::EchoBackend;
+    use crate::outbound::server::Via;
+    use crate::outbound::wireguard::fake;
+    use crate::session::{Address, Dial};
+
+    const LOCAL: [u8; 4] = [10, 0, 0, 2];
+    const REMOTE: [u8; 4] = [10, 0, 0, 1];
+    const MSS: u16 = 1380;
+
+    /// 一个接口上一条连出去的连接，测试自己当远端：不经过隧道，直接读写设备的两个队列。
+    struct Remote {
+        iface: Interface,
+        sockets: SocketSet<'static>,
+        device: Queues,
+        handle: SocketHandle,
+        now: smoltcp::time::Instant,
+        /// 本端的端口。
+        port: u16,
+        /// 远端的下一个序号。
+        seq: u32,
+    }
+
+    impl Remote {
+        /// 连上（本端收发缓冲各 `buffer`）：远端回 SYN-ACK，通告 65535 << 8（约 16 MiB）的窗口，远大于本端的发送缓冲。
+        /// 返回时本端的 SYN 也留着（看它带的选项）。
+        fn connect(buffer: usize) -> (Remote, Vec<u8>) {
+            let mut device = Queues {
+                rx: VecDeque::new(),
+                tx: Outbox::default(),
+                mtu: 1420,
+            };
+            let now = smoltcp::time::Instant::from_millis(0);
+            let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, now);
+            iface.update_ip_addrs(|addrs| {
+                let _ = addrs.push(IpCidr::new(IpAddress::from(Ipv4Addr::from(LOCAL)), 32));
+            });
+            let mut sockets = SocketSet::new(Vec::new());
+            let mut socket = new_socket(buffer);
+            socket
+                .connect(
+                    iface.context(),
+                    IpEndpoint::new(IpAddress::from(Ipv4Addr::from(REMOTE)), 80),
+                    IpListenEndpoint {
+                        addr: Some(IpAddress::from(Ipv4Addr::from(LOCAL))),
+                        port: 40000,
+                    },
+                )
+                .unwrap();
+            let handle = sockets.add(socket);
+            let mut remote = Remote {
+                iface,
+                sockets,
+                device,
+                handle,
+                now,
+                port: 40000,
+                seq: 7000,
+            };
+            let syn = remote.poll().pop().expect("SYN");
+            let p = packet::parse(&syn).unwrap();
+            assert!(p.is_pure_syn(&syn));
+            let mut syn_ack = Vec::new();
+            PacketBuilder::ipv4(REMOTE, LOCAL, 64)
+                .tcp(80, remote.port, remote.seq, 65535)
+                .syn()
+                .ack(p.tcp_next_seq(&syn))
+                .options(&[
+                    TcpOptionElement::MaximumSegmentSize(MSS),
+                    TcpOptionElement::WindowScale(8),
+                ])
+                .unwrap()
+                .write(&mut syn_ack, &[])
+                .unwrap();
+            remote.seq += 1;
+            remote.device.rx.push_back(syn_ack);
+            remote.poll();
+            assert_eq!(remote.socket().state(), tcp::State::Established);
+            (remote, syn)
+        }
+
+        fn socket(&mut self) -> &mut tcp::Socket<'static> {
+            self.sockets.get_mut::<tcp::Socket>(self.handle)
+        }
+
+        /// 推一次接口，返回本端发出的包。
+        fn poll(&mut self) -> Vec<Vec<u8>> {
+            self.iface
+                .poll(self.now, &mut self.device, &mut self.sockets);
+            let sent = self.device.tx.packets().map(<[u8]>::to_vec).collect();
+            self.device.tx.clear();
+            sent
+        }
+
+        /// 远端确认到 `ack`。
+        fn ack(&mut self, ack: u32) {
+            let mut packet = Vec::new();
+            PacketBuilder::ipv4(REMOTE, LOCAL, 64)
+                .tcp(80, self.port, self.seq, 65535)
+                .ack(ack)
+                .write(&mut packet, &[])
+                .unwrap();
+            self.device.rx.push_back(packet);
+        }
+    }
+
+    /// 发出的数据段：（起始序号，载荷长度）。
+    fn segments(packets: &[Vec<u8>]) -> Vec<(u32, usize)> {
+        packets
+            .iter()
+            .filter_map(|packet| {
+                let p = packet::parse(packet)?;
+                let len = p.tcp_payload_len(packet);
+                (len > 0).then(|| (p.tcp_seq(packet), len))
+            })
+            .collect()
+    }
+
+    /// 收发缓冲按栈里的 socket 数分档：前几个给最大的，之后每翻一倍减半，不小于最小的。
+    #[test]
+    fn buffer_size_tiers() {
+        let max = 1 << 20;
+        let sizes: Vec<usize> = [0, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 1000]
+            .into_iter()
+            .map(|n| buffer_size(n, max) >> 10)
+            .collect();
+        assert_eq!(
+            sizes,
+            [1024, 1024, 512, 512, 256, 256, 128, 128, 64, 64, 32, 32]
+        );
+        assert_eq!(buffer_size(0, MIN_BUFFER / 2), MIN_BUFFER, "不小于最小的");
+        assert_eq!(buffer_size(usize::MAX, max), MIN_BUFFER);
+    }
+
+    /// 缓冲大于 64 KiB 时窗口缩放生效：SYN 带上缩放因子，连上后通告的窗口按缩放算是整个接收缓冲。
+    #[test]
+    fn large_buffer_scales_window() {
+        let buffer = 1 << 20;
+        let (mut remote, syn) = Remote::connect(buffer);
+        let headers = etherparse::PacketHeaders::from_ip_slice(&syn).unwrap();
+        let Some(etherparse::TransportHeader::Tcp(tcp)) = headers.transport else {
+            panic!("不是 TCP")
+        };
+        let shift = tcp
+            .options_iterator()
+            .find_map(|o| match o {
+                Ok(TcpOptionElement::WindowScale(shift)) => Some(shift),
+                _ => None,
+            })
+            .expect("SYN 要带窗口缩放");
+        // 远端发一段数据，本端的确认里带着窗口
+        let mut data = Vec::new();
+        PacketBuilder::ipv4(REMOTE, LOCAL, 64)
+            .tcp(80, remote.port, remote.seq, 65535)
+            .ack(packet::parse(&syn).unwrap().tcp_next_seq(&syn))
+            .write(&mut data, &[1u8; 1000])
+            .unwrap();
+        remote.device.rx.push_back(data);
+        remote.poll();
+        // 确认延迟了一下（ack_delay）
+        remote.now += smoltcp::time::Duration::from_millis(10);
+        let ack = remote.poll().pop().expect("确认");
+        let headers = etherparse::PacketHeaders::from_ip_slice(&ack).unwrap();
+        let Some(etherparse::TransportHeader::Tcp(tcp)) = headers.transport else {
+            panic!("不是 TCP")
+        };
+        let window = usize::from(tcp.window_size) << shift;
+        assert!(
+            window > buffer - (64 << 10) && window <= buffer,
+            "通告的窗口 {window}，缓冲 {buffer}"
+        );
+    }
+
+    /// 发送队列：包一个接一个放进同一块缓冲，取出来还是一个个的；清空后缓冲留着复用，突发长大的缩回去。
+    #[test]
+    fn outbox_reuses_one_buffer() {
+        let mut outbox = Outbox::default();
+        outbox.push(3, |b| b.copy_from_slice(b"abc"));
+        outbox.push(0, |_| ());
+        assert_eq!(
+            outbox.push(2, |b| {
+                b.copy_from_slice(b"de");
+                7
+            }),
+            7
+        );
+        let packets: Vec<&[u8]> = outbox.packets().collect();
+        assert_eq!(packets, [&b"abc"[..], b"", b"de"]);
+        assert_eq!(outbox.len(), 3);
+        outbox.clear();
+        assert_eq!(outbox.packets().count(), 0);
+        assert!(outbox.data.capacity() >= 5, "小的缓冲留着");
+        for _ in 0..100 {
+            outbox.push(1400, |_| ());
+        }
+        outbox.clear();
+        assert!(outbox.data.capacity() <= OUTBOX_KEEP, "突发长大的缩回去");
+    }
+
+    /// 拥塞控制限住在途量：对端通告的窗口很大、发送缓冲是满的，对端不确认时只发初始拥塞窗口那么多，
+    /// 等到重传计时器之前不再多发；每确认一轮，下一轮最多翻倍（慢启动），不是一下子把缓冲全灌出去。
+    #[test]
+    fn congestion_window_bounds_flight() {
+        let (mut remote, _) = Remote::connect(MIN_BUFFER);
+        let data = vec![7u8; MIN_BUFFER];
+        assert_eq!(remote.socket().send_slice(&data).unwrap(), MIN_BUFFER);
+        let first = segments(&remote.poll());
+        let flight: usize = first.iter().map(|s| s.1).sum();
+        assert!(flight > 0, "要发出数据");
+        assert!(
+            flight <= 4 * usize::from(MSS),
+            "对端不确认时在途 {flight} 字节，超过了初始拥塞窗口"
+        );
+        // 没到重传时间，也没有确认：不多发
+        remote.now += smoltcp::time::Duration::from_millis(200);
+        assert!(segments(&remote.poll()).is_empty(), "没有确认时不能再发");
+
+        // 确认一轮发一轮：在途量随确认增长，但每轮最多翻倍
+        let mut acked = first[0].0;
+        let mut last = flight;
+        for _ in 0..3 {
+            acked = acked.wrapping_add(u32::try_from(last).unwrap());
+            remote.ack(acked);
+            let sent: usize = segments(&remote.poll()).iter().map(|s| s.1).sum();
+            assert!(sent > 0, "确认后接着发");
+            assert!(sent <= 2 * last, "慢启动每轮最多翻倍: {last} → {sent}");
+            last = sent;
+        }
+        assert!(last < MIN_BUFFER / 2, "几轮之后还远没把缓冲灌完");
+    }
+
+    /// 端点（假的对端在 `peer`）。
+    fn endpoint(peer: SocketAddr) -> (Arc<WireGuard>, Arc<crate::tunnel::Tunnel>) {
+        endpoint_with(peer, &crate::config::LimitsConfig::default())
+    }
+
+    fn endpoint_with(
+        peer: SocketAddr,
+        limits: &crate::config::LimitsConfig,
+    ) -> (Arc<WireGuard>, Arc<crate::tunnel::Tunnel>) {
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: direct, type: direct }}]
+{}route: {{ final: wg }}",
+            fake::endpoint(peer)
+        );
+        let config = ScepterConfig::parse(&text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let wg = WireGuard::new(
+            match &config.endpoints[0] {
+                crate::config::EndpointConfig::Wireguard(c) => c,
+            },
+            tunnel.dns(),
+            &Dialer::default(),
+            limits,
+            &Budget::new(Arc::new(crate::dial::ByteBudget::new(1 << 20)), || {}),
+        )
+        .unwrap();
+        (Arc::new(wg), tunnel)
+    }
+
+    /// 隧道另一头的 TCP 服务端（10.77.0.9:80）：假的对端解出内层包交给自己的 smoltcp 接口，收到什么回什么。
+    async fn echo_server(mut peer: fake::Peer) {
+        let mut device = Queues {
+            rx: VecDeque::new(),
+            tx: Outbox::default(),
+            mtu: 1420,
+        };
+        let epoch = Instant::now();
+        let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, since(epoch));
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(
+                IpAddress::from(Ipv4Addr::new(10, 77, 0, 9)),
+                24,
+            ));
+        });
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 256 << 10]),
+            tcp::SocketBuffer::new(vec![0; 256 << 10]),
+        );
+        socket.listen(80).unwrap();
+        let handle = sockets.add(socket);
+        let mut chunk = vec![0u8; 64 << 10];
+        loop {
+            iface.poll(since(epoch), &mut device, &mut sockets);
+            let socket = sockets.get_mut::<tcp::Socket>(handle);
+            while socket.can_recv() && socket.send_capacity() > socket.send_queue() {
+                let room = socket.send_capacity() - socket.send_queue();
+                let len = room.min(chunk.len());
+                let n = socket.recv_slice(&mut chunk[..len]).unwrap();
+                assert_eq!(socket.send_slice(&chunk[..n]).unwrap(), n);
+            }
+            iface.poll(since(epoch), &mut device, &mut sockets);
+            let sent: Vec<Vec<u8>> = device.tx.packets().map(<[u8]>::to_vec).collect();
+            device.tx.clear();
+            for packet in sent {
+                peer.send(&packet).await;
+            }
+            let delay = iface
+                .poll_delay(since(epoch), &sockets)
+                .map_or(Duration::from_secs(1), |d| {
+                    Duration::from_micros(d.total_micros())
+                });
+            tokio::select! {
+                packet = peer.recv() => device.rx.push_back(packet),
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+
+    /// 协议栈的时间跟着单调时钟走（这里是 tokio 的虚拟时间），不读系统墙上时间：隧道没在运行，SYN 都发不出去，
+    /// 虚拟时间过了 [`SOCKET_TIMEOUT`] 连接按超时放弃。按墙上时间计时的话虚拟时间怎么推进都等不到超时。
+    /// 全程不碰网络，虚拟时间只由计时器推进。
+    #[tokio::test(start_paused = true)]
+    async fn stack_clock_is_monotonic() {
+        let (wg, _tunnel) = endpoint("127.0.0.1:9".parse().unwrap());
+        let (stack, driver) = Stack::start(&wg, Run::ended());
+        let start = Instant::now();
+        let connected = tokio::time::timeout(
+            SOCKET_TIMEOUT * 2,
+            stack.connect(&wg, "10.77.0.9:80".parse().unwrap()),
+        )
+        .await
+        .expect("协议栈的时间没跟着走：一直没超时");
+        assert!(connected.is_err());
+        assert!(start.elapsed() >= SOCKET_TIMEOUT, "超时之前就放弃了");
+        driver.abort();
+    }
+
+    /// 空闲时驱动不定时醒：栈里没有要计时的 socket、也没有在关的连接时一直睡（虚拟时间过一小时也不推），
+    /// 有连接读写、关掉连接时才推。
+    #[tokio::test(start_paused = true)]
+    async fn idle_driver_sleeps() {
+        let (wg, _tunnel) = endpoint("127.0.0.1:9".parse().unwrap());
+        let (stack, driver) = Stack::start(&wg, Run::ended());
+        let polls = || stack.polls.load(std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let before = polls();
+        assert!(before >= 1, "驱动推过第一次");
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(polls(), before, "没有 socket 时醒了");
+        // 关掉一个监听的 socket：驱动被叫醒、删掉它，之后又一直睡
+        let local: IpAddr = "10.77.0.2".parse().unwrap();
+        drop(stack.listen(&wg, local, 8080).unwrap());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(polls() > before);
+        assert!(stack.lock().closing.is_empty());
+        assert_eq!(stack.lock().sockets.iter().count(), 0);
+        let before = polls();
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(polls(), before, "关完之后醒了");
+        driver.abort();
+    }
+
+    /// 在关的连接有硬上限：驱动来不及推的时候一连 drop 很多条（正常关的、RST 的都算）也不超，
+    /// 满了最早开始关的那条直接删掉、缓冲还回去；被挤掉的连接的端口由驱动还给端点。
+    #[tokio::test]
+    async fn closing_is_capped() {
+        let limits = crate::config::LimitsConfig {
+            tcp_connections: 64,
+            ..Default::default()
+        };
+        let (wg, _tunnel) = endpoint_with("127.0.0.1:9".parse().unwrap(), &limits);
+        let max = wg.tcp_closing();
+        assert_eq!(max, 16);
+        let (stack, driver) = Stack::start(&wg, Run::ended());
+        // 一条连出去的连接：没有对端，连接的 future 停在握手上，丢掉它就是 drop 了一条占着端口的连接
+        let remote: SocketAddr = "10.77.0.9:80".parse().unwrap();
+        let mut connecting = Box::pin(stack.connect(&wg, remote));
+        assert!(futures_util::poll!(connecting.as_mut()).is_pending());
+        let port = stack.lock().ports.values().copied().next().unwrap();
+        assert!(wg.tcp_registered(port));
+        drop(connecting);
+        // 下面这段同步代码里驱动没机会推：drop 的连接都留在表里，只能靠上限挤掉
+        let local: IpAddr = "10.77.0.2".parse().unwrap();
+        let listeners: Vec<WgStream> = (0..max * 2)
+            .map(|_| stack.listen(&wg, local, 8080).unwrap())
+            .collect();
+        let mut listeners = listeners.into_iter();
+        for stream in listeners.by_ref().take(max) {
+            drop(stream);
+        }
+        for stream in listeners {
+            stream.reset();
+        }
+        {
+            let inner = stack.lock();
+            assert_eq!(inner.closing.len(), max, "在关的不超过上限");
+            assert_eq!(inner.sockets.iter().count(), max, "挤掉的 socket 删掉了");
+            assert_eq!(inner.released, [port], "最早的那条被挤掉，端口等驱动还");
+        }
+        // 驱动推一次：还端口
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(stack.lock().released.is_empty());
+        assert!(!wg.tcp_registered(port), "端口还给端点了");
+        driver.abort();
+    }
+
+    /// 经隧道往返 1 MiB：用户态栈的收发、窗口、拥塞控制、驱动整条路径都要对，数据一个字节不差。
+    #[tokio::test]
+    async fn bulk_echo_through_tunnel() {
+        let peer = fake::Peer::new().await;
+        let (wg, tunnel) = endpoint(peer.addr());
+        let server = tokio::spawn(echo_server(peer));
+        let dst = Address::parse("10.77.0.9:80").unwrap();
+        let dial = Dial {
+            dst: &dst,
+            inbound: None,
+            resolved: None,
+        };
+        let stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            wg.connect_tcp(Via::Local, dial, tunnel.dns()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let data: Vec<u8> = (0..1u32 << 20).map(|i| (i ^ (i >> 9)) as u8).collect();
+        let (mut read, mut write) = tokio::io::split(stream);
+        let sending = async {
+            write.write_all(&data).await.unwrap();
+            write
+        };
+        let receiving = async {
+            let mut back = vec![0u8; data.len()];
+            read.read_exact(&mut back).await.unwrap();
+            back
+        };
+        let (write, back) = tokio::time::timeout(
+            Duration::from_secs(60),
+            futures_util::future::join(sending, receiving),
+        )
+        .await
+        .expect("1 MiB 往返没在时限内完成");
+        assert!(back == data, "回来的数据不对");
+        drop(read.unsplit(write));
+        server.abort();
+        for task in wg.shutdown() {
+            let _ = task.await;
+        }
+    }
 }

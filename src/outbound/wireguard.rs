@@ -40,7 +40,7 @@ use super::ping::{EchoBackend, EchoReplyTo, would_block};
 use super::server::{DnsDep, Server, Via, outer_path, packet_picked};
 use super::wgstack::{Stack, WgStream};
 use super::{Picked, WeakOutbound};
-use crate::config::WireGuardConfig;
+use crate::config::{LimitsConfig, WireGuardConfig};
 use crate::dial::{
     self, Budget, Dialer, Held, OuterRecv, OuterSend, Packet, PacketFuture, PacketRecv, PacketSend,
 };
@@ -53,7 +53,8 @@ const DEFAULT_MTU: u16 = 1420;
 const TIMER_TICK: Duration = Duration::from_millis(250);
 /// 外层 WireGuard 包比内层多多少字节（头 16 + 认证标签 16，再留点余量给握手包）。
 const OVERHEAD: usize = 32;
-/// 每个 UDP 通道最多排几个还没取走的回包，满了丢。
+/// 每个 UDP 通道最多排几个还没取走的回包，满了丢。排着的包还占 `udp-buffer` 预算（[`Shared::deliver_udp`]），
+/// 所有通道加起来有界；不排得更深：预算是所有通道共用的，一个卡住的通道排得越多，别的通道越容易拿不到预算。
 const CHANNEL_QUEUE: usize = 64;
 /// 内层 UDP 用的本地端口范围。
 const PORTS: Range<u16> = 32768..61000;
@@ -61,6 +62,21 @@ const PORTS: Range<u16> = 32768..61000;
 const MAX_ECHO: usize = 4096;
 /// 每秒处理多少个握手包后开始要求 cookie（同 boringtun device）。
 const HANDSHAKE_RATE_LIMIT: u64 = 100;
+/// 用户态 TCP 的收发缓冲最大是 `limits.relay-buffer` 的几倍。relay-buffer 是一条 TCP 转发每个方向的缓冲上限，
+/// 按机器的内存定（桌面 64 KiB，受限环境 16 KiB）；用户态 TCP 的收发缓冲是同一条连接在隧道这一侧的缓冲，
+/// 相当于系统 TCP 的 socket 缓冲，就是它的窗口：单条连接的吞吐不超过 窗口 / RTT，要比转发缓冲大得多。
+const TCP_BUFFER_PER_RELAY: usize = 16;
+/// 用户态 TCP 的收发缓冲最大多大（relay-buffer 写到 1 MiB 时也不再往上）。
+const MAX_TCP_BUFFER: usize = 4 << 20;
+/// 用户态 TCP 在关的连接最多几条，至少这么多（`tcp-connections` 写得很小时）。
+const MIN_TCP_CLOSING: usize = 16;
+/// 外层 socket 的收、发缓冲（内核里的）。所有内层流共用这一个 socket：对端一次能发出所有内层 TCP 窗口加起来那么多，
+/// 收包任务一时没跟上（被别的任务占着、机器忙）时由内核先接住，不在内核里整批丢掉（丢了要等内层 TCP 重传，
+/// 超时重传最少 1 秒）。系统默认太小：macOS 收约 768 KiB、发 9 KiB，Linux 约 208 KiB（Linux 上还受 `rmem_max`、
+/// `wmem_max` 限制，设不到这么大就是系统的上限）。桌面按 2.5 Gbit/s 留十几毫秒；手机上内核缓冲不算进扩展进程的内存，
+/// 按 1 Gbit/s 留十几毫秒的收包、发包少一些（发出的包由自己的驱动、拥塞控制控制节奏）。
+const OUTER_RECV_BUFFER: usize = if cfg!(desktop) { 4 << 20 } else { 2 << 20 };
+const OUTER_SEND_BUFFER: usize = if cfg!(desktop) { 4 << 20 } else { 1 << 20 };
 
 /// 一个 WireGuard 端点，见模块说明。出站节点 `Kind::WireGuard` 持有它。
 pub struct WireGuard {
@@ -96,6 +112,10 @@ pub struct WireGuard {
     next_plan: AtomicU64,
     /// `limits.udp-buffer`：经 detour 时外层的每个包按它复制。
     budget: Budget,
+    /// 用户态 TCP 每条连接的收发缓冲最大多大，见 [`tcp_buffer`](Self::tcp_buffer)。
+    tcp_buffer: usize,
+    /// 用户态 TCP 在关的连接最多几条，见 [`tcp_closing`](Self::tcp_closing)。
+    tcp_closing: usize,
 }
 
 /// 端点编号的计数。
@@ -133,6 +153,42 @@ struct Running {
     stack: Mutex<Option<Arc<Stack>>>,
 }
 
+/// 一次运行（[`WireGuard::prepare_for`] 核对过路径的那一次）。已经选定在这次运行上的数据路径（TUN 直通的连接、
+/// 用户态协议栈、UDP 通道）都经它发包：运行结束（换网、停止、外层断了）以后发不出去，不会悄悄发进之后新启动的运行
+/// （那次运行的 detour 路径可能不一样，连接表、回环检查都没按它判断过）。只拿弱引用，不让结束的运行一直占着 socket。
+#[derive(Clone)]
+pub struct Run(Weak<Running>);
+
+impl Run {
+    /// 经这次运行发一个内层 IP 包（已经是本端地址发出的）。运行已经结束时返回错误。
+    pub fn send_ip(&self, packet: &[u8]) -> io::Result<()> {
+        self.running()?.send_ip(packet)
+    }
+
+    /// 这次运行还在。
+    pub fn is_alive(&self) -> bool {
+        self.running().is_ok()
+    }
+
+    /// 一次已经结束的运行（测试里不起端点用协议栈）。
+    #[cfg(test)]
+    pub(crate) fn ended() -> Run {
+        Run(Weak::new())
+    }
+
+    fn running(&self) -> io::Result<Arc<Running>> {
+        self.0
+            .upgrade()
+            .filter(|r| !r.dead.load(Ordering::Relaxed))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "WireGuard 的这次运行已经结束（换网、停止或者外层断了）",
+                )
+            })
+    }
+}
+
 /// 定下的 detour 路径（[`WireGuard::detour_path`]）。
 struct Plan {
     /// 清掉时核对：启动失败只清自己用的那份，不清换网后别人新定的。
@@ -164,8 +220,8 @@ enum Inbox {
 }
 
 struct Peer {
-    /// 会话，加密用的缓冲，补齐长度用的缓冲（每个包复用，不每次分配）。
-    session: Mutex<(Tunn, Vec<u8>, Vec<u8>)>,
+    /// 会话。只在加解密、推计时器时拿着，发包（系统调用）的时候不拿：加密进线程自己的缓冲（[`SEAL`]）再发。
+    session: Mutex<Tunn>,
     /// 对端的外层地址：启动时解析好的，认证通过的包从别的地址来时跟过去（对端换了网络）。
     /// 没写 `server` 的对端连过来之前是 None。
     addr: Mutex<Option<SocketAddr>>,
@@ -185,17 +241,40 @@ impl Peer {
     }
 }
 
+thread_local! {
+    /// 加密用的缓冲，每个线程一份：在对端会话的锁里补零、加密进来，放了锁再发。用时整个取出来、用完放回去：
+    /// 外层经另一个 WireGuard 端点 detour 时发送会嵌套，嵌套的那一层拿到的是空的，自己分配。
+    static SEAL: std::cell::RefCell<Seal> = std::cell::RefCell::default();
+}
+
+/// 见 [`SEAL`]。
+#[derive(Default)]
+struct Seal {
+    /// 补零后的明文（短包补到 16 字节的倍数）。
+    pad: Vec<u8>,
+    /// 加密后的外层包。
+    out: Vec<u8>,
+}
+
 /// TUN 直通的 TCP 回包交给谁（inbound/tun/through.rs）：TUN 的收包循环。消息是（端点编号，本地端口，内层包）。
 pub type TcpReturn = mpsc::Sender<(u64, u16, Vec<u8>)>;
 
-/// UDP 通道收包的一端：（发送方，载荷）。
-type UdpInbox = mpsc::Sender<(SocketAddr, Vec<u8>)>;
+/// UDP 通道收包的一端。
+type UdpInbox = mpsc::Sender<Inbound>;
+
+/// UDP 通道里排着的一个回包，带着它占的 `udp-buffer` 预算，取走时还回去。
+struct Inbound {
+    from: SocketAddr,
+    data: Vec<u8>,
+    _budget: dial::Permit,
+}
 
 /// 内层包的去处。
-#[derive(Default)]
 struct Shared {
     /// 端点编号，见 [`TcpReturn`]。
     id: u64,
+    /// `limits.udp-buffer`：UDP 通道里排着的回包按它占预算。
+    budget: Budget,
     /// UDP：本地端口 → 通道。
     udp: Mutex<HashMap<u16, UdpInbox>>,
     next_port: Mutex<u16>,
@@ -228,6 +307,7 @@ impl WireGuard {
         config: &WireGuardConfig,
         dns: &Dns,
         dialer: &Dialer,
+        limits: &LimitsConfig,
         budget: &Budget,
     ) -> anyhow::Result<Self> {
         if config.detour.is_some() && config.listen_port.is_some() {
@@ -326,7 +406,13 @@ impl WireGuard {
             closed: AtomicBool::new(false),
             shared: Arc::new(Shared {
                 id,
-                ..Shared::default()
+                budget: budget.clone(),
+                udp: Mutex::default(),
+                next_port: Mutex::default(),
+                tcp: Mutex::default(),
+                inbound: Mutex::default(),
+                next_tcp_port: Mutex::default(),
+                echo: Mutex::default(),
             }),
             id,
             listen_port: config.listen_port,
@@ -344,6 +430,8 @@ impl WireGuard {
             plan: Mutex::new(None),
             next_plan: AtomicU64::new(1),
             budget: budget.clone(),
+            tcp_buffer: (limits.relay_buffer * TCP_BUFFER_PER_RELAY).min(MAX_TCP_BUFFER),
+            tcp_closing: (limits.tcp_connections / 4).max(MIN_TCP_CLOSING),
         })
     }
 
@@ -398,14 +486,15 @@ impl WireGuard {
 
     /// 准备好收发，并核对这次运行走的就是 `via`（业务操作选出的路径，连接表、回环检查按它判断过）：
     /// 选路之后运行可能作废、重新选了别的路径（外层断了、换网），这时放弃这次操作，不走一条没检查过的路径。
-    pub async fn prepare_for(self: &Arc<Self>, via: Via<'_>, dns: &Dns) -> io::Result<()> {
+    /// 返回核对过的这次运行：这次操作的包都经它发（[`Run`]）。
+    pub async fn prepare_for(self: &Arc<Self>, via: Via<'_>, dns: &Dns) -> io::Result<Run> {
         self.prepare(dns).await?;
         let want = match via {
             Via::Local => Vec::new(),
             Via::Detour(picked) => picked.path(),
         };
         match self.current() {
-            Some(running) if running.path == want => Ok(()),
+            Some(running) if running.path == want => Ok(Run(Arc::downgrade(&running))),
             Some(_) => Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 format!("WireGuard {} 的 detour 刚换了路径，放弃这次连接", self.tag),
@@ -424,6 +513,19 @@ impl WireGuard {
     /// 内层包最大多大。
     pub fn mtu(&self) -> usize {
         self.mtu
+    }
+
+    /// 用户态 TCP（wgstack.rs）每条连接的收发缓冲最大多大：`limits.relay-buffer` 的 [`TCP_BUFFER_PER_RELAY`] 倍，
+    /// 不超过 [`MAX_TCP_BUFFER`]（桌面 1 MiB，受限环境 256 KiB）。实际给多大还看栈里有多少连接。
+    pub fn tcp_buffer(&self) -> usize {
+        self.tcp_buffer
+    }
+
+    /// 用户态 TCP 在关的连接（已经 drop、还在等对端关完）最多几条：`limits.tcp-connections` 的四分之一，
+    /// 至少 [`MIN_TCP_CLOSING`]（桌面 256，受限环境 48）。它们不再占 TCP 名额，但还占着收发缓冲，
+    /// 要另有硬上限，满了最早的那条直接删掉。
+    pub fn tcp_closing(&self) -> usize {
+        self.tcp_closing
     }
 
     /// 本端发往 `dst` 那种 IP 时用的内层源地址。没有这种地址时是 None（发不了）。
@@ -572,6 +674,7 @@ impl WireGuard {
                     }
                     None => self.dialer.udp_unconnected(None).await?,
                 };
+                size_outer_buffers(&socket);
                 let socket = Arc::new(socket);
                 let inbox = Inbox::Udp(socket.clone());
                 (Outer::Udp { socket, dual_stack }, inbox)
@@ -593,7 +696,7 @@ impl WireGuard {
             );
             by_key.insert(*spec.public.as_bytes(), index);
             peers.push(Peer {
-                session: Mutex::new((tunn, vec![0u8; self.mtu + OVERHEAD + 128], Vec::new())),
+                session: Mutex::new(tunn),
                 addr: Mutex::new(addr),
                 allowed: spec.allowed.clone(),
             });
@@ -632,30 +735,6 @@ impl WireGuard {
             }
         );
         Ok(running)
-    }
-
-    /// 同 [`send_ip`](Self::send_ip)，但只在运行代次还是 `generation` 时发（UDP 通道：换网重启后不借新的运行发）。
-    fn send_ip_in(&self, generation: u64, packet: &[u8]) -> io::Result<()> {
-        let running = {
-            let slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
-            // stop 在这把锁下增代、摘下运行：这里看到的代次和运行是一致的
-            if self.generation.load(Ordering::Relaxed) != generation {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "WireGuard 换网重启过了",
-                ));
-            }
-            slot.as_ref()
-                .filter(|r| !r.dead.load(Ordering::Relaxed))
-                .cloned()
-        };
-        let running = running.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotConnected,
-                format!("WireGuard {} 没在运行", self.tag),
-            )
-        })?;
-        running.send_ip(packet)
     }
 
     /// 发一个内层 IP 包（已经是本端地址发出的）。没在运行时返回错误（调用方之前应当 [`prepare`](Self::prepare) 过）。
@@ -733,8 +812,8 @@ impl WireGuard {
         dns: &Dns,
     ) -> io::Result<WgStream> {
         let ip = self.resolve_target(dial, dns, None).await?;
-        self.prepare_for(via, dns).await?;
-        let stack = self.stack()?;
+        let run = self.prepare_for(via, dns).await?;
+        let stack = self.stack_of(&run.running()?)?;
         // 隧道已经准备好，这时连不上（被拒、超时）是目标的问题：经它 detour 时可以换下一个地址
         stack
             .connect(self, SocketAddr::new(ip, dial.dst.port()))
@@ -742,7 +821,7 @@ impl WireGuard {
             .map_err(super::server::mark_target)
     }
 
-    /// 这次运行的用户态协议栈，没有就建一个（驱动任务随这次运行结束）。
+    /// 现在这次运行的用户态协议栈，没有就建一个（驱动任务随这次运行结束）。
     pub fn stack(self: &Arc<Self>) -> io::Result<Arc<Stack>> {
         let running = self.current().ok_or_else(|| {
             io::Error::new(
@@ -750,11 +829,16 @@ impl WireGuard {
                 format!("WireGuard {} 没在运行", self.tag),
             )
         })?;
+        self.stack_of(&running)
+    }
+
+    /// `running` 这次运行的用户态协议栈，没有就建一个：协议栈的包只经这次运行发。
+    fn stack_of(self: &Arc<Self>, running: &Arc<Running>) -> io::Result<Arc<Stack>> {
         let mut slot = running.stack.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(stack) = &*slot {
             return Ok(stack.clone());
         }
-        let (stack, driver) = Stack::start(self);
+        let (stack, driver) = Stack::start(self, Run(Arc::downgrade(running)));
         running
             .tasks
             .lock()
@@ -781,14 +865,13 @@ impl WireGuard {
 
     /// 建一个 UDP 报文通道：分一个本地端口，内层包自己构造。
     pub async fn connect_packet(self: &Arc<Self>, via: Via<'_>, dns: &Dns) -> io::Result<Packet> {
-        let generation = self.generation.load(Ordering::Relaxed);
-        self.prepare_for(via, dns).await?;
+        let run = self.prepare_for(via, dns).await?;
         let (tx, rx) = mpsc::channel(CHANNEL_QUEUE);
         let weak = tx.downgrade();
         let port = {
             let mut udp = self.shared.udp.lock().unwrap_or_else(|e| e.into_inner());
-            // 准备好之后又停了（换网）：停止清表在这把锁下，这里登记的就没人清了，通道永远不会关
-            if self.generation.load(Ordering::Relaxed) != generation {
+            // 准备好之后又停了（换网）：停止清表、标记运行结束都在这把锁下，这里登记的就没人清了，通道永远不会关
+            if !run.is_alive() {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "准备期间网络变了",
@@ -825,7 +908,7 @@ impl WireGuard {
             Box::new(UdpSend {
                 wg: self.clone(),
                 port,
-                generation,
+                run,
                 _owner: owner.clone(),
             }),
             Box::new(UdpRecv {
@@ -880,6 +963,16 @@ impl WireGuard {
             }
             std::collections::hash_map::Entry::Occupied(_) => false,
         }
+    }
+
+    /// 本地端口 `port` 还登记着 TCP 的去处。
+    #[cfg(test)]
+    pub(crate) fn tcp_registered(&self, port: u16) -> bool {
+        self.shared
+            .tcp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&port)
     }
 
     /// 对端主动新建的 flow 交给 `inbound`。
@@ -1065,8 +1158,21 @@ impl Running {
         let peer = &self.peers[peer];
         // 先看有没有地址：没写 server、还没连过来的对端，包不要排进会话（发不出去还报成功）
         let to = peer.addr()?;
-        let mut session = peer.session.lock().unwrap_or_else(|e| e.into_inner());
-        let (tunn, buf, pad) = &mut *session;
+        let mut seal = SEAL.take();
+        let sent = self.seal_and_send(peer, packet, to, &mut seal);
+        SEAL.set(seal);
+        sent
+    }
+
+    /// 补零、加密进 `seal`，放了会话的锁再发出去。
+    fn seal_and_send(
+        &self,
+        peer: &Peer,
+        packet: &[u8],
+        to: SocketAddr,
+        seal: &mut Seal,
+    ) -> io::Result<()> {
+        let Seal { pad, out } = seal;
         // 明文补零到 16 字节的倍数（WireGuard 白皮书 5.4.6），不暴露内层包长。
         // 不超过 MTU；接收方按 IP 头里的长度截掉。超过 MTU 的（调用方该拦住的）原样发
         let n = packet.len();
@@ -1083,11 +1189,17 @@ impl Running {
         } else {
             packet
         };
-        if buf.len() < input.len() + OVERHEAD + 128 {
-            buf.resize(input.len() + OVERHEAD + 128, 0);
+        if out.len() < input.len() + OVERHEAD + 128 {
+            out.resize(input.len() + OVERHEAD + 128, 0);
         }
-        match tunn.encapsulate(input, buf) {
-            TunnResult::WriteToNetwork(out) => self.send_outer(out, to),
+        // 只在加密时拿着会话的锁（结果借用的是 out）：发出去的时候收包任务能接着解这个对端的包
+        let sealed = peer
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .encapsulate(input, out);
+        match sealed {
+            TunnResult::WriteToNetwork(data) => self.send_outer(data, to),
             // 还在握手：包已经排进 Tunn 自己的队列，握手完成后发
             TunnResult::Done => Ok(()),
             TunnResult::Err(e) => Err(io::Error::other(format!("WireGuard 加密失败: {e:?}"))),
@@ -1214,9 +1326,13 @@ async fn receive(
         let Some((i, peer)) = index.and_then(|i| Some((i, running.peers.get(i)?))) else {
             continue;
         };
-        let mut session = peer.session.lock().unwrap_or_else(|e| e.into_inner());
-        let (tunn, ..) = &mut *session;
-        let (packet, local) = match tunn.decapsulate(Some(from.ip()), datagram, &mut out) {
+        // 只在解密时拿着会话的锁（结果借用的是 out）：回包、分派的时候不拿
+        let opened = peer
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .decapsulate(Some(from.ip()), datagram, &mut out);
+        let (packet, local) = match opened {
             TunnResult::Err(_) => continue,
             TunnResult::Done => {
                 // 认证过的空包（保活）：对端换了地址也跟过去
@@ -1235,9 +1351,16 @@ async fn receive(
                 if cookie {
                     continue;
                 }
-                // 握手完成后排着的包要接着发
-                while let TunnResult::WriteToNetwork(queued) = tunn.decapsulate(None, &[], &mut out)
-                {
+                // 握手完成后排着的包要接着发：一次取一个，取的时候拿锁，发的时候不拿
+                loop {
+                    let queued = peer
+                        .session
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .decapsulate(None, &[], &mut out);
+                    let TunnResult::WriteToNetwork(queued) = queued else {
+                        break;
+                    };
                     let _ = running.send_outer(queued, from);
                 }
                 peer.set_addr(from);
@@ -1250,8 +1373,7 @@ async fn receive(
                 (packet, (IpAddr::V6(src), local_v6.map(IpAddr::V6)))
             }
         };
-        // 认证通过：对端换了地址就跟过去。分派时不拿着会话的锁
-        drop(session);
+        // 认证通过：对端换了地址就跟过去
         peer.set_addr(from);
         let (src, local) = local;
         // 内层源地址要属于认证了这个包的对端；超过 MTU 的不收
@@ -1274,9 +1396,13 @@ async fn timers(running: Arc<Running>) {
         // 共用的限速器不归哪个 Tunn 管，自己清零（满 1 秒才真清）
         running.limiter.reset_count();
         for peer in &running.peers {
-            let mut session = peer.session.lock().unwrap_or_else(|e| e.into_inner());
-            // 会话过期（很久没有新的密钥交换）不用管：下一个包会重新握手
-            if let TunnResult::WriteToNetwork(packet) = session.0.update_timers(&mut out)
+            // 会话过期（很久没有新的密钥交换）不用管：下一个包会重新握手。发的时候不拿着会话的锁
+            let due = peer
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_timers(&mut out);
+            if let TunnResult::WriteToNetwork(packet) = due
                 && let Ok(addr) = peer.addr()
             {
                 let _ = running.send_outer(packet, addr);
@@ -1316,8 +1442,11 @@ impl Shared {
                     .cloned();
                 match sender {
                     Some(sender) => {
-                        let from = SocketAddr::new(src, udp.source_port());
-                        let _ = sender.try_send((from, udp.payload().to_vec()));
+                        self.deliver_udp(
+                            &sender,
+                            SocketAddr::new(src, udp.source_port()),
+                            udp.payload(),
+                        );
                     }
                     None => self.inbound(packet),
                 }
@@ -1387,6 +1516,25 @@ impl Shared {
         }
     }
 
+    /// UDP 回包交给通道：先占队列里的位置、再拿 `udp-buffer` 预算（按载荷算，最少
+    /// [`dial::MIN_PACKET_CHARGE`]），都有了才复制载荷。队列满了丢；预算不够也丢，记一次拒绝（`udp_buffer_rejects`）。
+    fn deliver_udp(&self, sender: &UdpInbox, from: SocketAddr, payload: &[u8]) {
+        let Ok(slot) = sender.try_reserve() else {
+            return;
+        };
+        let Some(budget) = self
+            .budget
+            .try_acquire(payload.len().max(dial::MIN_PACKET_CHARGE))
+        else {
+            return;
+        };
+        slot.send(Inbound {
+            from,
+            data: payload.to_vec(),
+            _budget: budget,
+        });
+    }
+
     /// 交给对端主动新建 flow 的处理（没开就丢）。
     fn inbound(&self, packet: &[u8]) {
         let inbound = self
@@ -1437,6 +1585,21 @@ fn listen(dialer: &Dialer, port: u16) -> io::Result<(UdpSocket, bool)> {
     Ok((UdpSocket::from_std(socket.into())?, dual_stack))
 }
 
+/// 调大外层 socket 的收发缓冲（[`OUTER_RECV_BUFFER`]、[`OUTER_SEND_BUFFER`]）。超过系统上限的
+/// （macOS 上大于 `kern.ipc.maxsockbuf` 会报错）减半再试；都设不上就用系统默认的，不影响收发。
+fn size_outer_buffers(socket: &UdpSocket) {
+    use socket2::SockRef;
+    let socket = SockRef::from(socket);
+    let mut recv = OUTER_RECV_BUFFER;
+    while socket.set_recv_buffer_size(recv).is_err() && recv > 256 << 10 {
+        recv /= 2;
+    }
+    let mut send = OUTER_SEND_BUFFER;
+    while socket.set_send_buffer_size(send).is_err() && send > 256 << 10 {
+        send /= 2;
+    }
+}
+
 /// 内层包的目标 IP。
 /// IP 头里写的长度超过实际长度的（截断了的）不算：补零后长度检查会被骗过去。
 fn destination(packet: &[u8]) -> Option<IpAddr> {
@@ -1468,7 +1631,7 @@ struct PortOwner {
     wg: Arc<WireGuard>,
     port: u16,
     /// 登记的通道（弱引用，不让它一直开着）：换网清表后端口可能分给了别人，不是自己的不删。
-    tx: mpsc::WeakSender<(SocketAddr, Vec<u8>)>,
+    tx: mpsc::WeakSender<Inbound>,
 }
 
 impl Drop for PortOwner {
@@ -1485,8 +1648,8 @@ impl Drop for PortOwner {
 struct UdpSend {
     wg: Arc<WireGuard>,
     port: u16,
-    /// 登记时的运行代次：换网后这个端口不再归它（回包不会交回来），不再发。
-    generation: u64,
+    /// 登记时的那次运行：换网、外层断了以后这个端口不再归它（回包不会交回来），不再发，也不借之后新的运行发。
+    run: Run,
     _owner: Arc<PortOwner>,
 }
 
@@ -1520,14 +1683,14 @@ impl PacketSend for UdpSend {
         builder
             .write(&mut inner, packet.data())
             .map_err(|e| io::Error::other(e.to_string()))?;
-        self.wg.send_ip_in(self.generation, &inner)
+        self.run.send_ip(&inner)
     }
 }
 
 struct UdpRecv {
-    rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    rx: mpsc::Receiver<Inbound>,
     /// `ready` 取出来、还没被 `try_recv` 拿走的包。
-    next: Option<(SocketAddr, Vec<u8>)>,
+    next: Option<Inbound>,
     _owner: Arc<PortOwner>,
 }
 
@@ -1544,7 +1707,7 @@ impl PacketRecv for UdpRecv {
     }
 
     fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(Range<usize>, Address)>> {
-        let (from, data) = match self.next.take() {
+        let Inbound { from, data, .. } = match self.next.take() {
             Some(next) => next,
             None => match self.rx.try_recv() {
                 Ok(next) => next,
@@ -1680,6 +1843,17 @@ mod tests {
     use crate::config::Config;
 
     async fn endpoint(peer: SocketAddr) -> (Arc<WireGuard>, Arc<crate::tunnel::Tunnel>) {
+        endpoint_with(
+            peer,
+            &Budget::new(Arc::new(crate::dial::ByteBudget::new(1 << 20)), || {}),
+        )
+    }
+
+    /// 同 [`endpoint`]，UDP 通道排包用 `budget`。
+    fn endpoint_with(
+        peer: SocketAddr,
+        budget: &Budget,
+    ) -> (Arc<WireGuard>, Arc<crate::tunnel::Tunnel>) {
         let text = format!(
             "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
 inbounds: []
@@ -1695,7 +1869,8 @@ outbounds: [{{ tag: direct, type: direct }}]
             },
             tunnel.dns(),
             &Dialer::default(),
-            &Budget::new(Arc::new(crate::dial::ByteBudget::new(1 << 20)), || {}),
+            &LimitsConfig::default(),
+            budget,
         )
         .unwrap();
         (Arc::new(wg), tunnel)
@@ -1768,13 +1943,92 @@ outbounds: [{{ tag: direct, type: direct }}]
         }
     }
 
+    /// UDP 通道里排着的回包占 `udp-buffer` 预算：接收方不取时，预算用完后来的丢掉、记拒绝，不再排；
+    /// 取走一个还一个，通道关掉时排着的包占的也都还回来。
+    #[tokio::test]
+    async fn udp_queue_holds_budget() {
+        const BUDGET: usize = 2048;
+        let rejected = Arc::new(AtomicU64::new(0));
+        let counter = rejected.clone();
+        let bytes = Arc::new(crate::dial::ByteBudget::new(BUDGET));
+        let budget = Budget::new(bytes.clone(), move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut peer = fake::Peer::new().await;
+        let (wg, tunnel) = endpoint_with(peer.addr(), &budget);
+        let (mut send, mut recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
+        let to = Address::parse("10.77.0.9:53").unwrap();
+        let outgoing = Arc::new(crate::dial::ByteBudget::new(1 << 20));
+        send.send_to(Held::new(&outgoing, b"question").unwrap(), &to)
+            .unwrap();
+        let inner = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+            .await
+            .unwrap();
+        let headers = PacketHeaders::from_ip_slice(&inner).unwrap();
+        let Some(etherparse::TransportHeader::Udp(udp)) = &headers.transport else {
+            panic!()
+        };
+        // 每个回包 500 字节：预算只够排 4 个
+        for i in 0..10u8 {
+            let mut reply = Vec::new();
+            PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+                .udp(53, udp.source_port)
+                .write(&mut reply, &[i; 500])
+                .unwrap();
+            peer.send(&reply).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rejected.load(Ordering::Relaxed) < 6 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("预算用完后的回包要记拒绝");
+        assert_eq!(bytes.available(), BUDGET - 4 * 500);
+        let mut buf = [0u8; 600];
+        for i in 0..4u8 {
+            tokio::time::timeout(Duration::from_secs(5), recv.ready())
+                .await
+                .unwrap()
+                .unwrap();
+            let (range, _) = recv.try_recv(&mut buf).unwrap().unwrap();
+            assert_eq!(&buf[range], &[i; 500][..], "排进去的是前 4 个");
+        }
+        assert_eq!(bytes.available(), BUDGET, "取走了就还");
+        assert_eq!(
+            recv.try_recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // 排着包的通道关掉：预算都还回来
+        for _ in 0..2 {
+            let mut reply = Vec::new();
+            PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+                .udp(53, udp.source_port)
+                .write(&mut reply, &[9; 500])
+                .unwrap();
+            peer.send(&reply).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while bytes.available() > BUDGET - 2 * 500 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop((send, recv));
+        assert_eq!(bytes.available(), BUDGET);
+        for task in wg.shutdown() {
+            let _ = task.await;
+        }
+    }
+
     /// 换网（reset）：UDP 通道关掉（映射跟着结束），运行停掉；之后重新准备、重新握手照常收发。
     /// 解析目标只要端点发得出去的：没有对端承载、不是要的那种 IP 的都不行。
     #[tokio::test]
     async fn reset_and_resolve() {
         let mut peer = fake::Peer::new().await;
         let (wg, tunnel) = endpoint(peer.addr()).await;
-        let (_send, mut recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
+        let (mut old_send, mut recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
         wg.reset();
         let closed = tokio::time::timeout(Duration::from_secs(1), recv.ready())
             .await
@@ -1790,6 +2044,12 @@ outbounds: [{{ tag: direct, type: direct }}]
             .await
             .unwrap();
         assert!(inner.ends_with(b"again"), "重新握手后照常发");
+        // 换网前的通道不借新的运行发
+        assert!(
+            old_send
+                .send_to(Held::new(&budget, b"stale").unwrap(), &to)
+                .is_err()
+        );
 
         let dial = |dst: &'static str| {
             let dst = Box::leak(Box::new(Address::parse(dst).unwrap()));
@@ -1968,6 +2228,56 @@ route: {{ final: wg }}",
         for task in wg.shutdown() {
             let _ = task.await;
         }
+    }
+
+    /// 用户态 TCP 每条连接的缓冲上限跟着 relay-buffer 走：桌面 1 MiB，受限环境 256 KiB，最多 4 MiB。
+    #[test]
+    fn tcp_buffer_follows_relay_buffer() {
+        let config = Config::parse(&format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: direct, type: direct }}]
+{}route: {{ final: wg }}",
+            fake::endpoint("127.0.0.1:51820".parse().unwrap())
+        ))
+        .unwrap();
+        let crate::config::EndpointConfig::Wireguard(c) = &config.endpoints[0];
+        let tunnel = crate::config::build::build(&config, &Default::default()).unwrap();
+        let budget = Budget::new(Arc::new(crate::dial::ByteBudget::new(1 << 20)), || {});
+        let with = |limits: &LimitsConfig| {
+            WireGuard::new(c, tunnel.dns(), &Dialer::default(), limits, &budget)
+                .unwrap()
+                .tcp_buffer()
+        };
+        assert_eq!(with(&LimitsConfig::default()), 1 << 20);
+        assert_eq!(with(&LimitsConfig::constrained()), 256 << 10);
+        let big = LimitsConfig {
+            relay_buffer: 1 << 20,
+            ..LimitsConfig::default()
+        };
+        assert_eq!(with(&big), MAX_TCP_BUFFER);
+    }
+
+    /// 外层 socket 的内核缓冲调大了（macOS 上正好是要的大小；Linux 上受系统上限，至少不比默认的小）。
+    #[tokio::test]
+    async fn outer_socket_buffers() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = socket2::SockRef::from(&socket);
+        let (recv, send) = (
+            sock.recv_buffer_size().unwrap(),
+            sock.send_buffer_size().unwrap(),
+        );
+        size_outer_buffers(&socket);
+        assert!(sock.recv_buffer_size().unwrap() >= recv);
+        assert!(sock.send_buffer_size().unwrap() >= send);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            (
+                sock.recv_buffer_size().unwrap(),
+                sock.send_buffer_size().unwrap()
+            ),
+            (OUTER_RECV_BUFFER, OUTER_SEND_BUFFER)
+        );
     }
 
     /// 经 detour 时本机没有监听端口：detour 和 listen-port 不能同时写。
