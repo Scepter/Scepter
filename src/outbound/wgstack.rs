@@ -56,6 +56,9 @@ pub struct Stack {
     wake: Notify,
     /// 隧道交回来的内层 TCP 包（按本地端口分派给这里）。
     tx: TcpReturn,
+    /// 协议栈的时间从这里起算（单调时钟）。smoltcp 自己的 `Instant::now()` 读系统墙上时间，
+    /// 系统时间一调，重传、超时、保活的计时全乱。
+    epoch: Instant,
 }
 
 struct Inner {
@@ -89,7 +92,8 @@ impl Stack {
         let mut seed = [0u8; 8];
         let _ = getrandom::fill(&mut seed);
         config.random_seed = u64::from_le_bytes(seed);
-        let mut iface = Interface::new(config, &mut device, smoltcp::time::Instant::now());
+        let epoch = Instant::now();
+        let mut iface = Interface::new(config, &mut device, since(epoch));
         iface.update_ip_addrs(|addrs| {
             for local in [
                 wg.local_for(IpAddr::V4([0, 0, 0, 0].into())),
@@ -115,6 +119,7 @@ impl Stack {
             dead: std::sync::atomic::AtomicBool::new(false),
             wake: Notify::new(),
             tx,
+            epoch,
         });
         // 守卫在任务外建好再交进去：驱动在第一次运行前就被取消时也会标成停止、还端口
         let guard = DriverGuard {
@@ -321,7 +326,7 @@ async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) 
     loop {
         let (out, delay, released) = {
             let mut inner = stack.lock();
-            let now = smoltcp::time::Instant::now();
+            let now = since(stack.epoch);
             let Inner {
                 iface,
                 sockets,
@@ -601,6 +606,12 @@ impl TxToken for Tx<'_> {
         self.0.push(packet);
         result
     }
+}
+
+/// 协议栈的时间：从 `epoch` 起过了多久。
+fn since(epoch: Instant) -> smoltcp::time::Instant {
+    let elapsed = epoch.elapsed();
+    smoltcp::time::Instant::from_micros(i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX))
 }
 
 fn aborted() -> io::Error {
