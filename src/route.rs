@@ -91,7 +91,7 @@ pub struct Resume {
     next: usize,
     /// 前一段用的模式：两段用同一个。
     mode: Mode,
-    queried: Vec<RecordType>,
+    queried: Queried,
     /// 这条规则的设置。
     pub rule: Arc<sniff::Rule>,
     /// 要嗅的协议，已经按连接的网络筛过（不是空的）。
@@ -208,7 +208,8 @@ impl Router {
     /// 同 [`route`](Self::route)，按调用方取好的模式 `mode`：调用方要用同一个模式标记判决结果时
     /// （ping 记着的拒绝，tunnel/echo.rs），模式只读一次。走到嗅探规则时停下（[`Verdict::Sniff`]）。
     pub async fn route_in(&self, meta: &mut Metadata, dns: &Dns, mode: Mode) -> Verdict<'_> {
-        self.run(meta, dns, mode, 0, Vec::new(), false).await
+        self.run(meta, dns, mode, 0, Queried::default(), false)
+            .await
     }
 
     /// 嗅完了，从停下的地方接着匹配。后面的嗅探规则都跳过（一条连接只读一次首包）。
@@ -223,7 +224,7 @@ impl Router {
         dns: &Dns,
         mode: Mode,
         start: usize,
-        queried: Vec<RecordType>,
+        queried: Queried,
         sniffed: bool,
     ) -> Verdict<'_> {
         let forced = match mode {
@@ -299,8 +300,30 @@ fn families(nets: &[IpNet]) -> (bool, bool) {
 struct Context<'a> {
     meta: &'a mut Metadata,
     dns: &'a Dns,
-    /// 已经查过的记录类型（失败也算），每种只查一次，不会每条 IP 规则都重新解析。
-    queried: Vec<RecordType>,
+    queried: Queried,
+}
+
+/// 这次路由已经查过的记录类型（失败也算）：每种只查一次，不会每条 IP 规则都重新解析。
+#[derive(Clone, Copy, Default)]
+struct Queried {
+    a: bool,
+    aaaa: bool,
+}
+
+impl Queried {
+    /// 地址族（IPv4, IPv6）里还没查过的。
+    fn unqueried(self, (v4, v6): (bool, bool)) -> (bool, bool) {
+        (v4 && !self.a, v6 && !self.aaaa)
+    }
+
+    /// 还没查过的那种，A 在前：拨号复用这次的结果时补查它（[`Resolved::missing`](crate::dns::Resolved)）。
+    fn missing(self) -> Option<RecordType> {
+        match self {
+            Queried { a: false, .. } => Some(RecordType::A),
+            Queried { aaaa: false, .. } => Some(RecordType::Aaaa),
+            _ => None,
+        }
+    }
 }
 
 impl Context<'_> {
@@ -309,7 +332,7 @@ impl Context<'_> {
         self.meta.dst = dst;
         self.meta.resolved = None;
         self.meta.domain_hint = None;
-        self.queried.clear();
+        self.queried = Queried::default();
     }
 
     /// 一条规则的 IP 条件（手写的 `ip-cidr`、规则集的网段）是不是**都**满足：目标本来就是 IP 就直接判断；
@@ -333,50 +356,41 @@ impl Context<'_> {
         if !conds.iter().any(|c| pending(&c)) {
             return true;
         }
-        // 还没查过的地址族（IPv4, IPv6）
-        let unqueried = |(v4, v6): (bool, bool)| {
-            (
-                v4 && !self.queried.contains(&RecordType::A),
-                v6 && !self.queried.contains(&RecordType::Aaaa),
-            )
-        };
         if conds
             .iter()
             .filter(pending)
-            .any(|c| unqueried(c.families) == (false, false))
+            .any(|c| self.queried.unqueried(c.families) == (false, false))
         {
             return false;
         }
         let union = conds.iter().filter(pending).fold((false, false), |a, c| {
             (a.0 || c.families.0, a.1 || c.families.1)
         });
-        let (v4, v6) = unqueried(union);
-        let need: Vec<RecordType> = [(RecordType::A, v4), (RecordType::Aaaa, v6)]
-            .into_iter()
-            .filter(|&(_, want)| want)
-            .map(|(rtype, _)| rtype)
-            .collect();
-        self.queried.extend(&need);
+        let need: &[RecordType] = match self.queried.unqueried(union) {
+            (true, true) => &[RecordType::A, RecordType::Aaaa],
+            (true, false) => &[RecordType::A],
+            (false, true) => &[RecordType::Aaaa],
+            (false, false) => &[],
+        };
+        self.queried.a |= need.contains(&RecordType::A);
+        self.queried.aaaa |= need.contains(&RecordType::Aaaa);
         let query = Query {
             domain,
             inbound: Some(&self.meta.inbound),
             purpose: Purpose::Route,
             qtype: None,
         };
-        let found = self.dns.resolve(&query, &need).await;
+        let found = self.dns.resolve(&query, need).await;
         match &mut self.meta.resolved {
             // 同一个查询选的是同一个服务器，合在一起；A 记录的还在前面
             Some(resolved) => resolved.merge(found),
             None => self.meta.resolved = Some(found),
         }
         // 还缺的是一次都没查过的那种。查过、失败了的不算缺：拨号复用时查不到地址就照常重新解析
-        let queried = &self.queried;
         let Some(resolved) = &mut self.meta.resolved else {
             unreachable!("刚写进去")
         };
-        resolved.missing = [RecordType::A, RecordType::Aaaa]
-            .into_iter()
-            .find(|r| !queried.contains(r));
+        resolved.missing = self.queried.missing();
         conds
             .iter()
             .all(|c| resolved.ips.iter().any(|ip| (c.hit)(ip)))
@@ -454,8 +468,9 @@ impl Rule {
             Address::Domain(domain, _) => Some(domain.as_str()),
             Address::Ip(_) => meta.domain_hint.as_deref(),
         };
-        if !self.common.matches(Some(&meta.inbound), domain)
-            || !any_of(&self.port, |&p| p == meta.dst.port())
+        // 端口几乎不花钱，先于域名组（里面可能有正则、大的名字表）判
+        if !any_of(&self.port, |&p| p == meta.dst.port())
+            || !self.common.matches(Some(&meta.inbound), domain)
         {
             return false;
         }
