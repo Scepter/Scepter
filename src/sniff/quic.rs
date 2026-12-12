@@ -29,9 +29,13 @@ const SALT_V2: [u8; 20] = [
 ];
 /// ClientHello 最多拼这么长（CRYPTO 帧的结尾不能超过它）。现在的浏览器带上 ML-KEM 也就两三 KiB，和 TCP 的读取上限差不多。
 const MAX_CRYPTO: usize = 16 * 1024;
-/// 收到的 CRYPTO 数据最多存成几段（[`Crypto`]）。按顺序到的数据接在上一段后面，不多占段；
+/// 收到的 CRYPTO 数据最多分成几块不相连的（块之间是空洞）：段表满了、整理完（[`Crypto::compact`]）还多于它就不嗅了。
+const MAX_RUNS: usize = 32;
+/// 段表最多几段（[`Crypto`]）。按顺序到的数据接在上一段后面，不多占段；乱序、倒序到的每帧各占一段。
 /// Chrome 把每个包里的 CRYPTO 拆成十来个帧、打乱顺序发，两三个包下来十来段（`chrome_initials` 的样本是 10 段）。
-const MAX_PIECES: usize = 64;
+/// 满了先按流里的顺序整理，相接的合成一段，所以上限数的是空洞，不是帧数：拆成上百个帧倒着发的照样嗅得出。
+/// 是 [`MAX_RUNS`] 的两倍：整理完最多剩一半，下次整理之前至少又收下 [`MAX_RUNS`] 段，拷贝的总量不随帧数平方增长。
+const MAX_PIECES: usize = 2 * MAX_RUNS;
 /// 第一次收下 CRYPTO 数据时至少留这么大，之后按需翻倍：小帧一个个来时不用每次都重新分配。
 const MIN_CRYPTO_CAPACITY: usize = 64;
 const TAG: usize = 16;
@@ -47,7 +51,8 @@ pub struct Quic {
     crypto: Crypto,
 }
 
-/// 收到的 CRYPTO 数据（客户端的 ClientHello）。只存收到的字节：按到达的顺序接在 `data` 后面，另记每段在流里的位置。
+/// 收到的 CRYPTO 数据（客户端的 ClientHello）。只存收到的字节：按到达的顺序接在 `data` 后面，另记每段在流里的位置
+/// （段表满了时按流里的顺序整理一遍，[`compact`](Self::compact)）。
 /// 内存和实际收到的字节数成正比，一个偏移很大的小帧不会让 flow 按偏移占满上限；重传、重叠的部分只核对、不重复存。
 /// `data` 的容量从 `limits.udp-buffer` 里扣（先扣再分配），和攒着的包一样受全局预算约束：嗅探中的 flow 可以很多
 /// （每个映射 16 个，映射有上千个），解得开的 Initial 又谁都能造（密钥只由客户端选的目标连接 ID 推出）。
@@ -82,6 +87,10 @@ impl Piece {
 
     fn at(self) -> usize {
         usize::from(self.at)
+    }
+
+    fn len(self) -> usize {
+        self.end() - self.start()
     }
 }
 
@@ -225,7 +234,7 @@ impl Quic {
 }
 
 impl Crypto {
-    /// 收下一段 CRYPTO 数据：和收过的重叠的部分要一样，只存没收过的部分。超出上限、段数太多、预算不够返回 None。
+    /// 收下一段 CRYPTO 数据：和收过的重叠的部分要一样，只存没收过的部分。超出上限、不相连的块太多、预算不够返回 None。
     /// 中途返回 None 时可能已经收下了一部分：整个嗅探就此放弃，不要紧。
     fn insert(&mut self, offset: u64, data: &[u8]) -> Option<()> {
         let start = usize::try_from(offset).ok()?;
@@ -256,30 +265,60 @@ impl Crypto {
     }
 
     /// 存一段没收过的数据（流里从 `start` 起，插在第 `i` 段的位置），返回它后面那一段的下标。
-    fn add(&mut self, i: usize, start: usize, bytes: &[u8]) -> Option<usize> {
+    fn add(&mut self, mut i: usize, start: usize, bytes: &[u8]) -> Option<usize> {
         self.reserve(bytes.len())?;
-        let at = self.data.len();
-        self.data.extend_from_slice(bytes);
+        if !self.extends(i, start) && self.pieces.len() >= MAX_PIECES {
+            self.compact();
+            if self.pieces.len() > MAX_RUNS {
+                return None;
+            }
+            // 相接的合成了一段，下标变了。新数据所在的这一截流里什么都没存，它还是排在结尾不超过 `start` 的那些段后面
+            i = self.pieces.partition_point(|p| p.end() <= start);
+        }
         let end = start + bytes.len();
         // 接着上一段存的（按顺序到的数据）：并进它，不多占一段
-        if let Some(prev) = i.checked_sub(1).and_then(|j| self.pieces.get_mut(j))
-            && prev.end() == start
-            && prev.at() + (prev.end() - prev.start()) == at
-        {
-            prev.end = end as u16;
-            return Some(i);
+        if self.extends(i, start) {
+            self.pieces[i - 1].end = end as u16;
+        } else {
+            // 偏移不超过 MAX_CRYPTO（调用方查过结尾）；`data` 里不重复存，也不超过它
+            let piece = Piece {
+                start: start as u16,
+                end: end as u16,
+                at: self.data.len() as u16,
+            };
+            self.pieces.insert(i, piece);
+            i += 1;
         }
-        if self.pieces.len() >= MAX_PIECES {
-            return None;
+        self.data.extend_from_slice(bytes);
+        Some(i)
+    }
+
+    /// 流里从 `start` 起的新数据能不能并进第 `i` 段前面那一段：它在流里正好到 `start`，存的也正好在 `data` 的末尾。
+    fn extends(&self, i: usize, start: usize) -> bool {
+        i.checked_sub(1)
+            .map(|j| self.pieces[j])
+            .is_some_and(|p| p.end() == start && p.at() + p.len() == self.data.len())
+    }
+
+    /// 段表满了时腾地方：按流里的顺序把 `data` 重排一遍，相接的段合成一段，整理完的段数就是不相连的块数。
+    /// 倒着到的数据（每段都在已经收下的那段前面）按到达顺序存时每帧各占一段，整理完是一段。
+    /// 新的 `data` 容量不变（就是扣过预算的那些），旧的随即放掉。
+    fn compact(&mut self) {
+        let mut data = Vec::with_capacity(self.charged);
+        let mut kept = 0;
+        for j in 0..self.pieces.len() {
+            let p = self.pieces[j];
+            let at = data.len() as u16;
+            data.extend_from_slice(&self.data[p.at()..p.at() + p.len()]);
+            if kept > 0 && self.pieces[kept - 1].end == p.start {
+                self.pieces[kept - 1].end = p.end;
+            } else {
+                self.pieces[kept] = Piece { at, ..p };
+                kept += 1;
+            }
         }
-        // 偏移不超过 MAX_CRYPTO（调用方查过结尾）；`data` 里不重复存，也不超过它
-        let piece = Piece {
-            start: start as u16,
-            end: end as u16,
-            at: at as u16,
-        };
-        self.pieces.insert(i, piece);
-        Some(i + 1)
+        self.pieces.truncate(kept);
+        self.data = data;
     }
 
     /// 让 `data` 再放得下 `more` 字节：先从预算里扣出新增的容量再分配。翻倍增长（均摊不重复拷贝，最多多占一倍），
@@ -690,12 +729,29 @@ mod tests {
         );
         // 重叠的部分对不上
         assert!(c.insert(12, b"x").is_none());
-        // 段数太多
-        let mut q = quic();
-        for i in 0..MAX_PIECES {
-            assert!(q.crypto.insert(2 * i as u64, b"x").is_some());
+        // 不相连的块太多：段表满了先整理（相接的合成一段），整理完还超过 MAX_RUNS 块才放弃。
+        // 倒着分两次到的一块占两段，`runs` 块正好占满段表
+        for runs in [MAX_RUNS, MAX_RUNS + 1] {
+            let mut q = quic();
+            let c = &mut q.crypto;
+            for k in 0..runs {
+                let at = 10 * k as u64;
+                if k < MAX_PIECES - runs {
+                    assert!(c.insert(at + 2, b"cd").is_some());
+                    assert!(c.insert(at, b"ab").is_some());
+                } else {
+                    assert!(c.insert(at, b"abcd").is_some());
+                }
+            }
+            assert_eq!(c.pieces.len(), MAX_PIECES);
+            assert_eq!(c.insert(1000, b"x").is_some(), runs <= MAX_RUNS, "{runs}");
+            if runs <= MAX_RUNS {
+                // 按流里的顺序重排过：每块存在一起，后来的接在最后
+                assert_eq!(c.pieces.len(), runs + 1);
+                assert_eq!(c.data, [&b"abcd".repeat(runs)[..], b"x"].concat());
+                assert_eq!(c.pieces[1], piece(10, 14, 4));
+            }
         }
-        assert!(q.crypto.insert(1000, b"x").is_none());
         // 乱序、拆碎、跨过几段的重叠：只存空当，按顺序拼出来
         let mut q = quic();
         let c = &mut q.crypto;
@@ -763,6 +819,7 @@ mod tests {
     }
 
     /// 任意拆碎、打乱、重传（重叠）的 ClientHello 都拼得出来，和原文一样（伪随机）。
+    /// 一半的轮次切得很碎、倒着来，重传插在中间：段表会满好几次，要整理。
     #[test]
     fn reassembles_any_fragmentation() {
         let mut ext = tls::tests::sni_extension("frag.quic.test");
@@ -776,19 +833,28 @@ mod tests {
             x ^= x << 17;
             (x % n as u64) as usize
         };
-        for _ in 0..200 {
-            // 切成 1–40 段，再随机挑一些重传（起点、长度都随机，和原来的切法无关）
-            let mut cuts: Vec<usize> = (0..next(40)).map(|_| next(hello.len())).collect();
+        for round in 0..200 {
+            let reversed = round % 2 == 1;
+            // 切成 1–40 段（倒着来的 1–400 段），再随机挑一些重传（起点、长度都随机，和原来的切法无关）
+            let most = if reversed { 400 } else { 40 };
+            let mut cuts: Vec<usize> = (0..next(most)).map(|_| next(hello.len())).collect();
             cuts.extend([0, hello.len()]);
             cuts.sort_unstable();
             cuts.dedup();
             let mut frags: Vec<(usize, usize)> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+            if reversed {
+                frags.reverse();
+            }
             for _ in 0..next(10) {
                 let start = next(hello.len());
-                frags.push((start, start + 1 + next(hello.len() - start)));
+                let frag = (start, start + 1 + next(hello.len() - start));
+                let at = next(frags.len() + 1);
+                frags.insert(at, frag);
             }
-            for i in (1..frags.len()).rev() {
-                frags.swap(i, next(i + 1));
+            if !reversed {
+                for i in (1..frags.len()).rev() {
+                    frags.swap(i, next(i + 1));
+                }
             }
             let mut q = quic();
             for &(start, end) in &frags {
@@ -798,6 +864,43 @@ mod tests {
             assert_eq!(q.crypto.data.len(), hello.len(), "不重复存");
             assert_eq!(&q.crypto.prefix(hello.len())[..], &hello[..]);
         }
+    }
+
+    /// 倒着到的很多帧（比如为了躲检测，把 ClientHello 拆成上百个帧倒着发）：每帧都在已经收下的那段前面，
+    /// 按到达顺序存时各占一段。段表满了就按流里的顺序整理，相接的合成一段，照样嗅得出：上限数的是空洞，不是帧数。
+    #[test]
+    fn reversed_many_frames() {
+        let mut ext = tls::tests::sni_extension("reversed.quic.test");
+        ext.extend([0x00, 0x15, 0x05, 0xdc]);
+        ext.extend([0u8; 1500]);
+        let hello = tls::tests::hello(&ext);
+        let frames: Vec<Vec<u8>> = (0..hello.len())
+            .step_by(8)
+            .rev()
+            .map(|at| crypto(at, &hello[at..hello.len().min(at + 8)]))
+            .collect();
+        assert!(frames.len() > 2 * MAX_PIECES, "{}", frames.len());
+        let packets: Vec<Vec<u8>> = frames
+            .chunks(60)
+            .enumerate()
+            .map(|(pn, chunk)| seal(&[0x7e; 8], V1, pn as u8, &chunk.concat()))
+            .collect();
+        let mut q = quic();
+        let (last, rest) = packets.split_last().unwrap();
+        for packet in rest {
+            assert_eq!(q.feed(packet), Sniffed::More);
+        }
+        assert_eq!(q.feed(last), found("reversed.quic.test"));
+
+        // 一个字节一个字节倒着来：段表一直不超过上限，拼出来和原文一样
+        let text: Vec<u8> = (0..3000u32).map(|i| (i * 7) as u8).collect();
+        let mut q = quic();
+        for at in (0..text.len()).rev() {
+            assert!(q.crypto.insert(at as u64, &text[at..=at]).is_some(), "{at}");
+            assert!(q.crypto.pieces.len() <= MAX_PIECES);
+        }
+        assert_eq!(q.crypto.data.len(), text.len());
+        assert_eq!(&q.crypto.prefix(text.len())[..], &text[..]);
     }
 
     /// 解开第一个包之后只收这个握手（目标连接 ID）的包：同一对地址上别的 QUIC 连接的 CRYPTO 不拼进来。
