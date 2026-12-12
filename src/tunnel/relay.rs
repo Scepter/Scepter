@@ -43,14 +43,15 @@ const MAX_FILL_BACKOFF: u32 = 6;
 /// 半关闭以后沉默更久的连接本来就可能断。RFC 5382 把半关闭仍算作建立着的连接，要 NAT 空闲两小时以上才能丢；
 /// 这里照常见 NAT 的实际做法取短的：名额有限（iOS 默认 192 条），占着不用的要早点还回来。
 /// 代价是半关闭以后一分钟以上一个字节都没有的用法会被切断，比如发完请求就关写方向、服务端很久才回
-/// （`nc -N` 接慢服务），stdin 结束就关写方向、再等输出的远程命令。
+/// （`nc -N` 接慢服务），stdin 结束就关写方向、再等输出的远程命令。切断时客户端还在等数据的话，入站用 RST 关
+/// （[`HalfClosedIdle::to_a_done`]，tunnel 的 `needs_reset`），客户端看到连接被重置，不会把截断的回复当成完整的。
 ///
 /// 按周期检查，不在每次读写时取时间：从最后一次进展算，实际在 60 到 120 秒之间结束。不做成配置项：
 /// 目前没有要单独调它的场景。
 const HALF_CLOSE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 双向转发 `a` 和 `b`，每个方向的缓冲最大 `max` 字节（不小于 [`START`]）。返回两个方向各转发了多少字节。
-/// 半关闭以后空闲太久时返回 `TimedOut`，里面是 [`HalfClosedIdle`]。
+/// 半关闭以后空闲太久时返回 `TimedOut`，里面是 [`HalfClosedIdle`]（说了发给 `a` 的方向完成了没有）。
 pub async fn copy_bidirectional<A, B>(a: &mut A, b: &mut B, max: usize) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -103,7 +104,10 @@ impl Both {
         }
         if self.a_to_b.read_done || self.b_to_a.read_done {
             ready!(self.poll_half_closed(cx));
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, HalfClosedIdle)));
+            let idle = HalfClosedIdle {
+                to_a_done: self.b_to_a.state == State::Done,
+            };
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, idle)));
         }
         Poll::Pending
     }
@@ -133,14 +137,18 @@ impl Both {
 }
 
 /// 半关闭以后两个方向都太久没有进展，转发结束（见 [`HALF_CLOSE_IDLE`]）。
-/// [`copy_bidirectional`] 返回的 `TimedOut` 错误里带着它，[`HalfClosedIdle::is`] 认。
+/// [`copy_bidirectional`] 返回的 `TimedOut` 错误里带着它，[`HalfClosedIdle::of`] 取出来。
 #[derive(Debug)]
-pub struct HalfClosedIdle;
+pub struct HalfClosedIdle {
+    /// b 到 a 的方向完成了：b 的数据都写给了 a，a 的写方向也关了。没完成时 a 还在等数据
+    /// （或者还有没交给它的），结束时得让它知道是被切断的，不是对方正常结束。
+    pub to_a_done: bool,
+}
 
 impl HalfClosedIdle {
-    pub fn is(e: &io::Error) -> bool {
-        e.get_ref()
-            .is_some_and(|inner| inner.is::<HalfClosedIdle>())
+    /// `e` 是半关闭空闲结束的话取出来。
+    pub fn of(e: &io::Error) -> Option<&HalfClosedIdle> {
+        e.get_ref()?.downcast_ref()
     }
 }
 
@@ -554,9 +562,29 @@ mod tests {
         client.write_all(b"x").await.unwrap();
         remote.read_exact(&mut [0u8; 1]).await.unwrap();
         let e = relay.await.unwrap().unwrap_err();
-        assert!(HalfClosedIdle::is(&e), "{e}");
+        let idle = HalfClosedIdle::of(&e).expect("半关闭空闲结束");
+        assert!(idle.to_a_done, "远端的数据和 EOF 都交给了客户端");
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
         assert_eq!(start.elapsed(), HALF_CLOSE_IDLE * 2);
+    }
+
+    /// 反过来：客户端发完关了写方向、在等回复，远端一直不说话。到点结束时说明发给客户端的方向没完成
+    /// （调用方据此让客户端知道连接是被切断的）。
+    #[tokio::test(start_paused = true)]
+    async fn half_closed_idle_while_client_waits() {
+        let (mut client, mut client_end) = tokio::io::duplex(64);
+        let (mut remote_end, mut remote) = tokio::io::duplex(64);
+        let relay = tokio::spawn(async move {
+            copy_bidirectional(&mut client_end, &mut remote_end, START).await
+        });
+        client.write_all(b"req").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        remote.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"req");
+        let e = relay.await.unwrap().unwrap_err();
+        let idle = HalfClosedIdle::of(&e).expect("半关闭空闲结束");
+        assert!(!idle.to_a_done, "客户端还在等回复");
     }
 
     /// 按顺序读满给的缓冲 `full` 次，之后一直返回 Pending（没数据可读）。

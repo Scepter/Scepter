@@ -97,13 +97,14 @@ async fn relay_tcp(
         tracing::debug!("{} 设置零 linger 失败: {e}", meta.source);
     }
     let served = tunnel.serve(&mut meta, connected, stream).await;
-    Ok(reset_if_refused(stream, served)?)
+    Ok(reset_if_needed(stream, served)?)
 }
 
-/// [`Tunnel::serve`] 嗅探后才拒绝（`default`）的：零 linger 关闭，客户端看到 RST（docs/design/sniff.md 4.1）。
-fn reset_if_refused(stream: &TcpStream, served: std::io::Result<()>) -> std::io::Result<()> {
+/// [`Tunnel::serve`] 要客户端看到 RST 的（[`crate::tunnel::needs_reset`]：嗅探后才拒绝，docs/design/sniff.md 4.1；
+/// 半关闭空闲被切断时客户端还在等数据）：零 linger 关闭。
+fn reset_if_needed(stream: &TcpStream, served: std::io::Result<()>) -> std::io::Result<()> {
     if let Err(e) = &served
-        && crate::tunnel::RejectedAfterSniff::is(e)
+        && crate::tunnel::needs_reset(e)
         && let Err(e) = stream.set_zero_linger()
     {
         tracing::debug!("设置零 linger 失败: {e}");

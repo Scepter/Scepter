@@ -891,7 +891,7 @@ async fn handle_tcp(
         .connect_routed(&routed.meta, routed.conn, routed.target, routed.deadline)
         .await?;
     let served = tunnel.serve(&mut routed.meta, connected, &mut stream).await;
-    super::reset_if_refused(&stream, served)?;
+    super::reset_if_needed(&stream, served)?;
     Ok(())
 }
 

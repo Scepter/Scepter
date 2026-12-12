@@ -78,7 +78,7 @@ async fn handle(
 
     // 4. 之后的转发由 Tunnel 负责（拒绝的也交给它，记账、等待都在那里）
     let served = tunnel.serve(&mut meta, target, &mut stream).await;
-    super::reset_if_refused(&stream, served)?;
+    super::reset_if_needed(&stream, served)?;
     Ok(())
 }
 
