@@ -169,7 +169,7 @@ pub(crate) struct Shared {
     status: watch::Sender<Status>,
     /// 所有流的接收队列合起来占的额度（字节数加每块的开销，见 [`Limits::prefetch`]）。
     prefetched: AtomicUsize,
-    /// 现在能发的 datagram 最大多少（0 是不能发）。路径 MTU 变了驱动会更新。
+    /// 现在能发的 datagram 最大多少（0 是不能发）。路径 MTU 变了驱动会更新，连接断了以后不再变。
     max_datagram: AtomicUsize,
     /// 应用拿着的 [`Connection`] 个数（每条流也拿着一个）：都放掉了连接就关。
     handles: AtomicUsize,
@@ -405,6 +405,7 @@ impl Connection {
     }
 
     /// 现在能发的 datagram 最大多少字节，不能发（对方不收、还没握手完）是 None。
+    /// 连接断了以后还是断之前的值：这时发由 [`send_datagram`](Self::send_datagram) 报连接断了。
     pub fn max_datagram_size(&self) -> Option<usize> {
         match self.shared.max_datagram.load(Ordering::Relaxed) {
             0 => None,
@@ -1428,7 +1429,6 @@ impl Driver {
         self.readable.clear();
         self.writable.clear();
         self.handler.closed();
-        self.shared.max_datagram.store(0, Ordering::Relaxed);
         self.shared.status.send_modify(|s| s.error = Some(error));
     }
 }

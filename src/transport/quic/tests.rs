@@ -16,7 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
 use super::crypto;
-use super::driver::{Action, Config, Connection, DRAIN_LIMIT, Handler, OpenError, Task};
+use super::driver::{
+    Action, Config, Connection, DRAIN_LIMIT, DatagramError, Handler, OpenError, Task,
+};
 use super::socket::{Outer, Sockets};
 use super::stream::{self, Limits, RecvEnd, Stream, StreamError};
 use crate::transport::tls::{Connector, Trust};
@@ -816,6 +818,39 @@ async fn close_fails_everything_and_releases() {
         .expect("超时");
 }
 
+/// 连接断了以后发 datagram：报连接断了（[`DatagramError::Lost`]），datagram 的上限还是断之前的。
+/// 以前上限变成"不能发"，UDP 会话把它当成对方不收 datagram（UDP 的映射据此以为是地址族不对、换了地址）。
+#[tokio::test]
+async fn datagram_after_close_reports_lost() {
+    let server = server(quinn::TransportConfig::default());
+    let accept = server.accept();
+    let run = async {
+        let (conn, _task, _) =
+            connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+        tokio::time::timeout(WAIT, async {
+            while conn.max_datagram_size().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("握手完了还不能发 datagram");
+        conn.send_datagram(Bytes::from_static(b"before")).unwrap();
+        conn.close(VarInt::from_u32(0));
+        let mut status = conn.status();
+        tokio::time::timeout(WAIT, status.wait_for(|s| s.error.is_some()))
+            .await
+            .expect("连接没有关")
+            .unwrap();
+        assert!(conn.max_datagram_size().is_some());
+        let result = conn.send_datagram(Bytes::from_static(b"after"));
+        assert!(matches!(result, Err(DatagramError::Lost(_))), "{result:?}");
+        conn
+    };
+    let (_s, _c) = tokio::time::timeout(WAIT, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+}
+
 /// 请求交没交给 quinn-proto（判断能不能换连接重试）：对方的连接窗口是 0 时开了流也交不出去，
 /// 这时连接断了，流报连接断了、而且没有提交过；正常的连接上开流就提交了。
 #[tokio::test]
@@ -1519,7 +1554,7 @@ fn datagram_queue_full() {
     loop {
         match conn.send_datagram(Bytes::from(vec![0u8; 1200])) {
             Ok(()) => sent += 1200,
-            Err(super::driver::DatagramError::Full) => break,
+            Err(DatagramError::Full) => break,
             Err(e) => panic!("{e:?}"),
         }
     }
