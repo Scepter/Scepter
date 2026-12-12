@@ -72,7 +72,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolver → Happy Eyeballs，
 | **BoringSSL**（boring / tokio-boring 5.6） | 第一版用的是 rustls + aws-lc-rs；为了 ECH 和 `client-fingerprint` 换成了 BoringSSL（rustls 的 ClientHello 定制不了），理由和实测见 [tls.md](tls.md) 第 1 节 | rustls：做不了指纹 |
 | **webpki-root-certs**（内置 Mozilla 根证书，完整 DER） | 五个平台一样，Android 不用接 JNI；节点和测试站基本都是公共 CA | 系统根：跟随系统信任（企业 CA），要各平台的宿主配合。需要时再加，用户可以先用 `trusted-certificate` |
 | **自己写 WebSocket** | 见 3.2 | tokio-tungstenite：按消息收发，默认每连接预分配 128 KiB 读缓冲（iOS 768 个 UDP 通道就是 96 MiB 的名义容量），还要再包一层才能当流用 |
-| sha2（SHA224）、sha1 + base64（ws 握手）、getrandom（掩码种子） | 都很小 | |
+| sha2（SHA224）、sha1 + base64（ws 握手）；掩码用 BoringSSL 的 `RAND_bytes` | 都很小；BoringSSL 本来就链进来了 | |
 | rcgen（只在测试里） | 测试时现签证书，不用维护过期的固定证书 | |
 
 ---
@@ -102,7 +102,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolver → Happy Eyeballs，
 |---|---|
 | 本地应用关了写方向（发 FIN） | 纯 TLS：已经写的 flush 出去，远端看到 EOF，下行继续转发。ws：整个连接关掉，下行不再转发 |
 | 远端应用要等 EOF 才回复（ws 时） | 收不到回复：本地关写方向时整个连接就关了，和另一个独立实现的客户端一样。以前 ws 只 flush、不发 close，下行再等 120 秒空闲：要等客户端先关的服务（客户端关了、服务器还开着 keep-alive，很常见）每条连接都占着 `tcp-connections` 名额两分钟，短连接一多名额就耗尽，新连接全被拒。现在的代价只落在"关了写方向之后才回复"的少数服务上（`nc -N` 一类） |
-| 收到对端的 close 帧 | 读到 EOF，回一个同样状态码的 close 并 flush，之后写都报错（`BrokenPipe`）。close 的载荷要合法（状态码只能是能出现在线上的那些，原因是 UTF-8），否则是协议错误。回的 close 发出去、flush 完才交出 EOF：先交 EOF 的话转发方不再读这个方向，本地客户端又不写也不关时，就再没人推进它，回的 close 一直留在缓冲里。底层写端出错时不等，直接交出 EOF。本地客户端这时如果既不写也不关，`copy_bidirectional` 的上行会一直等在客户端的读上（direct 出站的远端 FIN 也一样，是 TCP 没有空闲超时的老问题，architecture.md 第 6 节） |
+| 收到对端的 close 帧 | 读到 EOF，回一个同样状态码的 close 并 flush，之后写都报错（`BrokenPipe`）。close 的载荷要合法（状态码只能是能出现在线上的那些，原因是 UTF-8），否则是协议错误。回的 close 发出去、flush 完才交出 EOF：先交 EOF 的话转发方不再读这个方向，本地客户端又不写也不关时，就再没人推进它，回的 close 一直留在缓冲里。底层写端出错时不等，直接交出 EOF。本地客户端这时如果既不写也不关，转发的上行等在客户端的读上，两个方向连续 60 秒没有数据就结束整条连接（direct 出站的远端 FIN 也一样，`tunnel/relay.rs` 的 `HALF_CLOSE_IDLE`，architecture.md 第 6 节） |
 
 ### 3.2 WebSocket
 
@@ -110,10 +110,10 @@ Node(trojan) ─ server.rs: 连到节点（server-resolver → Happy Eyeballs，
 
 - 握手：`GET path HTTP/1.1`，`Host`、`Upgrade`、`Connection`、`Sec-WebSocket-Key`、`Sec-WebSocket-Version: 13` 加配置的头；检查 101、`Upgrade: websocket`、`Sec-WebSocket-Accept`。响应头后面多读的字节留给之后的读。
 - 握手校验（RFC 6455 4.1）：`HTTP/1.1 101`、`Upgrade: websocket`、`Connection` 里有 `Upgrade`、只有一个 `Sec-WebSocket-Accept` 且对得上；服务器选了扩展或子协议（我们没提）就失败。响应头最长 8 KiB。
-- 读：二进制帧和它的续帧的载荷按顺序交出，不按消息聚合；读缓冲 1 KiB，只放帧头和控制帧，载荷直接读进调用方的缓冲。分片的顺序要对（孤立的续帧、分片中间开始新消息都是错误），控制帧可以插在分片中间。文本帧、服务器加了掩码的帧、扩展位、长度最高位是 1 的帧都是协议错误。ping 回 pong（只回最新的），收到 close 见 3.1；帧之间底层 EOF 当成 EOF（有的服务器不发 close 直接断），半个帧头、半个控制帧、帧中间、分片消息中间 EOF 都是 `UnexpectedEof`。
-- 写：每次 `poll_write` 编成一个加掩码的二进制帧（最多 16 KiB 载荷），帧进了写缓冲就返回字节数，下一次写之前先发完上一个帧：同一条流继续被驱动时，接受过的字节不会重复编码。之后底层写失败由下一次 write / flush 报告（不在已经接受了数据的那次返回错误，免得调用方重试时发两遍）。连接被取消或者底层出错时，线上可能留下半个帧，这条流就不能再用了。写缓冲发完后缩回 4 KiB。
-- 控制帧（pong、close）编进写缓冲后，发完还要 flush 底层：TLS 这类有缓冲的流不 flush 就不会发出去，对方在等 pong 时会一直等。读的时候也推进它们，应用不写也能发出去。
-- 掩码和握手的 nonce 用系统随机数（RFC 6455 5.3 要求掩码不可预测），一次取 32 字节用完再取，取不到就报错。
+- 读：二进制帧和它的续帧的载荷按顺序交出，不按消息聚合；读缓冲 1 KiB，只放帧头和控制帧，载荷直接读进调用方的缓冲。分片的顺序要对（孤立的续帧、分片中间开始新消息都是错误），控制帧可以插在分片中间。文本帧、服务器加了掩码的帧、扩展位、长度最高位是 1 的帧都是协议错误。ping 回 pong（只回最新的），收到 close 见 3.1；帧之间底层 EOF 当成 EOF（有的服务器不发 close 直接断），半个帧头、半个控制帧、帧中间、分片消息中间 EOF 都是 `UnexpectedEof`。这只管底层交上来的 EOF：wss 时服务器连 TLS 的 close_notify 也不发就断开，TLS 层先报 `UnexpectedEof`（截断，[tls.md](tls.md)），ws 原样往上报。
+- 写：写进来的数据编成加掩码的二进制帧放进写缓冲就返回字节数。帧按满帧切：载荷 16376 字节，加 8 字节帧头正好是一条 TLS 记录（16 KiB）；不满一帧的尾巴先不封口，后面的写把它补满，flush、shutdown 时才封口。这样大量传输时帧和记录一一对齐：转发每次写 64 KiB（移动端 16 KiB）不再多出一个 32 字节（8 字节）的小帧、一条小记录，桌面上也少一次写底层；交互式的小写入在 flush 时发出（转发方读到要等时就 flush），不会被拖延。写缓冲最多攒四个满帧（底层是 TLS 时正好是写合并一次发出去的四条记录），封好的帧在下一次写之前、或者 flush 时发出去，发完才接新的：同一条流继续被驱动时，接受过的字节不会重复编码。之后底层写失败由下一次 write / flush 报告（不在已经接受了数据的那次返回错误，免得调用方重试时发两遍），读的时候顺带发 pong、close 出的错也记下来一样报。连接被取消或者底层出错时，线上可能留下半个帧，这条流就不能再用了。复制和加掩码一遍做完；写缓冲大量传输期间一直复用，flush 发完后超过 4 KiB 的还掉，下一批一次分配到位，不逐帧翻倍。
+- 控制帧（pong、close）排在已经接受的数据后面：有没封口的帧时先把它封上，一起发出去。编进写缓冲后，发完还要 flush 底层：TLS 这类有缓冲的流不 flush 就不会发出去，对方在等 pong 时会一直等。读的时候也推进它们，应用不写也能发出去。
+- 掩码和握手的 nonce 用 BoringSSL 的 `RAND_bytes`（RFC 6455 5.3、10.3 要求掩码不可预测）：每个线程一个用系统熵播种、定期重播的 CTR-DRBG，平时不进系统调用（直接取系统随机数时每 8 帧一次 `getentropy`）。一次取 32 字节用完再取，取不到就报错。
 - 读写共用内部状态，一条流只能在一个任务里用（`copy_bidirectional`、UDP 通道的收包任务都是这样），不能拆给两个任务。
 
 比 tungstenite 省的是：不按消息聚合（大消息不会整个放进内存），没有每连接的大块预分配，不用再包一层适配成流。

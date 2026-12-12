@@ -107,6 +107,9 @@ pub struct Tunnel {
     limits: Limits,
     /// [`reset`](Self::reset) 时发一次，正在转发的连接、UDP 映射收到后结束。
     resets: watch::Sender<()>,
+    /// 换过几次网（[`reset`](Self::reset) 一次加一）。TCP 连接登记时记下（[`open_record`](Self::open_record)），
+    /// 开始转发时对不上就是登记之后换过网，见 [`reset_since`](Self::reset_since)。
+    epoch: AtomicU64,
     connections: Arc<Connections>,
     /// 用过的 ping 出口（tunnel/echo.rs）：换网时统一 reset 一次（多块 TUN 共用一个出口，不能各 reset 各的），
     /// 停止时取消它们的收包任务并等退出。
@@ -239,15 +242,12 @@ impl Tunnel {
         limits: &LimitsConfig,
         buffer: UdpBuffer,
     ) -> Self {
+        // DNS 经 detour 用报文通道问上游时，发的包也用 udp-buffer 的预算（docs/design/dns-detour.md 第 5 节）
+        dns.bind_budget(buffer.budget());
         let UdpBuffer {
             bytes: udp_buffer,
             rejects,
         } = buffer;
-        // DNS 经 detour 用报文通道问上游时，发的包也用 udp-buffer 的预算（docs/design/dns-detour.md 第 5 节）
-        dns.bind_budget(Budget::new(udp_buffer.clone(), {
-            let rejects = rejects.clone();
-            move || rejects.note(Reject::UdpBuffer)
-        }));
         Tunnel {
             router,
             dns,
@@ -277,6 +277,7 @@ impl Tunnel {
                 tcp_connections: limits.tcp_connections,
             },
             resets: watch::Sender::new(()),
+            epoch: AtomicU64::new(0),
             connections: Arc::default(),
             echo_backends: Default::default(),
             runtimes: Default::default(),
@@ -289,7 +290,8 @@ impl Tunnel {
 
     /// 默认网卡换了：通知所有正在转发的连接和 UDP 映射结束，换网前发出、之后才回来的
     /// DNS 应答不再写进缓存（已有的缓存照旧按 TTL 用）。它们的 socket 绑的还是旧网卡、用的还是旧地址，
-    /// 留着只会一直卡到超时。客户端会重连，UDP 的下一个包重新建映射；还在建立中的连接不管，它们有自己的时限。
+    /// 留着只会一直卡到超时。客户端会重连，UDP 的下一个包重新建映射。还在建立中的 TCP 连接不打断（它们有自己的时限），
+    /// 连上之后一开始转发就结束：登记时记下的网络代数对不上（[`reset_since`](Self::reset_since)）。
     /// 桌面上由 `Network::watch` 调用，托管模式下由宿主通过 [`Control::network_changed`](crate::Control::network_changed) 调用。
     pub fn reset(&self) {
         self.dns.network_changed();
@@ -299,6 +301,8 @@ impl Tunnel {
         for runtime in self.runtimes.lock().unwrap().iter() {
             runtime.reset();
         }
+        // 先加代数再通知：开始转发的连接先订阅再比代数，两步之间的换网也不会漏（reset_since）
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         self.resets.send_replace(());
     }
 
@@ -359,6 +363,19 @@ impl Tunnel {
         async move {
             // 发送端归 Tunnel，Tunnel 活着就不会出错
             let _ = resets.changed().await;
+        }
+    }
+
+    /// 等第 `epoch` 代网络之后的下一次 [`reset`](Self::reset)：那之后已经换过网的话马上返回。
+    /// 连接在登记时记下代数，从登记起就不会漏掉换网，不管拨号花了多久。
+    fn reset_since(&self, epoch: u64) -> impl Future<Output = ()> + use<> {
+        let mut resets = self.resets.subscribe();
+        // 先订阅再看代数：两步之间换的网，代数已经变了（reset 里先加代数再通知）
+        let missed = self.epoch.load(Ordering::SeqCst) != epoch;
+        async move {
+            if !missed {
+                let _ = resets.changed().await;
+            }
         }
     }
 
@@ -497,9 +514,13 @@ impl Tunnel {
         }
     }
 
-    /// 在连接表里登记一条连接（TUN 在 SYN 上路由前登记，inbound/tun/judge.rs）。
+    /// 在连接表里登记一条 TCP 连接（TUN 在 SYN 上路由前登记，inbound/tun/judge.rs）。记下现在是第几代网络：
+    /// 登记之后（路由、拨号期间）换了网，开始转发时就结束它（[`serve`](Self::serve)）。
     pub(crate) fn open_record(&self, meta: &Metadata) -> Registration {
-        self.connections.open(meta, Arc::new(Notify::new()))
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        self.connections
+            .open(meta, Arc::new(Notify::new()))
+            .at_epoch(epoch)
     }
 
     /// TCP 连接还剩几个名额（新连接 accept 时各拿一个，没有了会被马上关掉）。TUN 在 SYN 上就按它决定还交不交。
@@ -515,7 +536,7 @@ impl Tunnel {
     /// 登记进连接表，路由并连上对端。整个过程（路由时的解析、出站的解析、TCP 连接、代理握手）共用一个时限。
     /// 期间被请求关闭（[`Control::close_connection`](crate::Control::close_connection)）就停下。
     pub async fn connect(&self, meta: &mut Metadata) -> io::Result<Connected> {
-        let mut conn = self.connections.open(meta, Arc::new(Notify::new()));
+        let mut conn = self.open_record(meta);
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         let handle = conn.handle().clone();
         let mode = self.router.current_mode();
@@ -876,10 +897,18 @@ impl Tunnel {
         let mut client = Rewind::new(first, client);
         let mut client = Counted::new(&mut client, &handle);
         let result = match peer {
-            // 一边关闭写方向后，另一个方向继续转发，直到两边都结束
+            // 一边关闭写方向后，另一个方向继续转发，直到两边都结束。换网从登记时算：路由、拨号期间换了网，
+            // socket 绑的可能是旧网卡，一开始转发就结束
             Peer::Remote(mut remote) => tokio::select! {
-                copied = relay::copy_bidirectional(&mut client, &mut remote, self.relay_buffer) => copied.map(drop),
-                () = self.reset_signal() => {
+                copied = relay::copy_bidirectional(&mut client, &mut remote, self.relay_buffer) => match copied {
+                    // 半关闭以后太久没有数据（relay.rs 的 HALF_CLOSE_IDLE）：空闲结束，不算出错
+                    Err(e) if relay::HalfClosedIdle::is(&e) => {
+                        conn.end(Reason::Idle);
+                        return Ok(());
+                    }
+                    copied => copied.map(drop),
+                },
+                () = self.reset_since(conn.epoch()) => {
                     conn.end(Reason::NetworkChanged);
                     return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "网络变了，关闭连接"));
                 }
@@ -1161,7 +1190,7 @@ route: { final: direct }";
                 let _ends = (client_end, remote_end);
                 let connected = Connected {
                     peer: Peer::Remote(Box::new(remote)),
-                    conn: tunnel.connections.open(&meta, Arc::new(Notify::new())),
+                    conn: tunnel.open_record(&meta),
                 };
                 tunnel.serve(&mut meta, connected, &mut client).await
             })
@@ -1176,6 +1205,63 @@ route: { final: direct }";
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!second.is_finished(), "之前的 reset 不算");
         second.abort();
+    }
+
+    /// 登记之后、开始转发之前（拨号期间）换了网：一开始转发就以 network-changed 结束，不会漏掉。
+    #[tokio::test]
+    async fn reset_before_serve_closes() {
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(dns, "[]");
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new("in".into(), Network::Tcp, addr, Address::Ip(addr));
+        let (mut client, _client_end) = tokio::io::duplex(64);
+        let (remote, _remote_end) = tokio::io::duplex(64);
+        let connected = Connected {
+            peer: Peer::Remote(Box::new(remote)),
+            conn: tunnel.open_record(&meta),
+        };
+        tunnel.reset();
+        let served = tokio::time::timeout(
+            Duration::from_secs(5),
+            tunnel.serve(&mut meta, connected, &mut client),
+        )
+        .await
+        .expect("登记之后的换网漏掉了");
+        assert_eq!(served.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        let page = tunnel.connections.read(0, 16, false);
+        assert_eq!(
+            page.connections.last().unwrap().reason,
+            Some(Reason::NetworkChanged)
+        );
+    }
+
+    /// 远端关了写方向、本地客户端不关也不写：半关闭空闲到点后结束，名额还回来，记成 idle（不算出错）。
+    #[tokio::test(start_paused = true)]
+    async fn half_closed_connection_ends_idle() {
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(dns, "[]");
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new("in".into(), Network::Tcp, addr, Address::Ip(addr));
+        let (mut client, mut user) = tokio::io::duplex(64);
+        let (remote, mut far) = tokio::io::duplex(64);
+        let connected = Connected {
+            peer: Peer::Remote(Box::new(remote)),
+            conn: tunnel.open_record(&meta),
+        };
+        let serving = {
+            let tunnel = tunnel.clone();
+            tokio::spawn(async move { tunnel.serve(&mut meta, connected, &mut client).await })
+        };
+        far.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        user.read_to_end(&mut got).await.unwrap();
+        serving.await.unwrap().unwrap();
+        let page = tunnel.connections.read(0, 16, false);
+        let info = page.connections.last().unwrap();
+        assert_eq!(
+            (info.reason, info.error.as_deref()),
+            (Some(Reason::Idle), None)
+        );
     }
 
     /// 假上游：A 回答 `v4`，AAAA 回答 `v6`（None 是没有记录），记下问过的记录类型。

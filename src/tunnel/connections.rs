@@ -172,7 +172,7 @@ pub enum Reason {
     Error,
     /// 被宿主关闭。
     Closed,
-    /// UDP flow 空闲删掉了。
+    /// 空闲结束：UDP flow 空闲删掉了；TCP 半关闭以后两个方向都太久没有数据（tunnel/relay.rs 的 `HALF_CLOSE_IDLE`）。
     Idle,
     NetworkChanged,
     Stopped,
@@ -230,6 +230,7 @@ impl Connections {
             },
             reason: Reason::Done,
             error: None,
+            epoch: 0,
         }
     }
 
@@ -534,11 +535,23 @@ pub struct Registration {
     handle: Handle,
     reason: Reason,
     error: Option<String>,
+    /// TCP：登记时是第几代网络（`Tunnel` 每换一次网加一）。开始转发时代数变了，就是登记之后、转发之前换过网。
+    epoch: u64,
 }
 
 impl Registration {
     pub fn handle(&self) -> &Handle {
         &self.handle
+    }
+
+    /// 记下登记时是第几代网络（见 `epoch`）。
+    pub(super) fn at_epoch(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
+        self
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn end(&mut self, reason: Reason) {

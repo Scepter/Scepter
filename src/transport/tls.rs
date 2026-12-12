@@ -37,10 +37,14 @@ impl<S> TlsStream<S> {
     }
 }
 
-/// 一次合并写多少字节，超过就先等发出去：四条满的 TLS 记录（每条 16 KiB 明文加最多 256 字节的头和校验）。
-const COALESCE_LIMIT: usize = 4 * (16 * 1024 + 256);
+/// 一条 TLS 记录最多带多少明文（BoringSSL 的 `max_send_fragment`）。
+const RECORD_PLAINTEXT: usize = 16 * 1024;
+/// 一条记录在明文之外最多多出多少：记录头、显式 nonce、校验，TLS 1.3 还有内容类型。实际二三十字节，按上限留。
+const RECORD_OVERHEAD: usize = 256;
+/// 一次合并写多少字节，超过就先等发出去：四条满的 TLS 记录。
+const COALESCE_LIMIT: usize = 4 * (RECORD_PLAINTEXT + RECORD_OVERHEAD);
 /// flush 时合并缓冲最多留多少容量（交互式的小写入不用每次分配）。大量传输期间缓冲留着反复用，
-/// 转发方读不到新数据、flush 时（空闲）才还掉。
+/// 转发方读不到新数据、flush 时（空闲）才还掉；下一批按 [`Coalesce::reserve_batch`] 一次分配到位，不随记录翻倍。
 const KEEP_COALESCE_CAPACITY: usize = 4 * 1024;
 
 /// TLS 下面的写合并层：BIO 的写都先追加进缓冲，[`TlsStream`] 在每次 `poll_write`、`poll_read`、flush、
@@ -50,8 +54,8 @@ const KEEP_COALESCE_CAPACITY: usize = 4 * 1024;
 /// 留下的数据在下一次写、读、flush 时接着发；读的时候也发，所以"写完请求就只读回复"的调用方
 /// 也会在 socket 可写时被唤醒、把请求发出去，不会卡住。握手时 BoringSSL 每轮消息后都会 flush。
 ///
-/// 待发的字节不超过 [`COALESCE_LIMIT`] 加一次 BIO 写（BoringSSL 一次最多交一条记录左右）：
-/// 发出去的前缀在追加前腾掉，缓冲不会随累计流量变长。
+/// 待发的字节不超过 [`COALESCE_LIMIT`] 加一次 BIO 写（BoringSSL 一次最多交一条记录左右）。只发出去一部分时
+/// （socket 写满）前缀先留着，放不下了才腾掉：不在每条记录追加时都把待发的整块前移，缓冲也不会随累计流量变长。
 pub struct Coalesce<S> {
     inner: S,
     buf: Vec<u8>,
@@ -108,6 +112,23 @@ impl<S: AsyncWrite + Unpin> Coalesce<S> {
         Poll::Ready(Ok(()))
     }
 
+    /// 接下来一次 SSL_write 要写 `plaintext` 字节明文：给这一批封出的记录一次留够地方（最多 [`COALESCE_LIMIT`]），
+    /// 不随记录一条条翻倍、搬家。
+    fn reserve_batch(&mut self, plaintext: usize) {
+        let records = plaintext.div_ceil(RECORD_PLAINTEXT);
+        self.make_room((plaintext + records * RECORD_OVERHEAD).min(COALESCE_LIMIT));
+    }
+
+    /// 保证还能追加 `additional` 字节。发出去的前缀放不下（超出容量，或者整个缓冲要超过上限）时才腾掉。
+    fn make_room(&mut self, additional: usize) {
+        let end = self.buf.len() + additional;
+        if self.pos > 0 && (end > self.buf.capacity() || end > COALESCE_LIMIT) {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        self.buf.reserve(additional);
+    }
+
     /// 发完以后还掉大的缓冲（空闲时调）。
     fn release(&mut self) {
         if self.pos == self.buf.len() && self.buf.capacity() > KEEP_COALESCE_CAPACITY {
@@ -141,11 +162,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Coalesce<S> {
         if this.buf.len() - this.pos + data.len() > COALESCE_LIMIT {
             ready!(this.poll_drain(cx))?;
         }
-        // 已经发出去的前缀腾掉再追加，缓冲长度只跟着待发的字节走
-        if this.pos > 0 {
-            this.buf.drain(..this.pos);
-            this.pos = 0;
-        }
+        this.make_room(data.len());
         this.buf.extend_from_slice(data);
         Poll::Ready(Ok(data.len()))
     }
@@ -214,6 +231,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        // 这次封出的记录在合并层里一次留够地方
+        self.0.get_mut().reserve_batch(buf.len());
         let n = ready!(Pin::new(&mut self.0).poll_write(cx, buf))?;
         // 这次封出的记录攒在合并层里，一起发。发不完留着；出错的话数据已经接受了，错误记在合并层里，
         // 下一次读写报告
@@ -1400,6 +1419,88 @@ mod tests {
             c.buf.capacity() <= KEEP_COALESCE_CAPACITY,
             "大的缓冲发完就还掉"
         );
+    }
+
+    /// 一批记录在第一次就留够地方（TLS 1.3 的四条满记录）：追加时不再扩、不搬家。
+    #[test]
+    fn coalesce_reserves_batch_once() {
+        let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+        let mut c = Coalesce::new(Recorder::default());
+        c.reserve_batch(4 * RECORD_PLAINTEXT);
+        let (cap, ptr) = (c.buf.capacity(), c.buf.as_ptr());
+        let record = vec![1u8; RECORD_PLAINTEXT + 22];
+        for _ in 0..4 {
+            assert!(matches!(
+                Pin::new(&mut c).poll_write(&mut cx, &record),
+                Poll::Ready(Ok(_))
+            ));
+        }
+        assert_eq!(
+            (c.buf.capacity(), c.buf.as_ptr()),
+            (cap, ptr),
+            "追加时扩了缓冲"
+        );
+    }
+
+    /// socket 只收了一部分：发出去的前缀先留着，接着追加时不前移待发的数据；整个缓冲要超过上限时才腾掉。
+    /// 底层收到的字节按顺序、不丢不重。
+    #[test]
+    fn coalesce_keeps_prefix_until_needed() {
+        /// 每次 `budget` 允许多少就收多少，没有了就写不动。
+        #[derive(Default)]
+        struct Budgeted {
+            budget: usize,
+            got: Vec<u8>,
+        }
+        impl AsyncWrite for Budgeted {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut TaskContext<'_>,
+                data: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let n = data.len().min(self.budget);
+                if n == 0 {
+                    return Poll::Pending;
+                }
+                self.budget -= n;
+                self.got.extend_from_slice(&data[..n]);
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+        let mut c = Coalesce::new(Budgeted::default());
+        let mut sent = Vec::new();
+        let mut write = |c: &mut Coalesce<Budgeted>, byte: u8, len: usize| {
+            let data = vec![byte; len];
+            let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                Pin::new(&mut *c).poll_write(&mut cx, &data),
+                Poll::Ready(Ok(_))
+            ));
+            sent.extend(data);
+        };
+        c.reserve_batch(4 * RECORD_PLAINTEXT);
+        write(&mut c, 1, 3000);
+        c.inner.budget = 1000;
+        assert!(c.poll_drain(&mut cx).is_pending());
+        write(&mut c, 2, 3000);
+        assert_eq!(c.pos, 1000, "还放得下就不腾前缀");
+        // 待发的还没超过上限，但连同前缀整个缓冲要超过了：这时才腾
+        write(&mut c, 3, COALESCE_LIMIT - 5000);
+        assert_eq!(c.pos, 0);
+        assert!(c.buf.len() <= COALESCE_LIMIT);
+        c.inner.budget = usize::MAX;
+        assert!(c.poll_drain(&mut cx).is_ready());
+        assert!(c.inner.got == sent, "发出去的字节乱了");
     }
 
     /// 排除的根正好是 webpki-roots 里带 name_constraints 的那些。
