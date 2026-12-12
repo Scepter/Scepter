@@ -40,7 +40,7 @@ use super::ping::{EchoBackend, EchoReplyTo, would_block};
 use super::server::{DnsDep, Server, Via, outer_path, packet_picked};
 use super::wgstack::{Stack, WgStream};
 use super::{Picked, WeakOutbound};
-use crate::config::WireGuardConfig;
+use crate::config::{LimitsConfig, WireGuardConfig};
 use crate::dial::{
     self, Budget, Dialer, Held, OuterRecv, OuterSend, Packet, PacketFuture, PacketRecv, PacketSend,
 };
@@ -61,6 +61,12 @@ const PORTS: Range<u16> = 32768..61000;
 const MAX_ECHO: usize = 4096;
 /// 每秒处理多少个握手包后开始要求 cookie（同 boringtun device）。
 const HANDSHAKE_RATE_LIMIT: u64 = 100;
+/// 用户态 TCP 的收发缓冲最大是 `limits.relay-buffer` 的几倍。relay-buffer 是一条 TCP 转发每个方向的缓冲上限，
+/// 按机器的内存定（桌面 64 KiB，受限环境 16 KiB）；用户态 TCP 的收发缓冲是同一条连接在隧道这一侧的缓冲，
+/// 相当于系统 TCP 的 socket 缓冲，就是它的窗口：单条连接的吞吐不超过 窗口 / RTT，要比转发缓冲大得多。
+const TCP_BUFFER_PER_RELAY: usize = 16;
+/// 用户态 TCP 的收发缓冲最大多大（relay-buffer 写到 1 MiB 时也不再往上）。
+const MAX_TCP_BUFFER: usize = 4 << 20;
 /// 外层 socket 的收、发缓冲（内核里的）。所有内层流共用这一个 socket：对端一次能发出所有内层 TCP 窗口加起来那么多，
 /// 收包任务一时没跟上（被别的任务占着、机器忙）时由内核先接住，不在内核里整批丢掉（丢了要等内层 TCP 重传，
 /// 超时重传最少 1 秒）。系统默认太小：macOS 收约 768 KiB、发 9 KiB，Linux 约 208 KiB（Linux 上还受 `rmem_max`、
@@ -103,6 +109,8 @@ pub struct WireGuard {
     next_plan: AtomicU64,
     /// `limits.udp-buffer`：经 detour 时外层的每个包按它复制。
     budget: Budget,
+    /// 用户态 TCP 每条连接的收发缓冲最大多大，见 [`tcp_buffer`](Self::tcp_buffer)。
+    tcp_buffer: usize,
 }
 
 /// 端点编号的计数。
@@ -235,6 +243,7 @@ impl WireGuard {
         config: &WireGuardConfig,
         dns: &Dns,
         dialer: &Dialer,
+        limits: &LimitsConfig,
         budget: &Budget,
     ) -> anyhow::Result<Self> {
         if config.detour.is_some() && config.listen_port.is_some() {
@@ -351,6 +360,7 @@ impl WireGuard {
             plan: Mutex::new(None),
             next_plan: AtomicU64::new(1),
             budget: budget.clone(),
+            tcp_buffer: (limits.relay_buffer * TCP_BUFFER_PER_RELAY).min(MAX_TCP_BUFFER),
         })
     }
 
@@ -431,6 +441,12 @@ impl WireGuard {
     /// 内层包最大多大。
     pub fn mtu(&self) -> usize {
         self.mtu
+    }
+
+    /// 用户态 TCP（wgstack.rs）每条连接的收发缓冲最大多大：`limits.relay-buffer` 的 [`TCP_BUFFER_PER_RELAY`] 倍，
+    /// 不超过 [`MAX_TCP_BUFFER`]（桌面 1 MiB，受限环境 256 KiB）。实际给多大还看栈里有多少连接。
+    pub fn tcp_buffer(&self) -> usize {
+        self.tcp_buffer
     }
 
     /// 本端发往 `dst` 那种 IP 时用的内层源地址。没有这种地址时是 None（发不了）。
@@ -1718,6 +1734,7 @@ outbounds: [{{ tag: direct, type: direct }}]
             },
             tunnel.dns(),
             &Dialer::default(),
+            &LimitsConfig::default(),
             &Budget::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), || {}),
         )
         .unwrap();
@@ -2029,6 +2046,34 @@ route: {{ final: wg }}",
         for task in wg.shutdown() {
             let _ = task.await;
         }
+    }
+
+    /// 用户态 TCP 每条连接的缓冲上限跟着 relay-buffer 走：桌面 1 MiB，受限环境 256 KiB，最多 4 MiB。
+    #[test]
+    fn tcp_buffer_follows_relay_buffer() {
+        let config = Config::parse(&format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: direct, type: direct }}]
+{}route: {{ final: wg }}",
+            fake::endpoint("127.0.0.1:51820".parse().unwrap())
+        ))
+        .unwrap();
+        let crate::config::EndpointConfig::Wireguard(c) = &config.endpoints[0];
+        let tunnel = crate::config::build::build(&config, &Default::default()).unwrap();
+        let budget = Budget::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), || {});
+        let with = |limits: &LimitsConfig| {
+            WireGuard::new(c, tunnel.dns(), &Dialer::default(), limits, &budget)
+                .unwrap()
+                .tcp_buffer()
+        };
+        assert_eq!(with(&LimitsConfig::default()), 1 << 20);
+        assert_eq!(with(&LimitsConfig::constrained()), 256 << 10);
+        let big = LimitsConfig {
+            relay_buffer: 1 << 20,
+            ..LimitsConfig::default()
+        };
+        assert_eq!(with(&big), MAX_TCP_BUFFER);
     }
 
     /// 外层 socket 的内核缓冲调大了（macOS 上正好是要的大小；Linux 上受系统上限，至少不比默认的小）。

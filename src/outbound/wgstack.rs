@@ -5,7 +5,8 @@
 //! - 设备是两个队列：隧道交回来的内层包进收包队列，smoltcp 要发的包出发送队列、由驱动任务加密发出去。
 //! - 驱动任务在有包进来、有连接读写、到了 smoltcp 要的时间时推一次接口。隧道交回来的包一次取一批
 //!   （最多 [`BATCH`] 个）再推：推一次要把所有连接过一遍，一批只推一次，同一条连接收到的几段也只回一个确认。
-//! - 每条连接一个 smoltcp socket，收发缓冲各 [`BUFFER`]（受限环境下的连接数由 `tcp-connections` 管）。
+//! - 每条连接一个 smoltcp socket，收发缓冲建连时按栈里的连接数定（[`buffer_size`]）：连接少时给大的，
+//!   窗口缩放跟着生效，单条连接不被窗口卡住吞吐；连接越多新连接的越小，所有连接加起来有界。
 //!   对外是 [`WgStream`]（`AsyncRead` + `AsyncWrite`），读写时唤醒驱动。
 //! - 连接 drop 时正常关闭（FIN），[`CLOSE_WAIT`] 内没关完就 RST，关完了删掉 socket、还回端口。
 //!   [`WgStream::reset`] 直接 RST。RST 发出去了才删（发送队列满时最多再等 [`RST_WAIT`]）。
@@ -31,8 +32,10 @@ use tokio::time::Instant;
 
 use super::wireguard::{TcpReturn, WireGuard};
 
-/// 每条连接的收发缓冲各多大。
-const BUFFER: usize = 32 * 1024;
+/// 每条连接的收发缓冲最小多大（栈里连接多时新连接拿到的）。
+const MIN_BUFFER: usize = 32 << 10;
+/// 栈里的 socket 少于这么多时，新连接的收发缓冲给最大的（[`WireGuard::tcp_buffer`]），之后 socket 数每翻一倍减半。
+const FULL_SIZE_SOCKETS: usize = 4;
 /// 连接 drop 后最多等多久正常关完，过了就 RST。
 const CLOSE_WAIT: Duration = Duration::from_secs(30);
 /// 收发队列最多几个包（满了丢，TCP 会重传）。
@@ -64,6 +67,8 @@ pub struct Stack {
     /// 协议栈的时间从这里起算（单调时钟）。smoltcp 自己的 `Instant::now()` 读系统墙上时间，
     /// 系统时间一调，重传、超时、保活的计时全乱。
     epoch: Instant,
+    /// 每条连接的收发缓冲最大多大（[`WireGuard::tcp_buffer`]）。
+    max_buffer: usize,
 }
 
 struct Inner {
@@ -163,6 +168,7 @@ impl Stack {
             wake: Notify::new(),
             tx,
             epoch,
+            max_buffer: wg.tcp_buffer(),
         });
         // 守卫在任务外建好再交进去：驱动在第一次运行前就被取消时也会标成停止、还端口
         let guard = DriverGuard {
@@ -181,6 +187,13 @@ impl Stack {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// 新建一个 socket，收发缓冲按栈里现在的 socket 数定（[`buffer_size`]）。缓冲在锁外分配：
+    /// 分配器复用旧的大块时 calloc 要把整块清零。
+    fn new_socket(&self) -> tcp::Socket<'static> {
+        let sockets = self.lock().sockets.iter().count();
+        new_socket(buffer_size(sockets, self.max_buffer))
+    }
+
     /// 在隧道里连 `remote`：等到连上（或者被拒绝）。调用方限时。
     pub async fn connect(
         self: &Arc<Self>,
@@ -194,6 +207,7 @@ impl Stack {
             )
         })?;
         let port = wg.open_tcp(self.tx.clone(), remote)?;
+        let mut socket = self.new_socket();
         let handle = {
             let mut inner = self.lock();
             // 停止和加 socket 在同一把锁下判断：驱动的守卫已经清过了的话，这个端口和 socket 没人管
@@ -202,7 +216,6 @@ impl Stack {
                 wg.close_tcp(port, &self.tx);
                 return Err(aborted());
             }
-            let mut socket = new_socket();
             let Inner { iface, sockets, .. } = &mut *inner;
             let connected = socket.connect(
                 iface.context(),
@@ -243,7 +256,7 @@ impl Stack {
         local: IpAddr,
         port: u16,
     ) -> io::Result<WgStream> {
-        let mut socket = new_socket();
+        let mut socket = self.new_socket();
         socket
             .listen(IpListenEndpoint {
                 addr: Some(local.into()),
@@ -317,12 +330,27 @@ impl Stack {
     }
 }
 
-/// 一个 TCP socket：收发缓冲各 [`BUFFER`]，不攒小包（代理的流要的是延迟），有超时和保活。
+/// 新连接的收发缓冲各多大：栈里已经有 `sockets` 个 socket（连着的、在监听的、在关的都占着缓冲）。
+/// 少于 [`FULL_SIZE_SOCKETS`] 个时给 `max`，之后 socket 数每翻一倍减半，不小于 [`MIN_BUFFER`]。
+///
+/// 缓冲就是窗口，单条连接的吞吐不超过 窗口 / RTT，可 smoltcp 的缓冲建好就不能再变：给大了，并发多时内存跟着连接数涨
+/// （下载过的连接整个接收环都会被写到）；给小了，单条连接在真实链路上很慢。按建连时的连接数定，同时只有几条连接时
+/// 每条都有大窗口，并发多时所有连接的缓冲加起来比每条都给 [`MIN_BUFFER`] 时多不了多少
+/// （`max` 是 1 MiB 时每个方向多约 10 MiB，见 docs/design/endpoint.md 第 5 节）。
+fn buffer_size(sockets: usize, max: usize) -> usize {
+    let halvings = match sockets / FULL_SIZE_SOCKETS {
+        0 => 0,
+        n => n.ilog2() + 1,
+    };
+    max.checked_shr(halvings).unwrap_or(0).max(MIN_BUFFER)
+}
+
+/// 一个 TCP socket：收发缓冲各 `buffer`，不攒小包（代理的流要的是延迟），有超时和保活。
 /// 拥塞控制用 CUBIC：外层 UDP 不管拥塞，不限住在途量的话，窗口多大就一次灌多少进隧道。
-fn new_socket() -> tcp::Socket<'static> {
+fn new_socket(buffer: usize) -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; BUFFER]),
-        tcp::SocketBuffer::new(vec![0; BUFFER]),
+        tcp::SocketBuffer::new(vec![0; buffer]),
+        tcp::SocketBuffer::new(vec![0; buffer]),
     );
     socket.set_congestion_control(tcp::CongestionControl::Cubic);
     socket.set_nagle_enabled(false);
@@ -703,8 +731,9 @@ mod tests {
     }
 
     impl Remote {
-        /// 连上：远端回 SYN-ACK，通告 65535 << 8（约 16 MiB）的窗口，远大于本端的发送缓冲。
-        fn connect() -> Remote {
+        /// 连上（本端收发缓冲各 `buffer`）：远端回 SYN-ACK，通告 65535 << 8（约 16 MiB）的窗口，远大于本端的发送缓冲。
+        /// 返回时本端的 SYN 也留着（看它带的选项）。
+        fn connect(buffer: usize) -> (Remote, Vec<u8>) {
             let mut device = Queues {
                 rx: VecDeque::new(),
                 tx: Outbox::default(),
@@ -716,7 +745,7 @@ mod tests {
                 let _ = addrs.push(IpCidr::new(IpAddress::from(Ipv4Addr::from(LOCAL)), 32));
             });
             let mut sockets = SocketSet::new(Vec::new());
-            let mut socket = new_socket();
+            let mut socket = new_socket(buffer);
             socket
                 .connect(
                     iface.context(),
@@ -756,7 +785,7 @@ mod tests {
             remote.device.rx.push_back(syn_ack);
             remote.poll();
             assert_eq!(remote.socket().state(), tcp::State::Established);
-            remote
+            (remote, syn)
         }
 
         fn socket(&mut self) -> &mut tcp::Socket<'static> {
@@ -796,6 +825,61 @@ mod tests {
             .collect()
     }
 
+    /// 收发缓冲按栈里的 socket 数分档：前几个给最大的，之后每翻一倍减半，不小于最小的。
+    #[test]
+    fn buffer_size_tiers() {
+        let max = 1 << 20;
+        let sizes: Vec<usize> = [0, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 1000]
+            .into_iter()
+            .map(|n| buffer_size(n, max) >> 10)
+            .collect();
+        assert_eq!(
+            sizes,
+            [1024, 1024, 512, 512, 256, 256, 128, 128, 64, 64, 32, 32]
+        );
+        assert_eq!(buffer_size(0, MIN_BUFFER / 2), MIN_BUFFER, "不小于最小的");
+        assert_eq!(buffer_size(usize::MAX, max), MIN_BUFFER);
+    }
+
+    /// 缓冲大于 64 KiB 时窗口缩放生效：SYN 带上缩放因子，连上后通告的窗口按缩放算是整个接收缓冲。
+    #[test]
+    fn large_buffer_scales_window() {
+        let buffer = 1 << 20;
+        let (mut remote, syn) = Remote::connect(buffer);
+        let headers = etherparse::PacketHeaders::from_ip_slice(&syn).unwrap();
+        let Some(etherparse::TransportHeader::Tcp(tcp)) = headers.transport else {
+            panic!("不是 TCP")
+        };
+        let shift = tcp
+            .options_iterator()
+            .find_map(|o| match o {
+                Ok(TcpOptionElement::WindowScale(shift)) => Some(shift),
+                _ => None,
+            })
+            .expect("SYN 要带窗口缩放");
+        // 远端发一段数据，本端的确认里带着窗口
+        let mut data = Vec::new();
+        PacketBuilder::ipv4(REMOTE, LOCAL, 64)
+            .tcp(80, remote.port, remote.seq, 65535)
+            .ack(packet::parse(&syn).unwrap().tcp_next_seq(&syn))
+            .write(&mut data, &[1u8; 1000])
+            .unwrap();
+        remote.device.rx.push_back(data);
+        remote.poll();
+        // 确认延迟了一下（ack_delay）
+        remote.now += smoltcp::time::Duration::from_millis(10);
+        let ack = remote.poll().pop().expect("确认");
+        let headers = etherparse::PacketHeaders::from_ip_slice(&ack).unwrap();
+        let Some(etherparse::TransportHeader::Tcp(tcp)) = headers.transport else {
+            panic!("不是 TCP")
+        };
+        let window = usize::from(tcp.window_size) << shift;
+        assert!(
+            window > buffer - (64 << 10) && window <= buffer,
+            "通告的窗口 {window}，缓冲 {buffer}"
+        );
+    }
+
     /// 发送队列：包一个接一个放进同一块缓冲，取出来还是一个个的；清空后缓冲留着复用，突发长大的缩回去。
     #[test]
     fn outbox_reuses_one_buffer() {
@@ -826,9 +910,9 @@ mod tests {
     /// 等到重传计时器之前不再多发；每确认一轮，下一轮最多翻倍（慢启动），不是一下子把缓冲全灌出去。
     #[test]
     fn congestion_window_bounds_flight() {
-        let mut remote = Remote::connect();
-        let data = vec![7u8; BUFFER];
-        assert_eq!(remote.socket().send_slice(&data).unwrap(), BUFFER);
+        let (mut remote, _) = Remote::connect(MIN_BUFFER);
+        let data = vec![7u8; MIN_BUFFER];
+        assert_eq!(remote.socket().send_slice(&data).unwrap(), MIN_BUFFER);
         let first = segments(&remote.poll());
         let flight: usize = first.iter().map(|s| s.1).sum();
         assert!(flight > 0, "要发出数据");
@@ -851,7 +935,7 @@ mod tests {
             assert!(sent <= 2 * last, "慢启动每轮最多翻倍: {last} → {sent}");
             last = sent;
         }
-        assert!(last < BUFFER / 2, "几轮之后还远没把缓冲灌完");
+        assert!(last < MIN_BUFFER / 2, "几轮之后还远没把缓冲灌完");
     }
 
     /// 端点（假的对端在 `peer`）。
@@ -871,6 +955,7 @@ outbounds: [{{ tag: direct, type: direct }}]
             },
             tunnel.dns(),
             &Dialer::default(),
+            &crate::config::LimitsConfig::default(),
             &Budget::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), || {}),
         )
         .unwrap();
