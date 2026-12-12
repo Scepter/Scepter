@@ -285,8 +285,9 @@ impl Server {
     }
 }
 
-/// 构造发给上游的报文（拿到全局名额以后才调用），见 [`Upstream::send`]。
-type Request<'a> = Box<dyn FnOnce() -> io::Result<Vec<u8>> + Send + 'a>;
+/// 构造发给上游的报文（拿到全局名额以后才调用），见 [`Upstream::send`]。不会失败：
+/// 会失败的（内核查询的名字编码）在进传输层之前就做完了。
+type Request<'a> = Box<dyn FnOnce() -> Vec<u8> + Send + 'a>;
 /// 检查、解析应答，结果由调用方带出来，见 [`Upstream::send`]。
 type Parse<'a> = &'a (dyn Fn(&[u8]) -> io::Result<()> + Sync);
 
@@ -723,7 +724,7 @@ impl Dns {
             if !signed {
                 message::set_id(&mut forwarded, random_id());
             }
-            Ok(forwarded)
+            forwarded
         };
         let mut response = self
             .upstream
@@ -963,15 +964,15 @@ impl Upstream {
         // 旧网络上的应答最后才回来时，不能盖掉新网络刚查到的（见 Cache::network）
         let network = self.cache.network();
         let ecs = server.ecs.as_ref();
-        let request = || {
-            message::encode_question(
-                random_id(),
-                domain,
-                rtype.code(),
-                server.edns(Edns::None),
-                ecs,
-            )
-        };
+        // 先编码（几十字节）：名字编码不了时还没碰连接就失败，不会把借来的连接关掉
+        let wire = message::encode_question(
+            random_id(),
+            domain,
+            rtype.code(),
+            server.edns(Edns::None),
+            ecs,
+        )?;
+        let request = move || wire;
         let mut answer = self
             .send(server, request, Via::Udp, false, |response| {
                 if let Some(ecs) = ecs {
@@ -1009,8 +1010,9 @@ impl Upstream {
             rest = &tail[len..];
         }
         let ecs = server.ecs.as_ref();
-        let request =
-            || message::encode_https_query(random_id(), name, server.edns(Edns::Plain), ecs);
+        // 同 ask：先编码，名字不对时不碰连接
+        let wire = message::encode_https_query(random_id(), name, server.edns(Edns::Plain), ecs)?;
+        let request = move || wire;
         let answer = self
             .send(server, request, Via::Udp, false, |response| {
                 if let Some(ecs) = ecs {
@@ -1032,7 +1034,8 @@ impl Upstream {
         Ok(value)
     }
 
-    /// 把查询发给上游，`request` 在拿到全局名额以后才构造（排队的查询不多拿一份报文）。整个过程一个总时限
+    /// 把查询发给上游，`request` 在拿到全局名额以后才构造（排队的客户端查询不多拿一份报文；内核自己的查询
+    /// 只有几十字节，调用前就编码好了）。整个过程一个总时限
     /// （[`QUERY_TIMEOUT`]），排队、拨号、截断后的 TCP 重查、旧连接坏了换新连接都在里面。
     ///
     /// 顺序（docs/design/dns-detour.md 第 4 节）：先等这台上游的连接名额，再**准备路径**（借空闲连接或者拨号；
@@ -1046,7 +1049,7 @@ impl Upstream {
     async fn send<T: Send>(
         &self,
         server: &Server,
-        request: impl FnOnce() -> io::Result<Vec<u8>> + Send,
+        request: impl FnOnce() -> Vec<u8> + Send,
         via: Via,
         accept_truncated: bool,
         parse: impl Fn(&[u8]) -> io::Result<T> + Sync,
@@ -1120,7 +1123,7 @@ impl Upstream {
     ) -> io::Result<()> {
         let generation = tcp.generation();
         let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
-        let request = request()?;
+        let request = request();
         match udp::exchange(dialer, addr, &request, accept_truncated, parse).await? {
             Some(answer) => Ok(answer),
             None => {
@@ -1162,7 +1165,7 @@ impl Upstream {
             let packet = stream::connect_node_packet(picked, addr, &target, dns, budget).await?;
             let request = {
                 let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
-                let request = request()?;
+                let request = request();
                 let answer =
                     udp::exchange_packet(packet, addr, &request, accept_truncated, budget, parse)
                         .await?;
@@ -1211,7 +1214,7 @@ impl Upstream {
                     };
                     let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
                     if request.is_none() {
-                        request = Some(build.take().expect("只构造一次")()?);
+                        request = Some(build.take().expect("只构造一次")());
                     }
                     let wire = request.as_deref().expect("刚构造过");
                     match upstream.exchange_on(slot, route, stream, wire, parse).await {

@@ -182,6 +182,32 @@ async fn tcp_upstream_reuses_connection() {
     assert_eq!(resolve_a(&dns, "d.test").await, ip("1.2.3.4"));
 }
 
+/// 名字编码不了（空标签、标签超过 63 字节）的内核查询在碰连接之前就失败：池里的空闲连接不会被借走关掉，
+/// 也不会为它新建连接。入站给的域名只 normalize 过，客户端能反复这样请求。
+#[tokio::test]
+async fn unencodable_name_keeps_pooled_connection() {
+    let up = plain().await;
+    let dns = dns(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'tcp://{}' }}], final: d }}",
+        up.addr
+    ));
+    assert_eq!(resolve_a(&dns, "a.test").await, ip("1.2.3.4"));
+    let server = dns.server("d").unwrap();
+    for bad in ["a..test".to_owned(), format!("{}.test", "x".repeat(64))] {
+        let Err(e) = dns.lookup(&server, &bad).await else {
+            panic!("{bad} 应当失败")
+        };
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bad}");
+    }
+    assert_eq!(resolve_a(&dns, "b.test").await, ip("1.2.3.4"));
+    assert_eq!(
+        up.tcp_connections.load(Ordering::SeqCst),
+        1,
+        "一直用池里的那条"
+    );
+    assert_eq!(up.tcp_queries.lock().unwrap().len(), 2);
+}
+
 /// ECS（docs/design/dns-transport.md 第 7 节）：内核的查询（明文上游也带上 OPT）带上配置的子网；
 /// 客户端的查询没带 ECS 时加上，应答里再去掉（连同我们加的 OPT）；客户端自己带了的不动。
 #[tokio::test]
