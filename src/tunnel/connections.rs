@@ -172,7 +172,7 @@ pub enum Reason {
     Error,
     /// 被宿主关闭。
     Closed,
-    /// UDP flow 空闲删掉了。
+    /// 空闲结束：UDP flow 空闲删掉了；TCP 半关闭以后两个方向都太久没有数据（tunnel/relay.rs 的 `HALF_CLOSE_IDLE`）。
     Idle,
     NetworkChanged,
     Stopped,

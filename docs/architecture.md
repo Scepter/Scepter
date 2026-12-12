@@ -244,7 +244,6 @@ ping 走路由规则已经实现（[design/icmp.md](design/icmp.md)，`tunnel/ec
 | UDP 经过上游 socks5 时，每个会话、每个来源、每个出站单独做一次 UDP ASSOCIATE（多一条 TCP 控制连接） | 不打算跨来源共用：普通 socks5 的 UDP 回包不带客户端标识，没联系过的地址发来的包（EIF）分不出该给谁 |
 | UDP 的映射名额、缓冲预算全内核共用，不分客户端：一个客户端用很多源端口就能占满所有映射 | 有了用户/客户端的概念再按它分额度 |
 | ws、hysteria2 不传半关闭：本地关了写方向就关掉整个连接（[design/trojan.md](design/trojan.md) 3.1、[design/hysteria2.md](design/hysteria2.md) 第 3 节），关了写方向之后才回复的服务收不到回复。只关写方向、等下行的话，要等客户端先关的服务会让连接一直占着名额 | 真遇到需要半关闭的服务再看 |
-| 远端已经关了（direct 的 FIN、ws 的 close），本地客户端却一直不关也不写时，`copy_bidirectional` 的上行一直等在客户端的读上，连接占着名额。所有出站都一样 | 和上面的 TCP 空闲超时一起做 |
 | trojan 的请求头在连接时就单独发出（不等第一段数据合成一个 TLS 记录），多一个小记录；开了 ws early data 时已经和第一段数据一起发（[design/tls.md](design/tls.md) 第 4 节） | 需要时等第一次写、再用计时器兜底 |
 | TLS 只信任内置的 Mozilla 根证书（或者配置的 `trusted-certificate`、指纹），不跟随系统的信任设置（企业 CA） | 需要时接各平台的系统验证（Apple 的 SecTrust、Android 要宿主配合），见 [design/tls.md](design/tls.md) 1.1 |
 | `udp-buffer` 只管排队中的包。收包缓冲每个线程一块（`dial::with_scratch`）：报文通道先 `PacketRecv::ready` 等到可读，再 `try_recv` 收进这块缓冲、马上复制进排队的包，等待时不占缓冲。所以通道、socks5 关联、在途的 DNS 查询都不再各带一块 64 KiB（一个映射加一个 direct 独占通道约 8 KB；socks 通道还多一条控制连接）。trojan 通道读了一半的大帧（超过 2 KiB）先申请 `udp-buffer` 额度；TLS（rustls 的收发缓冲）、ws 的写缓冲（最多四个 16 KiB 的帧，flush 发完后还掉）算连接本身的成本，不进预算：排队的包写进 TLS 层就还了额度，底层发不出去时积压在 TLS 库里 | trojan 通道的实际内存要在真机上测，必要时调小 `udp-channels` |
@@ -260,4 +259,4 @@ ping 走路由规则已经实现（[design/icmp.md](design/icmp.md)，`tunnel/ec
 | fake-ip 的 UDP flow 独占通道（回包要换回假 IP），失去跨目标的 EIM，经过 socks5 时每个 flow 多一次 UDP ASSOCIATE；回包的发送方一律是"假 IP:原端口"，对方换端口回复的协议（TFTP）不通 | 需要时按 flow 记下对方实际端口 |
 | fake-ip 对 HTTPS / SVCB 回答空结果，丢掉了 ECH 和 HTTP/3 提示 | 需要时改成去掉地址提示、保留其余参数 |
 | real-ip 反查同一个 IP 后写覆盖，CDN 共用 IP 时提示可能是别的域名 | 只是提示；需要时再加歧义标记 |
-| TCP 连接没有空闲超时，只开了 keepalive（5 分钟后开始探测，间隔 75 秒）：对方还在、只是不说话的连接一直占着名额 | 需要时按入站加空闲超时 |
+| TCP 连接没有空闲超时，只开了 keepalive（5 分钟后开始探测，间隔 75 秒）：两个方向都开着、对方还在只是不说话的连接一直占着名额。半关闭以后（一个方向读完了，比如远端已经关了、本地客户端却不关也不写）两个方向连续 60 秒没有一个字节就结束（`tunnel/relay.rs` 的 `HALF_CLOSE_IDLE`，从最后一次进展算 60 到 120 秒），记成 `idle` | 需要时按入站加空闲超时 |

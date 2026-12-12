@@ -102,7 +102,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolver → Happy Eyeballs，
 |---|---|
 | 本地应用关了写方向（发 FIN） | 纯 TLS：已经写的 flush 出去，远端看到 EOF，下行继续转发。ws：整个连接关掉，下行不再转发 |
 | 远端应用要等 EOF 才回复（ws 时） | 收不到回复：本地关写方向时整个连接就关了，和另一个独立实现的客户端一样。以前 ws 只 flush、不发 close，下行再等 120 秒空闲：要等客户端先关的服务（客户端关了、服务器还开着 keep-alive，很常见）每条连接都占着 `tcp-connections` 名额两分钟，短连接一多名额就耗尽，新连接全被拒。现在的代价只落在"关了写方向之后才回复"的少数服务上（`nc -N` 一类） |
-| 收到对端的 close 帧 | 读到 EOF，回一个同样状态码的 close 并 flush，之后写都报错（`BrokenPipe`）。close 的载荷要合法（状态码只能是能出现在线上的那些，原因是 UTF-8），否则是协议错误。回的 close 发出去、flush 完才交出 EOF：先交 EOF 的话转发方不再读这个方向，本地客户端又不写也不关时，就再没人推进它，回的 close 一直留在缓冲里。底层写端出错时不等，直接交出 EOF。本地客户端这时如果既不写也不关，`copy_bidirectional` 的上行会一直等在客户端的读上（direct 出站的远端 FIN 也一样，是 TCP 没有空闲超时的老问题，architecture.md 第 6 节） |
+| 收到对端的 close 帧 | 读到 EOF，回一个同样状态码的 close 并 flush，之后写都报错（`BrokenPipe`）。close 的载荷要合法（状态码只能是能出现在线上的那些，原因是 UTF-8），否则是协议错误。回的 close 发出去、flush 完才交出 EOF：先交 EOF 的话转发方不再读这个方向，本地客户端又不写也不关时，就再没人推进它，回的 close 一直留在缓冲里。底层写端出错时不等，直接交出 EOF。本地客户端这时如果既不写也不关，转发的上行等在客户端的读上，两个方向连续 60 秒没有数据就结束整条连接（direct 出站的远端 FIN 也一样，`tunnel/relay.rs` 的 `HALF_CLOSE_IDLE`，architecture.md 第 6 节） |
 
 ### 3.2 WebSocket
 

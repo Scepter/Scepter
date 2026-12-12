@@ -1,5 +1,6 @@
 //! TCP 连接的双向转发，语义同 `tokio::io::copy_bidirectional`：一个方向读到 EOF 时 shutdown 另一端的写方向，
-//! 另一个方向接着转发，两个方向都结束才返回；任一方向出错马上返回。
+//! 另一个方向接着转发，两个方向都结束才返回；任一方向出错马上返回。和 tokio 不同的是半关闭以后不无限等：
+//! 一个方向读完了，两个方向连续 [`HALF_CLOSE_IDLE`] 都没有进展就结束（[`HalfClosedIdle`]）。
 //!
 //! 和 tokio 的不同在缓冲大小：tokio 每个方向固定 8 KiB，连接活多久占多久。这里每个方向一开始没有缓冲，
 //! 先读进栈上的小缓冲（[`SMALL`]）：请求、交互式的小消息读完直接写出去，这个方向不分配；读满了（在大量传输）
@@ -32,8 +33,16 @@ const SMALL: usize = FILL_MIN;
 const IDLE_SHRINK: std::time::Duration = std::time::Duration::from_secs(1);
 /// 接着读连续落空时，最多隔多少次读才再试（2、4……64 次，指数退避）。
 const MAX_FILL_BACKOFF: u32 = 6;
+/// 一个方向读完了（对端关了写方向）以后，连续多久两个方向都没有一个字节的进展就结束整个连接。
+/// 半关闭本身是正常的（发完请求关写方向、等回复），可对端已经走了、本地客户端又不关也不写时，
+/// 这条连接会一直占着名额（keepalive 只能发现对端不在了，发现不了不说话）。正常的半关闭很少整整一分钟
+/// 没有一个字节；Linux 给已经关闭的一端留的 FIN_WAIT_2 时限（`tcp_fin_timeout`）默认也是 60 秒。
+/// 按周期检查，不在每次读写时取时间：从最后一次进展算，实际在 60 到 120 秒之间结束。不做成配置项：
+/// 目前没有要单独调它的场景。
+const HALF_CLOSE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 双向转发 `a` 和 `b`，每个方向的缓冲最大 `max` 字节（不小于 [`START`]）。返回两个方向各转发了多少字节。
+/// 半关闭以后空闲太久时返回 `TimedOut`，里面是 [`HalfClosedIdle`]。
 pub async fn copy_bidirectional<A, B>(a: &mut A, b: &mut B, max: usize) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -49,6 +58,8 @@ struct Both {
     a_to_b: Direction,
     b_to_a: Direction,
     flip: bool,
+    /// 一个方向读完以后挂上的计时器（见 [`HALF_CLOSE_IDLE`]），和挂上时两个方向的进度。
+    half_closed: Option<(Pin<Box<tokio::time::Sleep>>, u64)>,
 }
 
 impl Both {
@@ -57,6 +68,7 @@ impl Both {
             a_to_b: Direction::new(max),
             b_to_a: Direction::new(max),
             flip: false,
+            half_closed: None,
         }
     }
 
@@ -78,11 +90,59 @@ impl Both {
             let y = self.b_to_a.poll(cx, b, a)?;
             (self.a_to_b.poll(cx, a, b)?, y)
         };
-        let a_to_b = ready!(a_to_b);
-        let b_to_a = ready!(b_to_a);
-        Poll::Ready(Ok((a_to_b, b_to_a)))
+        if let (Poll::Ready(a_to_b), Poll::Ready(b_to_a)) = (a_to_b, b_to_a) {
+            return Poll::Ready(Ok((a_to_b, b_to_a)));
+        }
+        if self.a_to_b.read_done || self.b_to_a.read_done {
+            ready!(self.poll_half_closed(cx));
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, HalfClosedIdle)));
+        }
+        Poll::Pending
+    }
+
+    /// 一个方向读完以后调：挂上（或者看一下）[`HALF_CLOSE_IDLE`] 的计时器。到点时期间两个方向都没有进展
+    /// 就返回 Ready（该结束了）；有进展就再等一个周期。计时器到点会唤醒任务。
+    fn poll_half_closed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let progress = self.a_to_b.progress() + self.b_to_a.progress();
+        loop {
+            let Some((timer, at_arm)) = &mut self.half_closed else {
+                let timer = Box::pin(tokio::time::sleep(HALF_CLOSE_IDLE));
+                self.half_closed = Some((timer, progress));
+                continue;
+            };
+            if timer.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            if progress == *at_arm {
+                return Poll::Ready(());
+            }
+            *at_arm = progress;
+            timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + HALF_CLOSE_IDLE);
+        }
     }
 }
+
+/// 半关闭以后两个方向都太久没有进展，转发结束（见 [`HALF_CLOSE_IDLE`]）。
+/// [`copy_bidirectional`] 返回的 `TimedOut` 错误里带着它，[`HalfClosedIdle::is`] 认。
+#[derive(Debug)]
+pub struct HalfClosedIdle;
+
+impl HalfClosedIdle {
+    pub fn is(e: &io::Error) -> bool {
+        e.get_ref()
+            .is_some_and(|inner| inner.is::<HalfClosedIdle>())
+    }
+}
+
+impl std::fmt::Display for HalfClosedIdle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("一个方向结束后，两个方向都太久没有数据")
+    }
+}
+
+impl std::error::Error for HalfClosedIdle {}
 
 /// 一个方向：读 → 写完 → 再读；读到 EOF 后 flush、shutdown 写端。
 struct Direction {
@@ -140,6 +200,11 @@ impl Direction {
             fill_skip: 0,
             state: State::Copying,
         }
+    }
+
+    /// 这个方向的进度：读到过几次数据加上写出去的字节，只增不减（半关闭的空闲计时看它变没变）。
+    fn progress(&self) -> u64 {
+        self.reads + self.amt
     }
 
     fn poll<R, W>(&mut self, cx: &mut Context<'_>, r: &mut R, w: &mut W) -> Poll<io::Result<u64>>
@@ -439,6 +504,32 @@ mod tests {
         let mut got = Vec::new();
         remote.read_to_end(&mut got).await.unwrap();
         assert!(got == data, "数据不一致");
+    }
+
+    /// 一个方向读完以后，两个方向连续 HALF_CLOSE_IDLE 都没有进展就结束（HalfClosedIdle）；期间有进展就再等一个周期。
+    /// 两个方向都开着时空闲多久都不结束。
+    #[tokio::test(start_paused = true)]
+    async fn half_closed_idle_ends() {
+        let (mut client, mut client_end) = tokio::io::duplex(64);
+        let (mut remote_end, mut remote) = tokio::io::duplex(64);
+        let relay = tokio::spawn(async move {
+            copy_bidirectional(&mut client_end, &mut remote_end, START).await
+        });
+        tokio::time::sleep(HALF_CLOSE_IDLE * 3).await;
+        assert!(!relay.is_finished(), "两个方向都开着，不结束");
+        // 远端关了写方向；本地客户端读到了 EOF，但不关也不写
+        remote.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        let start = tokio::time::Instant::now();
+        // 快到点时客户端发了点东西：到点时看到有进展，再等一个周期
+        tokio::time::sleep(HALF_CLOSE_IDLE - Duration::from_secs(1)).await;
+        client.write_all(b"x").await.unwrap();
+        remote.read_exact(&mut [0u8; 1]).await.unwrap();
+        let e = relay.await.unwrap().unwrap_err();
+        assert!(HalfClosedIdle::is(&e), "{e}");
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(start.elapsed(), HALF_CLOSE_IDLE * 2);
     }
 
     /// 按顺序读满给的缓冲 `full` 次，之后一直返回 Pending（没数据可读）。

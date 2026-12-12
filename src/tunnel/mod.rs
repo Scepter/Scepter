@@ -905,7 +905,14 @@ impl Tunnel {
             // 一边关闭写方向后，另一个方向继续转发，直到两边都结束。换网从登记时算：路由、拨号期间换了网，
             // socket 绑的可能是旧网卡，一开始转发就结束
             Peer::Remote(mut remote) => tokio::select! {
-                copied = relay::copy_bidirectional(&mut client, &mut remote, self.relay_buffer) => copied.map(drop),
+                copied = relay::copy_bidirectional(&mut client, &mut remote, self.relay_buffer) => match copied {
+                    // 半关闭以后太久没有数据（relay.rs 的 HALF_CLOSE_IDLE）：空闲结束，不算出错
+                    Err(e) if relay::HalfClosedIdle::is(&e) => {
+                        conn.end(Reason::Idle);
+                        return Ok(());
+                    }
+                    copied => copied.map(drop),
+                },
                 () = self.reset_since(conn.epoch()) => {
                     conn.end(Reason::NetworkChanged);
                     return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "网络变了，关闭连接"));
@@ -1230,6 +1237,35 @@ route: { final: direct }";
         assert_eq!(
             page.connections.last().unwrap().reason,
             Some(Reason::NetworkChanged)
+        );
+    }
+
+    /// 远端关了写方向、本地客户端不关也不写：半关闭空闲到点后结束，名额还回来，记成 idle（不算出错）。
+    #[tokio::test(start_paused = true)]
+    async fn half_closed_connection_ends_idle() {
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(dns, "[]");
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new("in".into(), Network::Tcp, addr, Address::Ip(addr));
+        let (mut client, mut user) = tokio::io::duplex(64);
+        let (remote, mut far) = tokio::io::duplex(64);
+        let connected = Connected {
+            peer: Peer::Remote(Box::new(remote)),
+            conn: tunnel.open_record(&meta),
+        };
+        let serving = {
+            let tunnel = tunnel.clone();
+            tokio::spawn(async move { tunnel.serve(&mut meta, connected, &mut client).await })
+        };
+        far.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        user.read_to_end(&mut got).await.unwrap();
+        serving.await.unwrap().unwrap();
+        let page = tunnel.connections.read(0, 16, false);
+        let info = page.connections.last().unwrap();
+        assert_eq!(
+            (info.reason, info.error.as_deref()),
+            (Some(Reason::Idle), None)
         );
     }
 
