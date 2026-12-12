@@ -348,38 +348,7 @@ fn additional(buf: &[u8]) -> io::Result<Additional<'_>> {
     for _ in 0..u32::from(header.answers) + u32::from(header.authorities) {
         r.raw_record()?.data?;
     }
-    let mut result = Additional {
-        opt: None,
-        signed: false,
-        editable: true,
-    };
-    for _ in 0..header.additionals {
-        let start = r.pos;
-        let record = r.raw_record()?;
-        let data = record.data?;
-        // OPT 之后还有记录：改 OPT 会挪动它们
-        result.editable &= result.opt.is_none();
-        match record.rtype {
-            TYPE_OPT => {
-                if result.opt.is_some() || !record.root || !options_fit(data) {
-                    return Err(invalid(
-                        "OPT 记录不对（不是根名字、不止一个，或者选项的长度不对）",
-                    ));
-                }
-                result.opt = Some(Opt {
-                    start,
-                    end: r.pos,
-                    class: record.class,
-                    flags: record.flags,
-                    data,
-                });
-            }
-            TYPE_TSIG | TYPE_SIG => result.signed = true,
-            _ => {}
-        }
-    }
-    result.editable &= r.pos == buf.len();
-    Ok(result)
+    r.additional(header.additionals)
 }
 
 /// OPT 数据里的选项：（代码，内容）。数据要先经过 [`options_fit`]。
@@ -1060,6 +1029,42 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// 从当前位置读附加部分的 `count` 条记录，见 [`additional`]。
+    fn additional(&mut self, count: u16) -> io::Result<Additional<'a>> {
+        let mut result = Additional {
+            opt: None,
+            signed: false,
+            editable: true,
+        };
+        for _ in 0..count {
+            let start = self.pos;
+            let record = self.raw_record()?;
+            let data = record.data?;
+            // OPT 之后还有记录：改 OPT 会挪动它们
+            result.editable &= result.opt.is_none();
+            match record.rtype {
+                TYPE_OPT => {
+                    if result.opt.is_some() || !record.root || !options_fit(data) {
+                        return Err(invalid(
+                            "OPT 记录不对（不是根名字、不止一个，或者选项的长度不对）",
+                        ));
+                    }
+                    result.opt = Some(Opt {
+                        start,
+                        end: self.pos,
+                        class: record.class,
+                        flags: record.flags,
+                        data,
+                    });
+                }
+                TYPE_TSIG | TYPE_SIG => result.signed = true,
+                _ => {}
+            }
+        }
+        result.editable &= self.pos == self.buf.len();
+        Ok(result)
+    }
+
     /// 读一个域名。可能有压缩指针：剩下的部分和前面某处的域名相同，指针 2 字节，名字到此结束。
     /// 指针只能往前指，而且一次比一次靠前，这样不会绕成环。
     fn name(&mut self) -> io::Result<Name> {
@@ -1240,32 +1245,10 @@ pub fn decode_https(buf: &[u8], domain: &str, port: u16, alpn: &[&[u8]]) -> io::
         }
     }
     // OPT：最多一个，名字是根，数据要完整、选项的边界要对（RFC 6891 6.1.1）
-    let mut extended = 0u16;
-    let mut opts = 0;
-    for _ in 0..header.additionals {
-        let RawRecord {
-            root,
-            rtype,
-            flags: ttl,
-            data,
-            ..
-        } = r.raw_record()?;
-        let data = data?;
-        if rtype != TYPE_OPT {
-            continue;
-        }
-        opts += 1;
-        if !root || opts > 1 {
-            return Err(invalid("OPT 记录不对（不是根名字，或者不止一个）"));
-        }
-        let mut rest = data;
-        while !rest.is_empty() {
-            let (head, tail) = rest.split_first_chunk::<4>().ok_or_else(incomplete)?;
-            let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
-            rest = tail.get(len..).ok_or_else(incomplete)?;
-        }
-        extended = (ttl >> 24) as u16;
-    }
+    let extended = r
+        .additional(header.additionals)?
+        .opt
+        .map_or(0, |opt| (opt.flags >> 24) as u16);
     let rcode = (extended << 4) | (header.flags & 0x000f);
     let nxdomain = match rcode {
         0 => false,
