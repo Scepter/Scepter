@@ -43,6 +43,9 @@ const LEASE_KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// flow 满了要清掉超时的 flow 时，每个映射最多隔这么久扫一次表。flow 至少空闲 `udp-timeout`（不少于 2 分钟）
 /// 才算超时，几秒内再扫一遍也清不出多少；名额一直满着时不能每个包都扫一遍整张表。
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// 映射一直有客户端的包时，最多隔多久清一次空闲的 flow 和没人用的共用通道（见 [`Mapping::evict`]）。
+/// 它们至少空闲 `udp-timeout`（不少于 2 分钟）才清，晚半分钟清掉影响不大；不能每批包都扫一遍表。
+const RECLAIM_INTERVAL: Duration = Duration::from_secs(30);
 /// 每个映射最多同时回答几个被劫持的 DNS 查询，再多就丢。
 const DNS_CONCURRENCY: usize = 4;
 /// 每个映射最多记几个被规则拒绝的目标，满了淘汰最早记的（docs/design/reject.md 第 6 节）。
@@ -75,6 +78,8 @@ pub(super) struct Mapping {
     flow_pressure: u64,
     /// 下一次可以为了腾 flow 名额扫表的时间，见 [`evict_if_due`](Self::evict_if_due)。
     next_sweep: Instant,
+    /// 下一次按时清表的时间，见 [`RECLAIM_INTERVAL`]。
+    next_reclaim: Instant,
     replies: Replies,
     /// 最近被规则拒绝的目标，按判决的先后，最多 [`MAX_REJECTED`] 个。
     rejected: VecDeque<Rejected>,
@@ -171,6 +176,8 @@ struct Channel {
     path: Vec<String>,
     /// 独占这个通道的 flow（客户端原来的目标）。共用的是 None。
     dedicated: Option<Address>,
+    /// 最后一次经它发出包的时间（建立时算一次）。共用的通道只靠发出的包续命，见 [`Mapping::evict`]。
+    last_tx: Instant,
     state: ChannelState,
 }
 
@@ -380,6 +387,7 @@ impl Mapping {
             next_flow: 0,
             flow_pressure,
             next_sweep: Instant::now(),
+            next_reclaim: Instant::now() + RECLAIM_INTERVAL,
             dns_queries: 0,
             replies,
             rejected: VecDeque::new(),
@@ -481,6 +489,11 @@ impl Mapping {
         if pressure != self.flow_pressure && self.evict_if_due(now) {
             self.flow_pressure = pressure;
         }
+        // 映射只要客户端还在发包就一直活着，不按时清的话，空闲的 flow 和换了节点后旧节点的通道会一直留着
+        if now >= self.next_reclaim {
+            self.next_reclaim = now + RECLAIM_INTERVAL;
+            self.evict(now);
+        }
         let mut next = Some(first);
         while let Some((dst, data)) = next {
             next = self.send(dst, data, now, more);
@@ -547,8 +560,10 @@ impl Mapping {
             FlowState::Forward { channel, targets } => match self.channels.get_mut(*channel) {
                 Some(Channel {
                     state: ChannelState::Ready { conn, .. },
+                    last_tx,
                     ..
                 }) => {
+                    *last_tx = now;
                     let mut sent = transmit(conn.as_mut(), targets, data, self.source);
                     let next = loop {
                         match more() {
@@ -785,13 +800,14 @@ impl Mapping {
             return false;
         }
         self.next_sweep = now + SWEEP_INTERVAL;
-        self.evict();
+        self.evict(now);
         true
     }
 
-    /// flow 满了：去掉空闲超过 `udp_timeout` 的。
-    fn evict(&mut self) {
-        let now = Instant::now();
+    /// 清掉空闲超过 `udp_timeout` 的 flow（它们独占的通道跟着删掉），和没人用的共用通道：
+    /// 没有 flow 用它，`udp_timeout` 内也没经它发出过包（RFC 4787 只让发出的包给映射续命，收到的不算）。
+    /// 换了节点（手动切换、自动选择、负载均衡给新 flow 选了别的成员）后，旧节点的通道就会这样空下来。
+    fn evict(&mut self, now: Instant) {
         let timeout = self.tunnel.udp_timeout;
         self.flows.retain(|_, flow| {
             let keep = now.duration_since(flow.last_used) < timeout;
@@ -800,15 +816,22 @@ impl Mapping {
             }
             keep
         });
-        // 独占的通道跟着它的 flow 删掉
         let flows = &self.flows;
-        self.channels.retain(|id, channel| {
-            channel.dedicated.as_ref().is_none_or(|dst| {
-                flows.get(dst).is_some_and(
-                    |flow| matches!(flow.state, FlowState::Forward { channel, .. } if channel == id),
-                )
-            })
-        });
+        let uses = |flow: &Flow, id| matches!(flow.state, FlowState::Forward { channel, .. } if channel == id);
+        let source = self.source;
+        self.channels
+            .retain(|id, channel| match &channel.dedicated {
+                // 独占的通道跟着它的 flow 删掉
+                Some(dst) => flows.get(dst).is_some_and(|flow| uses(flow, id)),
+                None => {
+                    let keep = now.duration_since(channel.last_tx) < timeout
+                        || flows.values().any(|flow| uses(flow, id));
+                    if !keep {
+                        tracing::debug!("{source} 经过 {channel} 的 UDP 通道没人用了，关掉");
+                    }
+                    keep
+                }
+            });
     }
 
     /// 独占的通道是不是满了。满了先清掉空闲的 flow（它们独占的通道跟着删掉）再看：
@@ -817,7 +840,7 @@ impl Mapping {
         if self.channels.dedicated() < MAX_DEDICATED {
             return false;
         }
-        self.evict();
+        self.evict(Instant::now());
         self.channels.dedicated() >= MAX_DEDICATED
     }
 
@@ -955,9 +978,11 @@ impl Mapping {
                         if let Some(Channel {
                             state: ChannelState::Ready { conn, .. },
                             dedicated,
+                            last_tx,
                             ..
                         }) = self.channels.get_mut(channel)
                         {
+                            *last_tx = Instant::now();
                             established(flow, dedicated.is_some());
                             flush(flow, conn.as_mut(), self.source)
                         }
@@ -1046,6 +1071,7 @@ impl Mapping {
                         }
                     }
                     let slot = self.channels.get_mut(channel).expect("上面找到了");
+                    slot.last_tx = Instant::now();
                     slot.state = ChannelState::Ready {
                         conn,
                         _reader: Task(reader),
@@ -1085,7 +1111,7 @@ impl Mapping {
             Ok(permit) => permit,
             // 先清掉自己空闲的 flow（它们独占的通道跟着删掉，名额还回去）再试一次
             Err(_) => {
-                self.evict();
+                self.evict(Instant::now());
                 // 要这个通道的 flow 也可能被清掉了（处理事件晚了很久，比如进程被挂起过），就不建了
                 if !self.flows.contains_key(dst) {
                     return None;
@@ -1134,6 +1160,7 @@ impl Mapping {
             generation: channel.generation,
             path,
             dedicated,
+            last_tx: Instant::now(),
             state: ChannelState::Connecting { _dial: Task(dial) },
         };
         self.channels.insert(channel, connecting);
@@ -1356,6 +1383,7 @@ mod tests {
             generation: 0,
             path: vec!["direct".into()],
             dedicated: None,
+            last_tx: Instant::now(),
             state: ChannelState::Connecting {
                 _dial: Task(dial.abort_handle()),
             },
@@ -1451,11 +1479,17 @@ limits: { udp-timeout: 3m }";
 
     /// 放进一个还在建立的共用通道（经过 direct），返回它的编号。
     fn connecting(mapping: &mut Mapping) -> ChannelId {
+        connecting_via(mapping, "direct")
+    }
+
+    /// 放进一个还在建立的、经过节点 `node` 的共用通道，返回它的编号。
+    fn connecting_via(mapping: &mut Mapping, node: &str) -> ChannelId {
         let id = mapping.channels.next_id();
         let channel = Channel {
             generation: id.generation,
-            path: vec!["direct".into()],
+            path: vec![node.into()],
             dedicated: None,
+            last_tx: Instant::now(),
             state: ChannelState::Connecting {
                 _dial: Task(tokio::spawn(std::future::pending::<()>()).abort_handle()),
             },
@@ -1644,6 +1678,56 @@ route: { final: direct }";
             .find(|c| c.destination.ends_with(":1"));
         assert_eq!(flow.unwrap().upload, 7, "交出去的都记进 flow 的上行");
         assert_eq!(tunnel.stats().upload, 7);
+    }
+
+    /// 换了节点后，旧节点的共用通道没有 flow 用、udp-timeout 内也没经它发出过包，映射还活着也关掉，
+    /// 名额还回去；还在发包的通道不动。
+    #[tokio::test(start_paused = true)]
+    async fn unused_shared_channel_is_reclaimed() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }";
+        let config = crate::config::Config::parse(text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let (replies, _) = mpsc::channel(1);
+        let mut mapping = Mapping::new(tunnel.clone(), "in".into(), addr(), Replies::new(replies));
+        let dst = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
+        let held = || Held::new(&tunnel.udp_buffer, b"x").unwrap();
+        let permits = Arc::new(Semaphore::new(2));
+        // 两个节点各一个建好的共用通道，各有一个 flow
+        let old = connecting_via(&mut mapping, "a");
+        let new = connecting_via(&mut mapping, "b");
+        for (channel, port) in [(old, 1), (new, 2)] {
+            mapping.send_batch((dst(port), held()), &mut || None);
+            let flow = mapping.flows.get_mut(&dst(port)).unwrap();
+            flow.pending.clear();
+            flow.state = FlowState::Forward {
+                channel,
+                targets: vec![dst(port)],
+            };
+            mapping.handle(Event::Connected {
+                channel,
+                result: Ok((
+                    Box::new(Nop) as Box<dyn PacketSend>,
+                    Box::new(Nop) as Box<dyn PacketRecv>,
+                )),
+                permit: permits.clone().try_acquire_owned().unwrap(),
+            });
+        }
+        assert_eq!(permits.available_permits(), 0);
+
+        // 之后只有发往 dst(2) 的包：经过 b 的通道一直在用，经过 a 的没人发了
+        let end = Instant::now() + tunnel.udp_timeout + RECLAIM_INTERVAL;
+        while Instant::now() < end {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            mapping.send_batch((dst(2), held()), &mut || None);
+        }
+        assert!(mapping.channels.get(old).is_none(), "旧节点的通道关掉了");
+        assert!(!mapping.flows.contains_key(&dst(1)), "空闲的 flow 也清掉了");
+        assert!(mapping.channels.get(new).is_some(), "还在用的通道不动");
+        assert!(mapping.flows.contains_key(&dst(2)));
+        assert_eq!(permits.available_permits(), 1, "名额还回来了");
     }
 
     /// 全局 flow 名额满了：只清掉自己超时的 flow 腾名额，还在用的不动；删掉 flow 时名额还回去。

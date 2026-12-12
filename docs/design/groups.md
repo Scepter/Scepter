@@ -326,7 +326,7 @@ iOS：App 通过 `NETunnelProviderSession.sendProviderMessage` 发命令，扩�
 
 ## 9. 资源
 
-- **UDP 通道总数有上限（`limits.udp-channels`，默认 2048，受限环境 768）。** 建立中的也算，新建通道前拿名额，删掉通道时还回去；满了新 flow 丢包，已有的通道和映射不受影响。手动来回切换 selector 也会让一个活跃的映射里攒下多个节点的共用通道（共用通道不随 flow 淘汰），只是最多到节点个数。 一个映射加一个 direct 通道约 8 KB（收包缓冲是线程共用的，见 architecture.md 第 6 节），socks 通道还多一条控制连接和一个发送缓冲；load-balance 会让同一个来源用到更多节点。
+- **UDP 通道总数有上限（`limits.udp-channels`，默认 2048，受限环境 768）。** 建立中的也算，新建通道前拿名额，删掉通道时还回去；满了新 flow 丢包，已有的通道和映射不受影响。手动来回切换 selector 时，活跃的映射里旧节点的共用通道要等没有 flow 用、`udp-timeout` 内也没发出过包才关（architecture.md 第 1 节），这期间最多攒到节点个数。 一个映射加一个 direct 通道约 8 KB（收包缓冲是线程共用的，见 architecture.md 第 6 节），socks 通道还多一条控制连接和一个发送缓冲；load-balance 会让同一个来源用到更多节点。
 - 健康表的项数 = 节点数 × 不同测试地址数，每项几十字节。
 - 调度器只有一个任务；测试本身在它的子任务里，受 `limits.probes` 限制。
 
