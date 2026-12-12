@@ -310,7 +310,8 @@ pub fn split(
 
 /// Salamander 混淆：每个 QUIC 包前面加 8 字节随机盐，内容异或 BLAKE2b-256(密码 + 盐) 的循环。
 pub struct Salamander {
-    key: Vec<u8>,
+    /// BLAKE2b-256 吃进密码之后的状态。每个包复制一份再吃进盐：不用每个包重算密码那部分，也不用分配。
+    keyed: boring_sys::BLAKE2B_CTX,
 }
 
 pub const SALT_LEN: usize = 8;
@@ -320,30 +321,43 @@ pub const SALAMANDER_MIN_KEY: usize = 4;
 
 impl Salamander {
     pub fn new(password: &[u8]) -> Self {
-        Salamander {
-            key: password.to_vec(),
-        }
+        let mut keyed = std::mem::MaybeUninit::<boring_sys::BLAKE2B_CTX>::uninit();
+        // SAFETY: Init 写满整个状态，Update 按给的长度读 password
+        let keyed = unsafe {
+            boring_sys::BLAKE2B256_Init(keyed.as_mut_ptr());
+            boring_sys::BLAKE2B256_Update(
+                keyed.as_mut_ptr(),
+                password.as_ptr().cast(),
+                password.len(),
+            );
+            keyed.assume_init()
+        };
+        Salamander { keyed }
     }
 
     fn mask(&self, salt: &[u8]) -> [u8; 32] {
+        let mut ctx = self.keyed;
         let mut out = [0u8; 32];
-        let mut input = Vec::with_capacity(self.key.len() + SALT_LEN);
-        input.extend_from_slice(&self.key);
-        input.extend_from_slice(salt);
-        // SAFETY: 输入长度如实传入，输出 32 字节
-        unsafe { boring_sys::BLAKE2B256(input.as_ptr(), input.len(), out.as_mut_ptr()) };
+        // SAFETY: ctx 是吃过密码的有效状态，salt 按长度读，输出正好 32 字节
+        unsafe {
+            boring_sys::BLAKE2B256_Update(&mut ctx, salt.as_ptr().cast(), salt.len());
+            boring_sys::BLAKE2B256_Final(out.as_mut_ptr(), &mut ctx);
+        }
         out
     }
 
     /// 混淆：`out` = 盐 + 异或后的 `packet`。
     pub fn seal(&self, packet: &[u8], out: &mut Vec<u8>) {
         let mut salt = [0u8; SALT_LEN];
-        let _ = getrandom::fill(&mut salt);
+        // BoringSSL 的用户态随机数（每个线程一个 DRBG），不像系统随机数那样每个包一次系统调用。
+        // 它取不到熵时直接终止进程，不会返回失败
+        boring::rand::rand_bytes(&mut salt).expect("BoringSSL 的 RAND_bytes 不返回失败");
         let mask = self.mask(&salt);
         out.clear();
         out.reserve(SALT_LEN + packet.len());
         out.extend_from_slice(&salt);
-        out.extend(packet.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
+        out.extend_from_slice(packet);
+        xor_cycle(&mut out[SALT_LEN..], &mask);
     }
 
     /// 解混淆，原地进行：返回解出的包在 `buf` 里的范围（去掉盐）。太短的包返回 None。
@@ -352,10 +366,21 @@ impl Salamander {
             return None;
         }
         let mask = self.mask(&buf[..SALT_LEN]);
-        for (b, m) in buf[SALT_LEN..].iter_mut().zip(mask.iter().cycle()) {
+        xor_cycle(&mut buf[SALT_LEN..], &mask);
+        Some(SALT_LEN..buf.len())
+    }
+}
+
+/// `data` 异或循环的 `mask`：按 32 字节一块做，编译器能用上向量指令（逐字节的 zip + cycle 用不上）。
+fn xor_cycle(data: &mut [u8], mask: &[u8; 32]) {
+    let (chunks, rest) = data.as_chunks_mut::<32>();
+    for chunk in chunks {
+        for (b, m) in chunk.iter_mut().zip(mask) {
             *b ^= m;
         }
-        Some(SALT_LEN..buf.len())
+    }
+    for (b, m) in rest.iter_mut().zip(mask) {
+        *b ^= m;
     }
 }
 
@@ -541,6 +566,38 @@ mod tests {
             hex,
             "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
         );
+    }
+
+    /// 先吃密码、再复制状态吃盐，和一次算整串一样：密码跨过 BLAKE2b 的 128 字节块边界时也一样。
+    /// 按块异或和逐字节异或结果相同。
+    #[test]
+    fn salamander_keyed_state_and_xor() {
+        for key_len in [4, 63, 127, 128, 129, 300] {
+            let key: Vec<u8> = (0..key_len).map(|i| (i * 7 + 3) as u8).collect();
+            let salt = [9u8, 8, 7, 6, 5, 4, 3, 2];
+            let mut whole = key.clone();
+            whole.extend_from_slice(&salt);
+            let mut expected = [0u8; 32];
+            // SAFETY: 输入长度如实传入，输出 32 字节
+            unsafe { boring_sys::BLAKE2B256(whole.as_ptr(), whole.len(), expected.as_mut_ptr()) };
+            assert_eq!(
+                Salamander::new(&key).mask(&salt),
+                expected,
+                "密码 {key_len} 字节"
+            );
+        }
+        let mask: [u8; 32] = std::array::from_fn(|i| (i * 13 + 1) as u8);
+        for len in [0, 1, 31, 32, 33, 64, 100, 1452] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31) as u8).collect();
+            let mut fast = data.clone();
+            xor_cycle(&mut fast, &mask);
+            let slow: Vec<u8> = data
+                .iter()
+                .zip(mask.iter().cycle())
+                .map(|(b, m)| b ^ m)
+                .collect();
+            assert_eq!(fast, slow, "长度 {len}");
+        }
     }
 
     #[test]
