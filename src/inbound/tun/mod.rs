@@ -40,7 +40,7 @@ use anyhow::{Context as _, bail};
 use ipnet::IpNet;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{JoinSet, coop};
 use tokio::time::Instant;
 
 use self::frag::{Push, Reassembler};
@@ -473,6 +473,8 @@ struct Engine<'a, D> {
 impl<D: TunDevice> Engine<'_, D> {
     /// 等到至少一个事件 → 这一轮里轮流处理现在就有的事件（有上限）→ 把这一轮写出的包一起交出去 → 再等。
     /// 交出去在每一轮的最后无条件做：哪个分支提前结束都不会把攒着的包留到下一个事件。小包也不为凑批等待。
+    ///
+    /// 让出在轮与轮之间：协作额度用完时一轮提前结束（[`Budget`]），回到 `select!` 时让出，它在额度用完时返回 Pending。
     async fn run(&mut self) -> anyhow::Result<()> {
         let device = self.device;
         // 等网卡可读的 future 一直挂着，处理别的事件时不取消再重来（取消可能有代价，见 TunDevice::readable）
@@ -522,7 +524,7 @@ impl<D: TunDevice> Engine<'_, D> {
             self.resets.mark_unchanged();
             self.fragments.clear();
         }
-        let mut budget = Budget::default();
+        let mut budget = Budget::new();
         match first {
             Event::Readable => {}
             Event::Reply(reply) => self.reply(reply, &mut budget).await,
@@ -718,8 +720,8 @@ impl<D: TunDevice> Engine<'_, D> {
                 _ => None,
             },
         };
+        budget.spend(packet.as_ref().map_or(0, Vec::len));
         if let Some(packet) = packet {
-            budget.spend(packet.len());
             self.write_split(&packet).await;
         }
     }
@@ -737,20 +739,44 @@ impl<D: TunDevice> Engine<'_, D> {
 }
 
 /// 一轮还剩多少额度，见 [`ROUND_EVENTS`]。
-#[derive(Default)]
+///
+/// 每个事件同时记 tokio 的一个协作额度（[`coop`]）。网卡收包、取宿主交来的包都不经过 tokio 的 I/O，不记的话网卡一直
+/// 有包时收包循环从不让出，被它唤醒的任务一直跑不了：比如刚收到包的 UDP 映射，多线程运行时里它在这个线程的 LIFO 槽里，
+/// 别的线程偷不走，映射的队列满了之后的包全丢。协作额度用完时这一轮提前结束，攒着的包照常交出去，回到 `select!`
+/// 时在那里让出，不在一轮中间停下。
 struct Budget {
     events: usize,
     bytes: usize,
+    /// tokio 的协作额度还有没有。
+    coop: bool,
 }
 
 impl Budget {
+    fn new() -> Self {
+        Budget {
+            events: 0,
+            bytes: 0,
+            coop: coop::has_budget_remaining(),
+        }
+    }
+
     fn left(&self) -> bool {
-        self.events < ROUND_EVENTS && self.bytes < ROUND_BYTES
+        self.coop && self.events < ROUND_EVENTS && self.bytes < ROUND_BYTES
     }
 
     fn spend(&mut self, bytes: usize) {
         self.events += 1;
         self.bytes += bytes;
+        if self.coop {
+            // 用完了也不在这里等（见上），什么都不做的 waker 就够了
+            self.coop = match coop::poll_proceed(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(progress) => {
+                    progress.made_progress();
+                    coop::has_budget_remaining()
+                }
+                Poll::Pending => false,
+            };
+        }
     }
 }
 
@@ -922,8 +948,13 @@ mod tests {
     }
 
     impl Inbox {
-        fn push(&self, packet: Vec<u8>) {
-            self.push_result(Ok(packet));
+        /// 一次放进一批，只通知一次：同一时刻到的一串包。
+        fn push_all(&self, packets: Vec<Vec<u8>>) {
+            self.packets
+                .lock()
+                .unwrap()
+                .extend(packets.into_iter().map(Ok));
+            self.ready.notify_one();
         }
 
         fn push_result(&self, packet: io::Result<Vec<u8>>) {
@@ -992,6 +1023,15 @@ mod tests {
         }
     }
 
+    /// 测试用哪种网卡。
+    #[derive(Clone, Copy)]
+    enum Nic {
+        /// 宿主的包流（[`platform::PortDevice`]）。
+        Flow,
+        /// 逐包直接写的网卡（[`FakeDevice`]，和桌面上的 tun-rs 一样）。
+        Direct,
+    }
+
     /// 网卡怎么收发。
     enum Wire {
         /// 宿主的包流（[`platform::PortDevice`]）。
@@ -1042,18 +1082,18 @@ limits: {limits}"
 
         /// 用完整的配置起（只能有一个 tun 入站，放在最后），网卡是宿主的包流。
         async fn from_text(text: &str) -> Self {
-            Self::from_text_on(text, true).await
+            Self::from_text_on(text, Nic::Flow).await
         }
 
-        /// 同 [`from_text`](Self::from_text)，`flow` 为 false 时网卡是逐包直接写的（桌面上的样子）。
-        async fn from_text_on(text: &str, flow: bool) -> Self {
-            Self::from_text_with(text, flow, None).await
+        /// 同 [`from_text`](Self::from_text)，网卡是 `nic`。
+        async fn from_text_on(text: &str, nic: Nic) -> Self {
+            Self::from_text_with(text, nic, None).await
         }
 
         /// 同 [`from_text_on`](Self::from_text_on)，IPv4 的转换只用 `ports` 里的端口。
         async fn from_text_with(
             text: &str,
-            flow: bool,
+            nic: Nic,
             ports: Option<std::ops::RangeInclusive<u16>>,
         ) -> Self {
             let mut config = Config::parse(text).unwrap();
@@ -1082,7 +1122,7 @@ limits: {limits}"
             let iface6 = Iface::new("fdfe::1/126".parse().unwrap(), listener6).unwrap();
             let ifaces = vec![iface, iface6];
             let serving = tunnel.clone();
-            let (wire, serving) = if flow {
+            let (wire, serving) = if let Nic::Flow = nic {
                 let (batches, resumes) = (Arc::default(), Arc::default());
                 let flow = platform::TunPort::new(FlowHost {
                     sent: sent_tx,
@@ -1130,9 +1170,7 @@ limits: {limits}"
                     Some(input)
                 }
                 Wire::Direct(inbox) => {
-                    for packet in packets {
-                        inbox.push(packet);
-                    }
+                    inbox.push_all(packets);
                     None
                 }
             }
@@ -2339,11 +2377,11 @@ outbounds: [{{ tag: direct, type: direct }}]
 
     #[tokio::test]
     async fn tcp_rewrite() {
-        tcp_rewrite_on(true).await;
-        tcp_rewrite_on(false).await;
+        tcp_rewrite_on(Nic::Flow).await;
+        tcp_rewrite_on(Nic::Direct).await;
     }
 
-    async fn tcp_rewrite_on(flow: bool) {
+    async fn tcp_rewrite_on(nic: Nic) {
         let unused = v4([127, 0, 0, 1], 9);
         let text = format!(
             "dns: {{ servers: [{{ tag: d, address: 'udp://{unused}' }}], final: d }}
@@ -2351,7 +2389,7 @@ inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [17
 outbounds: [{{ tag: direct, type: direct }}]
 route: {{ final: direct }}"
         );
-        let mut host = Host::from_text_on(&text, flow).await;
+        let mut host = Host::from_text_on(&text, nic).await;
         let client = v4(CLIENT, 5001);
         let target = v4([1, 2, 3, 4], 443);
         let listener = v4(CLIENT, host.port);
@@ -2382,7 +2420,7 @@ inbounds: [{{ tag: tun-in, type: tun, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe
 outbounds: [{{ tag: direct, type: direct }}]
 route: {{ final: direct }}"
         );
-        let mut host = Host::from_text_with(&text, true, Some(1..=1)).await;
+        let mut host = Host::from_text_with(&text, Nic::Flow, Some(1..=1)).await;
         let target = v4([1, 2, 3, 4], 443);
         host.send(syn(v4(CLIENT, 6000), target, false)).await;
         assert_eq!(host.next().await.0.src, v4(PEER, 1));
@@ -2477,6 +2515,57 @@ route: {{ final: direct }}"
         assert_eq!(*resumes.lock().unwrap(), [1]);
     }
 
+    /// 一个 UDP 流一下来了一大批（比映射的队列长得多）：一个都不丢。收包不经过 tokio 的 I/O，收包循环要自己记
+    /// 协作额度、按时让出；一直不让出的话，网卡收空之前被它唤醒的映射任务都跑不了（多线程运行时里它在这个线程的
+    /// LIFO 槽里，别的线程偷不走），映射的队列满了之后的包全丢。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udp_burst_not_starved() {
+        const BURST: usize = 1000;
+        // 接收端在单独的线程上收，不受运行时调度的影响；缓冲调大，一时收得慢也不丢
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket2::SockRef::from(&sink)
+            .set_recv_buffer_size(4 << 20)
+            .unwrap();
+        sink.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let target = sink.local_addr().unwrap();
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = received.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while sink.recv(&mut buf).is_ok() {
+                counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:9' }}], final: d }}
+inbounds: [{{ tag: tun-in, type: tun, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route:
+  rules: [{{ match: {{ ip-cidr: 192.0.2.1/32 }}, action: {{ type: override, target: '{target}' }} }}]
+  final: direct"
+        );
+        let host = Host::from_text_on(&text, Nic::Direct).await;
+        let (client, remote) = (v4(CLIENT, 5000), v4(REMOTE, 7));
+        let arrived = |n: usize| {
+            let received = received.clone();
+            async move {
+                let waited = tokio::time::timeout(TIMEOUT, async {
+                    while received.load(std::sync::atomic::Ordering::Relaxed) < n {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                let got = received.load(std::sync::atomic::Ordering::Relaxed);
+                assert!(waited.is_ok(), "接收端只收到 {got} 个，应该是 {n} 个");
+            }
+        };
+        // 先建好 flow（路由、通道），后面的包直接转发
+        host.send(udp(client, remote, b"first")).await;
+        arrived(1).await;
+        host.send_all(vec![udp(client, remote, &[7; 64]); BURST]);
+        arrived(1 + BURST).await;
+    }
+
     /// 网卡的错误：收包时被打断、内存或缓冲暂时不够，退避一下再收，入站不结束；写回时队列满了、只写了一部分、
     /// 写失败，都只丢那一个包（不把剩下的部分当成新包再写）；别的收包错误让入站结束。
     #[cfg(unix)]
@@ -2491,7 +2580,7 @@ route:
   rules: [{{ match: {{ ip-cidr: 192.0.2.1/32 }}, action: {{ type: override, target: '{echo}' }} }}]
   final: direct"
         );
-        let mut host = Host::from_text_on(&text, false).await;
+        let mut host = Host::from_text_on(&text, Nic::Direct).await;
         let Wire::Direct(inbox) = &host.wire else {
             unreachable!()
         };

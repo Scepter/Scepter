@@ -53,6 +53,7 @@ pub use self::windows::Takeover;
 ///
 /// 收包分两步：[`readable`](Self::readable) 等到可能有包，[`try_recv`](Self::try_recv) 不等待地一个个取，
 /// 取到 WouldBlock 再等。收包循环一轮能连着处理好几个包，等待用的 future 也不用每个包重建一次。
+/// 两步都不用记 tokio 的协作额度，收包循环按处理的事件自己记。
 /// 发包逐个 [`send`](Self::send)，一轮处理完调一次 [`flush`](Self::flush)：逐包直接写的网卡（tun-rs）
 /// 什么都不用做，攒成一批交给宿主的网卡这时整批交出去。
 pub trait TunDevice: Send + Sync + 'static {
