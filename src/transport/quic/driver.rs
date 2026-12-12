@@ -9,7 +9,8 @@
 //! 1. 处理到期的计时器；
 //! 2. 收包（现在的外层和跳端口前的外层轮流，一轮最多 [`RECV_BATCH`] 个），直接交给 `Endpoint` 和 `Connection`；
 //! 3. 处理协议事件（流可读、可写、被对方停止、开流名额、连接断了……）和 `Endpoint` 的事件；
-//!    对方单向流上的数据交给 [`Handler`]（HTTP/3 的控制流里有没有 GOAWAY）；
+//!    对方单向流上的数据交给 [`Handler`]（HTTP/3 的控制流里有没有 GOAWAY）。可写了的流事件处理完再交，
+//!    最久没交过数据的先交：连接的发送窗口满着时，腾出的空间轮流给各条流；
 //! 4. 处理应用提交的：关连接、流上写的数据和结束、放弃、停止接收、datagram、开流（有名额才开；GOAWAY 先于名额）；
 //! 5. 把收到的流数据搬进各流的接收队列（有界预读，见 [`stream`]），收到的 datagram 交给 [`Handler`]；
 //! 6. 发包：上次没发出去的先发，再一个个取 `poll_transmit` 发出（一轮最多 [`SEND_BATCH`] 个）。
@@ -308,6 +309,8 @@ impl Connection {
             opens: [VecDeque::new(), VecDeque::new()],
             readable: Vec::new(),
             moving: Vec::new(),
+            writable: Vec::new(),
+            handed_seq: 0,
             notified: Vec::new(),
             datagrams: VecDeque::new(),
             wakers: Vec::new(),
@@ -508,6 +511,10 @@ struct Driver {
     /// quinn-proto 里有数据要搬的流（去重标志是 `Entry::readable`），和正在处理的那一批。
     readable: Vec<StreamId>,
     moving: Vec<StreamId>,
+    /// quinn-proto 有空间了的流（去重标志是 `Entry::writable`），见 `service_writable`。
+    writable: Vec<StreamId>,
+    /// 交给 quinn-proto 数据的次数，给 `Entry::served` 编号。
+    handed_seq: u64,
     /// 从待办名单取来的流和 datagram（和名单里的交换，容量留着重用）。
     notified: Vec<Arc<stream::Shared>>,
     datagrams: VecDeque<Bytes>,
@@ -554,6 +561,10 @@ struct Entry {
     shared: Arc<stream::Shared>,
     /// 在 `readable` 名单里。
     readable: bool,
+    /// 在 `writable` 名单里。
+    writable: bool,
+    /// 上一次交给 quinn-proto 数据时的序号（`Driver::handed_seq`），没交过是 0：可写的流按它轮流交。
+    served: u64,
     /// 接收方向在 quinn-proto 里已经结束了（读到了结尾或 RESET，或者停止了）。本地开的单向流一开始就是。
     rx_done: bool,
 }
@@ -604,6 +615,8 @@ impl Driver {
             }
         }
         self.handle_events();
+        // 先于应用新交来的：被挡着的流先轮到
+        self.service_writable();
         self.read_uni();
         self.take_inbox(cx);
         self.open_pending();
@@ -704,8 +717,8 @@ impl Driver {
                 Event::ConnectionLost { reason } => self.fail(reason),
                 Event::DatagramReceived => self.datagrams_pending = true,
                 Event::Stream(StreamEvent::Readable { id }) => self.on_readable(id),
-                // quinn-proto 有空间了：接着交这条流的数据
-                Event::Stream(StreamEvent::Writable { id }) => self.service(id),
+                // quinn-proto 有空间了：记下，事件处理完再交（见 service_writable）
+                Event::Stream(StreamEvent::Writable { id }) => self.on_writable(id),
                 Event::Stream(StreamEvent::Stopped { id, error_code }) => {
                     self.on_stopped(id, error_code);
                 }
@@ -754,6 +767,33 @@ impl Driver {
             entry.readable = true;
             self.readable.push(id);
         }
+    }
+
+    fn on_writable(&mut self, id: StreamId) {
+        if let Some(entry) = self.streams.get_mut(&id)
+            && !entry.writable
+        {
+            entry.writable = true;
+            self.writable.push(id);
+        }
+    }
+
+    /// 交 quinn-proto 有空间了的流的数据：最久没交过数据的先交。
+    ///
+    /// 连接的发送窗口满着时（上行比应用写得慢），被挡住的流都在 quinn-proto 的一个名单里，
+    /// 有空间时它在 `poll` 里把它们全报成可写——前提是报的过程中没有人写（写了空间就又没了，剩下的不再报）。
+    /// 所以事件处理完再交，按上次交出数据的先后排：每次腾出的一点空间轮流给各条流。
+    /// quinn-proto 的名单是后进先出，在事件里直接交的话空间总是给最后被挡住的那条，别的几乎不动。
+    fn service_writable(&mut self) {
+        let mut ids = std::mem::take(&mut self.writable);
+        ids.sort_unstable_by_key(|id| (self.streams.get(id).map_or(0, |e| e.served), *id));
+        for id in ids.drain(..) {
+            if let Some(entry) = self.streams.get_mut(&id) {
+                entry.writable = false;
+                self.service(id);
+            }
+        }
+        self.writable = ids;
     }
 
     /// 对方不再收这条流（STOP_SENDING）：没交出去的数据丢掉，写的一方报错；按 RFC 9000 3.5 回 RESET_STREAM。
@@ -907,6 +947,8 @@ impl Driver {
                 Entry {
                     shared: shared.clone(),
                     readable: false,
+                    writable: false,
+                    served: 0,
                     rx_done: open.dir == Dir::Uni,
                 },
             );
@@ -943,6 +985,12 @@ impl Driver {
             error = Some(StreamError::Closed);
         } else if self.error.is_none() {
             (handed, error) = self.write(id);
+            if handed > 0 {
+                self.handed_seq += 1;
+                if let Some(entry) = self.streams.get_mut(&id) {
+                    entry.served = self.handed_seq;
+                }
+            }
             if error.is_none() && self.chunks.is_empty() && work.fin {
                 match self.conn.send_stream(id).finish() {
                     Ok(()) | Err(FinishError::ClosedStream) => fin_sent = true,
@@ -1328,6 +1376,7 @@ impl Driver {
             entry.shared.fail(&lost, &mut self.wakers);
         }
         self.readable.clear();
+        self.writable.clear();
         self.handler.closed();
         self.shared.max_datagram.store(0, Ordering::Relaxed);
         self.shared.status.send_modify(|s| s.error = Some(error));

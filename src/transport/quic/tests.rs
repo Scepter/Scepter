@@ -888,6 +888,66 @@ async fn failed_hops_keep_current_socket() {
     assert!(conn.close_reason().is_none());
 }
 
+/// 几条流同时上传、连接的发送窗口是瓶颈（应用写得比发得快）：每次腾出的一点空间轮流给被挡住的流，
+/// 一条传完时别的也传了差不多一样多（以前空间总是给最后被挡住的那条，别的几乎不动）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uploads_share_the_send_window() {
+    const STREAMS: usize = 3;
+    const SIZE: usize = 8 << 20;
+    let server = server(quinn::TransportConfig::default());
+    let received: Arc<[AtomicUsize; STREAMS]> = Arc::default();
+    let endpoint = server.endpoint.clone();
+    let counts = received.clone();
+    tokio::spawn(async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        while let Ok((_send, mut recv)) = conn.accept_bi().await {
+            let counts = counts.clone();
+            tokio::spawn(async move {
+                let mut which = [0u8; 1];
+                recv.read_exact(&mut which).await.unwrap();
+                let count = &counts[usize::from(which[0])];
+                while let Ok(Some(chunk)) = recv.read_chunk(usize::MAX, true).await {
+                    count.fetch_add(chunk.bytes.len(), Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    let mut transport = TransportConfig::default();
+    transport.send_window(64 * 1024);
+    let (conn, _task, _) = connected(&server, Limits::new(16 << 20), transport).await;
+    for i in 0..STREAMS {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            let mut stream = conn
+                .open_bi(Bytes::from(vec![i as u8]), false)
+                .await
+                .unwrap();
+            let chunk = vec![i as u8; 64 * 1024];
+            for _ in 0..SIZE / chunk.len() {
+                stream.write_all(&chunk).await.unwrap();
+            }
+            stream.shutdown().await.unwrap();
+            // 留着流（drop 会停止接收），等测试结束
+            std::future::pending::<()>().await;
+        });
+    }
+    let snapshot = tokio::time::timeout(WAIT * 3, async {
+        loop {
+            let counts: Vec<usize> = received.iter().map(|c| c.load(Ordering::SeqCst)).collect();
+            if counts.iter().any(|&n| n >= SIZE) {
+                break counts;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("上传超时");
+    assert!(
+        snapshot.iter().all(|&n| n >= SIZE / 4),
+        "一条传完时各条收到的字节：{snapshot:?}"
+    );
+}
+
 /// 多线程运行时上很多条流同时来回，队列和预读额度都很小（读写双方反复等驱动、驱动反复等应用）：
 /// 每条流的数据都完整，没有哪条流停住。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
