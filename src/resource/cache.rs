@@ -237,7 +237,10 @@ impl Cache {
         self.replace(&self.dir.join(format!("{key}.meta")), text.as_bytes())
     }
 
-    /// 删掉这份名单不再被清单引用的正文。
+    /// 删掉这份名单不再被清单引用的正文，和被打断的写入留下的临时文件（[`replace`](Self::replace)
+    /// 写好临时文件、还没 rename 时进程被杀掉，比如 iOS 刷新到一半扩展被系统终止，最多留下一份 8 MiB 的）。
+    /// 调用方持有缓存目录的锁（docs/design/rule-set.md 7.5）：写缓存都在锁内，这时的临时文件没有人在写，
+    /// 不管是哪份名单的都可以删。
     pub fn collect(&self, manifest: &Manifest) {
         let key = key(&manifest.tag, &manifest.url);
         let keep: Vec<&str> = [&manifest.current, &manifest.candidate]
@@ -250,17 +253,19 @@ impl Cache {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
-                if name.starts_with(&prefix) && name.ends_with(".yaml") && !keep.contains(&name) {
+                let stale =
+                    name.starts_with(&prefix) && name.ends_with(".yaml") && !keep.contains(&name);
+                if stale || temp_name(name) {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
         }
     }
 
-    /// 写同目录下独占创建、不跟随链接的临时文件，fsync，rename 到 `path`，再 fsync 目录。
+    /// 写同目录下独占创建、不跟随链接的临时文件（名字见 [`temp_name`]），fsync，rename 到 `path`，再 fsync 目录。
     fn replace(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("x");
-        let mut suffix = [0u8; 8];
+        let mut suffix = [0u8; TEMP_SUFFIX];
         getrandom::fill(&mut suffix).context("随机数")?;
         let tmp = self.dir.join(format!(".{name}.{}.tmp", hex(&suffix)));
         let write = || -> std::io::Result<()> {
@@ -287,6 +292,21 @@ impl Cache {
             anyhow::Error::from(e).context(format!("写缓存 {}", path.display()))
         })
     }
+}
+
+/// 临时文件名里随机后缀的字节数（写成两倍长的十六进制）。
+const TEMP_SUFFIX: usize = 8;
+
+/// [`Cache::replace`] 起的临时文件名：`.<目标文件名>.<随机后缀>.tmp`。
+fn temp_name(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|n| n.strip_suffix(".tmp"))
+        .and_then(|n| n.rsplit_once('.'))
+        .is_some_and(|(target, suffix)| {
+            !target.is_empty()
+                && suffix.len() == TEMP_SUFFIX * 2
+                && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        })
 }
 
 /// 缓存目录的跨进程锁（docs/design/rule-set.md 7.5）：锁文件上的 `flock` 排他锁，drop 时释放。
@@ -498,6 +518,45 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 写到一半被打断（临时文件还没 rename）留下的临时文件在下一次提交时清掉，哪份名单的都一样；
+    /// 不是我们起的名字不动。
+    #[test]
+    fn commit_removes_interrupted_writes() {
+        let root = temp("interrupted");
+        let cache = Cache::open(&root).unwrap();
+        let (tag, url) = ("cn", "https://a.example/cn.yaml");
+        let dir = root.join(SUBDIR);
+        let other = key("other", "https://b.example/x.yaml");
+        let leftovers = [
+            format!(
+                ".{}-0123456789abcdef.yaml.00112233aabbccdd.tmp",
+                key(tag, url)
+            ),
+            format!(".{other}.meta.ffeeddccbbaa9988.tmp"),
+        ];
+        let foreign = [
+            ".DS_Store",
+            ".a.b.tmp",
+            "notes.tmp",
+            ".x.0011223344556677.tmp.bak",
+        ];
+        for name in leftovers.iter().map(String::as_str).chain(foreign) {
+            std::fs::write(dir.join(name), b"partial").unwrap();
+        }
+        let mut m = cache.manifest(tag, url).unwrap();
+        m.current = Some(cache.write_body(tag, url, b"one").unwrap());
+        cache.commit(&m).unwrap();
+        for name in &leftovers {
+            assert!(!dir.join(name).exists(), "{name}");
+        }
+        for name in foreign {
+            assert!(dir.join(name).exists(), "{name}");
+        }
+        assert!(temp_name(".a.yaml.0123456789abcdef.tmp"));
+        assert!(!temp_name("..0123456789abcdef.tmp") && !temp_name(".a.0123456789abcdeg.tmp"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
