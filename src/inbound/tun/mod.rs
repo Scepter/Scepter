@@ -391,6 +391,12 @@ fn forwardable<'a>(mut nets: impl Iterator<Item = &'a IpNet>, ip: IpAddr) -> boo
 /// 太大了先处理完的包要多等一会儿才发出去。各种事件轮流处理，一种一直有也饿不着别的。
 const ROUND_EVENTS: usize = 32;
 const ROUND_BYTES: usize = 64 << 10;
+/// 收包遇到暂时的错误（内存、缓冲不够）后先停这么久再收，连着出错时每次翻倍，最多停 [`READ_BACKOFF_MAX`]。
+/// 这期间别的事件照常处理。
+const READ_BACKOFF_MIN: Duration = Duration::from_millis(10);
+const READ_BACKOFF_MAX: Duration = Duration::from_secs(1);
+/// 网卡上丢包、出错的汇总至少隔多久报一次（第一次马上报）。
+const DROPS_REPORT: Duration = Duration::from_secs(10);
 
 /// 收发网卡上的包：TCP 包改写后写回，UDP 包交给 UdpSession，ping 交给 EchoSession，它们的回包构造好写回。
 async fn forward<D: TunDevice>(
@@ -405,8 +411,9 @@ async fn forward<D: TunDevice>(
     // UDP 的拒绝和 ping 的不可达共用一个总限频；实际 ping 的地址（fake-ip 解析出的）也要过网卡的转发检查
     let nets: Vec<IpNet> = stack.sides.iter().map(|s| s.net).collect();
     let forwardable = Arc::new(move |ip: IpAddr| forwardable(nets.iter(), ip));
-    let echo = tunnel.echo_session(tag, session.unreachable_limit(), forwardable);
+    let echo = tunnel.echo_session(tag.clone(), session.unreachable_limit(), forwardable);
     Engine {
+        tag,
         device: &device,
         stack,
         session,
@@ -415,6 +422,9 @@ async fn forward<D: TunDevice>(
         fragments: Reassembler::default(),
         fragment_id: 0,
         buf: vec![0u8; u16::MAX.into()],
+        drops: Drops::default(),
+        read_resume: None,
+        read_backoff: READ_BACKOFF_MIN,
     }
     .run()
     .await
@@ -428,10 +438,13 @@ enum Event {
     /// 判决交出来要写回网卡的包。
     Out(Vec<u8>),
     Echo(EchoEvent),
+    /// 定的时间到了（收包退避结束）。
+    Timer,
 }
 
 /// 收包循环的状态，归 forward 任务独占。
 struct Engine<'a, D> {
+    tag: Arc<str>,
     device: &'a D,
     stack: Stack,
     session: UdpSession,
@@ -442,6 +455,11 @@ struct Engine<'a, D> {
     fragment_id: u32,
     /// 收包缓冲，放得下最大的 IP 包。
     buf: Vec<u8>,
+    drops: Drops,
+    /// 收包遇到暂时的错误后，退避到这个时候再收；这期间不收也不等网卡可读。
+    read_resume: Option<tokio::time::Instant>,
+    /// 下一次退避多久。
+    read_backoff: Duration,
 }
 
 impl<D: TunDevice> Engine<'_, D> {
@@ -451,9 +469,20 @@ impl<D: TunDevice> Engine<'_, D> {
         let device = self.device;
         // 等网卡可读的 future 一直挂着，处理别的事件时不取消再重来（取消可能有代价，见 TunDevice::readable）
         let mut readable = pin!(device.readable());
+        let mut timer = pin!(tokio::time::sleep(Duration::ZERO));
+        // 计时器现在定在哪（None：没定）
+        let mut armed = None;
         loop {
+            let deadline = self.read_resume;
+            if deadline != armed {
+                if let Some(at) = deadline {
+                    timer.as_mut().reset(at);
+                }
+                armed = deadline;
+            }
+            let reading = self.read_resume.is_none();
             let first = tokio::select! {
-                ready = &mut readable => {
+                ready = &mut readable, if reading => {
                     readable.set(device.readable());
                     ready.context("等 TUN 网卡可读失败")?;
                     Event::Readable
@@ -461,9 +490,17 @@ impl<D: TunDevice> Engine<'_, D> {
                 reply = self.session.recv() => Event::Reply(reply),
                 packet = self.judge.recv(&self.stack) => Event::Out(packet),
                 event = self.echo.recv() => Event::Echo(event),
+                () = &mut timer, if armed.is_some() => {
+                    armed = None;
+                    Event::Timer
+                }
             };
             self.round(first).await?;
-            device.flush();
+            let failed = device.flush();
+            if failed > 0 {
+                self.drops.failed += failed as u64;
+            }
+            self.drops.report(&self.tag);
         }
     }
 
@@ -475,8 +512,17 @@ impl<D: TunDevice> Engine<'_, D> {
             Event::Reply(reply) => self.reply(reply, &mut budget).await,
             Event::Out(packet) => self.write_out(packet, &mut budget).await,
             Event::Echo(event) => self.echo_event(event, &mut budget).await,
+            Event::Timer => {
+                if self
+                    .read_resume
+                    .is_some_and(|at| at <= tokio::time::Instant::now())
+                {
+                    self.read_resume = None;
+                }
+            }
         }
-        let (mut device, mut replies, mut judged, mut echoes) = (true, true, true, true);
+        let mut device = self.read_resume.is_none();
+        let (mut replies, mut judged, mut echoes) = (true, true, true);
         while budget.left() && (device || replies || judged || echoes) {
             if device {
                 device = self.receive(&mut budget).await?;
@@ -510,8 +556,19 @@ impl<D: TunDevice> Engine<'_, D> {
         let n = match self.device.try_recv(&mut self.buf) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            // 暂时的错误不让整个入站结束（那样 VPN 就断了）：被信号打断的下一轮再收，
+            // 内存、缓冲不够的退避一会儿，连着出错时退避翻倍
+            Err(e) if transient(&e) => {
+                self.drops.read_errors += 1;
+                if e.kind() != io::ErrorKind::Interrupted {
+                    self.read_resume = Some(tokio::time::Instant::now() + self.read_backoff);
+                    self.read_backoff = (self.read_backoff * 2).min(READ_BACKOFF_MAX);
+                }
+                return Ok(false);
+            }
             Err(e) => return Err(e).context("从 TUN 网卡收包失败"),
         };
+        self.read_backoff = READ_BACKOFF_MIN;
         budget.spend(n);
         self.inbound(n).await;
         Ok(true)
@@ -539,13 +596,13 @@ impl<D: TunDevice> Engine<'_, D> {
             // 系统栈的回包照旧改写；客户端发的交给 judge：新连接的 SYN 先路由（judge.rs）
             Proto::Tcp if stack.is_stack_reply(&p) => {
                 if stack.tcp(&mut buf[..p.len], &p) {
-                    write(self.device, &buf[..p.len]).await;
+                    write(self.device, &buf[..p.len], &mut self.drops).await;
                 }
             }
             Proto::Tcp => match self.judge.client_packet(stack, &mut buf[..p.len], &p) {
                 judge::Out::Drop => {}
-                judge::Out::Write => write(self.device, &buf[..p.len]).await,
-                judge::Out::Packet(packet) => write(self.device, &packet).await,
+                judge::Out::Write => write(self.device, &buf[..p.len], &mut self.drops).await,
+                judge::Out::Packet(packet) => write(self.device, &packet, &mut self.drops).await,
             },
             // ping 按路由规则处理（docs/design/icmp.md）；不转发的目标（环回、组播、网卡网段）直接丢
             Proto::Echo { id, seq } => {
@@ -600,7 +657,7 @@ impl<D: TunDevice> Engine<'_, D> {
                     reply.data(),
                 )
             {
-                write(self.device, &packet).await;
+                write(self.device, &packet, &mut self.drops).await;
             }
             return;
         }
@@ -624,7 +681,7 @@ impl<D: TunDevice> Engine<'_, D> {
     /// 判决交出来的包（暂存的 SYN 改写好了、RST、直通的回包）。
     async fn write_out(&mut self, packet: Vec<u8>, budget: &mut Budget) {
         budget.spend(packet.len());
-        write(self.device, &packet).await;
+        write(self.device, &packet, &mut self.drops).await;
     }
 
     /// ping 的回复、不可达。
@@ -657,11 +714,11 @@ impl<D: TunDevice> Engine<'_, D> {
     /// 写回一个构造好的包，超过 MTU 就分片写（回包的大小跟着客户端发的包，可能超过）。
     async fn write_split(&mut self, packet: &[u8]) {
         if packet.len() <= self.stack.mtu {
-            return write(self.device, packet).await;
+            return write(self.device, packet, &mut self.drops).await;
         }
         self.fragment_id = self.fragment_id.wrapping_add(1);
         for fragment in frag::split(packet, self.stack.mtu, self.fragment_id) {
-            write(self.device, &fragment).await;
+            write(self.device, &fragment, &mut self.drops).await;
         }
     }
 }
@@ -695,10 +752,98 @@ fn ready_now<F: Future>(future: F) -> Option<F::Output> {
     }
 }
 
-/// 写失败只丢这一个包，和发 UDP 包失败一样。
-async fn write<D: TunDevice>(device: &D, packet: &[u8]) {
-    if let Err(e) = device.send(packet).await {
-        tracing::debug!("写 TUN 网卡失败: {e}");
+/// 写一个包。写失败只丢这一个包，和发 UDP 包失败一样，记进 `drops`，不逐包记日志。
+/// 短写（只写了一部分）也按出错算：剩下的不是一个完整的 IP 包，不能当成新包再写。
+async fn write<D: TunDevice>(device: &D, packet: &[u8], drops: &mut Drops) {
+    match device.send(packet).await {
+        Ok(n) if n == packet.len() => {}
+        Ok(_) => drops.short += 1,
+        Err(e) if congested(&e) => drops.congested += 1,
+        Err(e) => {
+            drops.failed += 1;
+            drops.error = Some(e.to_string());
+        }
+    }
+}
+
+/// 收包时暂时的错误：被信号打断，内存、缓冲暂时不够（内存紧张的手机上会有）。
+fn transient(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(libc::ENOBUFS | libc::ENOMEM)) {
+        return true;
+    }
+    matches!(
+        e.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::OutOfMemory
+    )
+}
+
+/// 写回时系统收包的队列满了（utun 是 ENOSPC，别的网卡多是 ENOBUFS）：当成拥塞丢包，TCP 会自己重传、退让。
+fn congested(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::ENOBUFS)) {
+        return true;
+    }
+    #[cfg(not(unix))]
+    let _ = e;
+    false
+}
+
+/// 网卡上丢掉的包和暂时的错误：计数，限频报一次汇总（第一次马上报，之后至少隔 [`DROPS_REPORT`]），
+/// 拥塞丢包在大流量下每秒可能有成千上万个，不能逐包记日志。
+#[derive(Default)]
+struct Drops {
+    /// 写回时系统的队列满了，丢掉的包。
+    congested: u64,
+    /// 写失败丢掉的包（包括宿主没写成的一批），和最近一次的错误。
+    failed: u64,
+    error: Option<String>,
+    /// 网卡只写了包的一部分的次数。
+    short: u64,
+    /// 收包遇到暂时错误的次数。
+    read_errors: u64,
+    /// 上次报的时候。
+    reported: Option<Instant>,
+}
+
+impl Drops {
+    fn report(&mut self, tag: &str) {
+        if self.congested + self.failed + self.short + self.read_errors == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .reported
+            .is_some_and(|at| now.duration_since(at) < DROPS_REPORT)
+        {
+            return;
+        }
+        let mut parts = Vec::new();
+        if self.congested > 0 {
+            parts.push(format!(
+                "写回时系统的队列满了，丢掉 {} 个包",
+                self.congested
+            ));
+        }
+        if self.failed > 0 {
+            let error = self.error.as_deref().unwrap_or("宿主没写成");
+            parts.push(format!("写失败丢掉 {} 个包（{error}）", self.failed));
+        }
+        if self.short > 0 {
+            parts.push(format!("只写了一部分 {} 次", self.short));
+        }
+        if self.read_errors > 0 {
+            parts.push(format!("收包暂时出错 {} 次", self.read_errors));
+        }
+        let since = match self.reported {
+            Some(at) => format!("（过去 {} 秒）", now.duration_since(at).as_secs()),
+            None => String::new(),
+        };
+        tracing::warn!("入站 {tag} 的网卡：{}{since}", parts.join("，"));
+        *self = Drops {
+            reported: Some(now),
+            ..Drops::default()
+        };
     }
 }
 
@@ -755,17 +900,27 @@ mod tests {
     /// 外面的一个地址（TEST-NET-1）。
     const REMOTE: [u8; 4] = [192, 0, 2, 1];
 
-    /// 测试往网卡里放的包。
+    /// 测试往网卡里放的包（或者收包时的错误），和接下来写包的结果。
     #[derive(Default)]
     struct Inbox {
-        packets: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
+        packets: std::sync::Mutex<std::collections::VecDeque<io::Result<Vec<u8>>>>,
         ready: tokio::sync::Notify,
+        writes: std::sync::Mutex<std::collections::VecDeque<io::Result<usize>>>,
     }
 
     impl Inbox {
         fn push(&self, packet: Vec<u8>) {
+            self.push_result(Ok(packet));
+        }
+
+        fn push_result(&self, packet: io::Result<Vec<u8>>) {
             self.packets.lock().unwrap().push_back(packet);
             self.ready.notify_one();
+        }
+
+        /// 下一次写包不写出去，返回 `result`。
+        fn fail_next_write(&self, result: io::Result<usize>) {
+            self.writes.lock().unwrap().push_back(result);
         }
     }
 
@@ -788,12 +943,15 @@ mod tests {
 
         fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
             let packet = self.inbox.packets.lock().unwrap().pop_front();
-            let packet = packet.ok_or(io::ErrorKind::WouldBlock)?;
+            let packet = packet.ok_or(io::ErrorKind::WouldBlock)??;
             buf[..packet.len()].copy_from_slice(&packet);
             Ok(packet.len())
         }
 
         async fn send(&self, packet: &[u8]) -> io::Result<usize> {
+            if let Some(result) = self.inbox.writes.lock().unwrap().pop_front() {
+                return result;
+            }
             let _ = self.sent.send(packet.to_vec());
             Ok(packet.len())
         }
@@ -839,6 +997,8 @@ mod tests {
         /// TCP 监听的端口。测试里监听在 127.0.0.1 上，只用来占一个端口，不会真的收到连接
         port: u16,
         tunnel: Arc<Tunnel>,
+        /// 入站的任务：出错结束时能看到错误。
+        serving: tokio::task::JoinHandle<anyhow::Result<()>>,
     }
 
     impl Host {
@@ -897,7 +1057,7 @@ limits: {limits}"
             let iface6 = Iface::new("fdfe::1/126".parse().unwrap(), listener6).unwrap();
             let ifaces = vec![iface, iface6];
             let serving = tunnel.clone();
-            let wire = if flow {
+            let (wire, serving) = if flow {
                 let (batches, resumes) = (Arc::default(), Arc::default());
                 let flow = platform::TunPort::new(FlowHost {
                     sent: sent_tx,
@@ -905,26 +1065,30 @@ limits: {limits}"
                     resumes: Arc::clone(&resumes),
                 });
                 let device = platform::PortDevice::new(flow.clone());
-                tokio::spawn(async move { serve(&config, device, ifaces, serving).await });
-                Wire::Flow {
+                let task =
+                    tokio::spawn(async move { serve(&config, device, ifaces, serving).await });
+                let wire = Wire::Flow {
                     port: flow,
                     batches,
                     resumes,
-                }
+                };
+                (wire, task)
             } else {
                 let inbox = Arc::new(Inbox::default());
                 let device = FakeDevice {
                     inbox: inbox.clone(),
                     sent: sent_tx,
                 };
-                tokio::spawn(async move { serve(&config, device, ifaces, serving).await });
-                Wire::Direct(inbox)
+                let task =
+                    tokio::spawn(async move { serve(&config, device, ifaces, serving).await });
+                (Wire::Direct(inbox), task)
             };
             Host {
                 wire,
                 sent,
                 port,
                 tunnel,
+                serving,
             }
         }
 
@@ -2214,5 +2378,55 @@ route: {{ final: direct }}"
         .await
         .expect("等不到恢复");
         assert_eq!(*resumes.lock().unwrap(), [1]);
+    }
+
+    /// 网卡的错误：收包时被打断、内存或缓冲暂时不够，退避一下再收，入站不结束；写回时队列满了、只写了一部分、
+    /// 写失败，都只丢那一个包（不把剩下的部分当成新包再写）；别的收包错误让入站结束。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn device_errors() {
+        let echo = udp_server(|data| data.to_vec()).await;
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:9' }}], final: d }}
+inbounds: [{{ tag: tun-in, type: tun, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route:
+  rules: [{{ match: {{ ip-cidr: 192.0.2.1/32 }}, action: {{ type: override, target: '{echo}' }} }}]
+  final: direct"
+        );
+        let mut host = Host::from_text_on(&text, false).await;
+        let Wire::Direct(inbox) = &host.wire else {
+            unreachable!()
+        };
+        let inbox = inbox.clone();
+        let (client, remote) = (v4(CLIENT, 5000), v4(REMOTE, 7));
+        let os = io::Error::from_raw_os_error;
+
+        for error in [
+            os(libc::ENOBUFS),
+            os(libc::ENOMEM),
+            io::ErrorKind::Interrupted.into(),
+        ] {
+            inbox.push_result(Err(error));
+        }
+        host.send(udp(client, remote, b"ping")).await;
+        let (p, packet) = host.next().await;
+        assert_eq!((p.src, p.payload(&packet)), (remote, &b"ping"[..]));
+
+        for result in [Err(os(libc::ENOSPC)), Ok(1), Err(os(libc::EMSGSIZE))] {
+            inbox.fail_next_write(result);
+            host.send(udp(client, remote, b"lost")).await;
+            host.quiet(Duration::from_millis(100)).await;
+            host.send(udp(client, remote, b"ping")).await;
+            let (p, packet) = host.next().await;
+            assert_eq!(p.payload(&packet), b"ping");
+        }
+
+        inbox.push_result(Err(os(libc::EBADF)));
+        let result = tokio::time::timeout(TIMEOUT, &mut host.serving)
+            .await
+            .expect("入站该结束了")
+            .unwrap();
+        assert!(format!("{:#}", result.unwrap_err()).contains("从 TUN 网卡收包失败"));
     }
 }
