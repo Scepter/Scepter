@@ -539,7 +539,7 @@ impl Dns {
         if let Some(reverse) = &self.reverse {
             reverse.network_changed();
         }
-        self.upstream.cache.network_changed();
+        self.upstream.cache.network_changed(false);
         self.upstream.flights.clear();
         self.upstream.ech.network_changed();
     }
@@ -1013,7 +1013,8 @@ impl Upstream {
         answer.ips.retain(|ip| !is_mapped(ip));
         let ips: Arc<[IpAddr]> = answer.ips.into();
         if let Some(ttl) = answer.ttl {
-            self.cache.insert(key, ips.clone(), ttl, network);
+            let ttl = Duration::from_secs(ttl.into());
+            self.cache.insert([(key, ips.clone())], ttl, network);
         }
         Ok(ips)
     }
