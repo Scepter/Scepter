@@ -72,6 +72,9 @@ pub struct Stack {
     max_buffer: usize,
     /// 在关的连接最多几条（[`WireGuard::tcp_closing`]）。
     max_closing: usize,
+    /// 正在建、还没加进协议栈的 socket 有几个（[`Stack::new_socket`]）。缓冲按栈里已有的 socket 数分档、在锁外分配：
+    /// 几条连接同时建时，不把别的正在建的算进去，大家都按"栈里还没几个"拿到最大的缓冲。
+    creating: std::sync::atomic::AtomicUsize,
     /// 驱动推了几次接口（测试看空闲时醒没醒）。
     #[cfg(test)]
     polls: std::sync::atomic::AtomicU64,
@@ -218,6 +221,7 @@ impl Stack {
             epoch,
             max_buffer: wg.tcp_buffer(),
             max_closing: wg.tcp_closing(),
+            creating: Default::default(),
             #[cfg(test)]
             polls: Default::default(),
         });
@@ -238,11 +242,19 @@ impl Stack {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 新建一个 socket，收发缓冲按栈里现在的 socket 数定（[`buffer_size`]）。缓冲在锁外分配：
-    /// 分配器复用旧的大块时 calloc 要把整块清零。
-    fn new_socket(&self) -> tcp::Socket<'static> {
-        let sockets = self.lock().sockets.iter().count();
-        new_socket(buffer_size(sockets, self.max_buffer))
+    /// 新建一个 socket，收发缓冲按栈里现在的 socket 数定（[`buffer_size`]），别的正在建的也算上。缓冲在锁外分配：
+    /// 分配器复用旧的大块时 calloc 要把整块清零。返回的 [`Creating`] 在 socket 加进协议栈时（同一把锁下）或者放弃时丢掉。
+    fn new_socket(&self) -> (tcp::Socket<'static>, Creating<'_>) {
+        // 数和记上自己在同一把锁下：加进协议栈也在锁下，不会有一个 socket 两头都没数到
+        let sockets = {
+            let inner = self.lock();
+            inner.sockets.iter().count()
+                + self
+                    .creating
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        };
+        let creating = Creating(&self.creating);
+        (new_socket(buffer_size(sockets, self.max_buffer)), creating)
     }
 
     /// 在隧道里连 `remote`：等到连上（或者被拒绝）。调用方限时。
@@ -258,7 +270,7 @@ impl Stack {
             )
         })?;
         let port = wg.open_tcp(self.tx.clone(), remote)?;
-        let mut socket = self.new_socket();
+        let (mut socket, creating) = self.new_socket();
         let handle = {
             let mut inner = self.lock();
             // 停止和加 socket 在同一把锁下判断：驱动的守卫已经清过了的话，这个端口和 socket 没人管
@@ -283,6 +295,7 @@ impl Stack {
                 )));
             }
             let handle = sockets.add(socket);
+            drop(creating);
             inner.ports.insert(handle, port);
             handle
         };
@@ -307,7 +320,7 @@ impl Stack {
         local: IpAddr,
         port: u16,
     ) -> io::Result<WgStream> {
-        let mut socket = self.new_socket();
+        let (mut socket, creating) = self.new_socket();
         socket
             .listen(IpListenEndpoint {
                 addr: Some(local.into()),
@@ -330,6 +343,7 @@ impl Stack {
             inner.listen_ports.insert(port);
         }
         let handle = inner.sockets.add(socket);
+        drop(creating);
         drop(inner);
         Ok(WgStream {
             stack: self.clone(),
@@ -378,6 +392,15 @@ impl Stack {
             .remote_endpoint()
             .ok_or_else(|| io::Error::other("连接没有对端地址"))?;
         Ok((stream, SocketAddr::new(remote.addr.into(), remote.port)))
+    }
+}
+
+/// 一个正在建的 socket，[`Stack::creating`] 里算着它：加进协议栈或者放弃时丢掉。
+struct Creating<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Creating<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -910,6 +933,37 @@ mod tests {
         );
         assert_eq!(buffer_size(0, MIN_BUFFER / 2), MIN_BUFFER, "不小于最小的");
         assert_eq!(buffer_size(usize::MAX, max), MIN_BUFFER);
+    }
+
+    /// 几条连接同时建（数 socket 和加进协议栈之间别的也在建）：正在建的也算进去，拿到最大缓冲的不超过
+    /// [`FULL_SIZE_SOCKETS`] 个，后面的照样按档减半；加进协议栈或者放弃之后不再算。
+    #[tokio::test]
+    async fn concurrent_sockets_share_tiers() {
+        let (wg, _tunnel) = endpoint("127.0.0.1:9".parse().unwrap());
+        let (stack, driver) = Stack::start(&wg, Run::ended());
+        let max = wg.tcp_buffer();
+        let creating = || stack.creating.load(std::sync::atomic::Ordering::Relaxed);
+        // 都在建、一个也还没加进协议栈
+        let building: Vec<_> = (0..FULL_SIZE_SOCKETS * 2)
+            .map(|_| stack.new_socket())
+            .collect();
+        let sizes: Vec<usize> = building
+            .iter()
+            .map(|(socket, _)| socket.recv_capacity())
+            .collect();
+        let full = FULL_SIZE_SOCKETS;
+        assert_eq!(sizes[..full], vec![max; full], "前几个给最大的");
+        assert_eq!(sizes[full..], vec![max / 2; full], "后面的减半");
+        drop(building);
+        assert_eq!(creating(), 0, "放弃了不再算");
+        // 加进协议栈了：算在栈里，不再算正在建的；建失败了也不算
+        let local: IpAddr = "10.77.0.2".parse().unwrap();
+        let listener = stack.listen(&wg, local, 8080).unwrap();
+        assert!(stack.listen(&wg, local, 0).is_err());
+        assert_eq!(creating(), 0);
+        assert_eq!(stack.lock().sockets.iter().count(), 1);
+        drop(listener);
+        driver.abort();
     }
 
     /// 缓冲大于 64 KiB 时窗口缩放生效：SYN 带上缩放因子，连上后通告的窗口按缩放算是整个接收缓冲。
