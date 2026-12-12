@@ -5,7 +5,8 @@
 //! - 接收：驱动从 quinn-proto 取出（不复制）放进来，应用读走（在锁外复制）。
 //!
 //! 队列、两个方向的终止状态和 waker 都在这条流自己的锁里，没有整条连接共享的锁：
-//! 检查队列和登记 waker 在同一个临界区里，放进数据和取走 waker 也在同一个临界区里，所以不会丢唤醒。
+//! 检查队列和登记 waker 在同一个临界区里，放进数据和取走 waker 也在同一个临界区里，
+//! 驱动看读的一方在不在等和记下"quinn-proto 里可能还有没搬的"也在同一个临界区里（`Shared::rx_begin`），所以不会丢唤醒。
 //! 临界区里只有几次指针操作，驱动和应用很少同时碰同一条流。
 //!
 //! 应用这边有事要驱动做（写了数据、要结束、读走了数据而驱动之前因为额度停搬了……）时，
@@ -149,7 +150,8 @@ struct State {
     rx_len: usize,
     /// 队列里的数据之后是 FIN 还是错误。
     end: Option<RecvEnd>,
-    /// quinn-proto 里还有这条流收到的数据没搬过来（预读额度用完了）。驱动设、驱动清。
+    /// quinn-proto 里可能还有这条流收到的数据没搬过来：预读额度用完了，或者驱动正在搬（见 `Shared::rx_begin`）。
+    /// 驱动设、驱动清。
     limited: bool,
     /// 应用不再读：驱动执行停止接收（STOP_SENDING），之后搬来的数据丢掉。
     stop: Option<VarInt>,
@@ -249,12 +251,18 @@ impl Shared {
         }
     }
 
-    /// 接收队列还能放多少（不超过每条流的上限），和读的一方是不是在等（队列空了）。已经停止接收时是 None。
-    pub(super) fn rx_room(&self, limit: usize) -> Option<(usize, bool)> {
-        let st = self.lock();
+    /// 驱动要搬了：返回接收队列还能放多少（不超过每条流的上限），和读的一方是不是在等（队列空了）。
+    /// 已经停止接收时是 None，否则之后一定要调 [`rx_push`](Self::rx_push) 记下搬的结果。
+    ///
+    /// 同时先记下"还有没搬的"：驱动按这里看到的决定搬多少（读的一方没在等时可能一点都不搬），
+    /// 到 `rx_push` 记下实际情况之前，读的一方读空了队列、要等时就会看到它、叫驱动再来。
+    /// "在不在等"的判断和这个标志在同一个临界区里，所以不会出现它在中间开始等、却没人叫驱动搬。
+    pub(super) fn rx_begin(&self, limit: usize) -> Option<(usize, bool)> {
+        let mut st = self.lock();
         if st.stopped || st.stop.is_some() || st.end.is_some() {
             return None;
         }
+        st.limited = true;
         let waiting = st.rx_len == 0 && st.read_waker.is_some();
         Some((limit.saturating_sub(st.rx_len), waiting))
     }
@@ -275,7 +283,8 @@ impl Shared {
             chunks.clear();
             return len;
         }
-        // 之前说还有没搬的、现在没有了，也要叫醒读的一方：它可能在等"已经到了的读完"（见 `has_unread`）
+        // 之前说还有没搬的（包括 `rx_begin` 记下的"正在搬"）、现在没有了，也要叫醒读的一方：
+        // 它可能在等"已经到了的读完"（见 `has_unread`）
         let drained = std::mem::replace(&mut st.limited, limited) && !limited;
         st.rx.extend(chunks.drain(..));
         st.rx_len += len;
@@ -497,7 +506,8 @@ impl Stream {
         std::future::poll_fn(|cx| self.poll_read_chunk(cx, max)).await
     }
 
-    /// quinn-proto 里还有已经到了、没搬到接收队列的数据（驱动会搬过来）。
+    /// quinn-proto 里可能还有已经到了、没搬到接收队列的数据（驱动会搬过来；驱动正在搬时也算）。
+    /// 变成 false 时在等着读的一方会被叫醒。
     pub fn has_unread(&self) -> bool {
         self.shared.lock().limited
     }

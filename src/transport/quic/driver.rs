@@ -1041,7 +1041,7 @@ impl Driver {
         let allowed = if all {
             usize::MAX
         } else {
-            let Some((room, waiting)) = shared.rx_room(limits.recv) else {
+            let Some((room, waiting)) = shared.rx_begin(limits.recv) else {
                 return;
             };
             if waiting {

@@ -1129,6 +1129,142 @@ fn reader_woken_when_unread_clears() {
     assert!(!stream.has_unread());
 }
 
+/// 驱动看过"读的一方没在等"（队列里还有数据）、因为合计的额度用完了决定这次不搬，到记下"还有没搬的"之前，
+/// 读的一方读空了队列、登记了等待：那一刻它看不到还有没搬的，不会叫驱动。驱动记下的时候要么叫醒它，
+/// 要么这条流已经在待办名单里，不然这条流一直停着（对方发完了就不会再有事件）。
+#[test]
+fn reader_registering_during_limited_move() {
+    let limits = Limits {
+        recv: 16 * 1024,
+        send: 32 * 1024,
+        prefetch: 16 * 1024,
+    };
+    let conn = Connection::detached(limits);
+    let (shared, mut stream) = detached_stream(&conn, 0);
+    let mut wakers = Vec::new();
+    conn.prefetch_add(100);
+    shared.rx_push(
+        &mut vec![Bytes::from(vec![1; 100])],
+        100,
+        false,
+        None,
+        &mut wakers,
+    );
+    // 别的流把合计的额度占满了
+    conn.prefetch_add(limits.prefetch);
+    let (room, waiting) = shared.rx_begin(limits.recv).unwrap();
+    assert!(!waiting && room > 0);
+    // 驱动决定不搬之后：读的一方读空队列、再读时登记等待
+    let (counter, waker) = thread_waker();
+    let mut cx = Context::from_waker(&waker);
+    let Poll::Ready(Ok(Some(chunk))) = stream.poll_read_chunk(&mut cx, usize::MAX) else {
+        panic!("队列里的数据没读到");
+    };
+    assert_eq!(chunk.len(), 100);
+    assert!(stream.poll_read_chunk(&mut cx, usize::MAX).is_pending());
+    // 驱动记下：一个字节都没搬，quinn-proto 里还有
+    shared.rx_push(&mut Vec::new(), 0, true, None, &mut wakers);
+    for w in wakers.drain(..) {
+        w.wake();
+    }
+    assert!(
+        counter.wakes.load(Ordering::SeqCst) > 0 || !conn.take_notified().is_empty(),
+        "读的一方在等、还有没搬的，却既没叫醒它也没让驱动接着搬"
+    );
+}
+
+/// 多线程反复制造上面的时序：对方一问一答地发（读的一方读完一段，下一段才到 quinn-proto），
+/// 驱动在数据到达时和被读的一方叫来时搬，读的一方没在等时有时一点都不搬（像合计的额度用完了）；
+/// 一段到了以后只有读的一方叫它才会再搬。读的一方读到全部数据和结尾，不会停在等待里。
+#[test]
+fn limited_moves_never_strand_the_reader() {
+    run_with_watchdog("读", || {
+        let limits = Limits {
+            recv: 4096,
+            send: 4096,
+            prefetch: 4096,
+        };
+        let conn = Connection::detached(limits);
+        let (shared, mut stream) = detached_stream(&conn, 0);
+        const TOTAL: usize = 1 << 20;
+        let data = Arc::new(pattern(TOTAL, 5));
+        let driver = std::thread::spawn({
+            let conn = conn.clone();
+            let data = data.clone();
+            move || {
+                let mut rng = 0x2545_f491_4f6c_dd1d_u64;
+                let mut random = move |n: u64| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    rng % n
+                };
+                // 搬到了哪里、到了 quinn-proto 的到了哪里
+                let (mut moved, mut arrived) = (0, 0);
+                let mut chunks = Vec::new();
+                let mut wakers = Vec::new();
+                loop {
+                    // 等读的一方叫（要更多），或者它读完了这一段（对方就发下一段）
+                    loop {
+                        let notified = conn.take_notified();
+                        if !notified.is_empty() {
+                            for s in notified {
+                                let _ = s.take_work(&mut Vec::new());
+                            }
+                            break;
+                        }
+                        if moved == arrived && conn.prefetched() == 0 {
+                            arrived = (arrived + 1 + random(3000) as usize).min(TOTAL);
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    let Some((room, waiting)) = shared.rx_begin(limits.recv) else {
+                        break;
+                    };
+                    // 在 quinn-proto 里取数据的时间：拉长"决定搬多少"和"记下结果"之间的窗口
+                    std::thread::yield_now();
+                    let allowed = if waiting || random(2) == 0 { room } else { 0 };
+                    let n = allowed.min(arrived - moved);
+                    if n > 0 {
+                        conn.prefetch_add(n);
+                        chunks.push(Bytes::copy_from_slice(&data[moved..moved + n]));
+                        moved += n;
+                    }
+                    let end = (moved == TOTAL).then_some(RecvEnd::Fin);
+                    shared.rx_push(&mut chunks, n, arrived > moved, end, &mut wakers);
+                    for w in wakers.drain(..) {
+                        w.wake();
+                    }
+                    if moved == TOTAL {
+                        break;
+                    }
+                }
+            }
+        });
+        let (_counter, waker) = thread_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut got = Vec::with_capacity(TOTAL);
+        loop {
+            match stream.poll_read_chunk(&mut cx, usize::MAX) {
+                Poll::Ready(Ok(Some(chunk))) => {
+                    got.extend_from_slice(&chunk);
+                    // 读完一块常常要先做点别的才再读：驱动有机会在它登记等待之前决定搬多少
+                    if chunk.len() % 2 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                Poll::Ready(Ok(None)) => break,
+                Poll::Ready(Err(e)) => panic!("{e}"),
+                Poll::Pending => std::thread::park(),
+            }
+        }
+        driver.join().unwrap();
+        assert!(got == *data, "读到的数据不对");
+        assert_eq!(conn.prefetched(), 0);
+    });
+}
+
 /// 应用交来的 datagram 太多（驱动没来得及取）：满了丢新的，返回 `Full`。
 #[test]
 fn datagram_queue_full() {
