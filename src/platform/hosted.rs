@@ -336,7 +336,7 @@ impl PortDevice {
         Ok(packet.len())
     }
 
-    /// 把攒着的包整批交给宿主。宿主说没写成、或者已经关闭了的，按丢包算。
+    /// 把攒着的包整批交给宿主。宿主说没写成的按丢包算；已经关闭了的（正在停止）直接丢掉，不算出错。
     fn submit(&self, out: &mut Outbox) {
         if out.ends.is_empty() {
             return;
@@ -345,7 +345,7 @@ impl PortDevice {
             data: &out.data,
             ends: &out.ends,
         };
-        if self.port.with_host(|host| host.write(&packets)) != Some(true) {
+        if self.port.with_host(|host| host.write(&packets)) == Some(false) {
             out.failed += out.ends.len();
         }
         out.data.clear();
@@ -544,7 +544,7 @@ mod tests {
         assert_eq!(device.flush(), 0);
     }
 
-    /// 关闭后：输入返回 Closed，排着的包丢掉，写出的包不再交给宿主（按丢包算），也不再通知恢复。
+    /// 关闭后：输入返回 Closed，排着的包丢掉，写出的包不再交给宿主（直接丢掉，正在停止不算出错），也不再通知恢复。
     #[test]
     fn no_callbacks_after_close() {
         let host = Recorder::new();
@@ -568,7 +568,7 @@ mod tests {
             device.try_recv(&mut [0; 16]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        assert_eq!(device.flush(), 1);
+        assert_eq!(device.flush(), 0);
         assert!(host.batches.lock().unwrap().is_empty());
         assert!(host.resumes.lock().unwrap().is_empty());
     }
@@ -622,7 +622,7 @@ mod tests {
         assert_eq!(writer.join().unwrap(), 0);
         closer.join().unwrap();
         block_on(device.send(&[0x45; 20])).unwrap();
-        assert_eq!(device.flush(), 1);
+        assert_eq!(device.flush(), 0);
         assert_eq!(host.calls.load(Ordering::SeqCst), 1, "关闭后不再回调");
     }
 
