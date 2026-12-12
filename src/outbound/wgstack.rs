@@ -14,7 +14,7 @@
 //!   在关的连接还占着收发缓冲，条数有硬上限（[`WireGuard::tcp_closing`]），满了最早进来的那条直接删掉，
 //!   端口晚一点还（[`Inner::evict`]）：对端之后发来的包还进协议栈，收到 RST。
 //!
-//! 端点停止（换网、内核停止）时驱动任务被取消、接口丢掉，还开着的连接读写报错。
+//! 端点停止（换网、内核停止）时驱动任务被取消，在关的连接马上删掉，还开着的连接读写报错。
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -438,7 +438,7 @@ fn new_socket(buffer: usize) -> tcp::Socket<'static> {
     socket
 }
 
-/// 驱动退出时（正常返回或者被取消）：标成停止、中止所有连接（唤醒等它们的读写）、还回所有端口。
+/// 驱动退出时（正常返回或者被取消）：标成停止，删掉在关的连接，中止还开着的（唤醒等它们的读写），还回所有端口。
 struct DriverGuard {
     stack: Arc<Stack>,
     wg: Weak<WireGuard>,
@@ -450,9 +450,18 @@ impl Drop for DriverGuard {
             .dead
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let mut inner = self.stack.lock();
-        let handles: Vec<SocketHandle> = inner.sockets.iter().map(|(h, _)| h).collect();
+        let Inner {
+            sockets, closing, ..
+        } = &mut *inner;
+        // 在关的连接没有 WgStream 了，以后也没有驱动来推：直接删掉，缓冲马上还。
+        // 栈本身可能还被拿着一阵（还没退出的连接），不能等它整个释放
+        for (handle, _) in closing.drain() {
+            sockets.remove(handle);
+        }
+        // 还开着的中止，等它们的读写醒来报错；WgStream 丢掉时删掉
+        let handles: Vec<SocketHandle> = sockets.iter().map(|(h, _)| h).collect();
         for handle in handles {
-            inner.sockets.get_mut::<tcp::Socket>(handle).abort();
+            sockets.get_mut::<tcp::Socket>(handle).abort();
         }
         let mut ports: Vec<u16> = inner.ports.drain().map(|(_, p)| p).collect();
         ports.extend(inner.evicted.drain(..).map(|(_, port)| port));
@@ -1319,6 +1328,29 @@ outbounds: [{{ tag: direct, type: direct }}]
         for task in wg.shutdown() {
             let _ = task.await;
         }
+    }
+
+    /// 驱动退出（换网、停止）时在关的连接直接从协议栈删掉：它们没有 WgStream 了、也不会再有驱动来推，
+    /// 栈本身却可能还被拿着一阵。还开着的只中止，WgStream 丢掉时才删。
+    #[tokio::test]
+    async fn stopped_stack_frees_closing_sockets() {
+        let (wg, _tunnel) = endpoint("127.0.0.1:9".parse().unwrap());
+        let (stack, driver) = Stack::start(&wg, Run::ended());
+        let local: IpAddr = "10.77.0.2".parse().unwrap();
+        let open = stack.listen(&wg, local, 8080).unwrap();
+        drop(stack.listen(&wg, local, 8080).unwrap());
+        assert_eq!(stack.lock().closing.len(), 1);
+        // 驱动一次没推过（这段同步代码里它没机会跑）就被取消
+        driver.abort();
+        let _ = driver.await;
+        assert!(stack.is_dead());
+        {
+            let inner = stack.lock();
+            assert!(inner.closing.is_empty(), "在关的删掉了");
+            assert_eq!(inner.sockets.iter().count(), 1, "只剩还有 WgStream 的那条");
+        }
+        drop(open);
+        assert_eq!(stack.lock().sockets.iter().count(), 0);
     }
 
     /// 经隧道往返 1 MiB：用户态栈的收发、窗口、拥塞控制、驱动整条路径都要对，数据一个字节不差。
