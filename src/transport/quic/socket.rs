@@ -140,10 +140,17 @@ impl Sockets {
         }
     }
 
-    /// 收一个包（已经解开混淆）。两个外层都有包时轮流收。都没有包时返回 `Pending`，两个都登记了可读的唤醒；
+    /// 一次最多发几个包（交给 `poll_transmit`，同样大小的几段一起发）。现在每次一个；
+    /// 以后 Linux 的 GSO、macOS 的 sendmsg_x 在这里报更大的数，驱动和 [`poll_send`](Self::poll_send) 的调用方式不变。
+    pub fn max_segments(&self) -> usize {
+        1
+    }
+
+    /// 收一个数据报（已经解开混淆）和它里面每个包的长度（批量收的时候是几个同样大小的包，现在总是一个）。
+    /// 两个外层都有包时轮流收。都没有包时返回 `Pending`，两个都登记了可读的唤醒；
     /// 连着丢了很多包时也返回 `Pending`，但已经安排了马上再来。
     /// 现在的外层坏了返回错误（连接跟着结束）；旧的坏了只是不再收它。
-    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<BytesMut>> {
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<(BytesMut, usize)>> {
         let mut busy = false;
         for previous in [self.previous_first, !self.previous_first] {
             if previous && self.previous.is_none() {
@@ -153,7 +160,8 @@ impl Sockets {
                 Ok(Received::Packet(packet)) => {
                     // 下一个包先看另一个外层
                     self.previous_first = !previous && self.previous.is_some();
-                    return Poll::Ready(Ok(packet));
+                    let stride = packet.len().max(1);
+                    return Poll::Ready(Ok((packet, stride)));
                 }
                 Ok(Received::Empty) => {}
                 Ok(Received::Busy) => busy = true,
@@ -519,7 +527,9 @@ mod tests {
     }
 
     async fn recv(sockets: &mut Sockets) -> io::Result<BytesMut> {
-        poll_fn(|cx| sockets.poll_recv(cx)).await
+        poll_fn(|cx| sockets.poll_recv(cx))
+            .await
+            .map(|(packet, _)| packet)
     }
 
     #[tokio::test]

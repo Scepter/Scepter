@@ -57,6 +57,8 @@ const DATAGRAM_QUEUE: usize = 256 * 1024;
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 /// 跳端口时开新外层的时限（经 detour 时下一跳可能要握手）。超时就接着用现在的。
 const HOP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// 组好的包等了这么久才发出去就记一笔（它的 RTT 样本会偏大）。
+const LONG_WAIT: Duration = Duration::from_millis(10);
 
 /// 建一条连接要的。
 pub struct Config {
@@ -522,9 +524,9 @@ struct Driver {
     chunks: Vec<Bytes>,
     /// 收到的 datagram，攒一批交给 handler。
     batch: Vec<Bytes>,
-    /// 组包的缓冲；`pending` 是里面组好了、还没发出去的包的长度。
+    /// 组包的缓冲；`pending` 是里面组好了、还没发完的一批。
     tx: Vec<u8>,
-    pending: Option<usize>,
+    pending: Option<Batch>,
     /// quinn-proto 直接要回的包（无状态重置一类）。
     response: Vec<u8>,
     bucket: Bucket,
@@ -545,6 +547,16 @@ struct Driver {
     dead: bool,
     /// 上次告诉应用的 datagram 上限。
     max_datagram: usize,
+}
+
+/// `poll_transmit` 组好的一批（一个或几个同样大小的段，最后一段可以短）。
+struct Batch {
+    len: usize,
+    segment: usize,
+    /// 已经发了多少字节（整段）。
+    sent: usize,
+    /// 组包的时间。
+    built: Instant,
 }
 
 /// 驱动记着的一条本地开的流。
@@ -641,27 +653,42 @@ impl Driver {
         // 这一批收到的包用同一个时间（批量收的包本来就是一起到的，取早一点不会让 RTT 样本偏大）
         let now = now();
         let peer = self.sockets.peer();
-        for _ in 0..RECV_BATCH {
-            let packet = match self.sockets.poll_recv(cx) {
-                Poll::Ready(Ok(packet)) => packet,
+        let mut received = 0;
+        while received < RECV_BATCH {
+            let (mut data, stride) = match self.sockets.poll_recv(cx) {
+                Poll::Ready(Ok(datagram)) => datagram,
                 Poll::Ready(Err(e)) => return Err(e),
                 Poll::Pending => return Ok(false),
             };
-            self.response.clear();
-            match self
-                .endpoint
-                .handle(now, peer, None, None, packet, &mut self.response)
-            {
-                Some(DatagramEvent::ConnectionEvent(_, event)) => self.conn.handle_event(event),
-                Some(DatagramEvent::Response(transmit)) => {
-                    self.sockets.send_now(&self.response[..transmit.size]);
-                }
-                // 客户端的 Endpoint 没有服务端设置，不会有新连接
-                Some(DatagramEvent::NewConnection(incoming)) => self.endpoint.ignore(incoming),
-                None => {}
+            // 批量收到的是几个同样大小的包（最后一个可以短）：拆开一个个交
+            while !data.is_empty() {
+                let packet = if data.len() > stride {
+                    data.split_to(stride)
+                } else {
+                    std::mem::take(&mut data)
+                };
+                received += 1;
+                self.handle(now, peer, packet);
             }
         }
         Ok(true)
+    }
+
+    /// 收到的一个包交给 `Endpoint`，是这条连接的就交给 `Connection`。
+    fn handle(&mut self, now: Instant, peer: SocketAddr, packet: bytes::BytesMut) {
+        self.response.clear();
+        match self
+            .endpoint
+            .handle(now, peer, None, None, packet, &mut self.response)
+        {
+            Some(DatagramEvent::ConnectionEvent(_, event)) => self.conn.handle_event(event),
+            Some(DatagramEvent::Response(transmit)) => {
+                self.sockets.send_now(&self.response[..transmit.size]);
+            }
+            // 客户端的 Endpoint 没有服务端设置，不会有新连接
+            Some(DatagramEvent::NewConnection(incoming)) => self.endpoint.ignore(incoming),
+            None => {}
+        }
     }
 
     /// `Connection` 给 `Endpoint` 的事件（要新的连接 ID、对方退役了连接 ID、无状态重置的令牌、排空了），
@@ -1100,46 +1127,70 @@ impl Driver {
     /// 发包。返回 true 是到了一轮的上限（可能还有）。
     fn transmit(&mut self, cx: &mut Context<'_>) -> bool {
         let now = now();
-        if let Some(len) = self.pending {
-            if !self.send(cx, len, now) {
+        if let Some(mut pending) = self.pending.take() {
+            pending.sent = self.send(cx, &pending, now);
+            if pending.sent < pending.len {
+                self.pending = Some(pending);
                 return false;
             }
-            self.pending = None;
+            let waited = now.saturating_duration_since(pending.built);
+            if waited > LONG_WAIT {
+                // 组包时 quinn-proto 记下的发送时间早了这么多：这些包的 RTT 样本会偏大
+                tracing::trace!("QUIC 的包组好后等了 {waited:?} 才发出去");
+            }
         }
-        for _ in 0..SEND_BATCH {
+        let segments = self.sockets.max_segments();
+        let mut datagrams = 0;
+        while datagrams < SEND_BATCH {
             self.tx.clear();
-            let Some(transmit) = self.conn.poll_transmit(now, 1, &mut self.tx) else {
+            let Some(transmit) = self.conn.poll_transmit(now, segments, &mut self.tx) else {
                 return false;
             };
-            if !self.send(cx, transmit.size, now) {
-                // 留着组好的包，等可写（或者等 Brutal 的额度）再发同一个
-                self.pending = Some(transmit.size);
+            let segment = transmit.segment_size.unwrap_or(transmit.size);
+            datagrams += transmit.size.div_ceil(segment);
+            let mut batch = Batch {
+                len: transmit.size,
+                segment,
+                sent: 0,
+                built: now,
+            };
+            batch.sent = self.send(cx, &batch, now);
+            if batch.sent < batch.len {
+                // 留着组好的包（没发的那几段），等可写（或者等 Brutal 的额度）再发，不重新组包
+                self.pending = Some(batch);
                 return false;
             }
         }
         true
     }
 
-    /// 发 `self.tx` 里的包。发出去了（或者当作丢在路上了）返回 true；要等（socket 满了、Brutal 的额度不够）返回 false。
-    fn send(&mut self, cx: &mut Context<'_>, len: usize, now: Instant) -> bool {
+    /// 发 `self.tx` 里这一批还没发的段。返回发到了哪里：没发完是要等（socket 满了、Brutal 的额度不够）。
+    /// 单个包的错误当作发出去了丢在路上（QUIC 自己会重传）。
+    fn send(&mut self, cx: &mut Context<'_>, batch: &Batch, now: Instant) -> usize {
         let pace = self.cc.pace();
-        let paced = pace > 0 && len > SMALL_PACKET;
         let at = tokio::time::Instant::from_std(now);
-        if paced && !self.bucket.take(pace, len as u64, at) {
-            let wait = self.bucket.wait(pace, len as u64, at).unwrap_or_default();
-            self.pace_until = Some(now + wait);
-            return false;
-        }
         self.pace_until = None;
-        match self.sockets.poll_send(cx, &self.tx[..len]) {
-            Poll::Ready(()) => true,
-            Poll::Pending => {
-                if paced {
-                    self.bucket.refund(len as u64);
+        let mut sent = batch.sent;
+        while sent < batch.len {
+            let end = (sent + batch.segment).min(batch.len);
+            let len = (end - sent) as u64;
+            let paced = pace > 0 && end - sent > SMALL_PACKET;
+            if paced && !self.bucket.take(pace, len, at) {
+                let wait = self.bucket.wait(pace, len, at).unwrap_or_default();
+                self.pace_until = Some(now + wait);
+                break;
+            }
+            match self.sockets.poll_send(cx, &self.tx[sent..end]) {
+                Poll::Ready(()) => sent = end,
+                Poll::Pending => {
+                    if paced {
+                        self.bucket.refund(len);
+                    }
+                    break;
                 }
-                false
             }
         }
+        sent
     }
 
     /// 跳端口（握手完成后、连接还在时）。返回 true 是要马上再来一轮。
@@ -1206,7 +1257,7 @@ impl Driver {
         let next = [
             self.conn.poll_timeout(),
             self.handler.deadline(),
-            self.pending.and(self.pace_until),
+            self.pending.as_ref().and(self.pace_until),
             self.deadline,
             hop.filter(|_| self.error.is_none()),
         ]
