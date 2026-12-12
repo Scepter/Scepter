@@ -10,6 +10,7 @@
 //!   对外是 [`WgStream`]（`AsyncRead` + `AsyncWrite`），读写时唤醒驱动。
 //! - 连接 drop 时正常关闭（FIN），[`CLOSE_WAIT`] 内没关完就 RST，关完了删掉 socket、还回端口。
 //!   [`WgStream::reset`] 直接 RST。RST 发出去了才删（发送队列满时最多再等 [`RST_WAIT`]）。
+//!   在关的连接还占着收发缓冲，条数有硬上限（[`WireGuard::tcp_closing`]），满了最早进来的那条直接删掉。
 //!
 //! 端点停止（换网、内核停止）时驱动任务被取消、接口丢掉，还开着的连接读写报错。
 
@@ -50,8 +51,6 @@ const MAX_DELAY: Duration = Duration::from_secs(1);
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(120);
 /// 空闲多久发一次 TCP 保活（配合上面的超时发现对端没了）。
 const KEEPALIVE: Duration = Duration::from_secs(60);
-/// 在关闭的连接最多几条，满了 RST 最早的。
-const MAX_CLOSING: usize = 256;
 /// RST 发不出去（发送队列一直满）时最多再留这么久，过了不等，直接删。
 const RST_WAIT: Duration = Duration::from_secs(5);
 
@@ -69,6 +68,8 @@ pub struct Stack {
     epoch: Instant,
     /// 每条连接的收发缓冲最大多大（[`WireGuard::tcp_buffer`]）。
     max_buffer: usize,
+    /// 在关的连接最多几条（[`WireGuard::tcp_closing`]）。
+    max_closing: usize,
 }
 
 struct Inner {
@@ -77,10 +78,47 @@ struct Inner {
     device: Queues,
     /// socket → 端点分的本地端口。
     ports: HashMap<SocketHandle, u16>,
-    /// 已经 drop、在关闭的连接，和最多等到什么时候。
-    closing: HashMap<SocketHandle, Instant>,
+    /// 已经 drop、在关闭的连接。
+    closing: HashMap<SocketHandle, Closing>,
+    /// 在关的连接被挤掉时（[`Inner::evict`]）空出的本地端口，驱动下一轮还给端点（drop 里拿不到端点）。
+    released: Vec<u16>,
     /// 交给协议栈监听过的端口（驱动退出时还回去）。
     listen_ports: std::collections::HashSet<u16>,
+}
+
+/// 一条在关的连接。
+struct Closing {
+    /// 什么时候开始关的：满了先挤掉最早的。
+    since: Instant,
+    /// 最多等到什么时候（之后 RST）。
+    until: Instant,
+}
+
+impl Inner {
+    /// 新来一条在关的连接（`handle`，最多等到 `until`）。已经有 `max` 条时先把最早开始关的那条直接删掉：
+    /// 不等它关完、也不等 RST 发出去，缓冲马上还回去；对端再发包过来，协议栈找不到连接会回 RST。
+    fn start_closing(&mut self, handle: SocketHandle, until: Instant, max: usize) {
+        if self.closing.len() >= max
+            && let Some(oldest) = self
+                .closing
+                .iter()
+                .min_by_key(|(_, c)| c.since)
+                .map(|(h, _)| *h)
+        {
+            self.evict(oldest);
+        }
+        let since = Instant::now();
+        self.closing.insert(handle, Closing { since, until });
+    }
+
+    /// 删掉一条在关的连接，端口留给驱动还。
+    fn evict(&mut self, handle: SocketHandle) {
+        self.closing.remove(&handle);
+        self.sockets.remove(handle);
+        if let Some(port) = self.ports.remove(&handle) {
+            self.released.push(port);
+        }
+    }
 }
 
 /// smoltcp 的设备：两个队列。
@@ -162,6 +200,7 @@ impl Stack {
                 device,
                 ports: HashMap::new(),
                 closing: HashMap::new(),
+                released: Vec::new(),
                 listen_ports: Default::default(),
             }),
             dead: std::sync::atomic::AtomicBool::new(false),
@@ -169,6 +208,7 @@ impl Stack {
             tx,
             epoch,
             max_buffer: wg.tcp_buffer(),
+            max_closing: wg.tcp_closing(),
         });
         // 守卫在任务外建好再交进去：驱动在第一次运行前就被取消时也会标成停止、还端口
         let guard = DriverGuard {
@@ -381,6 +421,7 @@ impl Drop for DriverGuard {
             inner.sockets.get_mut::<tcp::Socket>(handle).abort();
         }
         let mut ports: Vec<u16> = inner.ports.drain().map(|(_, p)| p).collect();
+        ports.append(&mut inner.released);
         ports.extend(inner.listen_ports.drain());
         drop(inner);
         if let Some(wg) = self.wg.upgrade() {
@@ -407,6 +448,7 @@ async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) 
                 device,
                 ports,
                 closing,
+                released,
                 ..
             } = &mut *inner;
             for (_, _, packet) in received.drain(..) {
@@ -417,21 +459,21 @@ async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) 
             iface.poll(now, device, sockets);
             // 关完了的删掉；关太久的 RST（下一次推的时候发出去，发出去了再删掉）
             let deadline = Instant::now();
-            let mut released = Vec::new();
-            closing.retain(|&handle, until| {
+            let mut released = std::mem::take(released);
+            closing.retain(|&handle, c| {
                 let socket = sockets.get_mut::<tcp::Socket>(handle);
                 // abort 之后 smoltcp 发出 RST 才忘掉对端；发送队列满了这一轮没发出去的，留到下一轮
                 let rst_pending =
                     socket.state() == tcp::State::Closed && socket.remote_endpoint().is_some();
                 let done = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
-                if done && !(rst_pending && deadline < *until + RST_WAIT) {
+                if done && !(rst_pending && deadline < c.until + RST_WAIT) {
                     sockets.remove(handle);
                     if let Some(port) = ports.remove(&handle) {
                         released.push(port);
                     }
                     return false;
                 }
-                if deadline >= *until {
+                if deadline >= c.until {
                     socket.abort();
                 }
                 true
@@ -616,29 +658,16 @@ impl Drop for WgStream {
             inner.closing.remove(&self.handle);
             return;
         }
-        if self.reset {
+        let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
+        let until = if self.reset {
             // 驱动下一次发出 RST、清掉
-            inner.sockets.get_mut::<tcp::Socket>(self.handle).abort();
-            inner.closing.insert(self.handle, Instant::now());
-            drop(inner);
-            self.stack.wake.notify_one();
-            return;
-        }
-        inner.sockets.get_mut::<tcp::Socket>(self.handle).close();
-        // 在关闭的太多了：RST 最早的（驱动下一次清掉）
-        if inner.closing.len() >= MAX_CLOSING
-            && let Some(oldest) = inner
-                .closing
-                .iter()
-                .min_by_key(|(_, t)| **t)
-                .map(|(h, _)| *h)
-        {
-            inner.sockets.get_mut::<tcp::Socket>(oldest).abort();
-            inner.closing.insert(oldest, Instant::now());
-        }
-        inner
-            .closing
-            .insert(self.handle, Instant::now() + CLOSE_WAIT);
+            socket.abort();
+            Instant::now()
+        } else {
+            socket.close();
+            Instant::now() + CLOSE_WAIT
+        };
+        inner.start_closing(self.handle, until, self.stack.max_closing);
         drop(inner);
         self.stack.wake.notify_one();
     }
@@ -940,6 +969,13 @@ mod tests {
 
     /// 端点（假的对端在 `peer`）。
     fn endpoint(peer: SocketAddr) -> (Arc<WireGuard>, Arc<crate::tunnel::Tunnel>) {
+        endpoint_with(peer, &crate::config::LimitsConfig::default())
+    }
+
+    fn endpoint_with(
+        peer: SocketAddr,
+        limits: &crate::config::LimitsConfig,
+    ) -> (Arc<WireGuard>, Arc<crate::tunnel::Tunnel>) {
         let text = format!(
             "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
 inbounds: []
@@ -955,7 +991,7 @@ outbounds: [{{ tag: direct, type: direct }}]
             },
             tunnel.dns(),
             &Dialer::default(),
-            &crate::config::LimitsConfig::default(),
+            limits,
             &Budget::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), || {}),
         )
         .unwrap();
@@ -1026,6 +1062,50 @@ outbounds: [{{ tag: direct, type: direct }}]
         .expect("协议栈的时间没跟着走：一直没超时");
         assert!(connected.is_err());
         assert!(start.elapsed() >= SOCKET_TIMEOUT, "超时之前就放弃了");
+        driver.abort();
+    }
+
+    /// 在关的连接有硬上限：驱动来不及推的时候一连 drop 很多条（正常关的、RST 的都算）也不超，
+    /// 满了最早开始关的那条直接删掉、缓冲还回去；被挤掉的连接的端口由驱动还给端点。
+    #[tokio::test]
+    async fn closing_is_capped() {
+        let limits = crate::config::LimitsConfig {
+            tcp_connections: 64,
+            ..Default::default()
+        };
+        let (wg, _tunnel) = endpoint_with("127.0.0.1:9".parse().unwrap(), &limits);
+        let max = wg.tcp_closing();
+        assert_eq!(max, 16);
+        let (stack, driver) = Stack::start(&wg);
+        // 一条连出去的连接：没有对端，连接的 future 停在握手上，丢掉它就是 drop 了一条占着端口的连接
+        let remote: SocketAddr = "10.77.0.9:80".parse().unwrap();
+        let mut connecting = Box::pin(stack.connect(&wg, remote));
+        assert!(futures_util::poll!(connecting.as_mut()).is_pending());
+        let port = stack.lock().ports.values().copied().next().unwrap();
+        assert!(wg.tcp_registered(port));
+        drop(connecting);
+        // 下面这段同步代码里驱动没机会推：drop 的连接都留在表里，只能靠上限挤掉
+        let local: IpAddr = "10.77.0.2".parse().unwrap();
+        let listeners: Vec<WgStream> = (0..max * 2)
+            .map(|_| stack.listen(&wg, local, 8080).unwrap())
+            .collect();
+        let mut listeners = listeners.into_iter();
+        for stream in listeners.by_ref().take(max) {
+            drop(stream);
+        }
+        for stream in listeners {
+            stream.reset();
+        }
+        {
+            let inner = stack.lock();
+            assert_eq!(inner.closing.len(), max, "在关的不超过上限");
+            assert_eq!(inner.sockets.iter().count(), max, "挤掉的 socket 删掉了");
+            assert_eq!(inner.released, [port], "最早的那条被挤掉，端口等驱动还");
+        }
+        // 驱动推一次：还端口
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(stack.lock().released.is_empty());
+        assert!(!wg.tcp_registered(port), "端口还给端点了");
         driver.abort();
     }
 

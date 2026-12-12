@@ -67,6 +67,8 @@ const HANDSHAKE_RATE_LIMIT: u64 = 100;
 const TCP_BUFFER_PER_RELAY: usize = 16;
 /// 用户态 TCP 的收发缓冲最大多大（relay-buffer 写到 1 MiB 时也不再往上）。
 const MAX_TCP_BUFFER: usize = 4 << 20;
+/// 用户态 TCP 在关的连接最多几条，至少这么多（`tcp-connections` 写得很小时）。
+const MIN_TCP_CLOSING: usize = 16;
 /// 外层 socket 的收、发缓冲（内核里的）。所有内层流共用这一个 socket：对端一次能发出所有内层 TCP 窗口加起来那么多，
 /// 收包任务一时没跟上（被别的任务占着、机器忙）时由内核先接住，不在内核里整批丢掉（丢了要等内层 TCP 重传，
 /// 超时重传最少 1 秒）。系统默认太小：macOS 收约 768 KiB、发 9 KiB，Linux 约 208 KiB（Linux 上还受 `rmem_max`、
@@ -111,6 +113,8 @@ pub struct WireGuard {
     budget: Budget,
     /// 用户态 TCP 每条连接的收发缓冲最大多大，见 [`tcp_buffer`](Self::tcp_buffer)。
     tcp_buffer: usize,
+    /// 用户态 TCP 在关的连接最多几条，见 [`tcp_closing`](Self::tcp_closing)。
+    tcp_closing: usize,
 }
 
 /// 端点编号的计数。
@@ -361,6 +365,7 @@ impl WireGuard {
             next_plan: AtomicU64::new(1),
             budget: budget.clone(),
             tcp_buffer: (limits.relay_buffer * TCP_BUFFER_PER_RELAY).min(MAX_TCP_BUFFER),
+            tcp_closing: (limits.tcp_connections / 4).max(MIN_TCP_CLOSING),
         })
     }
 
@@ -447,6 +452,13 @@ impl WireGuard {
     /// 不超过 [`MAX_TCP_BUFFER`]（桌面 1 MiB，受限环境 256 KiB）。实际给多大还看栈里有多少连接。
     pub fn tcp_buffer(&self) -> usize {
         self.tcp_buffer
+    }
+
+    /// 用户态 TCP 在关的连接（已经 drop、还在等对端关完）最多几条：`limits.tcp-connections` 的四分之一，
+    /// 至少 [`MIN_TCP_CLOSING`]（桌面 256，受限环境 48）。它们不再占 TCP 名额，但还占着收发缓冲，
+    /// 要另有硬上限，满了最早的那条直接删掉。
+    pub fn tcp_closing(&self) -> usize {
+        self.tcp_closing
     }
 
     /// 本端发往 `dst` 那种 IP 时用的内层源地址。没有这种地址时是 None（发不了）。
@@ -904,6 +916,16 @@ impl WireGuard {
             }
             std::collections::hash_map::Entry::Occupied(_) => false,
         }
+    }
+
+    /// 本地端口 `port` 还登记着 TCP 的去处。
+    #[cfg(test)]
+    pub(crate) fn tcp_registered(&self, port: u16) -> bool {
+        self.shared
+            .tcp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&port)
     }
 
     /// 对端主动新建的 flow 交给 `inbound`。
