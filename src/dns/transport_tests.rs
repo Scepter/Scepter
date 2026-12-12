@@ -728,8 +728,8 @@ async fn abandoned_late_family_finishes() {
     assert_eq!(connections.load(Ordering::SeqCst), 2);
 }
 
-/// 等待的人在收到半个应答时走了：查询照样收完，结果进缓存，连接还回池里，下一个查询接着用它；
-/// 它占着的全局名额（`dns-inflight: 1`）也在查完时还回去。
+/// 等待的人在收到半个应答时走了，这期间没有别的查询排队：查询照样收完，结果进缓存，连接还回池里，
+/// 下一个查询接着用它；它占着的全局名额（`dns-inflight: 1`）也在查完时还回去。
 #[tokio::test]
 async fn waiter_leaves_mid_answer() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -766,6 +766,88 @@ async fn waiter_leaves_mid_answer() {
     );
     assert_eq!(resolve_a(&dns, "b.test").await, ip("1.2.3.4"));
     assert_eq!(connections.load(Ordering::SeqCst), 1, "连接还回了池里");
+}
+
+/// UDP 假上游：每个查询用 `respond(查询)` 回答，None 是不回答。
+async fn scripted_udp(respond: fn(&[u8]) -> Option<Vec<u8>>) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+            if let Some(reply) = respond(&buf[..n]) {
+                socket.send_to(&reply, from).await.unwrap();
+            }
+        }
+    });
+    addr
+}
+
+/// 依次解析 `names`，拨号用不到的 `Late` 都丢掉。每个都要很快查到 A：不能因为前面没人等了的 AAAA 多等。
+async fn lookups_drop_late(dns: &Dns, names: &[&str]) {
+    let server = dns.server("d").unwrap();
+    for name in names {
+        let started = std::time::Instant::now();
+        let (resolved, late) = dns.lookup(&server, name).await.unwrap();
+        assert_eq!(resolved.ips, ip("1.2.3.4"));
+        assert!(late.is_some(), "上游不回答 AAAA");
+        drop(late);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{name} 等了没人等的查询: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+/// 等待的人都走了的查询（拨号丢掉的 `Late`）只用空着的名额：上游一直不回答 AAAA、`dns-inflight: 2` 时，
+/// 新域名的查询一排队，没人等的 AAAA 就让开，不用等它们问到超时（约 4 秒）。
+#[tokio::test]
+async fn abandoned_query_yields_inflight() {
+    let addr = scripted_udp(|q| (qtype(q) == 1).then(|| answer(q, false))).await;
+    let dns = dns(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'udp://{addr}' }}], final: d }}\nlimits: {{ dns-inflight: 2 }}"
+    ));
+    lookups_drop_late(&dns, &["a.test", "b.test", "c.test"]).await;
+}
+
+/// 同上，流式上游的连接名额（每台 4 个）：没人等的 AAAA 占着全部连接名额时，新的查询一排队它们就让开。
+#[tokio::test]
+async fn abandoned_query_yields_connection_slot() {
+    let (addr, _) = scripted(|_, q| (qtype(q) == 1).then(|| framed(&answer(q, false)))).await;
+    let dns = dns(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'tcp://{addr}' }}], final: d }}"
+    ));
+    lookups_drop_late(&dns, &["a.test", "b.test", "c.test", "d.test", "e.test"]).await;
+}
+
+/// 等待的人在收到半个应答时走了，接着有别的查询要排队（`dns-inflight: 1`）：没人等的查询马上让开，
+/// 读了一半的连接随它关掉、不再用；下一个查询另开一条连接照常回答，不用等它到总时限。
+#[tokio::test]
+async fn abandoned_mid_answer_yields() {
+    let (addr, connections) = scripted(|n, q| {
+        let a = framed(&answer(q, false));
+        Some(if n == 0 { a[..a.len() / 2].to_vec() } else { a })
+    })
+    .await;
+    let dns = dns(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'tcp://{addr}' }}], final: d }}\nlimits: {{ dns-inflight: 1 }}"
+    ));
+    let left = tokio::time::timeout(Duration::from_millis(200), resolve_a(&dns, "a.test")).await;
+    assert!(left.is_err());
+    let started = std::time::Instant::now();
+    assert_eq!(resolve_a(&dns, "b.test").await, ip("1.2.3.4"));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "等了没人等的查询: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "读了一半的连接没有再用"
+    );
 }
 
 /// 换网：旧网上没回答的查询马上放弃，让出全局名额（`dns-inflight: 1`），新网上的查询不用等它超时。

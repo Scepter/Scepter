@@ -83,6 +83,16 @@ impl Pool {
         }
     }
 
+    /// 有空的连接名额就拿，没有时不等。
+    pub fn try_slot(&self) -> Option<Slot> {
+        let state = self.state.lock().unwrap();
+        let permit = state.slots.clone().try_acquire_owned().ok()?;
+        Some(Slot {
+            _permit: permit,
+            generation: state.generation,
+        })
+    }
+
     /// 等到 `slot` 拿到以后换了网。
     pub async fn reset_after(&self, slot: &Slot) {
         self.reset_since(slot.generation).await;

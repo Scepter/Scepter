@@ -111,6 +111,11 @@ impl Upstream {
         self.pool.slot().await
     }
 
+    /// 有空的连接名额就拿，没有时不等。
+    pub fn try_slot(&self) -> Option<Slot> {
+        self.pool.try_slot()
+    }
+
     pub fn reset(&self) {
         self.pool.reset();
     }

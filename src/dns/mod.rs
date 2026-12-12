@@ -42,7 +42,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use ipnet::IpNet;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::timeout;
 
 use self::cache::Cache;
@@ -444,7 +444,8 @@ struct Upstream {
     inflight_limit: usize,
     /// ECH 配置（HTTPS 记录）的缓存和在途合并，见 [`Dns::lookup_ech`]。
     ech: ech::EchCache,
-    /// 推动在途查询的任务，A/AAAA 和 ECH 共用：等待者全走了也把查询查完、写进缓存（见 [`flight`]）。
+    /// 推动在途查询的任务，A/AAAA 和 ECH 共用：等待者全走了也把查询查完、写进缓存，
+    /// 只是有查询在排队等名额时让开（见 [`flight`]）。
     drivers: Drivers,
     /// DNS 自己（[`Dns::bind`] 时设上）：经过 detour 的节点拨号要 `&Dns`，而发查询的 future 要能放进合并查询（`'static`）。
     this: OnceLock<Weak<Dns>>,
@@ -880,7 +881,7 @@ impl Dns {
     /// 直接问指定的服务器，不查分流表。给拨号用：A 和 AAAA 同时查，
     /// 一种先查到 IP 时，另一种最多再等 [`LATE_FAMILY_WAIT`]，不让不响应的那种拖住连接。
     /// 没等到的那种交回给调用方（[`Late`]），拨号时接着等，查到了就加进正在进行的竞速；用不到就丢掉，
-    /// 查询照样查完、写进缓存。`domain` 已经 normalize。
+    /// 查询照样查完、写进缓存（只用空着的名额，见 [`flight`]）。`domain` 已经 normalize。
     pub async fn lookup(
         &self,
         server: &Arc<Server>,
@@ -919,7 +920,7 @@ impl Dns {
         }
         let (owner, server, query) = (upstream.clone(), server.clone(), key.clone());
         let quiet = is_quiet();
-        let shared = upstream.ech.flights.join(key, &upstream.drivers, move || {
+        let waiter = upstream.ech.flights.join(key, &upstream.drivers, move || {
             // 合并的查询由哪个等待者、或者推动它的任务轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
             Box::pin(QUIET.scope(quiet, async move {
                 owner
@@ -928,7 +929,7 @@ impl Dns {
                     .map_err(|e| (e.kind(), e.to_string()))
             }))
         });
-        shared
+        waiter
             .await
             .map_err(|(kind, msg)| io::Error::new(kind, msg))
     }
@@ -963,7 +964,7 @@ impl Upstream {
         }
         let (upstream, server, query) = (self.clone(), server.clone(), key.clone());
         let quiet = is_quiet();
-        let shared = self.flights.join(key, &self.drivers, move || {
+        let waiter = self.flights.join(key, &self.drivers, move || {
             // 合并的查询由哪个等待者、或者推动它的任务轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
             Box::pin(QUIET.scope(quiet, async move {
                 upstream
@@ -973,7 +974,7 @@ impl Upstream {
             }))
         });
         Box::pin(async move {
-            shared
+            waiter
                 .await
                 .map_err(|(kind, msg)| io::Error::new(kind, msg))
         })
@@ -1072,6 +1073,7 @@ impl Upstream {
     /// 经代理拨号时节点可能要解析自己的域名、查 ECH，这时不能拿着全局名额，不然 `dns-inflight: 1` 时子查询永远等不到），
     /// 路径好了才拿全局的 `dns-inflight` 名额收发。旧连接坏了要重拨、截断了要用 TCP 重查时先放掉全局名额。
     /// 直连 `udp://` 的 UDP 查询拿到全局名额后才开 socket（不用解析，也不用连接名额）。
+    /// 两种名额都经 [`permit`](Self::permit)、[`slot`](Self::slot) 拿：要排队时，没人等的合并查询让开。
     /// `via`、`accept_truncated`：见 [`Via`]、[`udp::exchange`]，内核自己的查询是 UDP、假。
     ///
     /// 外面这一层是泛型的，里面（拿名额、拨号、收发）不是：解析的结果放进一个槽里带出来，构造报文的闭包装箱。
@@ -1114,7 +1116,7 @@ impl Upstream {
             }
             // 先拿这台上游的连接名额再选节点：排队期间切换了分组，用新的选择（dns-detour.md 第 4 节）
             (Kind::Udp { addr, tcp, .. }, Via::Udp) => {
-                let slot = tcp.slot().await;
+                let slot = self.slot(tcp).await;
                 let route = server.route()?;
                 let result = self
                     .send_udp_node(*addr, tcp, &slot, &route, request, accept_truncated, parse)
@@ -1123,7 +1125,7 @@ impl Upstream {
                 result
             }
             (Kind::Udp { tcp: upstream, .. } | Kind::Stream { upstream, .. }, _) => {
-                let slot = upstream.slot().await;
+                let slot = self.slot(upstream).await;
                 let route = server.route()?;
                 let result = self
                     .send_stream(upstream, &slot, &route, request, parse)
@@ -1152,7 +1154,7 @@ impl Upstream {
         parse: Parse<'_>,
     ) -> io::Result<()> {
         let generation = tcp.generation();
-        let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
+        let _permit = self.permit().await;
         let request = request();
         match udp::exchange(dialer, addr, &request, accept_truncated, parse).await? {
             Some(answer) => Ok(answer),
@@ -1194,7 +1196,7 @@ impl Upstream {
             let target = Address::Ip(addr);
             let packet = stream::connect_node_packet(picked, addr, &target, dns, budget).await?;
             let request = {
-                let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
+                let _permit = self.permit().await;
                 let request = request();
                 let answer =
                     udp::exchange_packet(packet, addr, &request, accept_truncated, budget, parse)
@@ -1206,7 +1208,7 @@ impl Upstream {
             };
             tracing::debug!("{addr} 的应答被截断，经 {route} 用 TCP 重查");
             let stream = tcp.open(route, Some(dns)).await?;
-            let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
+            let _permit = self.permit().await;
             parse(&tcp.once(stream, &request).await?)
         })
         .await
@@ -1242,7 +1244,7 @@ impl Upstream {
                         Some(stream) => stream,
                         None => upstream.open(route, dns).await?,
                     };
-                    let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
+                    let _permit = self.permit().await;
                     if request.is_none() {
                         request = Some(build.take().expect("只构造一次")());
                     }
@@ -1264,6 +1266,23 @@ impl Upstream {
             .await
     }
 
+    /// 拿一个全局的 `dns-inflight` 名额。没有空的才排队：排队期间，没人等的合并查询让开（见 [`flight`]）。
+    async fn permit(&self) -> SemaphorePermit<'_> {
+        if let Ok(permit) = self.inflight.try_acquire() {
+            return permit;
+        }
+        let permit = self.drivers.queue(self.inflight.acquire()).await;
+        permit.expect("信号量不会关闭")
+    }
+
+    /// 等 `upstream` 的一个连接名额，排队同 [`permit`](Self::permit)。
+    async fn slot(&self, upstream: &stream::Upstream) -> Slot {
+        match upstream.try_slot() {
+            Some(slot) => slot,
+            None => self.drivers.queue(upstream.slot()).await,
+        }
+    }
+
     /// DNS 自己（经过节点拨号时交给节点）。实例停止、DNS 被丢掉以后拿不到。
     fn dns(&self) -> io::Result<Arc<Dns>> {
         self.this
@@ -1278,7 +1297,7 @@ type IpResult = io::Result<Arc<[IpAddr]>>;
 
 /// 拨号时没等到的那种记录，还在查。查到的 IP 已经去掉了和先到的重复的；查询失败时是空的。
 /// 有总时限（[`QUERY_TIMEOUT`]），不会一直等下去。丢掉它不会取消查询：查询由任务推动着查完，
-/// 结果照样进缓存、借来的连接照样还回池里（任务满了时例外，见 [`flight`]）。
+/// 结果照样进缓存、借来的连接照样还回池里（有查询在排队等名额、任务满了时例外，见 [`flight`]）。
 pub type Late = Pin<Box<dyn Future<Output = Vec<IpAddr>> + Send>>;
 
 /// 合起 A、AAAA 的结果：有一种成功就行，都失败时返回 A 的错误。
