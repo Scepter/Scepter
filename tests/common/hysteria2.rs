@@ -23,6 +23,8 @@ pub struct Options {
     pub udp: bool,
     /// 回答里的 Hysteria-CC-RX（`auto` 或数字）。
     pub rx: String,
+    /// 收到第几个 TCP 请求（从 1 数，记下目标以后）时关掉整条连接，不连目标也不回答。
+    pub close_on_request: Option<usize>,
 }
 
 impl Default for Options {
@@ -31,6 +33,7 @@ impl Default for Options {
             password: PASSWORD.into(),
             udp: true,
             rx: "0".into(),
+            close_on_request: None,
         }
     }
 }
@@ -199,11 +202,16 @@ impl State {
             tokio::spawn(self.clone().relay_udp(conn.clone()));
         }
         while let Ok((send, recv)) = conn.accept_bi().await {
-            tokio::spawn(self.clone().relay_tcp(send, recv));
+            tokio::spawn(self.clone().relay_tcp(send, recv, conn.clone()));
         }
     }
 
-    async fn relay_tcp(self, mut send: quinn::SendStream, mut recv: quinn::RecvStream) {
+    async fn relay_tcp(
+        self,
+        mut send: quinn::SendStream,
+        mut recv: quinn::RecvStream,
+        conn: quinn::Connection,
+    ) {
         let kind = read_varint(&mut recv).await;
         assert_eq!(kind, 0x401);
         let len = read_varint(&mut recv).await;
@@ -213,7 +221,15 @@ impl State {
         let pad = read_varint(&mut recv).await;
         let mut padding = vec![0; pad as usize];
         recv.read_exact(&mut padding).await.unwrap();
-        self.targets.lock().unwrap().push(addr.clone());
+        let count = {
+            let mut targets = self.targets.lock().unwrap();
+            targets.push(addr.clone());
+            targets.len()
+        };
+        if self.options.close_on_request == Some(count) {
+            conn.close(quinn::VarInt::from_u32(0x100), b"");
+            return;
+        }
         let target = match TcpStream::connect(&addr).await {
             Ok(t) => t,
             Err(e) => {

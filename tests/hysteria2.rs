@@ -133,6 +133,28 @@ async fn server_speaks_first() {
     assert_eq!(&banner, b"SSH-2.0-test\r\n");
 }
 
+/// 请求已经交给了服务器、连接随后断了：这个请求报错，不换连接重发（目标不会因为重试被连两次）；
+/// 之后的请求建新连接。
+#[tokio::test]
+async fn submitted_request_not_retried() {
+    let hy = hysteria2::start(Options {
+        close_on_request: Some(2),
+        ..Options::default()
+    })
+    .await;
+    let (port, _instance) = client(&hy, "").await;
+    let echo = echo_server().await;
+    // 第一个请求：连接建好、用过（之后不是刚建的，连接断了时本来会考虑重试）
+    roundtrip(port, echo, 1000).await;
+    // 第二个请求：服务器记下目标后关掉连接
+    assert!(connect(port, echo).await.is_err());
+    assert_eq!(hy.targets.lock().unwrap().len(), 2, "请求被重发了");
+    // 之后的请求在新连接上照常
+    roundtrip(port, echo, 1000).await;
+    assert_eq!(hy.targets.lock().unwrap().len(), 3);
+    assert_eq!(hy.connections.load(Ordering::Relaxed), 2);
+}
+
 /// 服务器连不上目标：socks 回复"连接被拒绝"（5）。
 #[tokio::test]
 async fn target_refused() {
@@ -445,7 +467,39 @@ async fn network_change_reconnects() {
     instance.stop().await;
 }
 
-/// 本地关了写方向：整条流关掉（同 sing-box 的客户端）。目标收到 EOF，客户端这边的连接马上结束，
+/// 换网、停止：马上关掉连接（服务端看到连接被关，不是等空闲超时），停止等驱动把关闭发完再返回。
+#[tokio::test]
+async fn reset_and_stop_close_connections() {
+    let hy = hysteria2::start(Options::default()).await;
+    let (port, instance) = client(&hy, "").await;
+    let echo = echo_server().await;
+    roundtrip(port, echo, 1000).await;
+    let closed = |n: usize| {
+        let hy = &hy;
+        async move {
+            tokio::time::timeout(TIMEOUT, async {
+                while hy.closed.load(Ordering::Relaxed) < n {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("服务端没看到连接被关");
+        }
+    };
+    instance.control().network_changed();
+    closed(1).await;
+    roundtrip(port, echo, 1000).await;
+    let started = Instant::now();
+    instance.stop().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    closed(2).await;
+}
+
+/// 本地关了写方向：整条流关掉。目标收到 EOF，客户端这边的连接马上结束，
 /// 不会因为目标等客户端先关而一直占着连接名额。
 #[tokio::test]
 async fn shutdown_closes_stream() {

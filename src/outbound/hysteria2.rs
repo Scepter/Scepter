@@ -5,23 +5,28 @@
 //!   同时来的几个请求只建一条（`connecting` 锁）。
 //! - 建连：解析服务器 → 受保护的 UDP socket（可以跳端口、混淆）→ QUIC 握手（BoringSSL，ALPN h3）→
 //!   检查 ALPN（证书在握手里已经按 `tls` 认过）→ HTTP/3 认证（`POST /auth`，233 是成功）→ 按服务器的回答选拥塞控制。
+//! - 每条连接一个驱动任务（transport/quic/driver.rs）：它独占 QUIC 的状态和 socket，对方的 HTTP/3 控制流（GOAWAY）、
+//!   收到的 datagram（按会话分给 UDP 通道）也在它里面直接处理（[`H3`]）。
 //! - 换网（[`Runtime::reset`]）时关掉连接，下一次用时重建。
 //! - 写了 detour 时 QUIC 的包经下一跳的报文通道发出（docs/design/layers.md 第 8 节）。连接记着自己的 detour 路径，
 //!   每个操作按它选出的路径找连接：路径一样的复用，没有就在这条路径上建一条。
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context as TaskContext, Poll};
+use std::task::{Context as TaskContext, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use bytes::Bytes;
-use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
+use quinn_proto::{
+    AckDecimationConfig, ClientConfig, ConnectionError, EndpointConfig, MtuDiscoveryConfig,
+    StreamId, TransportConfig, VarInt,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -39,6 +44,8 @@ use crate::protocol::hysteria2::{
     self as proto, Defrag, MAX_TCP_RESPONSE, SALAMANDER_MIN_KEY, Salamander, TcpResponse, UdpHead,
 };
 use crate::session::Address;
+use crate::transport::quic::driver::{self, DatagramError, OpenError};
+use crate::transport::quic::stream::{self as quic_stream, StreamError};
 use crate::transport::quic::{cc, crypto, socket};
 use crate::transport::tls::Connector;
 use crate::transport::tls_config::{self, Scene};
@@ -60,10 +67,8 @@ const PEER_UNI_STREAMS: u32 = 8;
 const MAX_AUTH_RESPONSE: usize = 64 * 1024;
 /// 每个 UDP 通道最多排几个还没取走的回包，满了丢。
 const CHANNEL_QUEUE: usize = 64;
-/// 收到的 datagram 最多排几个（quinn 里），按字节算的上限。
+/// 收到的 datagram 最多排几个（在 QUIC 连接里），按字节算的上限。
 const DATAGRAM_QUEUE_BYTES: usize = 256 * 1024;
-/// 跳端口时开新外层的时限（经 detour 时下一跳可能要握手）。超时就接着用现在的。
-const HOP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTTP/3 的 GOAWAY 帧：服务器不再接受新请求，新的流要换连接。
 const FRAME_GOAWAY: u64 = 0x07;
 
@@ -105,39 +110,34 @@ struct State {
     current: Option<Arc<Conn>>,
     /// 建过的所有还活着的连接（换了新连接后，旧的还有流、会话在用）：换网、停止时都要关掉。
     all: Vec<Weak<Conn>>,
-    /// 正在握手、认证的 Endpoint（编号，Endpoint）：停止时也要关掉、等它放掉 socket。
-    dialing: Vec<(u64, Endpoint)>,
+    /// 正在握手、认证的连接（编号，句柄）：换网、停止时也要关掉。
+    dialing: Vec<(u64, driver::Connection)>,
     next_dial: u64,
-    /// 关掉的 Endpoint 把关闭发完的任务（拨号失败、被取消、建好时已经换网）：任务拿着 Endpoint，
-    /// 排空了就放掉（socket 随之释放）。停止时等它们；换网不动它们。
-    closing: Vec<JoinHandle<()>>,
+    /// 所有连接的驱动任务（建连中的、在用的、关了正在把关闭发完的）：停止时等它们退出。
+    /// 连接关了以后驱动最多再跑一小会儿（[`driver::DRAIN_LIMIT`]），不会拖住停止。
+    drivers: Vec<JoinHandle<()>>,
 }
 
-impl State {
-    /// 让一个关掉的 Endpoint 把关闭发完：起一个拿着它的任务（不在运行时里时只能直接放掉）。
-    fn drain(&mut self, endpoint: Endpoint) {
-        self.closing.retain(|t| !t.is_finished());
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            self.closing.push(runtime.spawn(wait_idle(endpoint)));
-        }
-    }
-}
-
-/// 拨号期间把 Endpoint 登记在 [`State::dialing`]，拨号结束（成功、失败、被取消）时摘掉。
+/// 拨号期间把连接登记在 [`State::dialing`]，拨号结束（成功、失败、被取消）时摘掉；没建成就关掉它。
 struct Dialing {
     state: Arc<Mutex<State>>,
     id: u64,
-    /// 建成了（Endpoint 归连接管）。
+    /// 建成了（连接归 [`Conn`] 管）。
     done: bool,
 }
 
 impl Dialing {
-    fn new(state: &Arc<Mutex<State>>, endpoint: &Endpoint) -> Self {
+    fn new(state: &Arc<Mutex<State>>, quic: &driver::Connection, task: JoinHandle<()>) -> Self {
         let mut s = state.lock().unwrap();
-        s.closing.retain(|t| !t.is_finished());
+        s.drivers.retain(|t| !t.is_finished());
+        s.drivers.push(task);
         let id = s.next_dial;
         s.next_dial += 1;
-        s.dialing.push((id, endpoint.clone()));
+        if s.stopped {
+            // 停止之后才开始的拨号：马上关（停止时等的任务里有它）
+            quic.close(VarInt::from_u32(H3_NO_ERROR));
+        }
+        s.dialing.push((id, quic.clone()));
         Dialing {
             state: state.clone(),
             id,
@@ -152,11 +152,11 @@ impl Drop for Dialing {
         let Some(at) = s.dialing.iter().position(|(id, _)| *id == self.id) else {
             return;
         };
-        let (_, endpoint) = s.dialing.swap_remove(at);
+        let (_, quic) = s.dialing.swap_remove(at);
+        drop(s);
         if !self.done {
-            // 失败或被取消（比如停止时取消了拨号的任务）：关掉，留着等它把关闭发完
-            endpoint.close(VarInt::from_u32(H3_NO_ERROR), b"");
-            s.drain(endpoint);
+            // 失败或被取消（比如停止时取消了拨号的任务）：关掉，驱动把关闭发完就退出
+            quic.close(VarInt::from_u32(H3_NO_ERROR));
         }
     }
 }
@@ -264,8 +264,8 @@ impl Hysteria2 {
                 let (conn, _) = self.connection(via, dns).await?;
                 self.open_tcp(&conn, dst).await.map_err(Failure::into_io)
             }
-            // 用的是之前的连接、它刚好断了（手机休眠后 NAT 过期）：换一条新的重试一次。
-            // 请求没有被服务器处理（连接断了），重试不会让目标收到两次
+            // 用的是之前的连接、它刚好断了（手机休眠后 NAT 过期），而且请求一个字节都还没交出去：
+            // 服务器不可能处理过，换一条新的重试一次，目标不会收到两次
             Err(Failure::Conn(e)) if !fresh => {
                 tracing::debug!("hysteria2 {} 的连接断了，重连: {e}", self.tag);
                 self.drop_conn(&conn);
@@ -276,39 +276,18 @@ impl Hysteria2 {
         }
     }
 
+    /// 开一个 TCP 流：驱动有名额时开流、同一轮把请求交给 QUIC；之后等服务器的回答。
     async fn open_tcp(&self, conn: &Arc<Conn>, dst: &Address) -> Result<Stream, Failure> {
-        // 流名额用满时 open_bi 要等；这期间服务器发了 GOAWAY 就别在这条连接上开了
-        let mut goaway = conn.goaway.subscribe();
-        let (mut send, mut recv) = tokio::select! {
-            // 两个同时就绪时先看 GOAWAY
-            biased;
-            _ = goaway.wait_for(|g| *g) => return Err(Failure::Goaway),
-            opened = conn.quic.open_bi() => opened.map_err(|e| {
-                Failure::Conn(io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))
-            })?,
-        };
-        if conn.draining() {
-            // 拿到名额的同时 GOAWAY 也到了：还没写请求，不用这个流（drop 时 quinn 直接结束它）
-            return Err(Failure::Goaway);
-        }
         let mut request = Vec::with_capacity(512);
         proto::write_tcp_request(&mut request, dst);
-        // 第一次写也可能要等（连接的发送窗口被别的流用满了）：写出第一个字节之前 GOAWAY 了，就还能换连接
-        let written = tokio::select! {
-            biased;
-            _ = goaway.wait_for(|g| *g) => return Err(Failure::Goaway),
-            written = send.write(&request) => written,
-        };
-        let written = written.map_err(|e| match e {
-            quinn::WriteError::ConnectionLost(_) => Failure::Conn(e.into()),
-            e => Failure::Stream(e.into()),
-        })?;
-        send.write_all(&request[written..])
+        // 名额用完时要等；这期间服务器发了 GOAWAY、连接断了，请求都还没发，可以换连接
+        let mut stream = conn
+            .quic
+            .open_bi(Bytes::from(request), false)
             .await
             .map_err(|e| match e {
-                // 连接断了：换一条重试。别的（服务器 STOP_SENDING 了这个流）只是这个流的事
-                quinn::WriteError::ConnectionLost(_) => Failure::Conn(e.into()),
-                e => Failure::Stream(e.into()),
+                OpenError::Goaway => Failure::Goaway,
+                OpenError::Lost(e) => Failure::Conn(lost(&e)),
             })?;
         // 读服务器的回答：可能和目标的第一段数据一起到
         let mut buf = Vec::with_capacity(1024);
@@ -320,18 +299,22 @@ impl Hysteria2 {
             if buf.len() >= MAX_TCP_RESPONSE {
                 return Err(Failure::Stream(invalid("hysteria2 服务器的回答太长")));
             }
-            let chunk = recv
-                .read_chunk(MAX_TCP_RESPONSE - buf.len(), true)
-                .await
-                .map_err(|e| Failure::Stream(e.into()))?;
-            match chunk {
-                Some(chunk) => buf.extend_from_slice(&chunk.bytes),
-                None => {
+            match stream.read_chunk(MAX_TCP_RESPONSE - buf.len()).await {
+                Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
+                Ok(None) => {
                     return Err(Failure::Stream(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "hysteria2 服务器没回答就关了流",
                     )));
                 }
+                // 连接断了：请求一个字节都没交给 QUIC 的话（流控挡着），服务器不可能处理过，可以换连接重试；
+                // 交出去了就可能已经到了服务器（它可能已经连了目标），只能报错，不能让目标收到两次
+                Err(StreamError::ConnectionLost(e)) if !stream.submitted() => {
+                    return Err(Failure::Conn(lost(&e)));
+                }
+                // 请求被流控挡着、一个字节都没发出去时服务器发了 GOAWAY：驱动放弃了这条流，换连接
+                Err(StreamError::Goaway) => return Err(Failure::Goaway),
+                Err(e) => return Err(Failure::Stream(e.into())),
             }
         };
         if !ok {
@@ -343,8 +326,7 @@ impl Hysteria2 {
         }
         let rest = Bytes::from(buf).slice(len..);
         Ok(Box::new(TcpStream {
-            send,
-            recv,
+            stream,
             rest,
             closed: false,
             stopped: false,
@@ -380,7 +362,7 @@ impl Hysteria2 {
                 format!("hysteria2 {} 的服务器不支持 UDP", self.tag),
             ));
         }
-        if conn.quic.max_datagram_size().is_none_or(|n| n == 0) {
+        if conn.quic.max_datagram_size().is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("hysteria2 {} 的服务器不收 QUIC datagram", self.tag),
@@ -466,8 +448,7 @@ impl Hysteria2 {
         };
         let mut state = self.state.lock().unwrap();
         if state.generation != generation || state.stopped {
-            // 建好时已经换网、停止了：关掉，停止时也要等它把关闭发完
-            state.drain(conn.endpoint.clone());
+            // 建好时已经换网、停止了：关掉（驱动把关闭发完就退出，停止时也等它）
             drop(state);
             conn.close();
             return Err(aborted());
@@ -543,33 +524,32 @@ impl Hysteria2 {
         };
         let cc = cc::Handle::default();
         let obfs = self.obfs.as_deref().map(Salamander::new);
-        let socket = Arc::new(socket::Socket::new(outer, peer, obfs)?);
-        let endpoint = Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::new(Arc::new(crypto::HmacKey::random())),
-            None,
-            socket.clone(),
-            Arc::new(quinn::TokioRuntime),
-        )?;
-        let mut dialing = Dialing::new(&self.state, &endpoint);
-        let config = self.client_config(&cc);
-        let connecting = endpoint
-            .connect_with(config, peer, AUTH_SNI_PLACEHOLDER)
-            .map_err(|e| io::Error::other(format!("hysteria2 {}: {e}", self.tag)))?;
-        let quic = match connecting.await {
-            Ok(quic) => quic,
+        let sessions: Arc<Sessions> = Arc::default();
+        let config = driver::Config {
+            endpoint: EndpointConfig::new(Arc::new(crypto::HmacKey::random())),
+            client: self.client_config(&cc),
+            server_name: AUTH_SNI_PLACEHOLDER.to_owned(),
+            sockets: socket::Sockets::new(outer, peer, obfs),
+            limits: quic_stream::Limits::new(self.window),
+            hop: self.hop_config(resolved.ip(), detour),
+        };
+        let (quic, task) = driver::Connection::connect(config, Box::new(H3::new(sessions.clone())))
+            .map_err(|e| io::Error::new(e.kind(), format!("hysteria2 {}: {e}", self.tag)))?;
+        let mut dialing = Dialing::new(&self.state, &quic, task);
+        let alpn = match quic.handshake().await {
+            Ok(alpn) => alpn,
             Err(e) => {
-                endpoint.close(VarInt::from_u32(0), b"");
+                quic.close(VarInt::from_u32(0));
                 return Err(quic_error(&self.tag, "握手", e));
             }
         };
-        let conn = Conn::new(endpoint, quic, path);
-        // 握手完成以后、发密码之前，检查 ALPN（证书在握手里已经认过）
-        if let Err(e) = self.check_peer(&conn.quic) {
+        let conn = Conn::new(quic, path, sessions);
+        // 握手完成以后、发密码之前，检查 ALPN（证书在握手里已经认过）。
+        // 对方的控制流从握手完成起就在驱动里读：它在应答前关掉控制流时连接立刻结束，不用等到超时
+        if let Err(e) = self.check_peer(alpn.as_deref()) {
             conn.close();
             return Err(e);
         }
-        // 认证期间就开始读对方的控制流：它在应答前关掉控制流时连接立刻结束，不用等到超时
-        conn.spawn(accept_uni(conn.quic.clone(), conn.goaway.clone()));
         let auth = match self.authenticate(&conn).await {
             Ok(auth) => auth,
             Err(e) => {
@@ -591,18 +571,6 @@ impl Hysteria2 {
         }
         let mut conn = conn;
         conn.udp = auth.udp && self.udp;
-        let conn = conn.start(self.hop.clone().map(|(ports, interval)| Hopper {
-            ports,
-            interval,
-            ip: resolved.ip(),
-            first: peer.port(),
-            dialer: self.dialer.clone(),
-            socket,
-            detour: detour.cloned(),
-            dns: self.dns.clone(),
-            budget: self.budget.clone(),
-            tag: self.tag.clone(),
-        }));
         tracing::debug!(
             "hysteria2 {} 已连上 {peer}{}（UDP {}，{}）",
             self.tag,
@@ -634,10 +602,43 @@ impl Hysteria2 {
             })
     }
 
-    fn client_config(&self, cc: &cc::Handle) -> quinn::ClientConfig {
-        let mut config =
-            quinn::ClientConfig::new(Arc::new(crypto::ClientConfig::new(self.tls.clone())));
-        let mut transport = quinn::TransportConfig::default();
+    /// 端口跳跃：每次跳经建连时选出的同一条路径（本机 socket，或者经 detour 开新通道）。
+    fn hop_config(&self, ip: IpAddr, detour: Option<&Picked>) -> Option<driver::Hop> {
+        let (ports, interval) = self.hop.clone()?;
+        let dialer = self.dialer.clone();
+        let detour = detour.cloned();
+        let dns = self.dns.clone();
+        let budget = self.budget.clone();
+        let tag = self.tag.clone();
+        Some(driver::Hop {
+            ports,
+            interval,
+            ip,
+            open: Box::new(move |addr| {
+                let (dialer, detour, dns, budget, tag) = (
+                    dialer.clone(),
+                    detour.clone(),
+                    dns.clone(),
+                    budget.clone(),
+                    tag.clone(),
+                );
+                Box::pin(async move {
+                    let opened = match &detour {
+                        None => dialer.udp(addr).await.map(socket::Outer::Udp),
+                        Some(picked) => match dns.upgrade() {
+                            Some(dns) => open_outer(picked, addr, &dns, &budget).await,
+                            None => Err(io::Error::new(io::ErrorKind::NotConnected, "内核在停止")),
+                        },
+                    };
+                    opened.map_err(|e| io::Error::new(e.kind(), format!("hysteria2 {tag}: {e}")))
+                })
+            }),
+        })
+    }
+
+    fn client_config(&self, cc: &cc::Handle) -> ClientConfig {
+        let mut config = ClientConfig::new(Arc::new(crypto::ClientConfig::new(self.tls.clone())));
+        let mut transport = TransportConfig::default();
         let window = self.window;
         let stream_window = (window / 4).max(64 * 1024);
         transport
@@ -654,7 +655,7 @@ impl Hysteria2 {
             // 所以由客户端自己少回：过了起步阶段、每个 RTT 至少收到 20 个包时每十个包回一次，
             // 最多等 RTT 的四分之一（1–5 ms）。包少的流照常每两个包回一次：Brutal 的窗口只有两倍的
             // 带宽时延积，RTT 短、速率低时 ACK 晚了它就停下来等。乱序时照样立刻回，不拖慢对方发现丢包
-            .ack_decimation(Some(quinn::AckDecimationConfig::default()))
+            .ack_decimation(Some(AckDecimationConfig::default()))
             .congestion_controller_factory(cc.factory());
         let overhead = if self.obfs.is_some() {
             socket::OBFS_OVERHEAD
@@ -662,7 +663,7 @@ impl Hysteria2 {
             0
         };
         transport.initial_mtu(MIN_MTU).min_mtu(MIN_MTU);
-        let mut mtu = quinn::MtuDiscoveryConfig::default();
+        let mut mtu = MtuDiscoveryConfig::default();
         mtu.upper_bound(MAX_MTU - overhead);
         transport.mtu_discovery_config(Some(mtu));
         config.transport_config(Arc::new(transport));
@@ -670,12 +671,8 @@ impl Hysteria2 {
     }
 
     /// 握手完成后检查：服务器选的 ALPN 是 h3。
-    fn check_peer(&self, quic: &Connection) -> io::Result<()> {
-        let alpn = quic
-            .handshake_data()
-            .and_then(|d| d.downcast::<crypto::HandshakeData>().ok())
-            .and_then(|d| d.alpn);
-        if alpn.as_deref() != Some(ALPN.as_bytes()) {
+    fn check_peer(&self, alpn: Option<&[u8]>) -> io::Result<()> {
+        if alpn != Some(ALPN.as_bytes()) {
             return Err(invalid_peer(format!(
                 "hysteria2 {} 的服务器没有选 ALPN h3",
                 self.tag
@@ -692,15 +689,14 @@ impl Hysteria2 {
                 format!("hysteria2 {} 认证时连接出错: {e}", self.tag),
             )
         };
-        let mut control = conn.quic.open_uni().await.map_err(|e| fail(&e))?;
-        control
-            .write_all(&h3::control_stream())
+        // 控制流一直开着（关了是 HTTP/3 的错误）
+        let control = conn
+            .quic
+            .open_uni(Bytes::from(h3::control_stream()))
             .await
             .map_err(|e| fail(&e))?;
-        // 控制流一直开着（关了是 HTTP/3 的错误）
         *conn.control.lock().unwrap() = Some(control);
 
-        let (mut send, mut recv) = conn.quic.open_bi().await.map_err(|e| fail(&e))?;
         let rx = self.down.to_string();
         let padding = proto::padding(proto::AUTH_PADDING);
         let padding = String::from_utf8(padding).expect("padding 是 ASCII");
@@ -715,8 +711,12 @@ impl Hysteria2 {
         ]);
         let mut request = Vec::with_capacity(block.len() + 8);
         h3::put_frame(&mut request, h3::FRAME_HEADERS, &block);
-        send.write_all(&request).await.map_err(|e| fail(&e))?;
-        let _ = send.finish();
+        // 请求发完就结束发送方向
+        let mut stream = conn
+            .quic
+            .open_bi(Bytes::from(request), true)
+            .await
+            .map_err(|e| fail(&e))?;
 
         let mut buf = Vec::new();
         // 一共读了多少（跳过的 1xx、别的帧也算）：服务器一直发中间应答也不能一直占着建连锁
@@ -743,10 +743,10 @@ impl Hysteria2 {
                     self.tag
                 )));
             }
-            match recv.read_chunk(MAX_AUTH_RESPONSE - total, true).await {
+            match stream.read_chunk(MAX_AUTH_RESPONSE - total).await {
                 Ok(Some(chunk)) => {
-                    total += chunk.bytes.len();
-                    buf.extend_from_slice(&chunk.bytes);
+                    total += chunk.len();
+                    buf.extend_from_slice(&chunk);
                 }
                 Ok(None) => {
                     return Err(invalid_peer(format!("hysteria2 {} 认证没有应答", self.tag)));
@@ -755,7 +755,7 @@ impl Hysteria2 {
             }
         };
         // 不读正文（伪装的网站可能一直发）
-        let _ = recv.stop(VarInt::from_u32(0));
+        stream.stop(VarInt::from_u32(0));
         let (status, fields) = headers;
         if status != proto::AUTH_OK {
             return Err(io::Error::new(
@@ -783,7 +783,7 @@ impl Hysteria2 {
     }
 }
 
-/// quinn 要一个服务器名字，但 SNI 和证书校验名由 [`Connector`] 决定，它不用。
+/// quinn-proto 要一个服务器名字，但 SNI 和证书校验名由 [`Connector`] 决定，它不用。
 const AUTH_SNI_PLACEHOLDER: &str = "hysteria";
 
 /// 认证的结果。
@@ -815,7 +815,7 @@ fn status(fields: &[(String, String)]) -> io::Result<u16> {
     status.ok_or_else(|| invalid("HTTP/3 应答没有 :status"))
 }
 
-/// 打开 TCP 流的失败：连接本身坏了（换一条连接可以重试），还是这个流的问题。
+/// 打开 TCP 流的失败：连接本身坏了、请求还没交出去（换一条连接可以重试），还是这个流的问题。
 enum Failure {
     Conn(io::Error),
     Stream(io::Error),
@@ -850,12 +850,19 @@ fn closed(tag: &str) -> io::Error {
     )
 }
 
+fn lost(e: &ConnectionError) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        format!("hysteria2 的连接断了: {e}"),
+    )
+}
+
 /// QUIC 建连失败：超时、证书、被拒绝分开说。
-fn quic_error(tag: &str, stage: &str, e: quinn::ConnectionError) -> io::Error {
+fn quic_error(tag: &str, stage: &str, e: ConnectionError) -> io::Error {
     let kind = match &e {
-        quinn::ConnectionError::TimedOut => io::ErrorKind::TimedOut,
-        quinn::ConnectionError::TransportError(_) => io::ErrorKind::InvalidData,
-        quinn::ConnectionError::ConnectionClosed(_) | quinn::ConnectionError::Reset => {
+        ConnectionError::TimedOut => io::ErrorKind::TimedOut,
+        ConnectionError::TransportError(_) => io::ErrorKind::InvalidData,
+        ConnectionError::ConnectionClosed(_) | ConnectionError::Reset => {
             io::ErrorKind::ConnectionRefused
         }
         _ => io::ErrorKind::ConnectionAborted,
@@ -913,24 +920,25 @@ fn parse_ports(text: &str) -> anyhow::Result<Vec<u16>> {
 
 // ---- 连接 ----
 
-/// 一条认证过的连接和它的后台任务。
+/// 一条认证过的连接（驱动任务在 transport/quic/driver.rs）。
 struct Conn {
-    endpoint: Endpoint,
-    quic: Connection,
+    quic: driver::Connection,
     /// 经过的 detour 路径（[`Picked::path`]），本机直接发是空的。按它找连接。
     path: Vec<String>,
     /// 服务器支持、我们也开了 UDP。
     udp: bool,
     /// HTTP/3 的控制流，开着就行。
-    control: Mutex<Option<SendStream>>,
-    /// 服务器发了 GOAWAY：已有的流照常，新的请求换连接。
-    goaway: Arc<watch::Sender<bool>>,
-    sessions: Arc<Mutex<HashMap<u32, SessionTx>>>,
+    control: Mutex<Option<quic_stream::Stream>>,
+    /// UDP 会话（驱动收到 datagram 时按会话 ID 分发，见 [`H3`]）。
+    sessions: Arc<Sessions>,
     next_session: AtomicU32,
     /// 分片用的包 ID（整条连接共用，非 0）。
     next_packet: AtomicU16,
+    /// 看守任务（连接断了、GOAWAY 了就从节点上摘掉）。
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
+
+type Sessions = Mutex<HashMap<u32, SessionTx>>;
 
 /// 一个 UDP 会话：收包队列、预算、重组状态。
 struct SessionTx {
@@ -1024,51 +1032,18 @@ impl Reassembly {
     }
 }
 
-/// 端口跳跃要的东西。
-struct Hopper {
-    ports: Vec<u16>,
-    interval: Duration,
-    ip: std::net::IpAddr,
-    first: u16,
-    dialer: Dialer,
-    socket: Arc<socket::Socket>,
-    /// 建连时选出的 detour 路径：跳端口也经它（一条连接只走一条路径）。
-    detour: Option<Picked>,
-    dns: Weak<Dns>,
-    budget: Budget,
-    tag: String,
-}
-
 impl Conn {
-    fn new(endpoint: Endpoint, quic: Connection, path: Vec<String>) -> Self {
+    fn new(quic: driver::Connection, path: Vec<String>, sessions: Arc<Sessions>) -> Self {
         Conn {
-            endpoint,
             quic,
             path,
             udp: false,
             control: Mutex::new(None),
-            goaway: Arc::new(watch::Sender::new(false)),
-            sessions: Arc::default(),
+            sessions,
             next_session: AtomicU32::new(1),
             next_packet: AtomicU16::new(1),
             tasks: Mutex::default(),
         }
-    }
-
-    /// 认证完成后起后台任务：收 datagram、端口跳跃（读对方单向流的任务认证前就起了）。
-    fn start(self, hop: Option<Hopper>) -> Self {
-        if self.udp {
-            self.spawn(receive_datagrams(self.quic.clone(), self.sessions.clone()));
-        }
-        if let Some(hop) = hop {
-            self.spawn(hop_ports(hop, self.quic.clone()));
-        }
-        self
-    }
-
-    /// 起一个跟着连接走的后台任务（关连接时取消，停止时等它）。
-    fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
-        self.tasks.lock().unwrap().push(tokio::spawn(task));
     }
 
     /// 还能用来开新的流、会话。
@@ -1078,21 +1053,17 @@ impl Conn {
 
     /// 服务器发了 GOAWAY。
     fn draining(&self) -> bool {
-        *self.goaway.borrow()
+        self.quic.goaway()
     }
 
-    /// 连接断了（对方关闭、空闲超时）或者服务器发了 GOAWAY，就从节点的登记里摘掉：节点之后没人用时，它的 socket、
-    /// 发送队列里的包（占着 `udp-buffer` 预算）不会一直留着。只拿弱引用，不成环。
+    /// 连接断了（对方关闭、空闲超时）或者服务器发了 GOAWAY，就从节点的登记里摘掉：节点之后没人用时，
+    /// 它不会一直留着。只拿弱引用，不成环。
     fn watch_closed(self: &Arc<Self>, state: Weak<Mutex<State>>) {
-        let quic = self.quic.clone();
+        let mut status = self.quic.status();
         let me = Arc::downgrade(self);
-        let mut goaway = self.goaway.subscribe();
         let task = tokio::spawn(async move {
             // GOAWAY 了也摘：之后不会再用它，最后一条流、会话结束时它就关了（服务器在等我们关）
-            tokio::select! {
-                _ = quic.closed() => {}
-                _ = goaway.wait_for(|g| *g) => {}
-            }
+            let _ = status.wait_for(|s| s.error.is_some() || s.goaway).await;
             let Some(state) = state.upgrade() else {
                 return;
             };
@@ -1104,28 +1075,25 @@ impl Conn {
                     .is_some_and(|c| Weak::ptr_eq(&Arc::downgrade(c), &me));
                 if mine { state.current.take() } else { None }
             };
-            // 在锁外 drop（可能是最后一个引用，drop 时关 Endpoint、取消任务，包括这一个）
+            // 在锁外 drop（可能是最后一个引用，drop 时关连接、取消任务，包括这一个）
             drop(taken);
         });
         self.tasks.lock().unwrap().push(task);
     }
 
-    /// 关掉连接和 Endpoint、取消后台任务（句柄留着，[`shutdown`](Self::shutdown) 要等它们）。
+    /// 关掉连接（驱动把关闭发完就退出、放掉 socket）、取消看守任务（句柄留着，[`shutdown`](Self::shutdown) 要等它们）。
     fn close(&self) {
-        self.quic.close(VarInt::from_u32(H3_NO_ERROR), b"");
-        self.endpoint.close(VarInt::from_u32(H3_NO_ERROR), b"");
+        self.quic.close(VarInt::from_u32(H3_NO_ERROR));
         for task in self.tasks.lock().unwrap().iter() {
             task.abort();
         }
         self.sessions.lock().unwrap().clear();
     }
 
-    /// 停止：关掉，返回要等的任务（后台任务，和等 Endpoint 把关闭发完、释放 socket 的任务）。
+    /// 停止：关掉，返回要等的看守任务（驱动任务由节点一起等）。
     fn shutdown(&self) -> Vec<JoinHandle<()>> {
         self.close();
-        let mut tasks: Vec<_> = self.tasks.lock().unwrap().drain(..).collect();
-        tasks.push(tokio::spawn(wait_idle(self.endpoint.clone())));
-        tasks
+        self.tasks.lock().unwrap().drain(..).collect()
     }
 
     fn packet_id(&self) -> u16 {
@@ -1144,204 +1112,182 @@ impl Drop for Conn {
     }
 }
 
-/// 等 Endpoint 把关闭发完、放掉 socket，最多 1 秒。
-async fn wait_idle(endpoint: Endpoint) {
-    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
-}
-
 /// HTTP/3 的错误码：H3_NO_ERROR（正常关连接）、H3_CLOSED_CRITICAL_STREAM（控制流被关）。
 const H3_NO_ERROR: u32 = 0x100;
 const H3_CLOSED_CRITICAL_STREAM: u32 = 0x104;
 
-/// 收 datagram，按会话 ID 分给 UDP 通道；分片的先重组（重组状态在会话上，会话关了就没了）。
-/// 连接断了就清掉所有会话（通道的接收端随即报错）。
-async fn receive_datagrams(quic: Connection, sessions: Arc<Mutex<HashMap<u32, SessionTx>>>) {
-    // 定时清掉拼得太久的包（丢了最后一片、之后又没有新分片的会话，不能一直占着预算）
-    let mut sweep = tokio::time::interval(REASSEMBLY_TIMEOUT / 4);
-    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        let datagram = tokio::select! {
-            datagram = quic.read_datagram() => match datagram {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::debug!("hysteria2 的 datagram 收不了了: {e}");
-                    break;
-                }
-            },
-            _ = sweep.tick() => {
-                let now = Instant::now();
-                for tx in sessions.lock().unwrap().values_mut() {
-                    tx.defrag.expire(now);
-                }
-                continue;
-            }
-        };
-        let Some((head, at)) = proto::parse_udp(&datagram) else {
-            continue;
-        };
-        // 来源地址要能交给入站（socks5 的域名最长 255 字节）
-        let Some(from) = std::str::from_utf8(head.addr)
-            .ok()
-            .and_then(|a| Address::parse(a).ok())
-            .filter(|a| !matches!(a, Address::Domain(name, _) if name.len() > 255))
-        else {
-            continue;
-        };
-        let mut sessions = sessions.lock().unwrap();
-        let Some(tx) = sessions.get_mut(&head.session) else {
-            // 不认识（已经关了）的会话：丢掉
-            continue;
-        };
-        if tx.queue.is_closed() {
-            sessions.remove(&head.session);
-            continue;
-        }
-        let payload = &datagram[at..];
-        let (data, permit) = if head.frags == 1 {
-            let Some(permit) = tx.budget.try_acquire(payload.len()) else {
-                continue;
-            };
-            // 复制出来：切片会拿着整个 datagram 的缓冲
-            (Bytes::copy_from_slice(payload), permit)
-        } else {
-            match tx.defrag.feed(&head, &from, payload, &tx.budget) {
-                Some(whole) => whole,
-                None => continue,
-            }
-        };
-        // 满了丢包（同 UDP）
-        let _ = tx.queue.try_send(Received {
-            data,
-            from,
-            _permit: permit,
-        });
-    }
-    sessions.lock().unwrap().clear();
+/// 在驱动的任务里直接处理的 HTTP/3 和 UDP 部分（[`driver::Handler`]）：
+/// - 对方开的单向流：控制流按帧解析（大的帧边收边跳过），看到 GOAWAY，或者控制流被关掉了（HTTP/3 的错误），
+///   都不再在这条连接上开新的请求；别的（QPACK 流、未知类型）读了丢掉；
+/// - 收到的 datagram 按会话 ID 分给 UDP 通道，分片的先重组（重组状态在会话上，会话关了就没了）。
+struct H3 {
+    sessions: Arc<Sessions>,
+    uni: HashMap<StreamId, UniReader>,
+    /// 有包在重组时，下一次清掉拼得太久的包的时间（没有就不挂计时器）。
+    sweep: Option<std::time::Instant>,
 }
 
-/// 收对方开的单向流：控制流里看有没有 GOAWAY，别的（QPACK 流、未知类型）读了丢掉。
-async fn accept_uni(quic: Connection, goaway: Arc<watch::Sender<bool>>) {
-    use futures_util::StreamExt;
-    // 读各个流的 future 就在这个任务里轮询（不另起任务）：取消这个任务就全停了
-    let mut readers = futures_util::stream::FuturesUnordered::new();
-    loop {
-        tokio::select! {
-            stream = quic.accept_uni() => match stream {
-                Ok(stream) => readers.push(read_uni(stream, goaway.clone(), quic.clone())),
-                Err(_) => return,
-            },
-            Some(()) = readers.next(), if !readers.is_empty() => {}
+impl H3 {
+    fn new(sessions: Arc<Sessions>) -> Self {
+        H3 {
+            sessions,
+            uni: HashMap::new(),
+            sweep: None,
         }
     }
 }
 
-/// 读一个对方开的单向流。控制流按帧解析（大的帧边读边跳过），看到 GOAWAY，或者控制流被关掉了（HTTP/3 的错误），
-/// 都不再在这条连接上开新的请求。
-async fn read_uni(mut stream: RecvStream, goaway: Arc<watch::Sender<bool>>, quic: Connection) {
-    let mut buf = Vec::new();
-    let mut control = None;
-    // 当前帧还有多少字节没读到（跳过中）
-    let mut skip = 0usize;
-    while let Ok(Some(chunk)) = stream.read_chunk(16 * 1024, true).await {
-        if control == Some(false) {
-            continue;
+impl driver::Handler for H3 {
+    fn uni(&mut self, id: StreamId, data: &[u8], end: bool) -> driver::Action {
+        let mut action = driver::Action::default();
+        let reader = self.uni.entry(id).or_default();
+        if reader.feed(data) {
+            tracing::debug!("hysteria2 的服务器发了 GOAWAY，新的请求换连接");
+            action.goaway = true;
         }
-        let mut data = &chunk.bytes[..];
-        let n = skip.min(data.len());
-        skip -= n;
+        if end {
+            let control = reader.control == Some(true);
+            self.uni.remove(&id);
+            if control {
+                // 控制流是关键流，关了是 HTTP/3 的连接错误（RFC 9114 6.2.1）
+                tracing::debug!("hysteria2 的服务器关了 HTTP/3 控制流，关掉连接");
+                action.close = Some(VarInt::from_u32(H3_CLOSED_CRITICAL_STREAM));
+            }
+        }
+        action
+    }
+
+    fn datagrams(&mut self, batch: &mut Vec<Bytes>) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut reassembling = false;
+        for datagram in batch.drain(..) {
+            reassembling |= dispatch(&mut sessions, &datagram);
+        }
+        drop(sessions);
+        // 定时清掉拼得太久的包（丢了最后一片、之后又没有新分片的会话，不能一直占着预算）
+        if reassembling && self.sweep.is_none() {
+            self.sweep = Some(Instant::now().into_std() + REASSEMBLY_TIMEOUT / 4);
+        }
+    }
+
+    fn deadline(&self) -> Option<std::time::Instant> {
+        self.sweep
+    }
+
+    fn on_timeout(&mut self, now: std::time::Instant) {
+        let mut active = false;
+        for tx in self.sessions.lock().unwrap().values_mut() {
+            tx.defrag.expire(Instant::from_std(now));
+            active |= tx.defrag.defrag.active();
+        }
+        self.sweep = active.then(|| now + REASSEMBLY_TIMEOUT / 4);
+    }
+
+    fn closed(&mut self) {
+        // 通道的接收端随即报错
+        self.sessions.lock().unwrap().clear();
+    }
+}
+
+/// 把一个 datagram 交给它的会话。返回这个会话是不是正在重组（要定时清理）。
+fn dispatch(sessions: &mut HashMap<u32, SessionTx>, datagram: &[u8]) -> bool {
+    let Some((head, at)) = proto::parse_udp(datagram) else {
+        return false;
+    };
+    // 来源地址要能交给入站（socks5 的域名最长 255 字节）
+    let Some(from) = std::str::from_utf8(head.addr)
+        .ok()
+        .and_then(|a| Address::parse(a).ok())
+        .filter(|a| !matches!(a, Address::Domain(name, _) if name.len() > 255))
+    else {
+        return false;
+    };
+    let Some(tx) = sessions.get_mut(&head.session) else {
+        // 不认识（已经关了）的会话：丢掉
+        return false;
+    };
+    if tx.queue.is_closed() {
+        sessions.remove(&head.session);
+        return false;
+    }
+    let payload = &datagram[at..];
+    let (data, permit) = if head.frags == 1 {
+        let Some(permit) = tx.budget.try_acquire(payload.len()) else {
+            return false;
+        };
+        // 复制出来：切片会拿着整个包的缓冲
+        (Bytes::copy_from_slice(payload), permit)
+    } else {
+        match tx.defrag.feed(&head, &from, payload, &tx.budget) {
+            Some(whole) => whole,
+            None => return tx.defrag.defrag.active(),
+        }
+    };
+    // 满了丢包（同 UDP）。一个会话满了不影响别的会话，也不影响连接收包
+    let _ = tx.queue.try_send(Received {
+        data,
+        from,
+        _permit: permit,
+    });
+    false
+}
+
+/// 读对方开的一个单向流：先是流的类型，控制流之后是一个个帧。
+#[derive(Default)]
+struct UniReader {
+    buf: Vec<u8>,
+    /// 是不是控制流（还没读到类型是 None）。
+    control: Option<bool>,
+    /// 当前帧还有多少字节没到（跳过中）。
+    skip: usize,
+}
+
+impl UniReader {
+    /// 喂一段数据，返回里面有没有 GOAWAY。
+    fn feed(&mut self, mut data: &[u8]) -> bool {
+        if self.control == Some(false) {
+            return false;
+        }
+        let n = self.skip.min(data.len());
+        self.skip -= n;
         data = &data[n..];
-        buf.extend_from_slice(data);
-        if control.is_none() {
-            let Some((kind, n)) = proto::get_varint(&buf) else {
-                continue;
+        self.buf.extend_from_slice(data);
+        if self.control.is_none() {
+            let Some((kind, n)) = proto::get_varint(&self.buf) else {
+                return false;
             };
-            control = Some(kind == h3::STREAM_CONTROL);
-            buf.drain(..n);
-            if control == Some(false) {
-                buf = Vec::new();
-                continue;
+            self.control = Some(kind == h3::STREAM_CONTROL);
+            self.buf.drain(..n);
+            if self.control == Some(false) {
+                self.buf = Vec::new();
+                return false;
             }
         }
-        while let Some((kind, a)) = proto::get_varint(&buf) {
-            let Some((len, b)) = proto::get_varint(&buf[a..]) else {
+        let mut goaway = false;
+        while let Some((kind, a)) = proto::get_varint(&self.buf) {
+            let Some((len, b)) = proto::get_varint(&self.buf[a..]) else {
                 break;
             };
             if kind == FRAME_GOAWAY {
-                tracing::debug!("hysteria2 的服务器发了 GOAWAY，新的请求换连接");
-                goaway.send_replace(true);
+                goaway = true;
             }
             let Ok(len) = usize::try_from(len) else {
-                return;
+                // 放不进内存的帧：不再解析这个流（也不当作控制流被关）
+                self.control = Some(false);
+                self.buf = Vec::new();
+                break;
             };
             let end = a + b;
-            if buf.len() - end >= len {
-                buf.drain(..end + len);
+            if self.buf.len() - end >= len {
+                self.buf.drain(..end + len);
             } else {
                 // 帧的内容还没收全：不用存，记下还要跳过多少
-                skip = len - (buf.len() - end);
-                buf.clear();
+                self.skip = len - (self.buf.len() - end);
+                self.buf.clear();
                 break;
             }
         }
-    }
-    if control == Some(true) {
-        // 控制流是关键流，关了是 HTTP/3 的连接错误（RFC 9114 6.2.1）
-        tracing::debug!("hysteria2 的服务器关了 HTTP/3 控制流，关掉连接");
-        quic.close(VarInt::from_u32(H3_CLOSED_CRITICAL_STREAM), b"");
-    }
-}
-
-/// 端口跳跃：每隔一段时间换一个本地 socket、连到另一个端口（和现在的不同）。
-async fn hop_ports(hop: Hopper, quic: Connection) {
-    let mut current = hop.first;
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(hop.interval) => {}
-            _ = quic.closed() => return,
-        }
-        // 从现在这个以外的端口里挑一个
-        let others: Vec<u16> = hop
-            .ports
-            .iter()
-            .copied()
-            .filter(|&p| p != current)
-            .collect();
-        let port = if others.is_empty() {
-            current
-        } else {
-            others[random_index(others.len())]
-        };
-        let addr = SocketAddr::new(hop.ip, port);
-        let opened = tokio::select! {
-            opened = tokio::time::timeout(HOP_DIAL_TIMEOUT, hop.open(addr)) => opened
-                .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "超时"))),
-            _ = quic.closed() => return,
-        };
-        match opened {
-            Ok(outer) => {
-                tracing::trace!("hysteria2 {} 跳到端口 {port}", hop.tag);
-                hop.socket.hop(outer);
-                current = port;
-            }
-            // 建不了新的就接着用现在的
-            Err(e) => tracing::debug!("hysteria2 {} 端口跳跃建不了外层: {e}", hop.tag),
-        }
-    }
-}
-
-impl Hopper {
-    /// 跳到 `addr` 用的新外层：本机 socket，或者经建连时的 detour 路径开一个新通道。
-    async fn open(&self, addr: SocketAddr) -> io::Result<socket::Outer> {
-        match &self.detour {
-            None => Ok(socket::Outer::Udp(self.dialer.udp(addr).await?)),
-            Some(picked) => {
-                let dns = self
-                    .dns
-                    .upgrade()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "内核在停止"))?;
-                open_outer(picked, addr, &dns, &self.budget).await
-            }
-        }
+        goaway
     }
 }
 
@@ -1349,8 +1295,7 @@ impl Hopper {
 
 /// 一个 TCP 连接：QUIC 的双向流。
 struct TcpStream {
-    send: SendStream,
-    recv: RecvStream,
+    stream: quic_stream::Stream,
     /// 流还在时连接不能关（换了新连接后旧的要等它上面的流都结束）。
     _conn: Arc<Conn>,
     /// 和服务器的回答一起读到的目标数据。
@@ -1376,12 +1321,12 @@ impl AsyncRead for TcpStream {
             out.put_slice(&this.rest.split_to(n));
             return Poll::Ready(Ok(()));
         }
-        let result = Pin::new(&mut this.recv).poll_read(cx, out);
-        // 本地关了写方向：已经到了的照样交出，读到要等了就不再收（STOP_SENDING）、交出 EOF，
-        // 转发的另一个方向随之结束（见 poll_shutdown）
-        if this.closed && result.is_pending() {
+        let result = this.stream.poll_read(cx, out);
+        // 本地关了写方向：已经到了的照样交出（包括已经收到、驱动还没搬过来的），读到要等了就不再收（STOP_SENDING）、
+        // 交出 EOF，转发的另一个方向随之结束（见 poll_shutdown）
+        if this.closed && result.is_pending() && !this.stream.has_unread() {
             this.stopped = true;
-            let _ = this.recv.stop(0u32.into());
+            this.stream.stop(VarInt::from_u32(0));
             return Poll::Ready(Ok(()));
         }
         result
@@ -1389,6 +1334,7 @@ impl AsyncRead for TcpStream {
 }
 
 impl AsyncWrite for TcpStream {
+    /// 返回 `Ok(n)` 时这 n 字节已经交给了连接的发送队列（连接不断就一定发出去）。
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -1401,27 +1347,29 @@ impl AsyncWrite for TcpStream {
                 "已经关了写方向",
             )));
         }
-        Pin::new(&mut self.get_mut().send)
+        self.get_mut()
+            .stream
             .poll_write(cx, buf)
             .map_err(io::Error::from)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        // 写进流就交给 QUIC 发了，没有别的缓冲
-        Poll::Ready(Ok(()))
+    /// 等写过的数据都交给了 QUIC（不等对方确认）。
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.get_mut()
+            .stream
+            .poll_flush(cx)
+            .map_err(io::Error::from)
     }
 
-    /// 不做半关闭，整条流关掉（docs/design/hysteria2.md 第 3 节）：发 FIN；之后读交出已经到了的数据，
+    /// 不做半关闭，整条流关掉（docs/design/hysteria2.md 第 3 节）：写过的数据交完后发 FIN；之后读交出已经到了的数据，
     /// 读到要等时停止接收（STOP_SENDING）、交出 EOF，不等对方。
     /// 协议的参考实现的服务器在任一方向结束时本来就关掉两个方向；只关写方向、一直等下行的话，要等目标先关的连接
     /// （客户端关了、目标还开着 keep-alive）会一直占着连接名额。代价是关了写方向后才回复的服务收不到回复。
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.closed {
-            this.closed = true;
-            // 流已经被对方关了时报错，不用管
-            let _ = this.send.finish();
-        }
+        this.closed = true;
+        // 流已经被对方关了、连接断了时报错，不用管
+        let _ = ready!(this.stream.poll_finish(cx));
         Poll::Ready(Ok(()))
     }
 }
@@ -1438,14 +1386,11 @@ struct UdpSend {
 impl PacketSend for UdpSend {
     fn send_to(&mut self, mut packet: Held, to: &Address) -> io::Result<()> {
         let quic = &self.conn.quic;
-        let max = match quic.max_datagram_size() {
-            Some(n) if n > 0 => n,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "对方不收 QUIC datagram",
-                ));
-            }
+        let Some(max) = quic.max_datagram_size() else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "对方不收 QUIC datagram",
+            ));
         };
         let addr = to.to_string();
         let mut head = UdpHead {
@@ -1455,17 +1400,20 @@ impl PacketSend for UdpSend {
             frags: 1,
             addr: addr.as_bytes(),
         };
-        // 交给 quinn 的 datagram 带着包的 `udp-buffer` 预算，在 quinn 的发送队列里也算数，发出或被挤掉时才还
+        // 交给 QUIC 的 datagram 带着包的 `udp-buffer` 预算，在发送队列里也算数，发出或被挤掉时才还
         let send = |datagram: Bytes| match quic.send_datagram(datagram) {
             Ok(()) => Ok(()),
-            Err(quinn::SendDatagramError::ConnectionLost(e)) => Err(io::Error::new(
+            Err(DatagramError::Lost(e)) => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 format!("hysteria2 的连接断了: {e}"),
             )),
-            Err(e) => Err(io::Error::other(e.to_string())),
+            Err(DatagramError::Full) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "hysteria2 连接的 datagram 发送队列满了",
+            )),
         };
         if head.len() + packet.data().len() <= max {
-            // 头原地加在数据前面（空位够时不挪数据），整个包直接交给 quinn
+            // 头原地加在数据前面（空位够时不挪数据），整个包直接交给 QUIC
             self.buf.clear();
             head.write(&mut self.buf);
             packet.prepend(&self.buf);
@@ -1496,7 +1444,7 @@ impl PacketSend for UdpSend {
     }
 }
 
-/// 整个包交给 quinn（`Bytes` 的底层），预算跟着它。
+/// 整个包交给 QUIC（`Bytes` 的底层），预算跟着它。
 struct HeldBytes(Held);
 
 impl AsRef<[u8]> for HeldBytes {
@@ -1581,35 +1529,31 @@ impl Drop for UdpRecv {
 
 impl Hysteria2 {
     /// 换网、停止：正在建的连接放弃，所有还活着的连接（包括换下来、还有流在用的旧连接）都关掉。
-    /// `stop`：之后也不再建新连接。
-    fn close_all(&self, stop: bool) -> (Vec<Arc<Conn>>, Vec<Endpoint>, Vec<JoinHandle<()>>) {
-        let mut dialing = Vec::new();
-        let mut closing = Vec::new();
-        let conns = {
-            let mut state = self.state.lock().unwrap();
-            state.generation += 1;
-            state.stopped |= stop;
-            // 先拿住现在的（往往是最后一个强引用），再升级其余的
-            let mut conns: Vec<Arc<Conn>> = state.current.take().into_iter().collect();
-            for weak in std::mem::take(&mut state.all) {
-                if let Some(conn) = weak.upgrade()
-                    && !conns.iter().any(|c| Arc::ptr_eq(c, &conn))
-                {
-                    conns.push(conn);
-                }
+    /// `stop`：之后也不再建新连接，返回要等它们退出的驱动任务。
+    fn close_all(&self, stop: bool) -> (Vec<Arc<Conn>>, Vec<JoinHandle<()>>) {
+        let mut state = self.state.lock().unwrap();
+        state.generation += 1;
+        state.stopped |= stop;
+        // 先拿住现在的（往往是最后一个强引用），再升级其余的
+        let mut conns: Vec<Arc<Conn>> = state.current.take().into_iter().collect();
+        for weak in std::mem::take(&mut state.all) {
+            if let Some(conn) = weak.upgrade()
+                && !conns.iter().any(|c| Arc::ptr_eq(c, &conn))
+            {
+                conns.push(conn);
             }
-            // 在锁里发通知：订阅方读到的代次和 State 里的一致
-            self.changed.send_replace(state.generation);
-            for (_, endpoint) in &state.dialing {
-                endpoint.close(VarInt::from_u32(H3_NO_ERROR), b"");
-            }
-            dialing.extend(state.dialing.iter().map(|(_, e)| e.clone()));
-            if stop {
-                closing.append(&mut state.closing);
-            }
-            conns
+        }
+        // 在锁里发通知：订阅方读到的代次和 State 里的一致
+        self.changed.send_replace(state.generation);
+        for (_, quic) in &state.dialing {
+            quic.close(VarInt::from_u32(H3_NO_ERROR));
+        }
+        let drivers = if stop {
+            std::mem::take(&mut state.drivers)
+        } else {
+            Vec::new()
         };
-        (conns, dialing, closing)
+        (conns, drivers)
     }
 }
 
@@ -1627,13 +1571,9 @@ impl Runtime for Hysteria2 {
     }
 
     fn shutdown(&self) -> Vec<JoinHandle<()>> {
-        let (conns, dialing, closing) = self.close_all(true);
-        let mut tasks: Vec<_> = conns.iter().flat_map(|conn| conn.shutdown()).collect();
-        tasks.extend(closing);
-        // 还在握手、认证的：Endpoint 已经关了，等它把关闭发完、放掉 socket
-        for endpoint in dialing {
-            tasks.push(tokio::spawn(wait_idle(endpoint)));
-        }
+        let (conns, mut tasks) = self.close_all(true);
+        // 看守任务；驱动任务在 close_all 里取了（关了以后最多再跑一小会儿把关闭发完）
+        tasks.extend(conns.iter().flat_map(|conn| conn.shutdown()));
         tasks
     }
 }
@@ -1702,5 +1642,64 @@ mod tests {
             r.feed(&head(5, 1), &a, &[7; 3], &budget).unwrap().0.len(),
             3
         );
+    }
+
+    fn datagram(session: u32, packet: u16, frag: u8, frags: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        UdpHead {
+            session,
+            packet,
+            frag,
+            frags,
+            addr: b"1.1.1.1:53",
+        }
+        .write(&mut out);
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn session(budget: &Budget) -> (SessionTx, mpsc::Receiver<Received>) {
+        let (tx, rx) = mpsc::channel(CHANNEL_QUEUE);
+        (
+            SessionTx {
+                queue: tx,
+                budget: budget.clone(),
+                defrag: Reassembly::default(),
+            },
+            rx,
+        )
+    }
+
+    /// 分片乱序、重复到达都能拼对；不认识的会话、已经关了的会话的包丢掉（关了的会话从表里摘掉），
+    /// 关了的会话迟到的包不会交给后来的会话（会话 ID 不重用）。
+    #[test]
+    fn dispatch_datagrams() {
+        let budget = Budget::new(Arc::new(crate::dial::ByteBudget::new(1 << 20)), || {});
+        let mut sessions = HashMap::new();
+        let (tx1, mut rx1) = session(&budget);
+        sessions.insert(1, tx1);
+        // 三片，乱序、有一片重复
+        assert!(dispatch(&mut sessions, &datagram(1, 9, 2, 3, b"ghi")));
+        assert!(dispatch(&mut sessions, &datagram(1, 9, 0, 3, b"abc")));
+        assert!(dispatch(&mut sessions, &datagram(1, 9, 0, 3, b"abc")));
+        assert!(!dispatch(&mut sessions, &datagram(1, 9, 1, 3, b"def")));
+        let got = rx1.try_recv().unwrap();
+        assert_eq!(&got.data[..], b"abcdefghi");
+        assert_eq!(got.from, Address::parse("1.1.1.1:53").unwrap());
+        assert!(rx1.try_recv().is_err());
+        // 不分片的
+        assert!(!dispatch(&mut sessions, &datagram(1, 0, 0, 1, b"x")));
+        assert_eq!(&rx1.try_recv().unwrap().data[..], b"x");
+        // 不认识的会话
+        assert!(!dispatch(&mut sessions, &datagram(7, 0, 0, 1, b"x")));
+        // 会话 1 关了（接收端放掉）：它的包丢掉，会话从表里摘掉；新的会话用新的 ID，迟到的包不会给它
+        drop(rx1);
+        let (tx2, mut rx2) = session(&budget);
+        sessions.insert(2, tx2);
+        assert!(!dispatch(&mut sessions, &datagram(1, 0, 0, 1, b"late")));
+        assert!(!sessions.contains_key(&1));
+        assert!(rx2.try_recv().is_err());
+        // 坏包
+        assert!(!dispatch(&mut sessions, b"\x00\x00"));
     }
 }
