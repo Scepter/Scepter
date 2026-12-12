@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -180,6 +181,32 @@ async fn tcp_upstream_reuses_connection() {
     // 停止：池关掉，之后的查询还能问（用完就关）
     dns.close();
     assert_eq!(resolve_a(&dns, "d.test").await, ip("1.2.3.4"));
+}
+
+/// 名字编码不了（空标签、标签超过 63 字节）的内核查询在碰连接之前就失败：池里的空闲连接不会被借走关掉，
+/// 也不会为它新建连接。入站给的域名只 normalize 过，客户端能反复这样请求。
+#[tokio::test]
+async fn unencodable_name_keeps_pooled_connection() {
+    let up = plain().await;
+    let dns = dns(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'tcp://{}' }}], final: d }}",
+        up.addr
+    ));
+    assert_eq!(resolve_a(&dns, "a.test").await, ip("1.2.3.4"));
+    let server = dns.server("d").unwrap();
+    for bad in ["a..test".to_owned(), format!("{}.test", "x".repeat(64))] {
+        let Err(e) = dns.lookup(&server, &bad).await else {
+            panic!("{bad} 应当失败")
+        };
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bad}");
+    }
+    assert_eq!(resolve_a(&dns, "b.test").await, ip("1.2.3.4"));
+    assert_eq!(
+        up.tcp_connections.load(Ordering::SeqCst),
+        1,
+        "一直用池里的那条"
+    );
+    assert_eq!(up.tcp_queries.lock().unwrap().len(), 2);
 }
 
 /// ECS（docs/design/dns-transport.md 第 7 节）：内核的查询（明文上游也带上 OPT）带上配置的子网；
@@ -642,30 +669,103 @@ async fn malformed_answer_drops_connection() {
     assert_eq!(connections.load(Ordering::SeqCst), 2);
 }
 
-/// 收到半个应答时查询被取消：连接随之关掉，名额还回去，下一个查询另开连接照常回答。
-#[tokio::test]
-async fn cancel_mid_answer() {
-    let (addr, connections) = scripted(|n, q| {
-        let a = framed(&answer(q, false));
-        // 第一条连接只发一半，然后挂着
-        if n == 0 {
-            Some(a[..a.len() / 2].to_vec())
-        } else {
-            Some(a)
+/// TCP 假上游：A 马上回答 1.2.3.4；AAAA 过 `aaaa_delay` 才回答 ::1（TTL 都是 60）。返回地址、
+/// 收到的查询的类型、连接数。
+async fn slow_aaaa(aaaa_delay: Duration) -> (SocketAddr, Arc<Mutex<Vec<u16>>>, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let qtypes = Arc::new(Mutex::new(Vec::new()));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (seen, count) = (qtypes.clone(), connections.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                while let Ok(q) = stream::read_frame(&mut s).await {
+                    seen.lock().unwrap().push(qtype(&q));
+                    let mut a = answer(&q, false);
+                    if qtype(&q) == 28 {
+                        tokio::time::sleep(aaaa_delay).await;
+                        a.truncate(question_end(&q));
+                        a[7] = 1;
+                        a.extend_from_slice(&[0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+                        a.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+                    }
+                    if stream::write_frame(&mut s, &a).await.is_err() {
+                        return;
+                    }
+                }
+            });
         }
-    })
-    .await;
+    });
+    (addr, qtypes, connections)
+}
+
+/// 拨号用不到晚到的那一族、把 `Late` 丢掉时，查询照样查完：结果进缓存，连接还回池里。
+/// 不然它跟着最后一个等待者一起被取消，AAAA 永远进不了缓存，之后每次拨号都要再等它 50ms、再拆一条连接。
+#[tokio::test]
+async fn abandoned_late_family_finishes() {
+    let (addr, qtypes, connections) = slow_aaaa(Duration::from_millis(300)).await;
+    let dns = dns(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'tcp://{addr}' }}], final: d }}"
+    ));
+    let server = dns.server("d").unwrap();
+    let (resolved, late) = dns.lookup(&server, "a.test").await.unwrap();
+    assert_eq!(resolved.ips, ip("1.2.3.4"));
+    assert!(late.is_some(), "AAAA 还没回来");
+    drop(late);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let (resolved, late) = dns.lookup(&server, "a.test").await.unwrap();
+    assert!(late.is_none(), "两种都在缓存里");
+    assert_eq!(resolved.ips, [ip("1.2.3.4"), ip("::1")].concat());
+    assert_eq!(*qtypes.lock().unwrap(), [1, 28], "AAAA 只问了一次");
+    // 两条连接都还回了池里
+    assert_eq!(resolve_a(&dns, "b.test").await, ip("1.2.3.4"));
+    assert_eq!(resolve_a(&dns, "c.test").await, ip("1.2.3.4"));
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+}
+
+/// 等待的人在收到半个应答时走了：查询照样收完，结果进缓存，连接还回池里，下一个查询接着用它；
+/// 它占着的全局名额（`dns-inflight: 1`）也在查完时还回去。
+#[tokio::test]
+async fn waiter_leaves_mid_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let count = connections.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                // 每个应答先发一半，过 300ms 再发另一半
+                while let Ok(q) = stream::read_frame(&mut s).await {
+                    let a = framed(&answer(&q, false));
+                    let (head, tail) = a.split_at(a.len() / 2);
+                    s.write_all(head).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    s.write_all(tail).await.unwrap();
+                }
+            });
+        }
+    });
     let dns = dns(&format!(
         "dns: {{ servers: [{{ tag: d, address: 'tcp://{addr}' }}], final: d }}\nlimits: {{ dns-inflight: 1 }}"
     ));
-    let cancelled = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        resolve_a(&dns, "a.test"),
-    )
-    .await;
-    assert!(cancelled.is_err());
+    let left = tokio::time::timeout(Duration::from_millis(100), resolve_a(&dns, "a.test")).await;
+    assert!(left.is_err());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let started = std::time::Instant::now();
+    assert_eq!(resolve_a(&dns, "a.test").await, ip("1.2.3.4"));
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "查完写进了缓存"
+    );
     assert_eq!(resolve_a(&dns, "b.test").await, ip("1.2.3.4"));
-    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    assert_eq!(connections.load(Ordering::SeqCst), 1, "连接还回了池里");
 }
 
 /// 换网：旧网上没回答的查询马上放弃，让出全局名额（`dns-inflight: 1`），新网上的查询不用等它超时。

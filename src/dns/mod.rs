@@ -34,7 +34,6 @@ mod udp;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -50,7 +49,7 @@ use self::cache::Cache;
 use self::endpoint::{Endpoint, Scheme};
 use self::fakeip::FakeIp;
 pub use self::fakeip::Lease;
-use self::flight::Flights;
+use self::flight::{Drivers, Flights};
 pub use self::message::RecordType;
 use self::message::{ClientSubnet, Edns, Question, Rcode};
 use self::pool::Slot;
@@ -73,6 +72,9 @@ pub const LATE_FAMILY_WAIT: Duration = Duration::from_millis(50);
 /// 一个查询从排队到收到应答最多多久。名额满了排队的时间也算在里面，
 /// 否则上游一直不回时，排在后面的查询会一直挂着。
 const QUERY_TIMEOUT: Duration = udp::MAX_TIME.saturating_add(Duration::from_secs(1));
+/// 推动在途查询的任务（[`flight::Drivers`]）最多是 `dns-inflight` 的几倍：在问的最多 `dns-inflight` 个，
+/// 排队等名额的也要有任务推动，突发时（打开一个网页）在途的查询比它多。
+const DRIVERS_PER_INFLIGHT: usize = 4;
 /// 交给 UDP 客户端的应答最长多少字节：IPv4 的 UDP 最多 65507 字节，SOCKS 的 UDP 头还要占地方
 /// （docs/design/dns-transport.md 3.2）。
 const MAX_UDP_ANSWER: usize = 65000;
@@ -145,6 +147,8 @@ pub enum Via {
 /// 一台 DNS 服务器：上游，或者 fake-ip。
 pub struct Server {
     pub tag: String,
+    /// 在配置里的序号：缓存、合并查询的 key 用它，不用每次复制 tag。
+    id: usize,
     kind: Kind,
     /// 查询带上的客户端子网（ECS）。
     ecs: Option<ClientSubnet>,
@@ -178,6 +182,7 @@ impl fmt::Debug for Server {
 
 impl Server {
     fn new(
+        id: usize,
         config: &DnsServerConfig,
         limits: &LimitsConfig,
         dialer: &Dialer,
@@ -199,6 +204,7 @@ impl Server {
             }
             return Ok(Server {
                 tag: tag.clone(),
+                id,
                 kind: Kind::Fake(Arc::new(fake)),
                 ecs: None,
                 detour: None,
@@ -222,6 +228,7 @@ impl Server {
             .with_context(|| format!("DNS 服务器 {tag}：client-subnet"))?;
         Ok(Server {
             tag: tag.clone(),
+            id,
             kind,
             ecs,
             detour: config.detour.clone().map(|d| (d, OnceLock::new())),
@@ -285,8 +292,9 @@ impl Server {
     }
 }
 
-/// 构造发给上游的报文（拿到全局名额以后才调用），见 [`Upstream::send`]。
-type Request<'a> = Box<dyn FnOnce() -> io::Result<Vec<u8>> + Send + 'a>;
+/// 构造发给上游的报文（拿到全局名额以后才调用），见 [`Upstream::send`]。不会失败：
+/// 会失败的（内核查询的名字编码）在进传输层之前就做完了。
+type Request<'a> = Box<dyn FnOnce() -> Vec<u8> + Send + 'a>;
 /// 检查、解析应答，结果由调用方带出来，见 [`Upstream::send`]。
 type Parse<'a> = &'a (dyn Fn(&[u8]) -> io::Result<()> + Sync);
 
@@ -430,12 +438,14 @@ pub enum Reversed {
 struct Upstream {
     cache: Cache,
     /// 在途的查询，相同的（服务器, 域名, 类型）合并成一个，见 [`flight`]。
-    flights: Arc<Flights<FlightKey, FlightResult>>,
+    flights: Arc<Flights<cache::Key, FlightResult>>,
     /// 发给上游、还在等应答的查询的名额，见 [`LimitsConfig::dns_inflight`]。
     inflight: Semaphore,
     inflight_limit: usize,
     /// ECH 配置（HTTPS 记录）的缓存和在途合并，见 [`Dns::lookup_ech`]。
     ech: ech::EchCache,
+    /// 推动在途查询的任务，A/AAAA 和 ECH 共用：等待者全走了也把查询查完、写进缓存（见 [`flight`]）。
+    drivers: Drivers,
     /// DNS 自己（[`Dns::bind`] 时设上）：经过 detour 的节点拨号要 `&Dns`，而发查询的 future 要能放进合并查询（`'static`）。
     this: OnceLock<Weak<Dns>>,
     /// 经过 detour 的报文通道发包用的 `limits.udp-buffer` 预算（[`Dns::bind_budget`]）。
@@ -458,11 +468,11 @@ impl Dns {
     ) -> anyhow::Result<Self> {
         let mut servers = HashMap::new();
         let mut fake = None;
-        for c in &config.servers {
+        for (id, c) in config.servers.iter().enumerate() {
             if c.tag == POLICY {
                 bail!("DNS 服务器不能叫 `{POLICY}`，这个名字留给直连出站的 resolve.server");
             }
-            let server = Arc::new(Server::new(c, limits, dialer)?);
+            let server = Arc::new(Server::new(id, c, limits, dialer)?);
             if let Some(pool) = server.fake() {
                 // 映射表全内核一份：两个池的话，连接反查时还得猜是哪个
                 if fake.replace(pool.clone()).is_some() {
@@ -500,6 +510,12 @@ impl Dns {
                 inflight: Semaphore::new(limits.dns_inflight),
                 inflight_limit: limits.dns_inflight,
                 ech: ech::EchCache::default(),
+                drivers: Drivers::new(
+                    limits
+                        .dns_inflight
+                        .saturating_mul(DRIVERS_PER_INFLIGHT)
+                        .min(Semaphore::MAX_PERMITS),
+                ),
                 this: OnceLock::new(),
                 budget: OnceLock::new(),
             }),
@@ -523,7 +539,7 @@ impl Dns {
         if let Some(reverse) = &self.reverse {
             reverse.network_changed();
         }
-        self.upstream.cache.network_changed();
+        self.upstream.cache.network_changed(false);
         self.upstream.flights.clear();
         self.upstream.ech.network_changed();
     }
@@ -578,8 +594,10 @@ impl Dns {
         let _ = self.upstream.budget.set(budget);
     }
 
-    /// 实例停止：关掉上游的连接（[`Tunnel`](crate::tunnel::Tunnel) 可能还被 `Control` 拿着，不能等它被 drop）。
+    /// 实例停止：关掉上游的连接，取消推动查询的任务（[`Tunnel`](crate::tunnel::Tunnel) 可能还被 `Control` 拿着，
+    /// 不能等它被 drop）。
     pub fn close(&self) {
+        self.upstream.drivers.close();
         for server in self.servers.values() {
             server.close();
         }
@@ -673,7 +691,11 @@ impl Dns {
     /// `via`：查询从哪种连接来。TCP 来的问 `udp://` 上游也用 TCP；UDP 来的，应答太大或者被截断时
     /// 本地回一个只有问题的 TC 应答（docs/design/dns-transport.md 3.2）。
     pub async fn exchange(&self, request: &[u8], inbound: &str, via: Via) -> io::Result<Vec<u8>> {
-        let question = message::decode_query(request)?;
+        let question = match message::decode_query(request) {
+            Ok(question) => question,
+            // 头部读得出、问题不是正好一个的：本地回 FORMERR，不让客户端干等到超时
+            Err(e) => return message::format_error(request).ok_or(e),
+        };
         let domain = question.domain();
         let query = Query {
             domain: &domain,
@@ -713,17 +735,21 @@ impl Dns {
             _ => message::client_subnet_of(request),
         };
         // 签过名的（SIG(0) 连头部一起签）不换 ID
-        let signed = message::signed(request);
+        let id = if message::signed(request) {
+            None
+        } else {
+            Some(random_id()?)
+        };
         let build = || {
             let mut forwarded = match (ecs, added) {
                 (Some(ecs), Some(_)) => message::with_client_subnet(request, ecs, limit)
                     .expect("同一个查询，结果和上面一样"),
                 _ => request.to_vec(),
             };
-            if !signed {
-                message::set_id(&mut forwarded, random_id());
+            if let Some(id) = id {
+                message::set_id(&mut forwarded, id);
             }
-            Ok(forwarded)
+            forwarded
         };
         let mut response = self
             .upstream
@@ -739,7 +765,7 @@ impl Dns {
             &mut response,
             message::id(request).expect("decode_query 检查过长度"),
         );
-        // 我们加的 ECS（和 OPT）去掉，客户端看到的和它问的一样；去不掉的不能交出去（会把配置的子网告诉客户端）
+        // 我们加的 ECS（和 OPT）去掉，客户端看到的和它问的一样；回显的子网去不掉的不能交出去（会把配置的子网告诉客户端）
         // 加过 ECS 的截断应答：不管客户端从哪来都换成本地重建的（它后面可能是半条记录，去不掉回显的子网；
         // 截断的应答本来也没有能用的答案）
         if added.is_some()
@@ -779,11 +805,9 @@ impl Dns {
         if self.fake.is_none() && self.reverse.is_none() {
             return true;
         }
-        let Some(rtype) = question.record_type() else {
-            return true;
-        };
-        // 错误码、截断的应答不记，原样交给客户端
-        let Ok(answer) = message::decode_response(response, domain, rtype) else {
+        // 问的不是 A、AAAA 的，错误码、截断的应答，不记，原样交给客户端。按查询里线格式的名字比对：
+        // 文本的 `domain` 把不可见的字节写成了 `\DDD`，拿它去比，这类名字永远对不上，假 IP 的检查就被跳过了
+        let Ok(answer) = message::decode_answer(response, question) else {
             return true;
         };
         if let Some(fake) = &self.fake
@@ -828,7 +852,7 @@ impl Dns {
         for result in [v4, v6].into_iter().flatten() {
             match result {
                 Ok(found) => {
-                    for ip in found {
+                    for &ip in found.iter() {
                         add(&mut ips, &[], ip);
                     }
                 }
@@ -855,8 +879,8 @@ impl Dns {
 
     /// 直接问指定的服务器，不查分流表。给拨号用：A 和 AAAA 同时查，
     /// 一种先查到 IP 时，另一种最多再等 [`LATE_FAMILY_WAIT`]，不让不响应的那种拖住连接。
-    /// 没等到的那种交回给调用方（[`Late`]），拨号时接着等，查到了就加进正在进行的竞速。
-    /// `domain` 已经 normalize。
+    /// 没等到的那种交回给调用方（[`Late`]），拨号时接着等，查到了就加进正在进行的竞速；用不到就丢掉，
+    /// 查询照样查完、写进缓存。`domain` 已经 normalize。
     pub async fn lookup(
         &self,
         server: &Arc<Server>,
@@ -889,14 +913,14 @@ impl Dns {
             wire.push(proto.len().min(255) as u8);
             wire.extend(proto.as_bytes().iter().take(255));
         }
-        let key: ech::Key = (server.tag.as_str().into(), name.into(), port, wire.into());
+        let key: ech::Key = (server.id, name.into(), port, wire.into());
         if let Some(value) = upstream.ech.get(&key) {
             return Ok(value);
         }
         let (owner, server, query) = (upstream.clone(), server.clone(), key.clone());
         let quiet = is_quiet();
-        let shared = upstream.ech.flights.join(key, move || {
-            // 合并的查询由哪个等待者轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
+        let shared = upstream.ech.flights.join(key, &upstream.drivers, move || {
+            // 合并的查询由哪个等待者、或者推动它的任务轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
             Box::pin(QUIET.scope(quiet, async move {
                 owner
                     .ask_ech(&server, query)
@@ -915,10 +939,15 @@ impl Dns {
     }
 }
 
-/// 合并查询的 key：服务器、域名（已经 normalize）、记录类型。
-type FlightKey = (Arc<str>, Arc<str>, RecordType);
-/// 合并的查询给每个等待者一份结果。`io::Error` 不能复制，只带着种类和消息。
-type FlightResult = Result<Vec<IpAddr>, (io::ErrorKind, String)>;
+impl Drop for Dns {
+    /// 没有经过 [`close`](Self::close) 就丢掉了（实例直接被 drop）：推动查询的任务也不再留着。
+    fn drop(&mut self) {
+        self.upstream.drivers.close();
+    }
+}
+
+/// 合并的查询给每个等待者一份结果（地址只复制引用计数）。`io::Error` 不能复制，只带着种类和消息。
+type FlightResult = Result<Arc<[IpAddr]>, (io::ErrorKind, String)>;
 
 impl Upstream {
     /// 查一种记录：先看缓存，没有的话和同时在查同一个的合并（[`flight`]），只发一个查询。
@@ -928,17 +957,17 @@ impl Upstream {
         domain: &Arc<str>,
         rtype: RecordType,
     ) -> Pending {
-        if let Some(ips) = self.cache.get(&server.tag, domain, rtype) {
+        let key = (server.id, domain.clone(), rtype);
+        if let Some(ips) = self.cache.get(&key) {
             return Box::pin(std::future::ready(Ok(ips)));
         }
-        let key = (server.tag.as_str().into(), domain.clone(), rtype);
-        let (upstream, server, name) = (self.clone(), server.clone(), domain.clone());
+        let (upstream, server, query) = (self.clone(), server.clone(), key.clone());
         let quiet = is_quiet();
-        let shared = self.flights.join(key, move || {
-            // 合并的查询由哪个等待者轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
+        let shared = self.flights.join(key, &self.drivers, move || {
+            // 合并的查询由哪个等待者、或者推动它的任务轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
             Box::pin(QUIET.scope(quiet, async move {
                 upstream
-                    .ask(&server, &name, rtype)
+                    .ask(&server, query)
                     .await
                     .map_err(|e| (e.kind(), e.to_string()))
             }))
@@ -955,23 +984,24 @@ impl Upstream {
     /// AAAA 里的 IPv4 映射地址（`::ffff:a.b.c.d`）在这里就去掉，缓存、合并的查询、"先查到的那种"的判断
     /// （[`both`]）看到的都是去掉以后的：否则只有映射地址的 AAAA 先回来时会被当成"已经有地址"，
     /// 有效的 A 反而不等了。只影响内核自己的解析（路由、拨号），转发给客户端的应答原样不动。
-    async fn ask(&self, server: &Server, domain: &str, rtype: RecordType) -> IpResult {
+    async fn ask(&self, server: &Server, key: cache::Key) -> IpResult {
         // 合并前看过缓存，这期间别的查询可能刚写进去
-        if let Some(ips) = self.cache.get(&server.tag, domain, rtype) {
+        if let Some(ips) = self.cache.get(&key) {
             return Ok(ips);
         }
+        let (domain, rtype) = (&*key.1, key.2);
         // 旧网络上的应答最后才回来时，不能盖掉新网络刚查到的（见 Cache::network）
         let network = self.cache.network();
         let ecs = server.ecs.as_ref();
-        let request = || {
-            message::encode_question(
-                random_id(),
-                domain,
-                rtype.code(),
-                server.edns(Edns::None),
-                ecs,
-            )
-        };
+        // 先编码（几十字节）：名字编码不了时还没碰连接就失败，不会把借来的连接关掉
+        let wire = message::encode_question(
+            random_id()?,
+            domain,
+            rtype.code(),
+            server.edns(Edns::None),
+            ecs,
+        )?;
+        let request = move || wire;
         let mut answer = self
             .send(server, request, Via::Udp, false, |response| {
                 if let Some(ecs) = ecs {
@@ -981,11 +1011,12 @@ impl Upstream {
             })
             .await?;
         answer.ips.retain(|ip| !is_mapped(ip));
+        let ips: Arc<[IpAddr]> = answer.ips.into();
         if let Some(ttl) = answer.ttl {
-            self.cache
-                .insert(&server.tag, domain, rtype, answer.ips.clone(), ttl, network);
+            let ttl = Duration::from_secs(ttl.into());
+            self.cache.insert([(key, ips.clone())], ttl, network);
         }
-        Ok(answer.ips)
+        Ok(ips)
     }
 
     /// 真的问上游要 HTTPS 记录，查到了（或者确定没有）写进缓存。
@@ -1009,8 +1040,9 @@ impl Upstream {
             rest = &tail[len..];
         }
         let ecs = server.ecs.as_ref();
-        let request =
-            || message::encode_https_query(random_id(), name, server.edns(Edns::Plain), ecs);
+        // 同 ask：先编码，名字不对时不碰连接
+        let wire = message::encode_https_query(random_id()?, name, server.edns(Edns::Plain), ecs)?;
+        let request = move || wire;
         let answer = self
             .send(server, request, Via::Udp, false, |response| {
                 if let Some(ecs) = ecs {
@@ -1032,7 +1064,8 @@ impl Upstream {
         Ok(value)
     }
 
-    /// 把查询发给上游，`request` 在拿到全局名额以后才构造（排队的查询不多拿一份报文）。整个过程一个总时限
+    /// 把查询发给上游，`request` 在拿到全局名额以后才构造（排队的客户端查询不多拿一份报文；内核自己的查询
+    /// 只有几十字节，调用前就编码好了）。整个过程一个总时限
     /// （[`QUERY_TIMEOUT`]），排队、拨号、截断后的 TCP 重查、旧连接坏了换新连接都在里面。
     ///
     /// 顺序（docs/design/dns-detour.md 第 4 节）：先等这台上游的连接名额，再**准备路径**（借空闲连接或者拨号；
@@ -1046,7 +1079,7 @@ impl Upstream {
     async fn send<T: Send>(
         &self,
         server: &Server,
-        request: impl FnOnce() -> io::Result<Vec<u8>> + Send,
+        request: impl FnOnce() -> Vec<u8> + Send,
         via: Via,
         accept_truncated: bool,
         parse: impl Fn(&[u8]) -> io::Result<T> + Sync,
@@ -1120,7 +1153,7 @@ impl Upstream {
     ) -> io::Result<()> {
         let generation = tcp.generation();
         let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
-        let request = request()?;
+        let request = request();
         match udp::exchange(dialer, addr, &request, accept_truncated, parse).await? {
             Some(answer) => Ok(answer),
             None => {
@@ -1162,7 +1195,7 @@ impl Upstream {
             let packet = stream::connect_node_packet(picked, addr, &target, dns, budget).await?;
             let request = {
                 let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
-                let request = request()?;
+                let request = request();
                 let answer =
                     udp::exchange_packet(packet, addr, &request, accept_truncated, budget, parse)
                         .await?;
@@ -1211,7 +1244,7 @@ impl Upstream {
                     };
                     let _permit = self.inflight.acquire().await.expect("信号量不会关闭");
                     if request.is_none() {
-                        request = Some(build.take().expect("只构造一次")()?);
+                        request = Some(build.take().expect("只构造一次")());
                     }
                     let wire = request.as_deref().expect("刚构造过");
                     match upstream.exchange_on(slot, route, stream, wire, parse).await {
@@ -1240,11 +1273,12 @@ impl Upstream {
     }
 }
 
-/// 一种记录（A 或 AAAA）的查询结果。为空表示没有这种记录。
-type IpResult = io::Result<Vec<IpAddr>>;
+/// 一种记录（A 或 AAAA）的查询结果。为空表示没有这种记录。缓存、合并的查询里的同一份，只复制引用计数。
+type IpResult = io::Result<Arc<[IpAddr]>>;
 
 /// 拨号时没等到的那种记录，还在查。查到的 IP 已经去掉了和先到的重复的；查询失败时是空的。
-/// 有总时限（[`QUERY_TIMEOUT`]），不会一直等下去。
+/// 有总时限（[`QUERY_TIMEOUT`]），不会一直等下去。丢掉它不会取消查询：查询由任务推动着查完，
+/// 结果照样进缓存、借来的连接照样还回池里（任务满了时例外，见 [`flight`]）。
 pub type Late = Pin<Box<dyn Future<Output = Vec<IpAddr>> + Send>>;
 
 /// 合起 A、AAAA 的结果：有一种成功就行，都失败时返回 A 的错误。
@@ -1259,7 +1293,7 @@ fn resolved(
     for result in [v4, v6] {
         match result {
             Ok(found) => {
-                for ip in found {
+                for &ip in found.iter() {
                     add(&mut ips, &[], ip);
                 }
             }
@@ -1287,7 +1321,7 @@ fn late_ips(pending: Pending, known: Vec<IpAddr>, domain: Arc<str>) -> Late {
         match pending.await {
             Ok(found) => {
                 let mut ips = Vec::new();
-                for ip in found {
+                for &ip in found.iter() {
                     add(&mut ips, &known, ip);
                 }
                 tracing::debug!("{domain} 晚到的结果 {ips:?}");
@@ -1345,7 +1379,7 @@ where
     match first {
         Ok(ips) if !ips.is_empty() => match timeout(wait, &mut other).await {
             Ok(result) => (result, None),
-            Err(_) => (Ok(Vec::new()), Some(other)),
+            Err(_) => (Ok(Arc::from([])), Some(other)),
         },
         _ => (other.await, None),
     }
@@ -1372,35 +1406,8 @@ fn upstream(
 ) -> anyhow::Result<Kind> {
     let addr = endpoint.addr;
     let stream = |protocol| stream::Upstream::new(addr, dialer.clone(), protocol);
-    if config.is_some() && !endpoint.scheme.encrypted() {
-        bail!("只有 tls://、https:// 能写 tls");
-    }
-    let default = TlsConfig::default();
-    let scheme = match endpoint.scheme {
-        Scheme::Https => "https",
-        _ => "tls",
-    };
-    // 明文的上游不会走到用 trust 的分支，按 tls:// 检查默认设置也不会出错
-    let settings = tls_config::settings(config.unwrap_or(&default), Scene::Dns { scheme })
-        .context("tls")?
-        .expect("加密 DNS 的 TLS 不能关");
-    // 不写 server-name 时按 IP 校验证书、不发 SNI
-    let name = match settings.server_name {
-        Some(name) => name.to_owned(),
-        None => addr.ip().to_string(),
-    };
-    let trust = settings.trust;
-    let connector = |alpn: &str, http1_only| {
-        tls::Connector::new(
-            trust,
-            &name,
-            &[alpn.to_owned()],
-            http1_only,
-            tls::Fingerprint::Default,
-        )
-        .context("tls")
-    };
-    Ok(match endpoint.scheme {
+    let kind = match endpoint.scheme {
+        Scheme::Udp | Scheme::Tcp if config.is_some() => bail!("只有 tls://、https:// 能写 tls"),
         Scheme::Udp => Kind::Udp {
             addr,
             dialer: dialer.clone(),
@@ -1410,34 +1417,55 @@ fn upstream(
             upstream: stream(stream::Protocol::Tcp),
             encrypted: false,
         },
-        // RFC 7858 3.2 没有规定 ALPN，"dot" 是 IANA 登记的；服务器不选也行
-        Scheme::Tls => Kind::Stream {
-            upstream: stream(stream::Protocol::Tls(connector("dot", false)?)),
+        Scheme::Tls | Scheme::Https => Kind::Stream {
+            upstream: stream(encrypted(endpoint, config)?),
             encrypted: true,
         },
-        Scheme::Https => {
-            // Host 头：和 SNI 同一个名字（IPv6 加方括号），端口不是 443 时带上
-            let name = name.trim_end_matches('.');
-            let mut host = match name.parse::<IpAddr>() {
-                Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
-                _ => name.to_owned(),
-            };
-            if addr.port() != 443 {
-                host = format!("{host}:{}", addr.port());
-            }
-            let target = https::Target {
-                host,
-                path: endpoint.path.clone(),
-            };
-            Kind::Stream {
-                upstream: stream(stream::Protocol::Https(
-                    connector("http/1.1", true)?,
-                    target,
-                )),
-                encrypted: true,
-            }
-        }
-    })
+    };
+    Ok(kind)
+}
+
+/// `tls://`、`https://` 的协议：按 `tls` 设置（没写用默认的）建 TLS 连接器，DoH 再加上 Host 头和路径。
+fn encrypted(endpoint: &Endpoint, config: Option<&TlsConfig>) -> anyhow::Result<stream::Protocol> {
+    let addr = endpoint.addr;
+    let https = endpoint.scheme == Scheme::Https;
+    let default = TlsConfig::default();
+    let scheme = if https { "https" } else { "tls" };
+    let settings = tls_config::settings(config.unwrap_or(&default), Scene::Dns { scheme })
+        .context("tls")?
+        .expect("加密 DNS 的 TLS 不能关");
+    // 不写 server-name 时按 IP 校验证书、不发 SNI
+    let name = match settings.server_name {
+        Some(name) => name.to_owned(),
+        None => addr.ip().to_string(),
+    };
+    // RFC 7858 3.2 没有规定 ALPN，"dot" 是 IANA 登记的，服务器不选也行；DoH 只用 HTTP/1.1
+    let alpn = if https { "http/1.1" } else { "dot" };
+    let connector = tls::Connector::new(
+        settings.trust,
+        &name,
+        &[alpn.to_owned()],
+        https,
+        tls::Fingerprint::Default,
+    )
+    .context("tls")?;
+    if !https {
+        return Ok(stream::Protocol::Tls(connector));
+    }
+    // Host 头：和 SNI 同一个名字（IPv6 加方括号），端口不是 443 时带上
+    let name = name.trim_end_matches('.');
+    let mut host = match name.parse::<IpAddr>() {
+        Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
+        _ => name.to_owned(),
+    };
+    if addr.port() != 443 {
+        host = format!("{host}:{}", addr.port());
+    }
+    let target = https::Target {
+        host,
+        path: endpoint.path.clone(),
+    };
+    Ok(stream::Protocol::Https(connector, target))
 }
 
 fn find(servers: &HashMap<String, Arc<Server>>, tag: &str) -> anyhow::Result<Arc<Server>> {
@@ -1498,14 +1526,10 @@ fn warn_hints(rules: &[Rule]) {
     }
 }
 
-/// 查询 ID 要难猜，否则别人容易伪造应答。
-fn random_id() -> u16 {
-    random_u64() as u16
-}
-
-/// RandomState 每次创建都会换一组种子，够用了，省得为此引入 rand。
-fn random_u64() -> u64 {
-    RandomState::new().hash_one(())
+/// 查询 ID 要难猜，否则别人容易伪造应答：用系统的随机数。
+fn random_id() -> io::Result<u16> {
+    let n = getrandom::u32().map_err(|e| io::Error::other(format!("系统随机数不可用: {e}")))?;
+    Ok(n as u16)
 }
 
 #[cfg(test)]
@@ -1788,11 +1812,74 @@ dns:
         );
     }
 
+    /// 头部读得出、问题部分不是正好一个能读的问题的查询：本地回 FORMERR（只有头部），不让客户端干等到超时。
+    /// 读不出头部的、应答报文不回答。
+    #[tokio::test]
+    async fn malformed_question_formerr() {
+        let dns = try_dns(FAKE).unwrap();
+        let query = message::encode_query(0x1234, "a.lan", RecordType::A).unwrap();
+        let mut none = query[..12].to_vec();
+        none[5] = 0;
+        let mut two = query.clone();
+        two[5] = 2;
+        let cut = query[..query.len() - 2].to_vec();
+        // 只带 COOKIE 的探测（RFC 7873 5.4）：没有问题，有 OPT
+        let mut cookie = none.clone();
+        cookie[11] = 1;
+        cookie.extend_from_slice(&[
+            0, 0, 41, 4, 0xd0, 0, 0, 0, 0, 0, 12, 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8,
+        ]);
+        for request in [none, two, cut, cookie] {
+            let answer = dns.exchange(&request, "tun-in", Via::Udp).await.unwrap();
+            assert_eq!(
+                answer,
+                [0x12, 0x34, 0x81, 0x81, 0, 0, 0, 0, 0, 0, 0, 0],
+                "QR RD RA，FORMERR，没有别的部分"
+            );
+        }
+        let mut response = query.clone();
+        response[2] |= 0x80;
+        assert!(dns.exchange(&response, "tun-in", Via::Udp).await.is_err());
+        assert!(
+            dns.exchange(&query[..11], "tun-in", Via::Udp)
+                .await
+                .is_err()
+        );
+    }
+
+    /// 上游给客户端的应答里有落在 fake-ip 地址池里的地址：回答 SERVFAIL，不交出去。名字里有要写成 `\DDD` 的字节
+    /// （这里是空格）时也一样：按查询里线格式的名字比对应答，不经过文本。
+    #[tokio::test]
+    async fn upstream_answer_in_fake_pool() {
+        // UDP 上游：什么都回答一条 A 198.18.0.5
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+                let mut answer = buf[..n].to_vec();
+                answer[2] |= 0x80;
+                answer[7] = 1;
+                answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 18, 0, 5]);
+                socket.send_to(&answer, from).await.unwrap();
+            }
+        });
+        let dns =
+            try_dns(&FAKE.replace("udp://127.0.0.1:9", &format!("udp://{upstream}"))).unwrap();
+        for name in ["a.lan", "a b.lan", "\\.lan"] {
+            let query = message::encode_query(0x4242, name, RecordType::A).unwrap();
+            let answer = dns.exchange(&query, "tun-in", Via::Udp).await.unwrap();
+            assert_eq!(answer[3] & 0x0f, Rcode::ServFail as u8, "{name}");
+            assert_eq!(answer[7], 0, "{name}：没有回答记录");
+        }
+    }
+
     /// 一种先查到 IP 时，另一种最多再等 LATE_FAMILY_WAIT；先回来的是空结果时照常等。
     #[tokio::test(start_paused = true)]
     async fn late_family() {
         fn after(ms: u64, ips: &[&str]) -> Pending {
-            let ips: Vec<IpAddr> = ips.iter().map(|ip| ip.parse().unwrap()).collect();
+            let ips: Arc<[IpAddr]> = ips.iter().map(|ip| ip.parse().unwrap()).collect();
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 Ok(ips)

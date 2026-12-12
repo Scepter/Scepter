@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 /// 链表里"没有"的下标。
@@ -185,7 +185,7 @@ impl FakeIp {
             })
         };
         // 起始代数只取 32 位：之后每回收一次加一，永远加不到 u64 的上限，不会绕回去
-        let start = super::random_u64() >> 32;
+        let start = u64::from(getrandom::u32().context("fake-ip 的起始代数要用系统随机数")?);
         Ok(FakeIp {
             v4: range(v4),
             v6: range(v6),

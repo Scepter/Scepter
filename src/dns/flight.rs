@@ -2,11 +2,14 @@
 //! 不再各发一个、各占一个上游名额。很多连接同时访问同一个新域名时（打开一个网页），上游只收到一个查询。
 //!
 //! 约定：
-//! - 在途的查询由等待者轮询（[`Shared`]），没有后台任务。任何一个等待者取消都不影响别人：
-//!   只要还有人在等，查询就继续；所有人都走了，查询（连同它的上游名额）跟着 drop。
-//! - 表里只记弱引用，没人等的查询不会被表留住。它的表项在下一次同一个 key 加入时替换掉，
+//! - 在途的查询是一个共享的 future（[`Shared`]），等待者都轮询它；另外还有一个任务一起等（[`Drivers`]），
+//!   等待者全走了也照样查完：结果写进缓存，借来的连接还回池里。拨号用不到的另一族地址（`Late`）就是这样被丢掉的，
+//!   要是查询跟着它取消，结果永远进不了缓存，每次拨号都要再等它、再拆一条连接。
+//! - 这样的任务有上限，满了的查询不起任务，退回由等待者推动：所有人都走了，查询（连同它的上游名额）跟着 drop。
+//!   实例停止时（[`Drivers::close`]）任务全部取消。
+//! - 表里只记弱引用，没人拿着的查询不会被表留住。它的表项在下一次同一个 key 加入时替换掉，
 //!   表变大时顺带清一遍，不会一直攒着。
-//! - 查询自己带着时限，后来加入的不会把它延长。
+//! - 查询自己带着时限，后来加入的不会把它延长，任务也就不会一直留着。
 //! - 查完后由查询自己把表项删掉（只删自己那一代，不会删掉之后新建的）。
 
 use std::collections::HashMap;
@@ -17,6 +20,8 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::FutureExt;
 use futures_util::future::{Shared, WeakShared};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 pub type Boxed<V> = Pin<Box<dyn Future<Output = V> + Send>>;
 
@@ -46,8 +51,13 @@ where
     K: Eq + Hash + Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    /// 等 `key` 的结果：已经有在途的就一起等它，否则用 `query` 新建一个。
-    pub fn join(self: &Arc<Self>, key: K, query: impl FnOnce() -> Boxed<V>) -> Shared<Boxed<V>> {
+    /// 等 `key` 的结果：已经有在途的就一起等它，否则用 `query` 新建一个，交给 `drivers` 推动。
+    pub fn join(
+        self: &Arc<Self>,
+        key: K,
+        drivers: &Drivers,
+        query: impl FnOnce() -> Boxed<V>,
+    ) -> Shared<Boxed<V>> {
         let mut inner = self.inner.lock().unwrap();
         if let Some(shared) = inner.flights.get(&key).and_then(|(_, weak)| weak.upgrade()) {
             return shared;
@@ -62,13 +72,15 @@ where
         }) as Boxed<V>)
             .shared();
         let weak = shared.downgrade().expect("刚建的还没完成");
-        // 没人等了的查询留下的表项：每建 64 个查询清一遍，平摊下来每次很便宜
+        // 没人拿着了的查询留下的表项：每建 64 个查询清一遍，平摊下来每次很便宜
         if id % 64 == 63 {
             inner
                 .flights
                 .retain(|_, (_, weak)| weak.upgrade().is_some());
         }
         inner.flights.insert(key, (id, weak));
+        drop(inner);
+        drivers.drive(shared.clone());
         shared
     }
 
@@ -96,6 +108,54 @@ where
     }
 }
 
+/// 推动在途查询的任务（见模块文档）。A/AAAA 和 ECH 的合并表共用一份。
+pub struct Drivers {
+    /// 同时最多几个任务，一个任务一个名额。
+    permits: Arc<Semaphore>,
+    /// 实例停止：取消所有任务，之后也不再起。
+    closed: CancellationToken,
+}
+
+impl Drivers {
+    /// 同时最多 `max` 个任务。
+    pub fn new(max: usize) -> Self {
+        Drivers {
+            permits: Arc::new(Semaphore::new(max)),
+            closed: CancellationToken::new(),
+        }
+    }
+
+    /// 起一个任务一起等 `flight`，直到它查完。名额满了、已经停止、不在 tokio 运行时里时不起，由等待者推动。
+    fn drive<F>(&self, flight: F)
+    where
+        F: Future + Send + 'static,
+        F::Output: Send,
+    {
+        if self.closed.is_cancelled() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            return;
+        };
+        let closed = self.closed.clone();
+        runtime.spawn(async move {
+            let _permit = permit;
+            tokio::select! {
+                () = closed.cancelled() => {}
+                _ = flight => {}
+            }
+        });
+    }
+
+    /// 实例停止：取消所有任务。还有等待者的查询由等待者接着推动（它们也正在被取消），没有的跟着 drop。
+    pub fn close(&self) {
+        self.closed.cancel();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -114,11 +174,12 @@ mod tests {
     #[tokio::test]
     async fn concurrent_callers_share_one_query() {
         let flights = Arc::new(Flights::default());
+        let drivers = Drivers::new(8);
         let started = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = oneshot::channel();
         let mut rx = Some(rx);
-        let a = flights.join("k", || slow(&started, rx.take().unwrap()));
-        let b = flights.join("k", || unreachable!("在途的应该被合并"));
+        let a = flights.join("k", &drivers, || slow(&started, rx.take().unwrap()));
+        let b = flights.join("k", &drivers, || unreachable!("在途的应该被合并"));
         tx.send(7).unwrap();
         assert_eq!(tokio::join!(a, b), (7, 7));
         assert_eq!(started.load(Ordering::SeqCst), 1);
@@ -126,7 +187,7 @@ mod tests {
 
         // 查完之后再来的是新的查询
         let (tx, rx) = oneshot::channel();
-        let c = flights.join("k", || slow(&started, rx));
+        let c = flights.join("k", &drivers, || slow(&started, rx));
         tx.send(8).unwrap();
         assert_eq!(c.await, 8);
         assert_eq!(started.load(Ordering::SeqCst), 2);
@@ -136,12 +197,13 @@ mod tests {
     #[tokio::test]
     async fn clear_starts_fresh_queries() {
         let flights = Arc::new(Flights::default());
+        let drivers = Drivers::new(8);
         let started = Arc::new(AtomicUsize::new(0));
         let (old_tx, old_rx) = oneshot::channel();
-        let old = flights.join("k", || slow(&started, old_rx));
+        let old = flights.join("k", &drivers, || slow(&started, old_rx));
         flights.clear();
         let (new_tx, new_rx) = oneshot::channel();
-        let new = flights.join("k", || slow(&started, new_rx));
+        let new = flights.join("k", &drivers, || slow(&started, new_rx));
         assert_eq!(started.load(Ordering::SeqCst), 2, "新的单独查");
         old_tx.send(1).unwrap();
         assert_eq!(old.await, 1);
@@ -151,32 +213,62 @@ mod tests {
         assert_eq!(flights.len(), 0);
     }
 
-    /// 第一个等待者走了，别人照样拿到结果；所有人都走了，查询跟着取消，下一次重新查。
+    /// 等待者走了不影响别人；所有人都走了，查询由任务推动着照样查完，查完前再来的合并进它。
     #[tokio::test]
-    async fn cancel_does_not_affect_others() {
+    async fn abandoned_query_finishes() {
         let flights = Arc::new(Flights::default());
+        let drivers = Drivers::new(8);
         let started = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = oneshot::channel();
-        let first = flights.join("k", || slow(&started, rx));
-        let second = flights.join("k", || unreachable!());
+        let first = flights.join("k", &drivers, || slow(&started, rx));
+        let second = flights.join("k", &drivers, || unreachable!());
         drop(first);
         tx.send(5).unwrap();
         assert_eq!(second.await, 5);
 
         let (tx, rx) = oneshot::channel::<u32>();
-        let only = flights.join("k", || slow(&started, rx));
-        // 轮询一下再取消，模拟等到一半走掉
+        let only = flights.join("k", &drivers, || slow(&started, rx));
+        // 轮询一下再走，模拟等到一半走掉
         assert!(
             tokio::time::timeout(Duration::from_millis(10), only)
                 .await
                 .is_err()
         );
-        assert!(tx.is_closed(), "没人等了，查询被 drop");
-        let (tx, rx) = oneshot::channel();
-        let again = flights.join("k", || slow(&started, rx));
+        assert!(!tx.is_closed(), "没人等了，查询还在");
+        let again = flights.join("k", &drivers, || unreachable!("还在途，合并进去"));
         tx.send(6).unwrap();
         assert_eq!(again.await, 6);
-        assert_eq!(started.load(Ordering::SeqCst), 3);
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        // 等任务也收尾
+        tokio::task::yield_now().await;
         assert_eq!(flights.len(), 0);
+        assert_eq!(drivers.permits.available_permits(), 8, "查完任务就结束");
+    }
+
+    /// 任务满了的查询退回由等待者推动：所有人都走了就取消，下一次重新查。停止以后同样，正在跑的任务也取消。
+    #[tokio::test]
+    async fn bounded_and_closed() {
+        let flights = Arc::new(Flights::default());
+        let drivers = Drivers::new(1);
+        let started = Arc::new(AtomicUsize::new(0));
+        let (mut driven_tx, driven_rx) = oneshot::channel::<u32>();
+        let driven = flights.join("a", &drivers, || slow(&started, driven_rx));
+        drop(driven);
+        assert_eq!(drivers.permits.available_permits(), 0);
+        let (tx, rx) = oneshot::channel::<u32>();
+        let undriven = flights.join("b", &drivers, || slow(&started, rx));
+        drop(undriven);
+        assert!(tx.is_closed(), "没有任务推动，跟着最后一个等待者 drop");
+        tokio::task::yield_now().await;
+        assert!(!driven_tx.is_closed(), "有任务推动的还在查");
+
+        drivers.close();
+        tokio::time::timeout(Duration::from_secs(1), driven_tx.closed())
+            .await
+            .expect("停止时任务取消，没人等的查询跟着 drop");
+        assert_eq!(drivers.permits.available_permits(), 1);
+        let (tx, rx) = oneshot::channel::<u32>();
+        drop(flights.join("c", &drivers, || slow(&started, rx)));
+        assert!(tx.is_closed(), "停止以后不再起任务");
     }
 }

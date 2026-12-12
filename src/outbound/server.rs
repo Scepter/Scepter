@@ -209,8 +209,8 @@ impl Server {
             }
         };
         let mut candidates: std::collections::VecDeque<SocketAddr> = first.into();
-        // 另一种地址族的结果（Late）要一直有人轮询：DNS 的合并查询由等待者推动，没人轮询的话它占着的
-        // `dns-inflight` 名额还不回去，下一跳解析自己时可能等不到名额。所以拨号的同时也等它，到了就排到后面
+        // 另一种地址族的结果（Late）要一直有人轮询：DNS 推动查询的任务满了时，合并查询退回由等待者推动，没人轮询的话
+        // 它占着的 `dns-inflight` 名额还不回去，下一跳解析自己时可能等不到名额。所以拨号的同时也等它，到了就排到后面
         let mut late = late.map(|(late, port)| (Box::pin(late), port));
         let mut last = None;
         loop {
