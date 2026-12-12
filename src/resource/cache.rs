@@ -195,9 +195,14 @@ impl Cache {
             .map(|m| m.len())
     }
 
-    /// 正文还在、而且和清单对得上（不读进来，只为决定能不能发 `If-None-Match`）。
+    /// 正文还在、而且和清单对得上（决定能不能发 `If-None-Match`、显示状态、写正文前看有没有）。
+    /// 边读边算 SHA-256，不把正文留在内存里：一次刷新要核对好几回，正文最多 8 MiB。
     pub fn intact(&self, version: &Version, limit: usize) -> bool {
-        matches!(self.read(version, limit), Ok(Some(_)))
+        plain_file_name(&version.file)
+            && matches!(
+                hash_regular(&self.dir.join(&version.file), limit),
+                Ok(Some(sha256)) if sha256 == version.sha256
+            )
     }
 
     /// 写一份新正文，返回它的版本（`etag`、时间由调用方填）。同样的内容已经有了就直接用。
@@ -378,8 +383,8 @@ impl Lock {
     }
 }
 
-/// 读一个普通文件（不跟随符号链接），最多 `limit` 字节。不存在、不是普通文件、超过 `limit` 时返回 None。
-fn read_regular(path: &Path, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
+/// 打开一个普通文件来读（不跟随符号链接）。不存在、不是普通文件时返回 None。
+fn open_regular(path: &Path) -> anyhow::Result<Option<File>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -395,15 +400,46 @@ fn read_regular(path: &Path, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("读缓存 {}", path.display())),
     };
-    if !file.metadata()?.is_file() {
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+/// 读一个普通文件（不跟随符号链接），最多 `limit` 字节。不存在、不是普通文件、超过 `limit` 时返回 None。
+fn read_regular(path: &Path, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
+    let Some(file) = open_regular(path)? else {
         return Ok(None);
-    }
+    };
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Ok(None);
     }
     Ok(Some(bytes))
+}
+
+/// 边读边算一个普通文件（不跟随符号链接）的 SHA-256（十六进制小写），最多 `limit` 字节，内存只占一块读缓冲。
+/// 不存在、不是普通文件、超过 `limit` 时返回 None。
+fn hash_regular(path: &Path, limit: usize) -> anyhow::Result<Option<String>> {
+    let Some(file) = open_regular(path)? else {
+        return Ok(None);
+    };
+    let mut reader = file.take(limit as u64 + 1);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).with_context(|| format!("读缓存 {}", path.display())),
+        };
+        total += n;
+        if total > limit {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some(hex(&hasher.finalize())))
 }
 
 #[cfg(test)]
@@ -462,6 +498,26 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 核对正文是边读边算的：比读缓冲大得多的正文照样核对，最后一个字节改了也看得出；上限按实际读到的算。
+    #[test]
+    fn intact_hashes_while_reading() {
+        let root = temp("large");
+        let cache = Cache::open(&root).unwrap();
+        let (tag, url) = ("big", "https://a.example/big.yaml");
+        let body: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let v = cache.write_body(tag, url, &body).unwrap();
+        assert!(cache.intact(&v, body.len()));
+        assert!(!cache.intact(&v, body.len() - 1), "超过上限");
+        let mut tampered = body.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        std::fs::write(root.join(SUBDIR).join(&v.file), &tampered).unwrap();
+        assert!(!cache.intact(&v, body.len()));
+        // 同样的内容再写一次：看出正文坏了，重写
+        assert_eq!(cache.write_body(tag, url, &body).unwrap(), v);
+        assert!(cache.intact(&v, body.len()));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
