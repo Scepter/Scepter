@@ -1,6 +1,6 @@
 # 规则集与外部资源
 
-配置文件：[config.yaml](../../config.yaml)　代码：`src/ruleset.rs`（格式、加载）、`src/domain.rs`（域名索引，和手写规则共用）、`src/resource.rs`（来源、读取）
+配置文件：[config.yaml](../../config.yaml)　代码：`src/ruleset.rs`（格式、加载）、`src/domain.rs`（域名索引，和手写规则共用）、`src/resource/`（来源、读取，远程名单的下载、缓存、更新和刷新）
 相关：[domain-match.md](domain-match.md)（域名写法）、[providers.md](providers.md)（代理订阅）
 
 ---
