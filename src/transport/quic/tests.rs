@@ -793,6 +793,37 @@ async fn goaway_abandons_unsent_request() {
     assert!(stream.write_all(b"more").await.is_err());
 }
 
+/// GOAWAY 时本地开的单向流（HTTP/3 的控制流）一个字节都还没交出去：它不是请求，不放弃，
+/// 驱动照常（以前对它调停止接收，quinn-proto 断言失败、驱动任务 panic、整条连接没了）。同时被挡着的请求照样放弃。
+#[tokio::test]
+async fn goaway_keeps_unsent_control_stream() {
+    let mut transport = quinn::TransportConfig::default();
+    transport.receive_window(quinn::VarInt::from_u32(0));
+    let server = server(transport);
+    let accept = server.accept();
+    let client = connected(&server, Limits::new(4 << 20), TransportConfig::default());
+    let (server_conn, (conn, task, _)) = tokio::join!(accept, client);
+    let mut control = conn.open_uni(Bytes::from_static(b"control")).await.unwrap();
+    let mut request = conn
+        .open_bi(Bytes::from_static(b"request"), false)
+        .await
+        .unwrap();
+    assert!(!control.submitted() && !request.submitted());
+    let mut goaway = server_conn.open_uni().await.unwrap();
+    goaway.write_all(b"GOAWAY").await.unwrap();
+    let error = tokio::time::timeout(WAIT, read_all(&mut request))
+        .await
+        .expect("请求没有放弃")
+        .expect_err("放弃的流读到了结尾");
+    assert!(matches!(error, StreamError::Goaway), "{error:?}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!task.is_finished(), "驱动任务结束了");
+    assert!(conn.close_reason().is_none());
+    // 控制流还能写（还在等对方给信用）
+    control.write_all(b"more").await.unwrap();
+    assert!(!control.submitted());
+}
+
 /// 跳端口开不了新外层（每次都失败）：接着用现在的，连接照常。
 #[tokio::test]
 async fn failed_hops_keep_current_socket() {

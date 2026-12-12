@@ -817,11 +817,14 @@ impl Driver {
                 open.complete(Err(OpenError::Goaway), &mut self.wakers);
             }
             // 开了流、但请求一个字节都还没交出去（流控挡着）的也放弃：服务器不会处理它了，调用方换连接。
-            // 两个方向都关掉（对方要是因为 STREAM_DATA_BLOCKED 知道了这条流，它也能收回名额）
+            // 两个方向都关掉（对方要是因为 STREAM_DATA_BLOCKED 知道了这条流，它也能收回名额）。
+            // 只放弃双向流：请求在双向流上；本地开的单向流是 HTTP/3 的控制流一类，GOAWAY 不管它们，
+            // 关了控制流反而是连接错误（它也没有接收方向可停）
             let wakers = &mut self.wakers;
             let abandoned: Vec<StreamId> = self
                 .streams
                 .iter()
+                .filter(|(id, _)| id.dir() == Dir::Bi)
                 .filter_map(|(id, e)| e.shared.abandon_unsent(wakers).then_some(*id))
                 .collect();
             for id in abandoned {

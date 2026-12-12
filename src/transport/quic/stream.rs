@@ -70,7 +70,8 @@ pub enum StreamError {
     ConnectionLost(ConnectionError),
     /// 这个方向已经由本地关掉（结束、放弃之后又写）。
     Closed,
-    /// 对方发了 GOAWAY 时这条流上一个字节都还没交出去（被流控挡着）：放弃了，对方不可能处理过它，可以换连接重来。
+    /// 对方发了 GOAWAY 时这个请求（双向流）一个字节都还没交出去（被流控挡着）：放弃了，对方不可能处理过它，
+    /// 可以换连接重来。
     Goaway,
 }
 
@@ -313,8 +314,9 @@ impl Shared {
         wakers.extend(st.read_waker.take());
     }
 
-    /// 对方发了 GOAWAY：还一个字节都没交给 quinn-proto 的流就放弃（两个方向都报 [`StreamError::Goaway`]，
-    /// 叫醒两边），返回 true。和交数据都在驱动里做，不会出现"判断没交出去之后又交了"。
+    /// 对方发了 GOAWAY：还一个字节都没交给 quinn-proto 的请求（双向流，驱动只对它们调用）就放弃
+    /// （两个方向都报 [`StreamError::Goaway`]，叫醒两边），返回 true。和交数据都在驱动里做，
+    /// 不会出现"判断没交出去之后又交了"。
     pub(super) fn abandon_unsent(&self, wakers: &mut Vec<Waker>) -> bool {
         let mut st = self.lock();
         if st.handed > 0 || st.fin == Fin::Sent || st.reset.is_some() || st.tx_error.is_some() {
