@@ -23,6 +23,8 @@ use crate::tunnel::Tunnel;
 
 /// 接受连接出错后等多久再继续。
 const ACCEPT_ERROR_DELAY: Duration = Duration::from_millis(100);
+/// 接受连接一直出错时（比如文件描述符用完了）至少隔多久告警一次。
+const ACCEPT_ERROR_WARN: Duration = Duration::from_secs(10);
 
 /// 一个监听好的入站，之后一直运行，出错时结束。
 pub type Server = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
@@ -132,15 +134,18 @@ where
     // 连接任务归属于这个入站，而不是直接用 tokio::spawn 放出去：
     // 入站任务被取消时 conns 随之 drop，里面的连接也一起中止。Instance::stop 能停干净靠的就是这个。
     let mut conns = JoinSet::new();
+    let mut errors = Throttle::new(ACCEPT_ERROR_WARN);
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, peer) = match accepted {
                     Ok(accepted) => accepted,
                     // 多半是暂时的（比如文件描述符用完了），不能因此让整个入站退出。
-                    // 稍等一下再继续，免得错误一直出现时空转
+                    // 稍等一下再继续，免得错误一直出现时空转；一直出错时不每 100 毫秒告警一次
                     Err(e) => {
-                        tracing::warn!("入站 {tag} 接受连接失败: {e}");
+                        if let Some(more) = errors.hit(tokio::time::Instant::now()) {
+                            tracing::warn!("入站 {tag} 接受连接失败: {e}{}", Throttle::since_last(more));
+                        }
                         tokio::time::sleep(ACCEPT_ERROR_DELAY).await;
                         continue;
                     }
@@ -163,5 +168,66 @@ where
             // 回收已结束的连接任务，否则 JoinSet 会一直攒着它们的结果
             Some(_) = conns.join_next() => {}
         }
+    }
+}
+
+/// 同一种问题的限频告警：第一次马上报，之后至少隔 `every` 才再报一次，带上这段时间又出了几次。
+/// 不需要后台定时器：汇总在下一次出问题时报，之后不再出就不报。
+pub(crate) struct Throttle {
+    every: Duration,
+    last: Option<tokio::time::Instant>,
+    /// 上次报了之后又出了几次。
+    more: u64,
+}
+
+impl Throttle {
+    pub(crate) fn new(every: Duration) -> Self {
+        Throttle {
+            every,
+            last: None,
+            more: 0,
+        }
+    }
+
+    /// 又出了一次。该报了返回 `Some`（上次报了之后又出的次数，不算这次），否则 `None`。
+    pub(crate) fn hit(&mut self, now: tokio::time::Instant) -> Option<u64> {
+        match self.last {
+            Some(at) if now.duration_since(at) < self.every => {
+                self.more += 1;
+                None
+            }
+            _ => {
+                self.last = Some(now);
+                Some(std::mem::take(&mut self.more))
+            }
+        }
+    }
+
+    /// 接在告警后面的"之后又有几次"，没有时是空的。
+    pub(crate) fn since_last(more: u64) -> String {
+        match more {
+            0 => String::new(),
+            n => format!("（上次告警后又有 {n} 次）"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttle_reports_first_then_counts() {
+        let start = tokio::time::Instant::now();
+        let mut throttle = Throttle::new(Duration::from_secs(10));
+        assert_eq!(throttle.hit(start), Some(0));
+        for i in 1..100 {
+            assert_eq!(throttle.hit(start + Duration::from_millis(100 * i)), None);
+        }
+        assert_eq!(throttle.hit(start + Duration::from_secs(10)), Some(99));
+        assert_eq!(throttle.hit(start + Duration::from_secs(11)), None);
+        assert_eq!(throttle.hit(start + Duration::from_secs(30)), Some(1));
+        assert_eq!(Throttle::since_last(0), "");
+        assert!(Throttle::since_last(3).contains('3'));
     }
 }

@@ -360,10 +360,11 @@ impl Stack {
     /// `system-dns` 的查询，要么是广播（比如 Windows 往 172.19.0.3 发的 NetBIOS 广播）或者误发的包，
     /// 后者转出去只会被路由回网卡，形成环路。
     fn allowed(&self, dst: SocketAddr) -> bool {
-        let ip = dst.ip();
-        if self.is_system_dns(dst) {
-            return true;
-        }
+        self.is_system_dns(dst) || self.forwardable(dst.ip())
+    }
+
+    /// 发往 `ip` 的包能不能转发（不看端口），见 [`forwardable`]。
+    fn forwardable(&self, ip: IpAddr) -> bool {
         forwardable(self.sides.iter().map(|s| &s.net), ip)
     }
 }
@@ -637,12 +638,10 @@ impl<D: TunDevice> Engine<'_, D> {
                 });
             }
             Proto::Udp => {
-                if !stack.allowed(p.dst) {
-                    return;
-                }
+                // 同 Stack::allowed，只是 system-dns 的判断不做两遍
                 if stack.is_system_dns(p.dst) {
                     self.session.submit_dns(p.src, p.dst, p.payload(buf));
-                } else {
+                } else if stack.forwardable(p.dst.ip()) {
                     let dst = Address::from_ip(p.dst.ip(), p.dst.port());
                     let header = if reassembled {
                         &[][..]

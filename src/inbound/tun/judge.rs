@@ -30,6 +30,7 @@ use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, Sleep};
 
+use super::super::Throttle;
 use super::nat::Flow;
 use super::packet::{self, Packet};
 use super::through::{Client, Open, Through};
@@ -156,8 +157,8 @@ pub struct Judge {
     through: Through,
     /// 要写回网卡、还没交出去的包（关闭直通连接时的 RST）。
     out: VecDeque<Vec<u8>>,
-    /// 转换端口用完的告警：上次告警的时间，之后又有几次。
-    exhausted: Option<(Instant, u64)>,
+    /// 转换端口用完的告警。
+    exhausted: Throttle,
     resets: watch::Receiver<()>,
     sweep: Pin<Box<Sleep>>,
 }
@@ -177,7 +178,7 @@ impl Judge {
             handoff,
             through: Through::new(),
             out: VecDeque::new(),
-            exhausted: None,
+            exhausted: Throttle::new(EXHAUSTED_WARN),
             sweep: Box::pin(tokio::time::sleep(SWEEP)),
         }
     }
@@ -518,23 +519,14 @@ impl Judge {
         }
     }
 
-    /// 转换端口用完了（在用的和刚结束、还在隔离期里的连接太多）：第一次马上告警，之后至少隔 [`EXHAUSTED_WARN`]
-    /// 再报这段时间又有几次，不逐个记。
+    /// 转换端口用完了（在用的和刚结束、还在隔离期里的连接太多）：限频告警，不逐个记。
     fn ports_exhausted(&mut self, now: Instant) {
-        match &mut self.exhausted {
-            Some((at, more)) if now.duration_since(*at) < EXHAUSTED_WARN => *more += 1,
-            last => {
-                let more = last.map_or(0, |(_, more)| more);
-                tracing::warn!(
-                    "入站 {} 的 TCP 转换端口用完了（在用的和刚结束、还在隔离期里的连接太多），新连接回 RST{}",
-                    self.inbound,
-                    match more {
-                        0 => String::new(),
-                        n => format!("，上次告警后又有 {n} 次"),
-                    }
-                );
-                *last = Some((now, 0));
-            }
+        if let Some(more) = self.exhausted.hit(now) {
+            tracing::warn!(
+                "入站 {} 的 TCP 转换端口用完了（在用的和刚结束、还在隔离期里的连接太多），新连接回 RST{}",
+                self.inbound,
+                Throttle::since_last(more)
+            );
         }
     }
 
