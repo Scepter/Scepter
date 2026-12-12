@@ -812,11 +812,13 @@ type Handshake<S> = Pin<Box<dyn Future<Output = io::Result<WsStream<S>>> + Send>
 /// - 101 之后先发剩下的：之后的写排在它后面；读不等它（写堵住时，已经到了的下行照样交出去），
 ///   读的时候顺带推进它和它的 flush（只读的调用方也能把它发出去）。
 /// - 整个过程从建好时算 10 秒，每次开始握手、推进握手前都先看时限：过期后读写返回 `TimedOut`，
-///   不发过期的 GET，也不接受迟到的 101。
+///   不发过期的 GET，也不接受迟到的 101。握完（或者失败）就把计时器丢掉。
 pub struct EarlyStream<S> {
     state: EarlyState<S>,
     request: std::sync::Arc<Request>,
-    deadline: Pin<Box<Sleep>>,
+    /// 握手的时限，握完就是 None。
+    deadline: Option<Pin<Box<Sleep>>>,
+    /// 先来读时等第一次写的窗口（只在 Waiting 时有）。
     window: Option<Pin<Box<Sleep>>>,
 }
 
@@ -849,7 +851,7 @@ where
         EarlyStream {
             state: EarlyState::Waiting { inner, prefix },
             request,
-            deadline: Box::pin(tokio::time::sleep(EARLY_DEADLINE)),
+            deadline: Some(Box::pin(tokio::time::sleep(EARLY_DEADLINE))),
             window: None,
         }
     }
@@ -871,19 +873,30 @@ where
             handshake: Box::pin(async move { connect_early(inner, &request, &early).await }),
             rest,
         };
+        self.window = None;
         Ok(())
     }
 
     /// 记下错误，之后的读写都报它。
     fn fail(&mut self, e: &io::Error) -> io::Error {
         self.state = EarlyState::Failed(e.kind(), e.to_string());
+        self.drop_timers();
         io::Error::new(e.kind(), e.to_string())
     }
 
+    /// 握完了（或者失败了），计时器不再要：留着的话挂在时间轮里，到点各白唤醒一次连接任务，一直挂到连接结束。
+    fn drop_timers(&mut self) {
+        self.deadline = None;
+        self.window = None;
+    }
+
     /// 时限到了没有（到了就失败）。先按时钟判断（计时器还没被 poll 过也算数），再 poll 一下登记唤醒。
+    /// 握完以后没有时限。
     fn poll_deadline(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if Instant::now() >= self.deadline.deadline() || self.deadline.as_mut().poll(cx).is_ready()
-        {
+        let expired = self.deadline.as_mut().is_some_and(|deadline| {
+            Instant::now() >= deadline.deadline() || deadline.as_mut().poll(cx).is_ready()
+        });
+        if expired {
             let e = io::Error::new(io::ErrorKind::TimedOut, "WS Upgrade（early data）超时");
             return Err(self.fail(&e));
         }
@@ -917,6 +930,7 @@ where
                                 rest,
                                 pos: 0,
                             };
+                            self.drop_timers();
                         }
                         Poll::Ready(Err(e)) => {
                             let e = io::Error::new(e.kind(), format!("WS Upgrade: {e}"));
@@ -1909,6 +1923,43 @@ mod tests {
         );
         // 失败之后一直失败
         assert!(ws.write(b"x").await.is_err());
+    }
+
+    /// 握完手（成功或者失败）以后两个计时器都丢掉，不留在时间轮里到点白唤醒任务。
+    #[tokio::test(start_paused = true)]
+    async fn early_timers_dropped_after_handshake() {
+        // 先来读：挂上等第一次写的窗口，到点握手成功
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let (_, _, mut s) = early_accept(server, Some("X-Ed"), 101).await.unwrap();
+            s.get_mut()
+                .write_all(&frame(true, OP_BINARY, b"hi"))
+                .await
+                .unwrap();
+            s
+        });
+        let mut ws = EarlyStream::new(
+            client,
+            early_request("/ws", 2048, Some("X-Ed")),
+            b"H".to_vec(),
+        );
+        ws.read_exact(&mut [0u8; 2]).await.unwrap();
+        assert!(ws.deadline.is_none() && ws.window.is_none());
+        let _s = server.await.unwrap();
+
+        // 握手失败（403）
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let _ = early_accept(server, Some("X-Ed"), 403).await;
+        });
+        let mut ws = EarlyStream::new(
+            client,
+            early_request("/ws", 2048, Some("X-Ed")),
+            b"H".to_vec(),
+        );
+        ws.write_all(b"data").await.unwrap();
+        assert!(ws.read(&mut [0u8; 8]).await.is_err());
+        assert!(ws.deadline.is_none() && ws.window.is_none());
     }
 
     /// 服务器一直不回 101：10 秒后 TimedOut。
