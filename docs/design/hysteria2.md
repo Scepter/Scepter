@@ -50,10 +50,10 @@ outbounds:
 Node(hysteria2) ─ outbound/hysteria2.rs：连接管理、认证、TCP 流、UDP 会话
   ├ protocol/hysteria2.rs：TCPRequest/Response、UDPMessage、分片重组、padding、Salamander（只编解码）
   ├ protocol/h3.rs：HTTP/3 帧、QPACK（只用静态表）、Huffman 解码
-  └ quinn（QUIC）
+  └ quinn（QUIC，用 fork，见本节最后）
       ├ transport/quic/crypto.rs：TLS 和包保护（BoringSSL）
       ├ transport/quic/cc.rs：拥塞控制（BBR，认证后可能换成 Brutal）
-      └ transport/quic/socket.rs：UDP socket（受保护、端口跳跃、混淆、Brutal 的 pacing）
+      └ transport/quic/socket.rs：UDP socket（受保护、端口跳跃、混淆）
 ```
 
 | 选择 | 理由 | 没选的 |
@@ -65,6 +65,14 @@ Node(hysteria2) ─ outbound/hysteria2.rs：连接管理、认证、TCP 流、UD
 加密后端的验证：RFC 9001 附录 A 的向量；测试服务端是 quinn + rustls（另一套 TLS 实现）；和协议的参考实现的服务端互通（第 8 节）。
 `read_handshake` 按 quinn 现有的密钥级别把 CRYPTO 数据交给 BoringSSL，不问 BoringSSL 想读哪一级：同一个包处理到一半时 BoringSSL 可能已经升级，
 对方多发的旧级数据要被拒绝，而不是当成新一级的。
+
+**quinn 用 fork**（`third_party/scepter-quic`，基于上游的 0.11.x 维护分支；根 `Cargo.toml` 的 `[patch.crates-io]` 换掉整棵依赖树里的 quinn）。
+quinn-proto 里加了三处，各自一个提交、带测试：接收端 ACK 抽稀（第 5 节）；拥塞窗口或 pacing 挡住数据时，到期的 ACK 照样单独发出；
+控制器可以指定 pacing 速率（第 4 节）。后两处以前做不到，Brutal 的节拍只能靠 socket 里的令牌桶：它拒掉的是 quinn 已组好的包，
+被挡住的包重发之前 quinn 不生成下一个包，欠的 ACK 也一起等，上行限得很低、同时下载时下行被拖慢；拥塞窗口满时 quinn 自己也一样。
+上游的情况（2026-12）：纯 ACK 豁免有已批准、未合并的 PR（quinn-rs/quinn#3013，基于 0.12 的 main）；控制器指定速率、接收端抽稀都没有，
+相近的提议（#2543，三种 pacing 速率模式）维护者嫌配置太多。新功能只进 0.12，0.11.x 只回移修复。
+fork 的代价是上游每次发版（尤其是安全修复）都要自己 rebase，所以每处改动都小而独立；上游有了对应的功能就换回去。
 
 ---
 
@@ -118,10 +126,11 @@ quinn 建连时就从 `ControllerFactory` 建好控制器，之后不能换，�
 Brutal 按参考实现的算法：确认率是最近 5 秒确认的占（确认 + 丢失），样本不到 50 个包算 1，最低 0.8；目标速率 `bps / 确认率`；
 窗口 `速率 × (RTT + 25ms) × 2`。和参考实现的不同：
 
-- **节拍由 socket 卡。** quinn 的 pacer 按"窗口 / RTT"放行，Brutal 的窗口是 2 倍的量，会快一倍。所以 socket 里有一个令牌桶，
-  按 `速率 / 确认率` 放行（突发上限 2ms 的量、至少 10 个包）：没额度时 `try_send` 返回 `WouldBlock`，quinn 等 `poll_writable`，后者按缺的额度睡。
-  quinn 保留那个包、之后原样重发，不会重新加密。
-- **小包不受限。** 加密后分不出纯 ACK，128 字节以下的包不扣额度：上行限得很低、下行很快时 ACK 被卡住会拖慢下行。
+- **节拍按 Brutal 的速率。** quinn 的 pacer 原本只按"窗口 / RTT"放行，Brutal 的窗口是 2 倍的量，会快一倍。
+  fork 给控制器加了 `pacing_rate_bytes_per_second`（默认没有，照旧按窗口）：Brutal 返回 `速率 / 确认率`，pacer 按它放行。
+  突发上限 2ms 的量（10 到 256 个包）；额度不够时只等这个包缺的那部分，定时器晚到的时间也算进额度，不会越等越慢。
+- **纯 ACK 不受限。** 拥塞窗口满了、或者 pacing 挡住数据时，到期的 ACK 照样单独组一个包发出（RFC 9002 第 7 节：纯 ACK 包不受拥塞控制）。
+  上行限得很低、下行很快时，ACK 不会被卡住拖慢下行。
 - **确认率按字节算。** quinn 的丢包回调只给丢了多少字节。
 - **窗口里的 RTT 加 25ms**（对方推迟 ACK 的默认上限）：quinn 的 RTT 估计扣掉了 ACK 的推迟，RTT 很小时窗口只够一两个包，速率远低于目标。
   窗口只是在途的上限，放宽它不会多发。窗口至少两个包（quinn 在"在途 + 这个包 >= 窗口"时不发）。
@@ -151,6 +160,12 @@ Brutal 按参考实现的算法：确认率是最近 5 秒确认的占（确认 
 QUIC 的其他参数：空闲超时 30 秒，保活 10 秒；包从 1200 字节起，socket 设上"不分片"时探测路径 MTU，最多 1452（混淆时再减 8）；
 不接受对方开的双向流，最多 8 个对方开的单向流。
 
+**少回 ACK：** QUIC 默认每收两个包回一个 ACK，每个 ACK 是一个单独的包、一次系统调用，1 Gbit/s 下载时每秒四万多个。
+服务器不支持 ACK_FREQUENCY 扩展（由发送方告诉接收方多久回一次），所以由客户端自己少回（fork 的 `TransportConfig::ack_decimation`）：
+前 100 个包照常每两个回一个（对方慢启动时靠 ACK 涨窗口）；之后每 10 个回一个，最多等 RTT 的四分之一（1 到 5 ms，不超过声明的 `max_ack_delay`）。
+只来了一个包时照常等 `max_ack_delay`，慢的流不会因此多回 ACK；乱序、带 ECN-CE 的包照样立刻回，不拖慢对方发现丢包。
+回环上 1 Gbit/s 下载，每 GB 的 CPU 时间少约 12%；八条流在 2.5 Gbit/s 档的吞吐从 1.6 涨到 2.1 Gbit/s。
+
 ---
 
 ## 6. socket：端口跳跃、混淆、换网
@@ -160,6 +175,7 @@ QUIC 的其他参数：空闲超时 30 秒，保活 10 秒；包从 1200 字节�
 - **端口跳跃：** 连接上有一个任务，每隔 `hop-interval` 随机挑一个和现在不同的端口，建一个新的受保护 socket 连过去，之后从它发；
   上一个 socket 留着收在途的回包，再上一个关掉。建不了新 socket 就接着用现在的。服务器看到的是客户端换了地址（端口），QUIC 按连接迁移处理。
 - **Salamander：** 每个包前面加 8 字节随机盐，内容异或 `BLAKE2b-256(密码 + 盐)` 的循环（BoringSSL 的 BLAKE2b）。
+  密码先吸收进 BLAKE2b 的状态存着，每个包复制这个状态、再吸收盐；盐用 BoringSSL 的 `RAND_bytes`（线程本地的生成器，不进系统调用）。
   收包先收进 64 KiB 的线程缓冲，解开后再放进 quinn 的（quinn 的收包缓冲按 QUIC 包的大小，放不下多出来的盐）。
 - **换网：** `Tunnel::reset` 时关掉连接、代次加一（之前开始建的连接建好了也丢掉），下一次用时重新解析、重建 socket、重新认证。
   不做 QUIC 的连接迁移：Tunnel 的约定是换网就结束所有转发中的连接。换网时正在建的连接立刻放弃（建连锁跟着释放，换网后的请求不用等旧网络上的握手超时）。
@@ -173,27 +189,6 @@ QUIC 的其他参数：空闲超时 30 秒，保活 10 秒；包从 1200 字节�
 
 ## 7. 不做的
 
-- Brutal 下，被 pacing 挡住的那个包重发之前 quinn 不会生成下一个包，ACK 也要跟着等：上行限得很低、同时下载时下行会受影响。
-  ACK 会捎带在下一个包里，最多多等一个大包的发送时间（约 1.2KB ÷ `up`：10Mbps 约 1ms，1Mbps 约 10ms），只在上行占满时出现。
-  参考实现在组包之前判断 pacing，被挡住时仍单独发纯 ACK 包，没有这个问题。
-  quinn 自己也有同样的问题：0.11.19 里数据被 pacing 挡住时整轮发送停止，欠的 ACK 一起停；拥塞窗口满时 ACK 一直等到窗口打开。
-  RFC 9002 第 7 节规定纯 ACK 包不受拥塞控制。上游情况（2026-12 调研）：
-  - quinn-rs/quinn#3004（issue）和 #3013（PR，已批准未合并，基于 main）：拥塞窗口满时单独发纯 ACK 包，纯 ACK 包不受 pacing 限制。
-    只靠它不够：我们的令牌桶在 socket 里，拒掉的是 quinn 已组好的包，quinn 内部的豁免管不到。
-  - quinn 的 pacer 只按"窗口 / RTT"放行，控制器没法指定速率。内置 BBR 算了 `pacing_rate`，但只写进 qlog 的 `ControllerMetrics`，pacer 不用。
-  - #2543（开着，2026-04 起没动静）：`TransportConfig` 加三种 pacing 速率模式。维护者认为太多，建议只留一个"最低 pacing 速率"。
-    同一作者的 #2517、#2518、#2542 已关。
-  - #2556（已进 main）：`max_outgoing_bytes_per_second`，靠压窗口限速，不管节拍，对 Brutal 没用。
-  - #2286、#2323：低带宽下 pacer 突发太大。维护者愿意改，但更想要自动适应，不想加配置项。
-  - #2269：有人问能否内置 Brutal，维护者答复用控制器接口自己实现。
-  - main 已是 quinn-proto 0.12，新功能只进 0.12，0.11.x 只回移修复。
-
-  彻底解决需要两步：纯 ACK 豁免（#3013），再给 `Controller` 加一个默认返回 `None` 的 `pacing_rate()`，pacer 有值时按它放行。
-  然后把令牌桶从 socket 挪回 quinn 的 pacer。第二步要自己向上游提，动机写"让内置 BBR 的 pacing 速率生效"，带测试和测量数据。
-  不 fork 的原因：fork 要用 `[patch.crates-io]`，quinn 每次发版（尤其是安全修复）都得自己 rebase；quinn-proto 是 QUIC 状态机的核心，
-  落后于上游的风险比 tun-rs 大。另一个不改上游的办法：socket 收下包先排队，定时器按速率发，小包插队；
-  代价是 quinn 记的发送时间早于实际发出，RTT 偏大，而且 socket 要自己起一个任务。
-  计划：#3013 合并后向上游提 `pacing_rate()`，合并后升级到 0.12，删掉 socket 里的令牌桶。
 - 分片发送时每片复制一份，原包留到最后一片发出（积压时数据占两份内存，预算只算一份）。
 - FastOpen（不等 TCPResponse）、ECH、QUIC 的 Chrome 指纹、gecko 混淆、0-RTT、多条连接并发、`hop-interval` 的随机范围。
 - hysteria2 入站。
@@ -202,8 +197,9 @@ QUIC 的其他参数：空闲超时 30 秒，保活 10 秒；包从 1200 字节�
 
 ## 8. 测试
 
-- **单元：** varint、TCPRequest/Response（截断、超长）、UDPMessage（坏包）、分片与重组（乱序、重复、换包 ID、超大）、Salamander（BLAKE2b 向量）、
-  QPACK（RFC 7541 的 Huffman 向量、前缀整数、静态表引用、动态表引用报错）、加密后端（RFC 9001 附录 A）、Brutal（确认率、窗口）、令牌桶、端口跳跃和混淆的 socket。
+- **单元：** varint、TCPRequest/Response（截断、超长）、UDPMessage（坏包）、分片与重组（乱序、重复、换包 ID、超大）、Salamander（BLAKE2b 向量；预先吸收密码的状态和逐包从头算的结果一致）、
+  QPACK（RFC 7541 的 Huffman 向量、前缀整数、静态表引用、动态表引用报错）、加密后端（RFC 9001 附录 A）、Brutal（确认率、窗口、pacing 速率）、端口跳跃和混淆的 socket。
+  fork 里：ACK 抽稀（下载时 ACK 少、慢的流不多回、乱序立刻回），窗口满时照样发纯 ACK，pacer 按控制器的速率放行（定时器晚到时也不慢）。
 - **集成（tests/hysteria2.rs）：** 测试服务端是 quinn + rustls，认证、TCP 请求、UDP 消息都独立解析和编码（tests/common/hysteria2.rs）。
   多条 TCP 共用一条连接、只认证一次；服务器先说话；目标被拒（socks 回复 5）；密码错；UDP 小包、两个方向的分片、同一会话多个目标；服务器不支持 UDP；
   指纹对上、对不上（握手失败，不发密码）；不信任的证书；Salamander（前置中转解开混淆）；端口跳跃（中转在几个端口上转给同一个服务端，连接不断、只认证一次）；
