@@ -12,11 +12,11 @@ use anyhow::{Context, bail};
 use ipnet::IpNet;
 use tokio::sync::Semaphore;
 
-use super::plan;
 use super::{
     ActionConfig, Config, DirectConfig, InboundConfig, LimitsConfig, MatchConfig, NodeConfig,
     RuleConfig, SniffConfig, TunConfig, tun_peer,
 };
+use super::{graph, plan};
 use crate::control::Selections;
 use crate::dial::{self, Budget, Dialer};
 use crate::dns::Dns;
@@ -170,8 +170,9 @@ fn build_with(
         }
     }
     // DNS 服务器和节点的 detour 指向出站：出站建好以后再绑上，并检查 DNS 和出站之间的拨号依赖有没有环
-    check_dial_cycles(&dns, &outbounds, &order)?;
+    graph::check_cycles(&dns, &outbounds, &order)?;
     let mut detours = dns.bind(&outbounds)?;
+    graph::check_carriage(&dns, &outbounds, &order)?;
     // 节点只弱引用 detour，被引用的出站由实例强持有（只被 detour 引用的节点也要活着）
     for o in outbounds.values() {
         if let Outbound::Node(node) = o
@@ -281,197 +282,6 @@ fn build_with(
         tunnel.register_outbound_runtime(runtime);
     }
     Ok(tunnel)
-}
-
-/// DNS 和出站之间的拨号依赖图里的一个顶点（tag 可以同名，所以分两种）。
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum Vertex {
-    Dns(String),
-    Outbound(String),
-}
-
-impl std::fmt::Display for Vertex {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Vertex::Dns(tag) => write!(f, "DNS `{tag}`"),
-            Vertex::Outbound(tag) => write!(f, "`{tag}`"),
-        }
-    }
-}
-
-/// 按分流表选出的依赖边的名字开头（[`crate::outbound::server`]、trojan 的 ECH），环路报错据此给出修法。
-const PICKED_ADDRESS: &str = "解析 ";
-const PICKED_ECH: &str = "查 ";
-
-/// DNS 拨号依赖最多经过几台 DNS 服务器（DNS → 节点 → DNS → ……）。每一层"经节点拨号、节点解析自己"都在同一个任务里
-/// 一层层轮询下去，太深会撑爆线程的栈（docs/design/dns-detour.md 第 3 节）。
-const MAX_DNS_DIAL_DEPTH: usize = 8;
-
-/// 一条依赖链上最多经过几条节点的 detour（docs/design/layers.md 第 5 节）。理由同 [`MAX_DNS_DIAL_DEPTH`]。
-const MAX_DETOUR_DEPTH: usize = 8;
-
-/// 节点 -detour-> 出站 这种边的名字（DNS 服务器的 detour 边同名，按起点区分）。
-const DETOUR_EDGE: &str = "detour";
-
-/// 深度优先时栈里的一项。
-struct Frame {
-    vertex: Vertex,
-    /// 从上一个顶点到它的边的名字。
-    edge: String,
-    /// 它的出边：（边的名字，终点）。
-    out: Vec<(String, Vertex)>,
-    /// 下一个要看的出边。
-    next: usize,
-}
-
-/// 检查拨号依赖有没有环（docs/design/dns-detour.md 第 3 节、layers.md 第 5 节）：DNS 服务器 -detour-> 出站，
-/// 分组 -成员-> 出站，节点 -detour-> 出站，节点 -server-resolver / tls.ech.resolver-> DNS 服务器。
-/// 有环的话拨号时会绕回自己：经过 detour 发查询时节点要解析自己又绕回这台服务器，或者节点经过的 detour 又经过自己。
-/// 出站之间的引用都检查过存在；DNS detour 的 tag 不存在由 [`Dns::bind`] 报。
-///
-/// 从写了 detour 的 DNS 服务器和所有出站（按书写顺序）出发：没被路由引用的节点、没选中的成员也要查。
-/// 同时检查深度：一条依赖链上最多经过 [`MAX_DNS_DIAL_DEPTH`] 台 DNS 服务器、[`MAX_DETOUR_DEPTH`] 条节点的 detour。
-fn check_dial_cycles(
-    dns: &Dns,
-    outbounds: &HashMap<String, Outbound>,
-    order: &[&str],
-) -> anyhow::Result<()> {
-    let edges = |v: &Vertex| -> Vec<(String, Vertex)> {
-        match v {
-            Vertex::Dns(tag) => dns
-                .detour_of(tag)
-                .map(|d| ("detour".to_owned(), Vertex::Outbound(d.to_owned())))
-                .into_iter()
-                .collect(),
-            Vertex::Outbound(tag) => match outbounds.get(tag) {
-                Some(Outbound::Group(group)) => group
-                    .members()
-                    .iter()
-                    .map(|m| ("成员".to_owned(), Vertex::Outbound(m.tag().to_owned())))
-                    .collect(),
-                Some(Outbound::Node(node)) => node
-                    .detour()
-                    .map(|d| (DETOUR_EDGE.to_owned(), Vertex::Outbound(d.to_owned())))
-                    .into_iter()
-                    .chain(
-                        node.dns_deps()
-                            .into_iter()
-                            .map(|(field, tag)| (field, Vertex::Dns(tag))),
-                    )
-                    .collect(),
-                None => Vec::new(),
-            },
-        }
-    };
-    // 在栈上（正在看）的是 false，看完的是 true
-    let mut seen: HashMap<Vertex, bool> = HashMap::new();
-    // 看完的顶点往下最多还要经过几台 DNS 服务器（含自己）、几条节点的 detour
-    let mut depth: HashMap<Vertex, (usize, usize)> = HashMap::new();
-    let starts = dns
-        .detour_sources()
-        .map(|tag| Vertex::Dns(tag.to_owned()))
-        .chain(order.iter().map(|tag| Vertex::Outbound((*tag).to_owned())))
-        .collect::<Vec<_>>();
-    for start in starts {
-        if seen.contains_key(&start) {
-            continue;
-        }
-        seen.insert(start.clone(), false);
-        // 用自己的栈，不递归：配置可能很长
-        let mut stack = vec![Frame {
-            out: edges(&start),
-            vertex: start,
-            edge: String::new(),
-            next: 0,
-        }];
-        while let Some(top) = stack.last_mut() {
-            let Some((edge, next)) = top.out.get(top.next).cloned() else {
-                let done = stack.pop().expect("刚看过不为空");
-                // 出边的终点都看完了
-                let mut below = (0, 0);
-                for (edge, v) in &done.out {
-                    let (d, t) = depth[v];
-                    let node_detour =
-                        edge == DETOUR_EDGE && matches!(done.vertex, Vertex::Outbound(_));
-                    below.0 = below.0.max(d);
-                    below.1 = below.1.max(t + usize::from(node_detour));
-                }
-                let d = below.0 + usize::from(matches!(done.vertex, Vertex::Dns(_)));
-                if d > MAX_DNS_DIAL_DEPTH {
-                    bail!(
-                        "DNS 拨号依赖太深：从 {} 开始要经过 {d} 台 DNS 服务器（最多 {MAX_DNS_DIAL_DEPTH}）",
-                        done.vertex
-                    );
-                }
-                if below.1 > MAX_DETOUR_DEPTH {
-                    bail!(
-                        "detour 太深：从 {} 开始要经过 {} 个节点的 detour（最多 {MAX_DETOUR_DEPTH}）",
-                        done.vertex,
-                        below.1
-                    );
-                }
-                depth.insert(done.vertex.clone(), (d, below.1));
-                seen.insert(done.vertex, true);
-                continue;
-            };
-            top.next += 1;
-            match seen.get(&next) {
-                Some(true) => {}
-                Some(false) => {
-                    // 从环的起点开始打出路径
-                    let at = stack
-                        .iter()
-                        .position(|f| f.vertex == next)
-                        .expect("正在看的顶点在栈上");
-                    let mut path = stack[at].vertex.to_string();
-                    for f in &stack[at + 1..] {
-                        path += &format!(" -{}-> {}", f.edge, f.vertex);
-                    }
-                    path += &format!(" -{edge}-> {next}");
-                    let through_dns = stack[at..]
-                        .iter()
-                        .any(|f| matches!(f.vertex, Vertex::Dns(_)));
-                    if !through_dns {
-                        bail!("拨号依赖成环：{path}");
-                    }
-                    // 环上有按分流表选出的边（节点没写 server-resolver / tls.ech.resolver）时，告诉用户怎么改。
-                    // 看边的名字，不看整段路径：tag 里可能有任何字
-                    let labels: Vec<&str> = stack[at + 1..]
-                        .iter()
-                        .map(|f| f.edge.as_str())
-                        .chain([edge.as_str()])
-                        .collect();
-                    let address = labels.iter().any(|l| l.starts_with(PICKED_ADDRESS));
-                    let ech = labels.iter().any(|l| l.starts_with(PICKED_ECH));
-                    let fields = match (address, ech) {
-                        (true, true) => "server-resolver 或 tls.ech.resolver",
-                        (true, false) => "server-resolver",
-                        (false, true) => "tls.ech.resolver",
-                        (false, false) => "",
-                    };
-                    let hint = if fields.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            "。节点没写 {fields} 时按分流表选 DNS 服务器（purpose: node）：可以加一条 purpose: node 的规则\
-                             （放在选中它的那条前面），指向不经过这些节点的服务器，或者给节点写上 {fields}"
-                        )
-                    };
-                    bail!("DNS 拨号依赖成环：{path}{hint}");
-                }
-                None => {
-                    seen.insert(next.clone(), false);
-                    stack.push(Frame {
-                        out: edges(&next),
-                        vertex: next,
-                        edge,
-                        next: 0,
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// 所有出站（按 tag），和其中的分组。
@@ -782,6 +592,7 @@ fn sniff_rule(c: &SniffConfig, network: &[Network]) -> anyhow::Result<Arc<crate:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::graph::MAX_DNS_DIAL_DEPTH;
     use crate::config::plan::MAX_GROUP_DEPTH;
 
     fn build_yaml(route: &str) -> anyhow::Result<Tunnel> {

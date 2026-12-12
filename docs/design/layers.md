@@ -113,6 +113,21 @@ SNI、证书校验名、ws 的 Host 仍按本节点的配置，和经不经过 d
 
 ## 4. UDP 经 detour
 
+每种节点向下一跳要什么集中写在 `Node::carriage`（穷尽匹配，新协议必须写）：
+
+| 节点 | 转发 TCP 要下一跳 | 转发 UDP 要下一跳 |
+|---|---|---|
+| direct | — | — |
+| socks | 流 | 流和报文 |
+| trojan | 流 | 流（关了 `udp` 时不转发 UDP） |
+| hysteria2 | 报文 | 报文（关了 `udp` 也一样：QUIC 本身要报文） |
+| WireGuard | 报文 | 报文 |
+
+"下一跳能提供流"就是它能转发 TCP，"能提供报文"就是它能转发 UDP。加载时（`config/graph.rs`）按这张表沿 detour 往下推：
+分组取成员的并（至少一条路径能）和交（每条都能）。一定接不上（detour 的所有路径都不行）的节点报错，例如 hysteria2
+经关了 `udp` 的 trojan；只有部分路径不行、或者只是 UDP 接不上（socks 经关了 `udp` 的 trojan 还能转发 TCP）的记警告。
+DNS 服务器经 detour 同样检查：`udp://` 要报文，其余要流。服务器那边支不支持（比如 hysteria2 服务器拒绝 UDP）要连上才知道，不在检查范围里。
+
 | 节点 | 向下一跳要什么 | 说明 |
 |---|---|---|
 | trojan | 一条流（`Server::connect`） | `CMD=3` 和 UDP 帧都在流上。下一跳只要能 TCP |
@@ -129,7 +144,8 @@ SNI、证书校验名、ws 的 Host 仍按本节点的配置，和经不经过 d
 
 ## 5. 构建、环和生命周期
 
-顺序：`Dns::new` → 建节点和分组 → **检查拨号依赖图** → 绑定节点的 detour 和 DNS 的 detour → `Tunnel::new`。
+顺序：`Dns::new` → 建节点和分组 → **检查拨号依赖图**（`config/graph.rs`）→ 绑定节点的 detour 和 DNS 的 detour →
+**检查 detour 链能不能接上**（第 4 节）→ `Tunnel::new`。
 
 - 节点的 detour 是 `OnceLock<WeakOutbound>`，建完所有出站后绑定（可以引用后面的分组）。`Tunnel` 强持有所有被 detour 引用的出站
   （和 DNS detour 一起去重）：只被 detour 引用的节点也要活着；弱引用避免 `Arc` 成环。

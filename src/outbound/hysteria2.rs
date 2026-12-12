@@ -27,7 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::server::{Server, Via, outer_path, packet_picked, target_error};
+use super::server::{DnsDep, Server, Via, outer_path, packet_picked, target_error};
 use super::{Picked, Runtime};
 use crate::config::{Hysteria2OutboundConfig, LimitsConfig, ObfsConfig, Secret, TlsConfig};
 use crate::dial::{
@@ -248,13 +248,9 @@ impl Hysteria2 {
         self.udp
     }
 
-    /// 连这个节点要问的 DNS 服务器和它是怎么来的（见 [`Node::dns_deps`](super::Node::dns_deps)）。
-    pub fn dns_deps(&self) -> Vec<(String, String)> {
-        self.server
-            .resolver()
-            .map(|(how, tag)| (how.to_owned(), tag.to_owned()))
-            .into_iter()
-            .collect()
+    /// 连这个节点要问的 DNS 服务器（见 [`Node::dns_deps`](super::Node::dns_deps)）。
+    pub fn dns_deps(&self) -> Vec<DnsDep> {
+        self.server.dns_dep().into_iter().collect()
     }
 
     /// 经过它连 `dst`：一个新的双向流，写请求、等服务器的回答。`via` 是这次操作选出的 detour 路径。

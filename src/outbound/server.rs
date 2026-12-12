@@ -4,6 +4,7 @@
 //! （`purpose: node`，README 4.6，时刻 ④）。连到节点本身可以是本机直接连，也可以经过 detour 选出的路径
 //! （[`Via`]，docs/design/layers.md 第 2、3 节）。经过 detour 时域名还是由节点自己解析，交给下一跳的是 IP。
 
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -24,6 +25,43 @@ pub enum Via<'a> {
     Detour(&'a Picked),
 }
 
+/// 节点建连要问的一台 DNS 服务器：拨号依赖图里"节点 → DNS 服务器"的一条边（config/graph.rs 查环）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsDep {
+    /// DNS 服务器的 tag。
+    pub server: String,
+    pub lookup: Lookup,
+    pub how: How,
+}
+
+/// 问 DNS 做什么。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// 解析节点服务器（或 WireGuard 对端）的域名。
+    Server,
+    /// 查动态 ECH 配置（HTTPS 记录）。
+    Ech,
+}
+
+/// 这台 DNS 服务器是怎么定下的。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum How {
+    /// 配置里写的字段（`server-resolver`、`tls.ech.resolver`……）。
+    Field(&'static str),
+    /// 没写字段，按分流表选的（purpose=node）：说明查的是什么、命中哪一条。
+    Rule(String),
+}
+
+impl fmt::Display for DnsDep {
+    /// 依赖图里这条边的名字。
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.how {
+            How::Field(field) => f.write_str(field),
+            How::Rule(label) => f.write_str(label),
+        }
+    }
+}
+
 /// 代理节点的地址和连接它的方式。
 pub struct Server {
     addr: ServerAddr,
@@ -36,8 +74,8 @@ enum ServerAddr {
         name: String,
         port: u16,
         resolve: Arc<DnsServer>,
-        /// 这台服务器是怎么来的，报 DNS 拨号依赖成环时用：`server-resolver`，或者按分流表选的哪一条。
-        how: String,
+        /// 这台服务器是怎么来的，报 DNS 拨号依赖成环时用。
+        how: How,
     },
 }
 
@@ -66,7 +104,7 @@ impl Server {
                 let (resolve, how) = match resolve {
                     Some(resolve) => {
                         Dns::check_name(&name).with_context(|| format!("server `{server}`"))?;
-                        (resolve, "server-resolver".to_owned())
+                        (resolve, How::Field("server-resolver"))
                     }
                     None => {
                         let (resolve, why) = dns
@@ -77,7 +115,7 @@ impl Server {
                                 qtype: None,
                             })
                             .with_context(|| format!("server `{server}`"))?;
-                        (resolve, format!("解析 {name}（{why}）"))
+                        (resolve, How::Rule(format!("解析 {name}（{why}）")))
                     }
                 };
                 ServerAddr::Domain {
@@ -94,11 +132,15 @@ impl Server {
         })
     }
 
-    /// 连这个节点要问的 DNS 服务器（`server` 是域名时），和它是怎么来的。检查 DNS 拨号依赖成环时用。
-    pub fn resolver(&self) -> Option<(&str, &str)> {
+    /// 连这个节点要问的 DNS 服务器（`server` 是域名时）。检查 DNS 拨号依赖成环时用。
+    pub fn dns_dep(&self) -> Option<DnsDep> {
         match &self.addr {
             ServerAddr::Ip(_) => None,
-            ServerAddr::Domain { resolve, how, .. } => Some((how, &resolve.tag)),
+            ServerAddr::Domain { resolve, how, .. } => Some(DnsDep {
+                server: resolve.tag.clone(),
+                lookup: Lookup::Server,
+                how: how.clone(),
+            }),
         }
     }
 

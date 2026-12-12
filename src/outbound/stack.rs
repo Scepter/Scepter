@@ -14,7 +14,7 @@ use std::task::{Context as TaskContext, Poll};
 use anyhow::{Context, bail};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::server::{Server, Via};
+use super::server::{DnsDep, How, Lookup, Server, Via};
 use crate::config::{EchConfig, TlsConfig, TransportConfig, WsConfig};
 use crate::dial::{Dialer, Stream};
 use crate::dns::{Dns, Purpose, Query};
@@ -45,7 +45,7 @@ enum EchSource {
     Dns {
         server: Arc<crate::dns::Server>,
         name: String,
-        how: String,
+        how: How,
     },
 }
 
@@ -100,17 +100,16 @@ impl Stack {
 
     /// 连这个节点要问的 DNS 服务器：`server` 是域名时解析它的，要从 DNS 查 ECH 时查 ECH 的。
     /// 见 [`Node::dns_deps`](super::Node::dns_deps)。
-    pub fn dns_deps(&self) -> Vec<(String, String)> {
+    pub fn dns_deps(&self) -> Vec<DnsDep> {
         let ech = match self.tls.as_ref().and_then(|t| t.ech.as_ref()) {
-            Some(EchSource::Dns { server, how, .. }) => Some((how.clone(), server.tag.clone())),
+            Some(EchSource::Dns { server, how, .. }) => Some(DnsDep {
+                server: server.tag.clone(),
+                lookup: Lookup::Ech,
+                how: how.clone(),
+            }),
             _ => None,
         };
-        self.server
-            .resolver()
-            .map(|(how, tag)| (how.to_owned(), tag.to_owned()))
-            .into_iter()
-            .chain(ech)
-            .collect()
+        self.server.dns_dep().into_iter().chain(ech).collect()
     }
 
     /// 有 ws 传输层时它的请求设置。
@@ -362,12 +361,12 @@ fn ech_source(
                 (Some(tag), _) => (
                     dns.server(tag)
                         .with_context(|| format!("resolver `{tag}`"))?,
-                    "tls.ech.resolver".to_owned(),
+                    How::Field("tls.ech.resolver"),
                 ),
                 (None, Some(tag)) => (
                     dns.server(tag)
                         .with_context(|| format!("server-resolver `{tag}`"))?,
-                    "server-resolver（查 ECH）".to_owned(),
+                    How::Field("server-resolver（查 ECH）"),
                 ),
                 (None, None) => {
                     let (resolver, why) = dns.pick_why(&Query {
@@ -376,7 +375,7 @@ fn ech_source(
                         purpose: Purpose::Node(node),
                         qtype: None,
                     })?;
-                    (resolver, format!("查 {name} 的 ECH（{why}）"))
+                    (resolver, How::Rule(format!("查 {name} 的 ECH（{why}）")))
                 }
             };
             if resolver.fake().is_some() {
@@ -784,13 +783,7 @@ route: { final: x }";
             .unwrap()
             .stack()
             .dns_deps();
-        assert_eq!(
-            deps,
-            [(
-                "查 a.example 的 ECH（dns.final）".to_owned(),
-                "d".to_owned()
-            )]
-        );
+        assert_eq!(labels(&deps), ["查 a.example 的 ECH（dns.final） -> d"]);
 
         let long = vec!["x".repeat(200); 8].join(", ");
         assert!(error(&format!("tls: {{ enabled: true, alpn: [{long}] }}")).contains("alpn"));
@@ -927,12 +920,16 @@ route: { final: x }";
         // socks 的动态 ECH 也要算进 DNS 依赖（检查环用）
         let s = socks("tls: { enabled: true, ech: { enabled: true, resolver: d } }").unwrap();
         assert_eq!(
-            s.stack().dns_deps(),
-            [
-                ("server-resolver".to_owned(), "d".to_owned()),
-                ("tls.ech.resolver".to_owned(), "d".to_owned())
-            ]
+            labels(&s.stack().dns_deps()),
+            ["server-resolver -> d", "tls.ech.resolver -> d"]
         );
+    }
+
+    /// 依赖边写成 `边名 -> DNS 服务器`。
+    fn labels(deps: &[DnsDep]) -> Vec<String> {
+        deps.iter()
+            .map(|d| format!("{d} -> {}", d.server))
+            .collect()
     }
 
     /// 没写 server-resolver、tls.ech.resolver 时按分流表选（purpose=node）：节点地址和 ECH 的查询名各选各的，
@@ -971,8 +968,8 @@ route: { final: x }";
                 .unwrap()
                 .stack()
                 .dns_deps()
-                .into_iter()
-                .map(|(how, tag)| format!("{how} -> {tag}"))
+                .iter()
+                .map(|d| format!("{d} -> {}", d.server))
                 .collect::<Vec<_>>()
         };
         // purpose: dial 的规则接不住节点解析；节点地址、ECH 查询名分别命中自己的规则
@@ -994,13 +991,12 @@ route: { final: x }";
              tls: { enabled: true, ech: { enabled: true, resolver: e } } }",
         )
         .unwrap();
-        let picked: Vec<_> = Trojan::new(&config, &dns, &Dialer::default())
-            .unwrap()
-            .stack()
-            .dns_deps()
-            .into_iter()
-            .map(|(how, tag)| format!("{how} -> {tag}"))
-            .collect();
+        let picked = labels(
+            &Trojan::new(&config, &dns, &Dialer::default())
+                .unwrap()
+                .stack()
+                .dns_deps(),
+        );
         assert_eq!(picked, ["server-resolver -> n", "tls.ech.resolver -> e"]);
         // outbound 条件点名节点
         assert_eq!(

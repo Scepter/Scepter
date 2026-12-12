@@ -3,6 +3,7 @@
 //! 字段是 docs/design/config.yaml 的一个最小子集。
 
 pub(crate) mod build;
+mod graph;
 mod plan;
 mod secret;
 

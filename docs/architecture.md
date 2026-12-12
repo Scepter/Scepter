@@ -71,8 +71,10 @@ src/
 ├── mode.rs           出站模式：规则 / 全局 / 直连（docs/design/mode.md）
 ├── config/
 │   ├── mod.rs        YAML → 结构体，不做业务逻辑
+│   ├── secret.rs     机密和可能带令牌的地址：调试输出脱敏
 │   ├── plan.rs       分组的规划：成员、启动时的选择，启动和 App 的离线预览共用
-│   └── build.rs      结构体 → 运行时对象：解析引用、交叉检查、依赖环和深度，得到 Tunnel
+│   ├── graph.rs      拨号依赖图：成环、深度，detour 链上下层能不能接上
+│   └── build.rs      结构体 → 运行时对象：解析引用、交叉检查，得到 Tunnel
 ├── session.rs        Address、Metadata（只放数据）、Dial（出站拨号要的信息）
 ├── domain.rs         域名匹配（精确、后缀、关键字、通配符、正则），路由和 DNS 分流表共用
 ├── rule.rs           路由规则和 DNS 分流表共有的条件（入站、域名）

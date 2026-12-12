@@ -533,6 +533,15 @@ impl Dns {
         self.detours.iter().map(|(server, _)| server.as_str())
     }
 
+    /// 服务器 `tag` 经 detour 发查询要下一跳提供什么：`udp://` 要报文（截断后重查、TCP 来的查询还要流，
+    /// 下一跳没有时只是这部分失败），其余都是流。
+    pub fn detour_needs(&self, tag: &str) -> crate::outbound::Lower {
+        match self.servers.get(tag).map(|s| &s.kind) {
+            Some(Kind::Udp { .. }) => crate::outbound::Lower::PACKET,
+            _ => crate::outbound::Lower::STREAM,
+        }
+    }
+
     /// 服务器 `tag` 的 detour（配置里写的出站 tag）。
     pub fn detour_of(&self, tag: &str) -> Option<&str> {
         self.detours

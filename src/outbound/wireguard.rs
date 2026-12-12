@@ -37,7 +37,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::ping::{EchoBackend, EchoReplyTo, would_block};
-use super::server::{Server, Via, outer_path, packet_picked};
+use super::server::{DnsDep, Server, Via, outer_path, packet_picked};
 use super::wgstack::{Stack, WgStream};
 use super::{Picked, WeakOutbound};
 use crate::config::WireGuardConfig;
@@ -435,11 +435,10 @@ impl WireGuard {
     }
 
     /// 解析对端域名时要问的 DNS 服务器（检查 DNS 拨号依赖成环用）。
-    pub fn dns_deps(&self) -> Vec<(String, String)> {
+    pub fn dns_deps(&self) -> Vec<DnsDep> {
         self.peers
             .iter()
-            .filter_map(|p| p.server.as_ref()?.resolver())
-            .map(|(how, server)| (how.to_string(), server.to_string()))
+            .filter_map(|p| p.server.as_ref()?.dns_dep())
             .collect()
     }
 
