@@ -77,9 +77,15 @@ pub struct Routed {
 }
 
 impl Handoff {
-    /// 监听接受了 `port`（`v6` 那张转换表）上的连接：取走它的路由结果。
+    /// 监听接受了 `port`（`v6` 那张转换表）上的连接：取走它的路由结果。过了期限的自己作废（关账成"握手没完成"），
+    /// 不靠后台的清理赶在 accept 之前把它删掉。
     pub fn take(&self, v6: bool, port: u16) -> Option<Routed> {
-        self.lock().remove(&(v6, port))
+        let mut routed = self.lock().remove(&(v6, port))?;
+        if routed.expires <= Instant::now() {
+            routed.conn.fail(&"握手没完成");
+            return None;
+        }
+        Some(routed)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(bool, u16), Routed>> {
@@ -324,11 +330,17 @@ impl Judge {
                 || !self.handoff.lock().is_empty()
                 || !self.through.is_empty();
             tokio::select! {
-                // 换网先处理：不能把旧网络的判决改写进系统栈
+                // 换网先处理：不能把旧网络的判决改写进系统栈。到期的清理排在数据之前：直通的回包一直有的时候，
+                // 排在后面就一直轮不到它（过期的交接、拒绝结果、宿主关掉的直通连接都等着它）。
+                // 它清理完要一秒后才再到期，不会反过来饿着数据
                 biased;
                 Ok(()) = self.resets.changed() => {
                     self.resets.mark_unchanged();
                     self.reset();
+                }
+                () = &mut self.sweep, if busy => {
+                    self.expire(Instant::now());
+                    self.sweep.as_mut().reset(Instant::now() + SWEEP);
                 }
                 Some(joined) = self.tasks.join_next_with_id() => {
                     let (flow, epoch, meta, target) = match joined {
@@ -374,10 +386,6 @@ impl Judge {
                     if let Some(packet) = self.through.remote(endpoint, port, packet) {
                         return packet;
                     }
-                }
-                () = &mut self.sweep, if busy => {
-                    self.expire(Instant::now());
-                    self.sweep.as_mut().reset(Instant::now() + SWEEP);
                 }
             }
         }
@@ -615,5 +623,65 @@ fn rst(stack: &Stack, syn: &[u8], p: &Packet) -> Out {
     match packet::tcp_rst(p.dst, p.src, p.syn_ack_number(syn)) {
         Some(packet) => Out::Packet(packet),
         None => Out::Drop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{self, Config};
+
+    /// 过了期限的交接条目：accept 时取不到，自己关账成"握手没完成"，不等后台清理；没过期的照常取走。
+    #[tokio::test(start_paused = true)]
+    async fn take_checks_expiry() {
+        let config = Config::parse(
+            "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:9' }], final: d }
+inbounds: [{ tag: tun-in, type: tun, address: [172.19.0.1/30] }]
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }",
+        )
+        .unwrap();
+        let tunnel = config::build::build_with(
+            &config,
+            &Default::default(),
+            &Default::default(),
+            true,
+            &Default::default(),
+        )
+        .unwrap();
+        let routed = |port: u16, expires: Instant| {
+            let meta = Metadata::new(
+                "tun-in".into(),
+                Network::Tcp,
+                SocketAddr::from(([172, 19, 0, 1], port)),
+                Address::from_ip([192, 0, 2, 1].into(), 443),
+            );
+            Routed {
+                conn: tunnel.open_record(&meta),
+                meta,
+                target: Target::Dns,
+                deadline: expires,
+                expires,
+            }
+        };
+        let handoff = Handoff::default();
+        let now = Instant::now();
+        handoff
+            .lock()
+            .insert((false, 1), routed(5001, now + HANDOFF_WAIT));
+        handoff
+            .lock()
+            .insert((false, 2), routed(5002, now + 2 * HANDOFF_WAIT));
+        tokio::time::advance(HANDOFF_WAIT).await;
+        assert!(handoff.take(false, 1).is_none(), "到期了");
+        assert!(handoff.take(false, 1).is_none(), "也取走了");
+        assert!(handoff.take(false, 2).is_some());
+        let page = tunnel.connections().read(0, 16, false);
+        let expired = page
+            .connections
+            .iter()
+            .find(|c| c.source == "172.19.0.1:5001")
+            .unwrap();
+        assert_eq!(expired.error.as_deref(), Some("握手没完成"));
     }
 }
