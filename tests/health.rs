@@ -512,11 +512,13 @@ async fn parent_waits_for_child() {
     control
         .probe("p", move |ok| first.send(("first", ok)).unwrap())
         .unwrap();
-    // p 自己的一轮测完了（a 不通、z 通），c 还在测 b：p 等 c 发布。这时再要一次 p，要等下一轮
-    wait_for(&control, "p", "p 自己的一轮测完", |g| {
-        g.members[0].state == "down" && g.members[1].state == "up"
-    })
-    .await;
+    // p 的一轮已经开始（在测 z），c 还在测 b。这时再要一次 p：合并进这一轮还是推迟到下一轮取决于 p 自己的一轮
+    // 测完没有，这个中间状态不发布（面板只看到算完的结果），两种都要在第一次通知之后、按 c 的新选择算过才通知
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while z.behavior.requests.load(Ordering::Relaxed) == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "等 p 测 z 超时");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     control
         .probe("p", move |ok| tx.send(("second", ok)).unwrap())
         .unwrap();

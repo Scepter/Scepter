@@ -470,6 +470,17 @@ pub struct ItemResult {
     pub error: Option<String>,
 }
 
+impl ItemResult {
+    fn cancelled(tag: String) -> Self {
+        ItemResult {
+            tag,
+            ok: false,
+            changed: false,
+            error: Some(CANCELLED.into()),
+        }
+    }
+}
+
 /// 更新的结果（docs/design/rule-set.md 7.5）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -674,6 +685,19 @@ async fn merge(
     merged.unwrap_or_else(|e| result(false, false, Some(format!("{e:#}"))))
 }
 
+/// 取消了的更新：没有复核，`missing` 是开始下载前的那一份。
+fn cancelled(items: Vec<ItemResult>, missing: Vec<String>) -> UpdateReport {
+    UpdateReport {
+        items,
+        ready: false,
+        missing,
+        check_error: Some(CANCELLED.into()),
+        rejected: Vec::new(),
+    }
+}
+
+const CANCELLED: &str = "已取消";
+
 /// 更新（docs/design/rule-set.md 7.5）：不需要实例，联网下载选中的名单，只写成候选；
 /// 最后做一次只读的整份检查，告诉调用方下次启动能不能用。
 pub async fn update(config: &Config, req: UpdateRequest<'_>) -> anyhow::Result<UpdateReport> {
@@ -713,6 +737,14 @@ async fn update_with(
         && let Some(unknown) = tags.iter().find(|t| !slots.iter().any(|s| &&s.tag == t))
     {
         bail!("没有远程规则集 `{unknown}`");
+    }
+    // 取消时报这一份：已取消就不重读、不复核，但"还缺哪些"不能说成空的
+    let missing_before = missing(&slots);
+    if req.cancel.is_cancelled() {
+        return Ok(cancelled(
+            targets.into_iter().map(ItemResult::cancelled).collect(),
+            missing_before,
+        ));
     }
     let mut items = Vec::new();
     if !targets.is_empty() {
@@ -759,12 +791,7 @@ async fn update_with(
                 let job = fetch_one(set, ctx, true);
                 tokio::select! {
                     item = job => item,
-                    _ = cancel.cancelled() => ItemResult {
-                        tag: set.tag.clone(),
-                        ok: false,
-                        changed: false,
-                        error: Some("已取消".into()),
-                    },
+                    _ = cancel.cancelled() => ItemResult::cancelled(set.tag.clone()),
                 }
             }));
         }
@@ -782,13 +809,7 @@ async fn update_with(
     }
     // 只读的整份检查：下次启动的本地准备会不会成功。取消了就不查、不重读（尽快返回）
     if req.cancel.is_cancelled() {
-        return Ok(UpdateReport {
-            items,
-            ready: false,
-            missing: Vec::new(),
-            check_error: Some("已取消".into()),
-            rejected: Vec::new(),
-        });
+        return Ok(cancelled(items, missing_before));
     }
     let slots = load_slots(config, &cache)?;
     let missing = missing(&slots);
