@@ -196,6 +196,21 @@ pub(crate) fn build_with(
         rules.push(rule);
     }
     let final_outbound = outbound(&config.route.final_outbound).context("route.final")?;
+    // direct 入站的目标就是它自己的监听地址：一条路由规则都没有、final 又是直连节点时，规则模式下
+    // 它的流量全都会直连回它自己（运行时 direct 出站会拒绝，见 Dialer::own_listener），这样的配置直接报错
+    if config.route.rules.is_empty()
+        && config.route.default_mode == crate::mode::Mode::Rule
+        && matches!(&final_outbound, Outbound::Node(node) if node.is_direct())
+        && let Some(tag) = config.inbounds.iter().find_map(|i| match i {
+            InboundConfig::Direct { tag, .. } => Some(tag),
+            _ => None,
+        })
+    {
+        bail!(
+            "入站 {tag} 是 direct，目标就是它自己的监听地址：没有路由规则、route.final 又是直连时，\
+             它的流量都会连回它自己。要用规则劫持（hijack-dns）或者 override 改写目标"
+        );
+    }
     let targets = plan::mode_targets(&index)?;
     let direct = match targets.direct {
         Some(tag) => outbound(tag)?,

@@ -28,6 +28,9 @@ use crate::tunnel::{CONNECT_TIMEOUT, Paused, Reject, Target, Tunnel};
 const NO_CHANNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 一个 flow 在路由、等通道建立期间，最多先攒多少个包。
 const PENDING: usize = 8;
+/// 映射的任务一次唤醒最多处理几个客户端的包，处理完再看计时器、子任务的事件和关闭请求。
+/// 和入站一次收的个数一样：入站一次交来的一批，这里一次就处理完。
+const BATCH: usize = dial::READ_BATCH;
 /// 每个映射最多记多少个 flow（BT 的 DHT 这类应用一个端口会联系很多目标）。
 const MAX_FLOWS: usize = 1024;
 /// 每个映射最多同时路由几个新 flow。路由和 direct 解析目标可能要查 DNS，不限的话
@@ -40,6 +43,9 @@ const LEASE_KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// flow 满了要清掉超时的 flow 时，每个映射最多隔这么久扫一次表。flow 至少空闲 `udp-timeout`（不少于 2 分钟）
 /// 才算超时，几秒内再扫一遍也清不出多少；名额一直满着时不能每个包都扫一遍整张表。
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// 映射一直有客户端的包时，最多隔多久清一次空闲的 flow 和没人用的共用通道（见 [`Mapping::evict`]）。
+/// 它们至少空闲 `udp-timeout`（不少于 2 分钟）才清，晚半分钟清掉影响不大；不能每批包都扫一遍表。
+const RECLAIM_INTERVAL: Duration = Duration::from_secs(30);
 /// 每个映射最多同时回答几个被劫持的 DNS 查询，再多就丢。
 const DNS_CONCURRENCY: usize = 4;
 /// 每个映射最多记几个被规则拒绝的目标，满了淘汰最早记的（docs/design/reject.md 第 6 节）。
@@ -58,7 +64,7 @@ pub(super) struct Mapping {
     source: SocketAddr,
     flows: HashMap<Address, Flow>,
     /// 这个来源的通道。共用的按节点分，节点个数是固定的；独占的跟着它的 flow，最多 [`MAX_DEDICATED`] 个。
-    channels: HashMap<ChannelKey, Channel>,
+    channels: Channels,
     tasks: JoinSet<Event>,
     /// 正在路由的 flow 数。
     routing: usize,
@@ -66,14 +72,14 @@ pub(super) struct Mapping {
     /// 第一次嗅探时才建，不嗅探的映射不多分配。
     sniffing: Option<Arc<()>>,
     dns_queries: usize,
-    /// 下一个通道的代号。同一个 key 的通道可能删掉又重建，事件按代号认通道，见 [`Event::Connected`]。
-    next_generation: u64,
     /// 下一个 flow 的编号。
     next_flow: u64,
     /// 上次看到的 [`Tunnel::udp_flow_pressure`]，见 [`send`](Self::send)。
     flow_pressure: u64,
     /// 下一次可以为了腾 flow 名额扫表的时间，见 [`evict_if_due`](Self::evict_if_due)。
     next_sweep: Instant,
+    /// 下一次按时清表的时间，见 [`RECLAIM_INTERVAL`]。
+    next_reclaim: Instant,
     replies: Replies,
     /// 最近被规则拒绝的目标，按判决的先后，最多 [`MAX_REJECTED`] 个。
     rejected: VecDeque<Rejected>,
@@ -130,7 +136,7 @@ enum FlowState {
     /// 走 `channel` 这个通道，包实际发往 `targets[0]`（direct 已经把域名换成了 IP）。
     /// 其余的是备选，只在本机发不出去时换，见 [`transmit`]。
     Forward {
-        channel: ChannelKey,
+        channel: ChannelId,
         targets: Vec<Address>,
     },
     /// 被劫持的 DNS：每个包都是一个查询。
@@ -152,7 +158,9 @@ struct Sniffing {
     timer: Option<Task>,
 }
 
-/// 通道是哪个。同一个节点的 flow 共用一个通道，对外是同一个地址（EIM）。
+/// 一个通道（建立中的也算），占一个 `limits.udp-channels` 的名额，删掉通道时还回去。
+///
+/// 同一个节点的 flow 共用一个通道，对外是同一个地址（EIM）。
 /// 按实际拨号的节点分，不按分组：经过不同分组、选到同一个节点的 flow 也共用；
 /// 同一个分组前后选了不同节点的 flow 各用各的（docs/design/groups.md 3.2）。
 /// 节点有 detour 时按整条路径分：同一个节点经过不同 detour 的不共用（docs/design/layers.md 第 3 节）。
@@ -161,15 +169,32 @@ struct Sniffing {
 /// 客户端原来的目标，否则客户端认不出（TUN 下系统会直接丢掉）。共用的通道上分不清回包属于哪个 flow：
 /// 别的 flow 可能直接联系同一个实际目标，或者也改写到了这里；目标是域名、经过代理时，
 /// 回包的发送方是 IP，也对不上。独占的通道上，所有回包都属于这个 flow。
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ChannelKey {
+struct Channel {
+    /// 建它时分到的代号，见 [`ChannelId`]。
+    generation: u64,
     /// 节点和它的 detour 路径上各节点的 tag（从近到远，见 [`Picked::path`]），tag 在一份 `Tunnel` 里唯一。
     path: Vec<String>,
     /// 独占这个通道的 flow（客户端原来的目标）。共用的是 None。
     dedicated: Option<Address>,
+    /// 最后一次经它发出包的时间（建立时算一次）。共用的通道只靠发出的包续命，见 [`Mapping::evict`]。
+    last_tx: Instant,
+    state: ChannelState,
 }
 
-impl fmt::Display for ChannelKey {
+enum ChannelState {
+    /// 正在建立。要用它的 flow 把包攒在自己那里，建好后由 [`flush`] 发出。
+    /// 名额在建立的任务手里，建好后随 [`Event::Connected`] 交回来：建立期间删掉通道（比如独占它的 flow 被关闭）时，
+    /// 任务跟着停掉，名额和建了一半的 socket 一起释放；已经建好、还没处理的结果被丢掉时也一起释放。
+    Connecting { _dial: Task },
+    /// 发送端，和收包任务（见 [`read`]）。删掉通道时收包任务也停掉。
+    Ready {
+        conn: Box<dyn PacketSend>,
+        _reader: Task,
+        _permit: OwnedSemaphorePermit,
+    },
+}
+
+impl fmt::Display for Channel {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(&self.path.join(" 经 "))?;
         match &self.dedicated {
@@ -179,29 +204,109 @@ impl fmt::Display for ChannelKey {
     }
 }
 
-/// 每个通道（建立中的也算）占一个 `limits.udp-channels` 的名额，删掉通道时还回去。
-/// `generation` 是建它时分到的代号。
-enum Channel {
-    /// 正在建立。要用它的 flow 把包攒在自己那里，建好后由 [`flush`] 发出。
-    /// 名额在建立的任务手里，建好后随 [`Event::Connected`] 交回来：建立期间删掉通道（比如独占它的 flow 被关闭）时，
-    /// 任务跟着停掉，名额和建了一半的 socket 一起释放；已经建好、还没处理的结果被丢掉时也一起释放。
-    Connecting { generation: u64, _dial: Task },
-    /// 发送端，和收包任务（见 [`read`]）。删掉通道时收包任务也停掉。
-    Ready {
-        generation: u64,
-        conn: Box<dyn PacketSend>,
-        _reader: Task,
-        _permit: OwnedSemaphorePermit,
-    },
+/// 通道的编号：在通道表（[`Channels`]）里的下标，加上建它时分到的代号。下标会留给之后建的通道，
+/// 所以按代号认：删掉的通道迟到的事件（建好了、坏了）对不上新的通道，不会动到它。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ChannelId {
+    index: u32,
+    generation: u64,
 }
 
-impl Channel {
-    fn generation(&self) -> u64 {
-        match self {
-            Channel::Connecting { generation, .. } | Channel::Ready { generation, .. } => {
-                *generation
+/// 一个来源的通道。flow 记着自己通道的编号，发包时直接按下标取，不用每个包都按节点路径查一次表。
+/// 共用的通道按路径找只在 flow 路由完时找一次；通道个数不多（共用的按节点分，独占的最多
+/// [`MAX_DEDICATED`] 个），挨个比就行。
+#[derive(Default)]
+struct Channels {
+    slots: Vec<Option<Channel>>,
+    /// 有几个通道（不是空位的下标）。
+    len: usize,
+    /// 下一个通道的代号。
+    next_generation: u64,
+}
+
+impl Channels {
+    fn get(&self, id: ChannelId) -> Option<&Channel> {
+        let channel = self.slots.get(id.index as usize)?.as_ref()?;
+        (channel.generation == id.generation).then_some(channel)
+    }
+
+    fn get_mut(&mut self, id: ChannelId) -> Option<&mut Channel> {
+        let channel = self.slots.get_mut(id.index as usize)?.as_mut()?;
+        (channel.generation == id.generation).then_some(channel)
+    }
+
+    /// 给下一个通道分一个编号（空着的下标、新的代号）。拿到编号后马上 [`insert`](Self::insert)，中间不能再分。
+    fn next_id(&mut self) -> ChannelId {
+        let index = self
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.slots.len());
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        ChannelId {
+            index: index as u32,
+            generation,
+        }
+    }
+
+    /// 把通道放在 [`next_id`](Self::next_id) 分到的编号上。
+    fn insert(&mut self, id: ChannelId, channel: Channel) {
+        debug_assert_eq!(channel.generation, id.generation);
+        let index = id.index as usize;
+        if index == self.slots.len() {
+            self.slots.push(None);
+        }
+        debug_assert!(self.slots[index].is_none(), "下标已经有通道了");
+        self.slots[index] = Some(channel);
+        self.len += 1;
+    }
+
+    fn remove(&mut self, id: ChannelId) -> Option<Channel> {
+        self.get(id)?;
+        self.len -= 1;
+        self.slots[id.index as usize].take()
+    }
+
+    /// 经过 `path` 的共用通道。
+    fn shared(&self, path: &[String]) -> Option<ChannelId> {
+        self.iter()
+            .find(|(_, c)| c.dedicated.is_none() && c.path == path)
+            .map(|(id, _)| id)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (ChannelId, &Channel)> {
+        self.slots.iter().enumerate().filter_map(|(index, slot)| {
+            let channel = slot.as_ref()?;
+            let id = ChannelId {
+                index: index as u32,
+                generation: channel.generation,
+            };
+            Some((id, channel))
+        })
+    }
+
+    /// 只留下 `keep` 说要留的通道。
+    fn retain(&mut self, mut keep: impl FnMut(ChannelId, &Channel) -> bool) {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            let Some(channel) = slot else { continue };
+            let id = ChannelId {
+                index: index as u32,
+                generation: channel.generation,
+            };
+            if !keep(id, channel) {
+                *slot = None;
+                self.len -= 1;
             }
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn dedicated(&self) -> usize {
+        self.iter().filter(|(_, c)| c.dedicated.is_some()).count()
     }
 }
 
@@ -222,20 +327,18 @@ enum Event {
         id: u64,
         result: io::Result<Route>,
     },
-    /// 通道建好了或者建不起来。`generation` 是建它时的代号：同一个 key 的通道可能在这期间删掉又重建
-    /// （比如独占的 flow 空闲删掉后又来了包），旧的事件迟到时不能动新的通道。
-    /// `permit` 是这个通道的名额，见 [`Channel::Connecting`]。
+    /// 通道建好了或者建不起来。通道可能在这期间删掉了（比如独占它的 flow 空闲删掉），下标又给了新的通道：
+    /// 按编号里的代号认，旧的事件迟到时不能动新的通道。
+    /// `permit` 是这个通道的名额，见 [`ChannelState::Connecting`]。
     Connected {
-        channel: ChannelKey,
-        generation: u64,
+        channel: ChannelId,
         result: io::Result<Packet>,
         permit: OwnedSemaphorePermit,
     },
     /// 通道坏了（比如上游 socks5 关闭了控制连接）。收包任务被 abort 时可能已经产生了这个事件，
     /// 所以也要按代号认。
     Closed {
-        channel: ChannelKey,
-        generation: u64,
+        channel: ChannelId,
         error: io::Error,
     },
     /// 一个劫持的 DNS 查询处理完了（应答已经由子任务交给会话）。
@@ -277,14 +380,14 @@ impl Mapping {
             inbound,
             source,
             flows: HashMap::new(),
-            channels: HashMap::new(),
+            channels: Channels::default(),
             tasks: JoinSet::new(),
             routing: 0,
             sniffing: None,
-            next_generation: 0,
             next_flow: 0,
             flow_pressure,
             next_sweep: Instant::now(),
+            next_reclaim: Instant::now() + RECLAIM_INTERVAL,
             dns_queries: 0,
             replies,
             rejected: VecDeque::new(),
@@ -305,29 +408,46 @@ impl Mapping {
         let reset = self.tunnel.reset_signal();
         let wake = self.wake.clone();
         tokio::pin!(idle, reset);
-        let reason = loop {
+        let ended = loop {
             tokio::select! {
                 packet = rx.recv() => {
                     // 会话关闭了
-                    let Some((dst, data)) = packet else { break Reason::Done };
-                    self.send(dst, data);
-                    active = Instant::now();
+                    let Some(first) = packet else { break Ok(Reason::Done) };
+                    // 一次唤醒把已经排着的包一起处理（最多 BATCH 个），之后再看计时器和子任务的事件
+                    let mut left = BATCH - 1;
+                    active = self.send_batch(first, &mut || {
+                        left = left.checked_sub(1)?;
+                        rx.try_recv().ok()
+                    });
                 }
                 Some(joined) = self.tasks.join_next() => match joined {
                     Ok(event) => self.handle(event),
                     // 删掉的通道的收包任务
                     Err(e) if e.is_cancelled() => {}
-                    Err(e) => std::panic::resume_unwind(e.into_panic()),
+                    // 子任务 panic 了（某个出站的实现有 bug）：只结束这个映射。不往上传：
+                    // 入站的任务（TUN 的同一个任务还管着 TCP）不能因为一个 flow 跟着停掉
+                    Err(e) => break Err(e),
                 },
                 () = wake.notified() => self.close_requested(),
-                () = &mut idle => break Reason::Idle,
-                () = &mut reset => break Reason::NetworkChanged,
+                () = &mut idle => break Ok(Reason::Idle),
+                () = &mut reset => break Ok(Reason::NetworkChanged),
             }
             // 空闲多久结束取决于有没有通道，处理完包和事件都可能变
             idle.as_mut().reset(active + self.idle_timeout());
         };
-        for flow in self.flows.values_mut() {
-            flow.conn.end(reason);
+        match ended {
+            Ok(reason) => {
+                for flow in self.flows.values_mut() {
+                    flow.conn.end(reason);
+                }
+            }
+            Err(panicked) => {
+                let why = format!("UDP 映射的子任务出错退出了（{panicked}）");
+                tracing::error!("{} {why}，关掉这个映射", self.source);
+                for flow in self.flows.values_mut() {
+                    flow.conn.fail(&why);
+                }
+            }
         }
     }
 
@@ -369,36 +489,69 @@ impl Mapping {
         self.tasks.spawn(self.tunnel.track(task))
     }
 
-    /// 客户端发来一个包。
-    fn send(&mut self, dst: Address, data: Held) {
+    /// 客户端发来的一批包：`first`，和之后从 `more` 里不等待地取到的。整批只取一次时间，返回这个时间。
+    fn send_batch(
+        &mut self,
+        first: (Address, Held),
+        more: &mut dyn FnMut() -> Option<(Address, Held)>,
+    ) -> Instant {
         let now = Instant::now();
         // 别的映射因为全局 flow 名额不够被拒绝过：清掉自己超时的 flow，把名额还出来。
-        // 还没到能扫的时候就先记着，下一个包再看
+        // 还没到能扫的时候就先记着，下一批再看
         let pressure = self.tunnel.udp_flow_pressure.load(Ordering::Relaxed);
         if pressure != self.flow_pressure && self.evict_if_due(now) {
             self.flow_pressure = pressure;
         }
+        // 映射只要客户端还在发包就一直活着，不按时清的话，空闲的 flow 和换了节点后旧节点的通道会一直留着
+        if now >= self.next_reclaim {
+            self.next_reclaim = now + RECLAIM_INTERVAL;
+            self.evict(now);
+        }
+        let mut next = Some(first);
+        while let Some((dst, data)) = next {
+            next = self.send(dst, data, now, more);
+        }
+        now
+    }
+
+    /// 客户端发往 `dst` 的一个包。flow 能直接发的时候，接着把 `more` 里紧跟着、同样发往 `dst` 的包也发掉：
+    /// 一串包只查一次 flow、记一次账。返回从 `more` 取到的下一个包（发往别处的，或者没处理的）。
+    fn send(
+        &mut self,
+        dst: Address,
+        data: Held,
+        now: Instant,
+        more: &mut dyn FnMut() -> Option<(Address, Held)>,
+    ) -> Option<(Address, Held)> {
         let timeout = self.tunnel.udp_timeout;
         // 空闲太久的 flow 重新路由：规则、DNS 可能已经变了。正在路由的不会这么久。
         // 发往假 IP、映射已经被回收的也重新路由（重新反查）
-        if let Some(flow) = self.flows.get(&dst) {
+        let stale = |flow: &Flow| {
             let idle = now.duration_since(flow.last_used) >= timeout;
             let recycled = flow.lease.as_ref().is_some_and(|lease| !lease.valid());
-            if (idle || recycled)
-                && let Some(mut flow) = self.remove(&dst)
-            {
-                if idle {
-                    flow.conn.end(Reason::Idle);
-                } else {
-                    flow.conn.fail(&"fake-ip 的映射被回收了，重新路由");
+            (idle || recycled).then_some(idle)
+        };
+        let flow = match self.flows.get_mut(&dst) {
+            Some(flow) => match stale(flow) {
+                None => Some(flow),
+                Some(idle) => {
+                    if let Some(mut flow) = self.remove(&dst) {
+                        if idle {
+                            flow.conn.end(Reason::Idle);
+                        } else {
+                            flow.conn.fail(&"fake-ip 的映射被回收了，重新路由");
+                        }
+                    }
+                    None
                 }
-            }
-        }
-        let Some(flow) = self.flows.get_mut(&dst) else {
+            },
+            None => None,
+        };
+        let Some(flow) = flow else {
             if let Some(data) = self.still_rejected(&dst, data, now) {
-                self.new_flow(dst, data);
+                self.new_flow(dst, data, now);
             }
-            return;
+            return more();
         };
         flow.last_used = now;
         if let Some(lease) = &flow.lease
@@ -417,26 +570,38 @@ impl Mapping {
                     self.sniff(&dst, from);
                 }
             }
-            FlowState::Forward { channel, targets } => {
-                match self.channels.get_mut(channel) {
-                    Some(Channel::Ready { conn, .. }) => transmit(
-                        conn.as_mut(),
-                        targets,
-                        data,
-                        self.source,
-                        flow.conn.handle(),
-                    ),
-                    // 通道还在建立。通道关闭时会一起删掉用它的 flow，正常不会是 None
-                    _ => {
-                        flow.hold(data);
+            FlowState::Forward { channel, targets } => match self.channels.get_mut(*channel) {
+                Some(Channel {
+                    state: ChannelState::Ready { conn, .. },
+                    last_tx,
+                    ..
+                }) => {
+                    *last_tx = now;
+                    let mut sent = transmit(conn.as_mut(), targets, data, self.source);
+                    let next = loop {
+                        match more() {
+                            Some((to, data)) if to == dst => {
+                                sent += transmit(conn.as_mut(), targets, data, self.source);
+                            }
+                            other => break other,
+                        }
+                    };
+                    if sent > 0 {
+                        flow.conn.handle().upload(sent);
                     }
+                    return next;
                 }
-            }
+                // 通道还在建立。通道关闭时会一起删掉用它的 flow，正常不会是 None
+                _ => {
+                    flow.hold(data);
+                }
+            },
             FlowState::Dns => {
                 let handle = flow.conn.handle().clone();
                 self.query_dns(dst, data, handle)
             }
         }
+        more()
     }
 
     /// `dst` 最近被拒绝过、还记着：丢掉这个包（`default` 时按限频回 ICMP），返回 None。
@@ -487,13 +652,13 @@ impl Mapping {
     }
 
     /// 新目标：记下 flow，开始路由。
-    fn new_flow(&mut self, dst: Address, data: Held) {
+    fn new_flow(&mut self, dst: Address, data: Held, now: Instant) {
         if self.routing() >= MAX_ROUTING {
             tracing::debug!("{} 同时路由的目标太多，丢掉发往 {dst} 的包", self.source);
             return;
         }
         if self.flows.len() >= MAX_FLOWS {
-            self.evict_if_due(Instant::now());
+            self.evict_if_due(now);
             if self.flows.len() >= MAX_FLOWS {
                 tracing::debug!("{} 联系的目标太多，丢掉发往 {dst} 的包", self.source);
                 return;
@@ -505,7 +670,7 @@ impl Mapping {
         let permit = match permits.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
-                let swept = self.evict_if_due(Instant::now());
+                let swept = self.evict_if_due(now);
                 match permits.clone().try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
@@ -524,7 +689,6 @@ impl Mapping {
         };
         let id = self.next_flow;
         self.next_flow += 1;
-        let now = Instant::now();
         // flow 按原来的目标记，路由可能改写 meta.dst（override），所以单独留一份
         let key = dst.clone();
         let mut meta = Metadata::new(self.inbound.clone(), Network::Udp, self.source, dst);
@@ -649,13 +813,14 @@ impl Mapping {
             return false;
         }
         self.next_sweep = now + SWEEP_INTERVAL;
-        self.evict();
+        self.evict(now);
         true
     }
 
-    /// flow 满了：去掉空闲超过 `udp_timeout` 的。
-    fn evict(&mut self) {
-        let now = Instant::now();
+    /// 清掉空闲超过 `udp_timeout` 的 flow（它们独占的通道跟着删掉），和没人用的共用通道：
+    /// 没有 flow 用它，`udp_timeout` 内也没经它发出过包（RFC 4787 只让发出的包给映射续命，收到的不算）。
+    /// 换了节点（手动切换、自动选择、负载均衡给新 flow 选了别的成员）后，旧节点的通道就会这样空下来。
+    fn evict(&mut self, now: Instant) {
         let timeout = self.tunnel.udp_timeout;
         self.flows.retain(|_, flow| {
             let keep = now.duration_since(flow.last_used) < timeout;
@@ -664,33 +829,42 @@ impl Mapping {
             }
             keep
         });
-        // 独占的通道跟着它的 flow 删掉
         let flows = &self.flows;
-        self.channels.retain(|key, _| {
-            key.dedicated
-                .as_ref()
-                .is_none_or(|dst| flows.contains_key(dst))
-        });
+        let uses = |flow: &Flow, id| matches!(flow.state, FlowState::Forward { channel, .. } if channel == id);
+        let source = self.source;
+        self.channels
+            .retain(|id, channel| match &channel.dedicated {
+                // 独占的通道跟着它的 flow 删掉
+                Some(dst) => flows.get(dst).is_some_and(|flow| uses(flow, id)),
+                None => {
+                    let keep = now.duration_since(channel.last_tx) < timeout
+                        || flows.values().any(|flow| uses(flow, id));
+                    if !keep {
+                        tracing::debug!("{source} 经过 {channel} 的 UDP 通道没人用了，关掉");
+                    }
+                    keep
+                }
+            });
     }
 
     /// 独占的通道是不是满了。满了先清掉空闲的 flow（它们独占的通道跟着删掉）再看：
     /// fake-ip 的 flow 都独占通道，一个来源访问很多域名时（QUIC）很快就会用到上限。
     fn dedicated_full(&mut self) -> bool {
-        let count = |channels: &HashMap<ChannelKey, Channel>| {
-            channels.keys().filter(|k| k.dedicated.is_some()).count()
-        };
-        if count(&self.channels) < MAX_DEDICATED {
+        if self.channels.dedicated() < MAX_DEDICATED {
             return false;
         }
-        self.evict();
-        count(&self.channels) >= MAX_DEDICATED
+        self.evict(Instant::now());
+        self.channels.dedicated() >= MAX_DEDICATED
     }
 
     /// 删掉一个 flow，它独占的通道也删掉。返回删掉的 flow：调用方写下原因，drop 时连接表关账。
     fn remove(&mut self, dst: &Address) -> Option<Flow> {
         let flow = self.flows.remove(dst)?;
-        if let FlowState::Forward { channel, .. } = &flow.state
-            && channel.dedicated.is_some()
+        if let FlowState::Forward { channel, .. } = flow.state
+            && self
+                .channels
+                .get(channel)
+                .is_some_and(|c| c.dedicated.is_some())
         {
             self.channels.remove(channel);
         }
@@ -777,44 +951,53 @@ impl Mapping {
                         lease,
                     }) => {
                         flow.lease = lease;
-                        let channel = ChannelKey {
-                            path: picked.path(),
-                            dedicated: overridden.then(|| dst.clone()),
+                        // 共用的通道按节点路径找；目标被换过的 flow 每个新建一个独占的
+                        let path = picked.path();
+                        let shared = match overridden {
+                            false => self.channels.shared(&path),
+                            true => None,
                         };
-                        if overridden
-                            && !self.channels.contains_key(&channel)
-                            && self.dedicated_full()
-                        {
-                            tracing::debug!(
-                                "{} 改写过目标的 flow 太多，丢掉发往 {dst} 的包",
-                                self.source
-                            );
-                            if let Some(mut flow) = self.flows.remove(&dst) {
-                                flow.conn.fail(&"改写过目标的 flow 太多");
+                        let channel = match shared {
+                            Some(channel) => channel,
+                            None => {
+                                if overridden && self.dedicated_full() {
+                                    tracing::debug!(
+                                        "{} 改写过目标的 flow 太多，丢掉发往 {dst} 的包",
+                                        self.source
+                                    );
+                                    if let Some(mut flow) = self.flows.remove(&dst) {
+                                        flow.conn.fail(&"改写过目标的 flow 太多");
+                                    }
+                                    return;
+                                }
+                                // 独占的通道只发往这个 flow 的目标，出站可以按它挑网卡
+                                let to = match &targets[0] {
+                                    Address::Ip(addr) if overridden => Some(*addr),
+                                    _ => None,
+                                };
+                                let dedicated = overridden.then(|| dst.clone());
+                                let first = targets[0].clone();
+                                match self.connect(&dst, picked, path, dedicated, to, first) {
+                                    Some(channel) => channel,
+                                    None => return,
+                                }
                             }
-                            return;
-                        }
+                        };
                         // 上面可能清掉了空闲的 flow（不会是这个，它刚有包）
                         let Some(flow) = self.flows.get_mut(&dst) else {
                             return;
                         };
-                        // 独占的通道只发往这个 flow 的目标，出站可以按它挑网卡
-                        let to = match &targets[0] {
-                            Address::Ip(addr) if overridden => Some(*addr),
-                            _ => None,
-                        };
-                        let first = targets[0].clone();
-                        flow.state = FlowState::Forward {
-                            channel: channel.clone(),
-                            targets,
-                        };
-                        match self.channels.get_mut(&channel) {
-                            Some(Channel::Ready { conn, .. }) => {
-                                established(flow, &channel);
-                                flush(flow, conn.as_mut(), self.source)
-                            }
-                            Some(Channel::Connecting { .. }) => {}
-                            None => self.connect(picked, channel, to, first),
+                        flow.state = FlowState::Forward { channel, targets };
+                        if let Some(Channel {
+                            state: ChannelState::Ready { conn, .. },
+                            dedicated,
+                            last_tx,
+                            ..
+                        }) = self.channels.get_mut(channel)
+                        {
+                            *last_tx = Instant::now();
+                            established(flow, dedicated.is_some());
+                            flush(flow, conn.as_mut(), self.source)
                         }
                     }
                     Ok(Route::Sniff(paused)) => {
@@ -870,27 +1053,28 @@ impl Mapping {
             }
             Event::Connected {
                 channel,
-                generation,
                 result,
                 permit,
             } => match result {
                 Ok((mut conn, receiver)) => {
-                    // 独占的通道在建立期间可能跟着它的 flow 删掉了（或者删掉又重建了），就不要了
+                    // 独占的通道在建立期间可能跟着它的 flow 删掉了（下标还可能给了新的通道），就不要了
                     // （socket 和名额随这个事件一起释放）
-                    if self.channels.get(&channel).map(Channel::generation) != Some(generation) {
+                    let Some(dedicated) = self.channels.get(channel).map(|c| c.dedicated.clone())
+                    else {
                         return;
-                    }
-                    let owner = channel
-                        .dedicated
-                        .as_ref()
-                        .and_then(|dst| self.flows.get(dst))
-                        .map(|flow| Owner {
-                            lease: flow.lease.clone(),
-                            conn: flow.conn.handle().clone(),
-                        });
+                    };
+                    let owner =
+                        dedicated
+                            .as_ref()
+                            .and_then(|dst| self.flows.get(dst))
+                            .map(|flow| Owner {
+                                lease: flow.lease.clone(),
+                                conn: flow.conn.handle().clone(),
+                            });
+                    let shared = dedicated.is_none();
                     let reader = self.spawn(read(
-                        channel.clone(),
-                        generation,
+                        channel,
+                        dedicated,
                         owner,
                         receiver,
                         self.source,
@@ -899,28 +1083,24 @@ impl Mapping {
                     ));
                     for flow in self.flows.values_mut() {
                         // 已经受理关闭的不发出攒着的包，留给关闭请求的处理删掉
-                        if matches!(&flow.state, FlowState::Forward { channel: c, .. } if *c == channel)
+                        if matches!(flow.state, FlowState::Forward { channel: c, .. } if c == channel)
                             && !flow.conn.handle().close_requested()
                         {
-                            established(flow, &channel);
+                            established(flow, !shared);
                             flush(flow, conn.as_mut(), self.source);
                         }
                     }
-                    let ready = Channel::Ready {
-                        generation,
+                    let slot = self.channels.get_mut(channel).expect("上面找到了");
+                    slot.last_tx = Instant::now();
+                    slot.state = ChannelState::Ready {
                         conn,
                         _reader: Task(reader),
                         _permit: permit,
                     };
-                    self.channels.insert(channel, ready);
                 }
-                Err(e) => self.close_generation(&channel, generation, e),
+                Err(e) => self.close(channel, e),
             },
-            Event::Closed {
-                channel,
-                generation,
-                error,
-            } => self.close_generation(&channel, generation, error),
+            Event::Closed { channel, error } => self.close(channel, error),
             Event::Answered => self.dns_queries -= 1,
             Event::SniffTimeout { dst, id } => {
                 if self.flows.get(&dst).is_some_and(|flow| flow.id == id) {
@@ -930,16 +1110,20 @@ impl Mapping {
         }
     }
 
-    /// 建立经过 `node` 的通道。通道一般被很多 flow 共用，
+    /// 为发往 `dst` 的 flow 建立经过 `picked` 的通道（`path` 是它的路径，`dedicated` 见 [`Channel`]），
+    /// 返回通道的编号，flow 记下它等通道建好。通道一般被很多 flow 共用，
     /// 所以有自己的时限，不算在哪个 flow 的路由时限里。
     /// `to`、`first` 见 [`Node::connect_packet`]。
+    /// 建不了时返回 None：通道个数到了上限时 flow 跟着删掉；flow 已经被清掉了就不建。
     fn connect(
         &mut self,
+        dst: &Address,
         picked: Picked,
-        channel: ChannelKey,
+        path: Vec<String>,
+        dedicated: Option<Address>,
         to: Option<SocketAddr>,
         first: Address,
-    ) {
+    ) -> Option<ChannelId> {
         // 全内核的通道个数有上限：每个通道一个 socket、一块收包缓冲，socks 的还有一条控制连接。
         // 满了就不建，等它的 flow 删掉、下一个包重新路由；已有的通道和映射不受影响
         let permits = self.tunnel.udp_channels.clone();
@@ -947,27 +1131,30 @@ impl Mapping {
             Ok(permit) => permit,
             // 先清掉自己空闲的 flow（它们独占的通道跟着删掉，名额还回去）再试一次
             Err(_) => {
-                self.evict();
-                // 等这个通道的 flow 也可能被清掉了（处理事件晚了很久，比如进程被挂起过），就不建了
-                let waiting = self.flows.values().any(
-                    |f| matches!(&f.state, FlowState::Forward { channel: c, .. } if *c == channel),
-                );
-                if !waiting {
-                    return;
+                self.evict(Instant::now());
+                // 要这个通道的 flow 也可能被清掉了（处理事件晚了很久，比如进程被挂起过），就不建了
+                if !self.flows.contains_key(dst) {
+                    return None;
                 }
                 match permits.clone().try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
                         self.tunnel.reject(Reject::UdpChannel);
-                        let error = io::Error::other("UDP 通道个数到了上限（limits.udp-channels）");
-                        return self.close(&channel, error);
+                        tracing::debug!(
+                            "{} 经过 {} 的 UDP 通道建不了：个数到了上限（limits.udp-channels）",
+                            self.source,
+                            path.join(" 经 ")
+                        );
+                        if let Some(mut flow) = self.flows.remove(dst) {
+                            flow.conn
+                                .fail(&"UDP 通道个数到了上限（limits.udp-channels）");
+                        }
+                        return None;
                     }
                 }
             }
         };
-        let generation = self.next_generation;
-        self.next_generation += 1;
-        let key = channel.clone();
+        let channel = self.channels.next_id();
         let tunnel = self.tunnel.clone();
         let dial = self.spawn(async move {
             // 名额跟着这个任务：任务被停掉时一起还回去
@@ -985,31 +1172,30 @@ impl Mapping {
                 });
             Event::Connected {
                 channel,
-                generation,
                 result,
                 permit,
             }
         });
-        let connecting = Channel::Connecting {
-            generation,
-            _dial: Task(dial),
+        let connecting = Channel {
+            generation: channel.generation,
+            path,
+            dedicated,
+            last_tx: Instant::now(),
+            state: ChannelState::Connecting { _dial: Task(dial) },
         };
-        self.channels.insert(key, connecting);
-    }
-
-    /// 代号为 `generation` 的通道建不起来或者坏了。已经不是它（删掉了，或者删掉又重建了）就不管。
-    fn close_generation(&mut self, channel: &ChannelKey, generation: u64, error: io::Error) {
-        if self.channels.get(channel).map(Channel::generation) == Some(generation) {
-            self.close(channel, error);
-        }
+        self.channels.insert(channel, connecting);
+        Some(channel)
     }
 
     /// 通道建不起来或者坏了：删掉它和用它的 flow，之后的包重新路由、重新建通道。
-    fn close(&mut self, channel: &ChannelKey, error: io::Error) {
-        tracing::debug!("{} 经过 {channel} 的 UDP 通道关闭: {error}", self.source);
-        self.channels.remove(channel);
+    /// 已经不是它（删掉了，下标又给了新的通道）就不管。
+    fn close(&mut self, channel: ChannelId, error: io::Error) {
+        let Some(closed) = self.channels.remove(channel) else {
+            return;
+        };
+        tracing::debug!("{} 经过 {closed} 的 UDP 通道关闭: {error}", self.source);
         self.flows.retain(|_, flow| {
-            let uses = matches!(&flow.state, FlowState::Forward { channel: c, .. } if c == channel);
+            let uses = matches!(flow.state, FlowState::Forward { channel: c, .. } if c == channel);
             if uses {
                 flow.conn.fail(&error);
             }
@@ -1048,33 +1234,35 @@ async fn routed(
 
 /// flow 的通道建好了：连接表里算活跃。独占通道上的回包都是它的；共用通道上分不清，
 /// 下行算不了（docs/design/connections.md 第 3 节）。
-fn established(flow: &Flow, channel: &ChannelKey) {
-    flow.conn.handle().established(channel.dedicated.is_some());
+fn established(flow: &Flow, dedicated: bool) {
+    flow.conn.handle().established(dedicated);
 }
 
-/// 通道建好了：把 flow 攒着的包发出去。
+/// 通道建好了：把 flow 攒着的包发出去，交出去的一起记进 flow 的上行。
 fn flush(flow: &mut Flow, conn: &mut dyn PacketSend, source: SocketAddr) {
     let FlowState::Forward { targets, .. } = &mut flow.state else {
         return;
     };
+    let mut sent = 0;
     for data in flow.pending.drain(..) {
-        transmit(conn, targets, data, source, flow.conn.handle());
+        sent += transmit(conn, targets, data, source);
+    }
+    if sent > 0 {
+        flow.conn.handle().upload(sent);
     }
 }
 
-/// 把 flow 的一个包发往 `targets[0]`，交出去了就记进 flow 的上行。发送失败只丢这一个包：
-/// UDP 本来就可能丢包，通道还能继续用。
+/// 把 flow 的一个包发往 `targets[0]`，返回交出去的字节数（调用方记进 flow 的上行，一串包记一次）。
+/// 发送失败只丢这一个包，返回 0：UDP 本来就可能丢包，通道还能继续用。
 fn transmit(
     conn: &mut dyn PacketSend,
     targets: &mut [Address],
     data: Held,
     source: SocketAddr,
-    counter: &Handle,
-) {
+) -> usize {
     let len = data.data().len();
     let Err(e) = conn.send_to(data, &targets[0]) else {
-        counter.upload(len);
-        return;
+        return len;
     };
     tracing::debug!("{source} 发往 {} 失败: {e}", targets[0]);
     // 本机发不出去这种协议的包（比如没有 IPv4 网络）：之后换另一种协议的地址。
@@ -1082,6 +1270,7 @@ fn transmit(
     if wrong_family(&e) {
         switch_family(targets);
     }
+    0
 }
 
 /// 独占通道的那个 flow，收包任务要用的部分。
@@ -1121,29 +1310,28 @@ fn switch_family(targets: &mut [Address]) {
 
 /// 一直从通道收包，直接交给会话。通道出错时结束。
 /// 回包的发送方原样交给客户端（direct 是对方的实际地址，代理是上游包头里的地址），
-/// 独占的通道换成客户端原来的目标，见 [`ChannelKey`]。
+/// 独占的通道（`dedicated` 是它的 flow 原来的目标）换成这个目标，见 [`Channel`]。
 /// `owner`：独占这个通道的 flow，见 [`Owner`]；共用的通道没有。
 ///
 /// 收包缓冲用线程共用的那块（[`dial::with_scratch`]）：等待时不占缓冲，收到的包在借用期间就复制进排队的包。
 async fn read(
-    channel: ChannelKey,
-    generation: u64,
+    channel: ChannelId,
+    dedicated: Option<Address>,
     owner: Option<Owner>,
     mut conn: Box<dyn PacketRecv>,
     client: SocketAddr,
     tunnel: Arc<Tunnel>,
     replies: mpsc::Sender<Reply>,
 ) -> Event {
-    let closed = |error| Event::Closed {
-        channel: channel.clone(),
-        generation,
-        error,
-    };
+    let closed = |error| Event::Closed { channel, error };
     loop {
         if let Err(error) = conn.ready().await {
             return closed(error);
         }
         let mut drained = false;
+        // 这一批交给会话的字节，收完一批一起记账
+        let mut delivered = 0;
+        let mut broken = None;
         for _ in 0..dial::READ_BATCH {
             let received = dial::with_scratch(|buf| -> io::Result<()> {
                 let Some((range, from)) = conn.try_recv(buf)? else {
@@ -1151,14 +1339,10 @@ async fn read(
                 };
                 let lease = owner.as_ref().and_then(|o| o.lease.as_ref());
                 if lease.is_none_or(|lease| lease.valid()) {
-                    let from = channel.dedicated.clone().unwrap_or(from);
+                    let from = dedicated.clone().unwrap_or(from);
                     let len = range.len();
                     if deliver(&replies, &tunnel, client, from, &buf[range]) {
-                        // 共用通道上分不清是哪个 flow 的，只记进总量
-                        match &owner {
-                            Some(owner) => owner.conn.download(len),
-                            None => tunnel.connections.count_download(len),
-                        }
+                        delivered += len;
                     }
                 }
                 Ok(())
@@ -1169,8 +1353,21 @@ async fn read(
                     drained = true;
                     break;
                 }
-                Err(error) => return closed(error),
+                Err(error) => {
+                    broken = Some(error);
+                    break;
+                }
             }
+        }
+        if delivered > 0 {
+            // 共用通道上分不清是哪个 flow 的，只记进总量
+            match &owner {
+                Some(owner) => owner.conn.download(delivered),
+                None => tunnel.connections.count_download(delivered),
+            }
+        }
+        if let Some(error) = broken {
+            return closed(error);
         }
         // 收满一批还有包：让出一次再接着收；收空了就回去等可读
         if !drained {
@@ -1202,9 +1399,14 @@ mod tests {
             let _permit = permit;
             std::future::pending::<()>().await
         });
-        let channel = Channel::Connecting {
+        let channel = Channel {
             generation: 0,
-            _dial: Task(dial.abort_handle()),
+            path: vec!["direct".into()],
+            dedicated: None,
+            last_tx: Instant::now(),
+            state: ChannelState::Connecting {
+                _dial: Task(dial.abort_handle()),
+            },
         };
         assert_eq!(permits.available_permits(), 0);
         drop(channel);
@@ -1260,45 +1462,60 @@ limits: { udp-timeout: 3m }";
         mapping.routing = 1;
         assert_eq!(mapping.idle_timeout(), configured, "还在路由");
         mapping.routing = 0;
-        let channel = ChannelKey {
-            path: vec!["direct".into()],
-            dedicated: None,
-        };
-        mapping.channels.insert(
-            channel.clone(),
-            Channel::Connecting {
-                generation: 1,
-                _dial: Task(tokio::spawn(std::future::pending::<()>()).abort_handle()),
-            },
-        );
+        // 同一个下标上先后两个通道：旧的删掉了，新的还在建立
+        let old = connecting(&mut mapping);
+        mapping.channels.remove(old);
+        assert_eq!(mapping.idle_timeout(), NO_CHANNEL_IDLE_TIMEOUT);
+        let channel = connecting(&mut mapping);
+        assert_eq!(channel.index, old.index, "下标留给了新的通道");
         assert_eq!(mapping.idle_timeout(), configured, "有通道");
 
-        // 旧一代的通道迟到的事件不动新的通道
-        let stale = |generation| Event::Closed {
-            channel: channel.clone(),
-            generation,
-            error: io::Error::other("旧的通道"),
+        // 旧通道迟到的事件不动新的通道
+        let closed = |channel| Event::Closed {
+            channel,
+            error: io::Error::other("通道坏了"),
         };
-        mapping.handle(stale(0));
+        mapping.handle(closed(old));
         assert!(
-            mapping.channels.contains_key(&channel),
-            "旧一代的关闭事件不算"
+            mapping.channels.get(channel).is_some(),
+            "旧通道的关闭事件不算"
         );
         mapping.handle(Event::Connected {
-            channel: channel.clone(),
-            generation: 0,
+            channel: old,
             result: Err(io::Error::other("旧的通道建不起来")),
             permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
         });
         assert!(
-            mapping.channels.contains_key(&channel),
-            "旧一代的建立结果不算"
+            mapping.channels.get(channel).is_some(),
+            "旧通道的建立结果不算"
         );
-        mapping.handle(stale(1));
+        mapping.handle(closed(channel));
         assert!(
-            !mapping.channels.contains_key(&channel),
-            "这一代的关闭事件算"
+            mapping.channels.get(channel).is_none(),
+            "这个通道的关闭事件算"
         );
+        assert_eq!(mapping.idle_timeout(), NO_CHANNEL_IDLE_TIMEOUT);
+    }
+
+    /// 放进一个还在建立的共用通道（经过 direct），返回它的编号。
+    fn connecting(mapping: &mut Mapping) -> ChannelId {
+        connecting_via(mapping, "direct")
+    }
+
+    /// 放进一个还在建立的、经过节点 `node` 的共用通道，返回它的编号。
+    fn connecting_via(mapping: &mut Mapping, node: &str) -> ChannelId {
+        let id = mapping.channels.next_id();
+        let channel = Channel {
+            generation: id.generation,
+            path: vec![node.into()],
+            dedicated: None,
+            last_tx: Instant::now(),
+            state: ChannelState::Connecting {
+                _dial: Task(tokio::spawn(std::future::pending::<()>()).abort_handle()),
+            },
+        };
+        mapping.channels.insert(id, channel);
+        id
     }
     /// 什么都不做的报文通道。
     struct Nop;
@@ -1330,46 +1547,44 @@ route: { final: direct }";
         let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
         let (replies, _) = mpsc::channel(1);
         let mut mapping = Mapping::new(tunnel, "in".into(), addr(), Replies::new(replies));
-        let channel = ChannelKey {
-            path: vec!["direct".into()],
-            dedicated: None,
-        };
-        // 每一代的名额在自己的建立结果里
+        // 同一个下标上，旧的通道删掉了，新的还在建立
+        let old = connecting(&mut mapping);
+        mapping.channels.remove(old);
+        let channel = connecting(&mut mapping);
+        // 每个通道的名额在自己的建立结果里
         let permits = Arc::new(Semaphore::new(2));
-        mapping.channels.insert(
-            channel.clone(),
-            Channel::Connecting {
-                generation: 1,
-                _dial: Task(tokio::spawn(std::future::pending::<()>()).abort_handle()),
-            },
-        );
-        let connected = |generation| Event::Connected {
-            channel: channel.clone(),
-            generation,
+        let connected = |channel| Event::Connected {
+            channel,
             result: Ok((
                 Box::new(Nop) as Box<dyn PacketSend>,
                 Box::new(Nop) as Box<dyn PacketRecv>,
             )),
             permit: permits.clone().try_acquire_owned().unwrap(),
         };
-        mapping.handle(connected(0));
+        mapping.handle(connected(old));
         assert!(matches!(
-            mapping.channels.get(&channel),
-            Some(Channel::Connecting { generation: 1, .. })
+            mapping.channels.get(channel),
+            Some(Channel {
+                state: ChannelState::Connecting { .. },
+                ..
+            })
         ));
         assert_eq!(
             permits.available_permits(),
             2,
-            "旧一代的结果连同名额一起丢掉"
+            "旧通道的结果连同名额一起丢掉"
         );
-        mapping.handle(connected(1));
+        mapping.handle(connected(channel));
         assert!(matches!(
-            mapping.channels.get(&channel),
-            Some(Channel::Ready { generation: 1, .. })
+            mapping.channels.get(channel),
+            Some(Channel {
+                state: ChannelState::Ready { .. },
+                ..
+            })
         ));
         assert_eq!(permits.available_permits(), 1, "名额交给了建好的通道");
         // 删掉通道时名额还回来
-        mapping.channels.clear();
+        mapping.channels.remove(channel);
         assert_eq!(permits.available_permits(), 2);
     }
 
@@ -1394,31 +1609,23 @@ route: { final: direct }";
         let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
         let (replies, _) = mpsc::channel(1);
         let mut mapping = Mapping::new(tunnel.clone(), "in".into(), addr(), Replies::new(replies));
-        let channel = ChannelKey {
-            path: vec!["direct".into()],
-            dedicated: None,
-        };
         let dst = Address::Ip(SocketAddr::from(([192, 0, 2, 1], 9)));
-        mapping.send(dst.clone(), Held::new(&tunnel.udp_buffer, b"x").unwrap());
+        mapping.send_batch(
+            (dst.clone(), Held::new(&tunnel.udp_buffer, b"x").unwrap()),
+            &mut || None,
+        );
         // 假装路由完了、在等通道
+        let channel = connecting(&mut mapping);
         let flow = mapping.flows.get_mut(&dst).unwrap();
         flow.state = FlowState::Forward {
-            channel: channel.clone(),
+            channel,
             targets: vec![dst.clone()],
         };
-        mapping.channels.insert(
-            channel.clone(),
-            Channel::Connecting {
-                generation: 0,
-                _dial: Task(tokio::spawn(std::future::pending::<()>()).abort_handle()),
-            },
-        );
         tunnel.connections.close_all();
 
         let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         mapping.handle(Event::Connected {
             channel,
-            generation: 0,
             result: Ok((
                 Box::new(Counting(sent.clone())) as Box<dyn PacketSend>,
                 Box::new(Nop) as Box<dyn PacketRecv>,
@@ -1428,6 +1635,175 @@ route: { final: direct }";
         assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), 0);
         mapping.close_requested();
         assert!(mapping.flows.is_empty());
+    }
+
+    /// 记下发出的每个包的报文通道。
+    struct Recording(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    impl PacketSend for Recording {
+        fn send_to(&mut self, packet: Held, _: &Address) -> io::Result<()> {
+            self.0.lock().unwrap().push(packet.data().to_vec());
+            Ok(())
+        }
+    }
+
+    /// 一批包按顺序处理：发往同一个目标的连续几个一起发、一起记账，中间夹着的新目标照样建 flow。
+    #[tokio::test]
+    async fn batch_keeps_order_and_counts_once() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }";
+        let config = crate::config::Config::parse(text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let (replies, _) = mpsc::channel(1);
+        let mut mapping = Mapping::new(tunnel.clone(), "in".into(), addr(), Replies::new(replies));
+        let dst = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
+        let held = |data: &[u8]| Held::new(&tunnel.udp_buffer, data).unwrap();
+        // 假装 dst(1) 的 flow 已经路由完、通道建好了
+        mapping.send_batch((dst(1), held(b"0")), &mut || None);
+        let channel = connecting(&mut mapping);
+        let flow = mapping.flows.get_mut(&dst(1)).unwrap();
+        flow.pending.clear();
+        flow.state = FlowState::Forward {
+            channel,
+            targets: vec![dst(1)],
+        };
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        mapping.handle(Event::Connected {
+            channel,
+            result: Ok((
+                Box::new(Recording(sent.clone())) as Box<dyn PacketSend>,
+                Box::new(Nop) as Box<dyn PacketRecv>,
+            )),
+            permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        });
+
+        let mut rest = vec![
+            (dst(1), held(b"22")),
+            (dst(2), held(b"x")),
+            (dst(1), held(b"4444")),
+        ]
+        .into_iter();
+        mapping.send_batch((dst(1), held(b"1")), &mut || rest.next());
+        assert_eq!(*sent.lock().unwrap(), [&b"1"[..], b"22", b"4444"]);
+        assert!(
+            mapping.flows.contains_key(&dst(2)),
+            "夹在中间的新目标建了 flow"
+        );
+        let page = tunnel.connections().read(0, 10, true);
+        let flow = page
+            .connections
+            .iter()
+            .find(|c| c.destination.ends_with(":1"));
+        assert_eq!(flow.unwrap().upload, 7, "交出去的都记进 flow 的上行");
+        assert_eq!(tunnel.stats().upload, 7);
+    }
+
+    /// 换了节点后，旧节点的共用通道没有 flow 用、udp-timeout 内也没经它发出过包，映射还活着也关掉，
+    /// 名额还回去；还在发包的通道不动。
+    #[tokio::test(start_paused = true)]
+    async fn unused_shared_channel_is_reclaimed() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }";
+        let config = crate::config::Config::parse(text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let (replies, _) = mpsc::channel(1);
+        let mut mapping = Mapping::new(tunnel.clone(), "in".into(), addr(), Replies::new(replies));
+        let dst = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
+        let held = || Held::new(&tunnel.udp_buffer, b"x").unwrap();
+        let permits = Arc::new(Semaphore::new(2));
+        // 两个节点各一个建好的共用通道，各有一个 flow
+        let old = connecting_via(&mut mapping, "a");
+        let new = connecting_via(&mut mapping, "b");
+        for (channel, port) in [(old, 1), (new, 2)] {
+            mapping.send_batch((dst(port), held()), &mut || None);
+            let flow = mapping.flows.get_mut(&dst(port)).unwrap();
+            flow.pending.clear();
+            flow.state = FlowState::Forward {
+                channel,
+                targets: vec![dst(port)],
+            };
+            mapping.handle(Event::Connected {
+                channel,
+                result: Ok((
+                    Box::new(Nop) as Box<dyn PacketSend>,
+                    Box::new(Nop) as Box<dyn PacketRecv>,
+                )),
+                permit: permits.clone().try_acquire_owned().unwrap(),
+            });
+        }
+        assert_eq!(permits.available_permits(), 0);
+
+        // 之后只有发往 dst(2) 的包：经过 b 的通道一直在用，经过 a 的没人发了
+        let end = Instant::now() + tunnel.udp_timeout + RECLAIM_INTERVAL;
+        while Instant::now() < end {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            mapping.send_batch((dst(2), held()), &mut || None);
+        }
+        assert!(mapping.channels.get(old).is_none(), "旧节点的通道关掉了");
+        assert!(!mapping.flows.contains_key(&dst(1)), "空闲的 flow 也清掉了");
+        assert!(mapping.channels.get(new).is_some(), "还在用的通道不动");
+        assert!(mapping.flows.contains_key(&dst(2)));
+        assert_eq!(permits.available_permits(), 1, "名额还回来了");
+    }
+
+    /// 一等就 panic 的接收端（出站实现里的 bug）。
+    struct Panics;
+
+    impl PacketRecv for Panics {
+        fn ready(&mut self) -> PacketFuture<'_, ()> {
+            Box::pin(async { panic!("出站的实现出错了") })
+        }
+
+        fn try_recv(&mut self, _: &mut [u8]) -> io::Result<Option<(Range<usize>, Address)>> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    /// 子任务（这里是收包任务）panic 了：映射结束，flow 记下原因，panic 不往上传给会话和入站。
+    #[tokio::test]
+    async fn subtask_panic_ends_only_the_mapping() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }";
+        let config = crate::config::Config::parse(text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let (replies, _replies) = mpsc::channel(1);
+        let mut mapping = Mapping::new(tunnel.clone(), "in".into(), addr(), Replies::new(replies));
+        let dst = Address::Ip(SocketAddr::from(([192, 0, 2, 1], 9)));
+        mapping.send_batch(
+            (dst.clone(), Held::new(&tunnel.udp_buffer, b"x").unwrap()),
+            &mut || None,
+        );
+        let channel = connecting(&mut mapping);
+        let flow = mapping.flows.get_mut(&dst).unwrap();
+        flow.state = FlowState::Forward {
+            channel,
+            targets: vec![dst.clone()],
+        };
+        mapping.handle(Event::Connected {
+            channel,
+            result: Ok((
+                Box::new(Nop) as Box<dyn PacketSend>,
+                Box::new(Panics) as Box<dyn PacketRecv>,
+            )),
+            permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        });
+
+        let (_queue, rx) = mpsc::channel(1);
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let run = tokio::spawn(mapping.run(rx, permit));
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("映射结束了")
+            .expect("panic 没有传出来");
+        let page = tunnel.connections().read(0, 10, true);
+        let error = page.connections[0].error.as_deref().unwrap_or_default();
+        assert!(error.contains("出错退出"), "{error}");
     }
 
     /// 全局 flow 名额满了：只清掉自己超时的 flow 腾名额，还在用的不动；删掉 flow 时名额还回去。
@@ -1445,18 +1821,18 @@ limits: { udp-flows: 2 }";
         let dst = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
         let held = || Held::new(&tunnel.udp_buffer, b"x").unwrap();
 
-        mapping.send(dst(1), held());
-        mapping.send(dst(2), held());
-        mapping.send(dst(3), held());
+        mapping.send_batch((dst(1), held()), &mut || None);
+        mapping.send_batch((dst(2), held()), &mut || None);
+        mapping.send_batch((dst(3), held()), &mut || None);
         assert_eq!(mapping.flows.len(), 2);
         assert_eq!(tunnel.stats().udp_flow_rejects, 1);
         assert_eq!(tunnel.stats().udp_flows, 2);
 
         // flow 1 一直在用，flow 2 超时了：新目标拿走 flow 2 的名额
         tokio::time::advance(Duration::from_secs(60)).await;
-        mapping.send(dst(1), held());
+        mapping.send_batch((dst(1), held()), &mut || None);
         tokio::time::advance(tunnel.udp_timeout - Duration::from_secs(30)).await;
-        mapping.send(dst(3), held());
+        mapping.send_batch((dst(3), held()), &mut || None);
         assert!(mapping.flows.contains_key(&dst(1)) && mapping.flows.contains_key(&dst(3)));
         assert!(!mapping.flows.contains_key(&dst(2)));
 
@@ -1491,27 +1867,27 @@ limits: { udp-flows: 2 }";
         let dst = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
         let held = || Held::new(&tunnel.udp_buffer, b"x").unwrap();
 
-        a.send(dst(1), held());
-        a.send(dst(2), held());
+        a.send_batch((dst(1), held()), &mut || None);
+        a.send_batch((dst(2), held()), &mut || None);
         // a 一直在用 dst(1)，dst(2) 过期了，但 a 自己不满，不会去清
         tokio::time::advance(Duration::from_secs(60)).await;
-        a.send(dst(1), held());
+        a.send_batch((dst(1), held()), &mut || None);
         tokio::time::advance(tunnel.udp_timeout - Duration::from_secs(30)).await;
-        b.send(dst(9), held());
+        b.send_batch((dst(9), held()), &mut || None);
         assert!(b.flows.is_empty(), "全局名额被 a 的过期 flow 占着");
 
-        a.send(dst(1), held());
+        a.send_batch((dst(1), held()), &mut || None);
         assert_eq!(a.flows.len(), 1, "a 看到被拒绝过，清掉了过期的 flow");
-        b.send(dst(9), held());
+        b.send_batch((dst(9), held()), &mut || None);
         assert_eq!(b.flows.len(), 1);
 
         // 一直有拒绝时不会每个包都扫表：刚扫过，新的拒绝先记着，过了 SWEEP_INTERVAL 才再扫
         let pressure = || tunnel.udp_flow_pressure.load(Ordering::Relaxed);
         tunnel.udp_flow_pressure.fetch_add(1, Ordering::Relaxed);
-        a.send(dst(1), held());
+        a.send_batch((dst(1), held()), &mut || None);
         assert_ne!(a.flow_pressure, pressure(), "还在冷却，没扫");
         tokio::time::advance(SWEEP_INTERVAL).await;
-        a.send(dst(1), held());
+        a.send_batch((dst(1), held()), &mut || None);
         assert_eq!(a.flow_pressure, pressure(), "过了冷却期，扫了");
     }
 }

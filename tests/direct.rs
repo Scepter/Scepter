@@ -232,3 +232,71 @@ route:
         .await
         .expect("端口应该已经释放");
 }
+
+/// 没被规则接住、最后走直连时，direct 入站的目标就是它自己的监听地址：不连回自己（否则一圈一圈地占满名额）。
+/// TCP 连接马上关掉，UDP 的 flow 建不起来，连接表里写着原因。
+#[tokio::test]
+async fn never_dials_itself() {
+    let dns = server(fake_dns).await;
+    let port = free_port().await;
+    let text = format!(
+        "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
+inbounds: [{{ tag: in, type: direct, listen: '127.0.0.1:{port}' }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route:
+  rules: [{{ match: {{ port: 1 }}, action: {{ type: hijack-dns }} }}]
+  final: direct
+limits: {{ tcp-connections: 32, udp-mappings: 32 }}"
+    );
+    let instance = start(&text).await;
+    let control = instance.control();
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let _ = stream.write_all(b"x").await;
+    let mut buf = [0u8; 8];
+    let read = tokio::time::timeout(TIMEOUT, stream.read(&mut buf))
+        .await
+        .expect("连接应该马上被关掉");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(b"x", ("127.0.0.1", port)).await.unwrap();
+    let closed = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let page = control.connections(0, 100, false);
+            if page.connections.iter().filter(|c| c.end.is_some()).count() >= 2 {
+                return page.connections;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("TCP 连接和 UDP flow 都结束了");
+    // 留一点时间：真连回自己的话，这期间会冒出更多的连接和映射
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(control.connections(0, 100, true).connections.len(), 2);
+    for c in &closed {
+        let error = c.error.as_deref().unwrap_or_default();
+        assert!(error.contains("连回自己"), "{}: {error}", c.destination);
+    }
+    let stats = control.stats();
+    assert_eq!((stats.tcp_connections, stats.udp_mappings), (0, 1));
+}
+
+/// 一条路由规则都没有、final 又是直连时，direct 入站的流量一定连回它自己：配置检查就报错。
+#[tokio::test]
+async fn static_loop_is_rejected() {
+    let config = |rules: &str| {
+        format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: [{{ tag: in, type: direct, listen: '127.0.0.1:1' }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ {rules}final: direct }}"
+        )
+    };
+    let prepare = |text: String| scepter::Prepared::new(scepter::Config::parse(&text).unwrap());
+    let e = prepare(config("")).err().expect("应该报错").to_string();
+    assert!(e.contains("连回它自己"), "{e}");
+    let hijack = "rules: [{ match: { inbound: in }, action: { type: hijack-dns } }], ";
+    assert!(prepare(config(hijack)).is_ok(), "有规则接住就不报错");
+}

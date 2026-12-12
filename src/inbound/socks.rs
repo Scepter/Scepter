@@ -102,6 +102,7 @@ async fn associate(
             return Err(e).context("开 UDP 端口失败");
         }
     };
+    dial::configure_udp(&socket);
     let bound = socket.local_addr()?;
     reply(
         &mut control,
@@ -169,19 +170,38 @@ async fn associate(
     }
 }
 
+/// 拼回包的缓冲平时最多留多大：普通大小的包（以太网 MTU 以内，加上 socks5 包头）都放得下。
+/// 偶尔来一个大包时缓冲临时长大，发完就缩回来，不在关联结束前一直占着（最大约 64 KiB）。
+const KEEP_REPLY_CAPACITY: usize = 4 * 1024;
+
 /// 发回一个回包。socks5 没有逐包的失败回复（也不会收到：这里交的包不带原包包头）。
 fn send_reply(socket: &UdpSocket, packet: &mut Vec<u8>, reply: Reply) {
     if reply.kind != ReplyKind::Data {
         return;
     }
+    send_to_client(socket, packet, reply.client, &reply.from, reply.data());
+}
+
+/// 给 `data` 加上 socks5 的 UDP 包头（发送方是 `from`），在 `packet` 里拼好，发给客户端。
+fn send_to_client(
+    socket: &UdpSocket,
+    packet: &mut Vec<u8>,
+    client: SocketAddr,
+    from: &Address,
+    data: &[u8],
+) {
     // 编不进 socks5 的回包（来源是超过 255 字节的域名）只丢这一个，关联照常
-    if let Err(e) = socks5::encode_udp(packet, &reply.from, reply.data()) {
+    if let Err(e) = socks5::encode_udp(packet, from, data) {
         tracing::debug!("回包编不成 socks5: {e}");
         return;
     }
     // 不等 socket 可写：发送缓冲满了就丢，免得在这里卡住、处理不了控制连接和客户端的包
-    if let Err(e) = dial::udp_send_now(socket, packet, Some(reply.client)) {
-        tracing::debug!("发回 {} 失败: {e}", reply.client);
+    if let Err(e) = dial::udp_send_now(socket, packet, Some(client)) {
+        tracing::debug!("发回 {client} 失败: {e}");
+    }
+    if packet.capacity() > KEEP_REPLY_CAPACITY {
+        packet.clear();
+        packet.shrink_to(KEEP_REPLY_CAPACITY);
     }
 }
 
@@ -258,4 +278,29 @@ async fn reply(stream: &mut TcpStream, rep: u8, bound: &Address) -> io::Result<(
 /// CONNECT 的绑定地址客户端基本不用，填 0.0.0.0:0。
 fn unspecified() -> Address {
     Address::Ip((Ipv4Addr::UNSPECIFIED, 0).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 发过一个大回包后，拼回包的缓冲缩回来，不一直占着；包照样完整发出去。
+    #[tokio::test]
+    async fn reply_buffer_shrinks_after_big_packet() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        dial::configure_udp(&socket);
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = client.local_addr().unwrap();
+        let from = Address::Ip("1.2.3.4:53".parse().unwrap());
+        let mut packet = Vec::new();
+        let mut buf = vec![0u8; dial::MAX_PACKET];
+        for len in [20_000, 100] {
+            send_to_client(&socket, &mut packet, to, &from, &vec![7; len]);
+            assert!(packet.capacity() <= KEEP_REPLY_CAPACITY, "{len}");
+            let (n, _) = client.recv_from(&mut buf).await.unwrap();
+            let (got, start) = socks5::decode_udp(&buf[..n]).unwrap();
+            assert_eq!((got, n - start), (from.clone(), len));
+        }
+        assert!(packet.capacity() > 0, "小包不用每次重新分配");
+    }
 }

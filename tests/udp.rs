@@ -148,6 +148,22 @@ async fn domain_target_replies_from_ip() {
     }
 }
 
+/// 比 Apple 默认的 UDP 发送缓冲（9216 字节）大的包两个方向都能过：socks 入站收、direct 发出，
+/// 回包 direct 收、socks 入站发回；经过上游 socks5（发往中继的 socket）也一样。
+#[tokio::test]
+async fn large_packets() {
+    let echo = server(echo).await;
+    let dns = server(fake_dns).await;
+    let (port_a, port_b, _a, _b) = start_pair(dns).await;
+    let big: Vec<u8> = (0..20_000u32).map(|i| i as u8).collect();
+    for port in [port_a, port_b] {
+        let client = Client::associate(port).await;
+        let (from, data) = client.exchange(&ip_addr(echo), &big).await;
+        assert_eq!(from, ip_addr(echo));
+        assert!(data == big, "收到 {} 字节", data.len());
+    }
+}
+
 /// 上游 socks5 断开后，经过它的通道关闭；上游恢复后，同一个关联里的下一个包重新建通道。
 #[tokio::test]
 async fn upstream_restart() {

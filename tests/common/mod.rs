@@ -74,6 +74,7 @@ pub async fn server_on(
     respond: fn(&[u8], SocketAddr) -> Vec<u8>,
 ) -> Option<SocketAddr> {
     let socket = UdpSocket::bind((ip, 0)).await.ok()?;
+    big_send_buffer(&socket);
     let addr = socket.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
@@ -86,6 +87,13 @@ pub async fn server_on(
         }
     });
     Some(addr)
+}
+
+/// 测试自己的 UDP socket 也要能发大包：Apple 上默认的发送缓冲只有 9216 字节，更大的包发不出去。
+pub fn big_send_buffer(socket: &UdpSocket) {
+    socket2::SockRef::from(socket)
+        .set_send_buffer_size(65535)
+        .unwrap();
 }
 
 /// 原样发回。
@@ -172,9 +180,11 @@ impl Client {
         assert_eq!(reply[..4], [5, 0, 0, 1], "关联失败或中继地址不是 IPv4");
         let ip = Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]);
         let port = u16::from_be_bytes([reply[8], reply[9]]);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        big_send_buffer(&socket);
         Client {
             _control: control,
-            socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            socket,
             relay: (ip, port).into(),
         }
     }

@@ -39,7 +39,7 @@ use self::connections::{Connections, Counted, DomainSource, Route};
 pub use self::rejects::Reject;
 use self::rejects::Rejects;
 use crate::config::LimitsConfig;
-use crate::dial::{Budget, Stream};
+use crate::dial::{Budget, ByteBudget, Stream};
 use crate::dns::{Dns, Reversed, Via};
 use crate::health::{Checker, Key};
 use crate::outbound::{Group, Outbound, Picked};
@@ -83,7 +83,7 @@ pub struct Tunnel {
     /// 把名额还出来：每个映射平时只在自己满了时才清，别的映射的过期 flow 会一直占着全局名额。
     udp_flow_pressure: AtomicU64,
     /// UDP 排队缓冲的预算，一个字节一个名额。
-    udp_buffer: Arc<Semaphore>,
+    udp_buffer: Arc<ByteBudget>,
     /// UDP 通道的名额（所有映射一起），每个通道拿一个，删掉时还回来。
     udp_channels: Arc<Semaphore>,
     udp_timeout: Duration,
@@ -209,14 +209,14 @@ impl Connected {
 /// `limits.udp-buffer` 的预算和拒绝计数。在出站之前建好：hysteria2、WireGuard 的外层经 detour 时，
 /// 发出的每个包都按它复制（docs/design/layers.md 第 8 节），之后交给 [`Tunnel::new`] 共用同一份。
 pub struct UdpBuffer {
-    semaphore: Arc<Semaphore>,
+    bytes: Arc<ByteBudget>,
     rejects: Arc<Rejects>,
 }
 
 impl UdpBuffer {
     pub fn new(limits: &LimitsConfig) -> Self {
         UdpBuffer {
-            semaphore: Arc::new(Semaphore::new(limits.udp_buffer)),
+            bytes: Arc::new(ByteBudget::new(limits.udp_buffer)),
             rejects: Arc::new(Rejects::default()),
         }
     }
@@ -224,9 +224,7 @@ impl UdpBuffer {
     /// 出站拿着的预算：申请不到时记进 `udp_buffer_rejects`。回调只拿着计数器，不拿着 Tunnel。
     pub fn budget(&self) -> Budget {
         let rejects = self.rejects.clone();
-        Budget::new(self.semaphore.clone(), move || {
-            rejects.note(Reject::UdpBuffer)
-        })
+        Budget::new(self.bytes.clone(), move || rejects.note(Reject::UdpBuffer))
     }
 }
 
@@ -242,7 +240,7 @@ impl Tunnel {
         buffer: UdpBuffer,
     ) -> Self {
         let UdpBuffer {
-            semaphore: udp_buffer,
+            bytes: udp_buffer,
             rejects,
         } = buffer;
         // DNS 经 detour 用报文通道问上游时，发的包也用 udp-buffer 的预算（docs/design/dns-detour.md 第 5 节）
@@ -401,7 +399,7 @@ impl Tunnel {
             udp_mappings: used(self.limits.udp_mappings, &self.udp_mappings),
             udp_flows: used(self.limits.udp_flows, &self.udp_flows),
             udp_channels: used(self.limits.udp_channels, &self.udp_channels),
-            udp_buffer: used(self.limits.udp_buffer, &self.udp_buffer),
+            udp_buffer: self.limits.udp_buffer - self.udp_buffer.available(),
             udp_mapping_rejects: self.rejects.count(Reject::UdpMapping),
             udp_flow_rejects: self.rejects.count(Reject::UdpFlow),
             udp_channel_rejects: self.rejects.count(Reject::UdpChannel),

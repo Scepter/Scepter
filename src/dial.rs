@@ -13,13 +13,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::dns::Late;
 use crate::session::Address;
@@ -57,16 +57,101 @@ pub trait PacketSend: Send {
     fn send_to(&mut self, packet: Held, to: &Address) -> io::Result<()>;
 }
 
+/// `limits.udp-buffer` 的字节预算，一个字节一个名额，全内核共用一份（见 [`Budget`]、[`Held`]）。
+///
+/// 只会试着拿、拿不到就丢包，从不排队等，所以不用 tokio 的 `Semaphore`：它每次归还都要拿等待队列的锁，
+/// 而这里每个包都要拿一次、还一次，所有线程挤在同一把锁上。这里拿是一次 CAS，还是一次原子加。
+/// 它只计数、不用来同步别的数据，所以都用 `Relaxed`。
+pub struct ByteBudget {
+    available: AtomicUsize,
+}
+
+impl ByteBudget {
+    pub fn new(bytes: usize) -> Self {
+        ByteBudget {
+            available: AtomicUsize::new(bytes),
+        }
+    }
+
+    /// 还剩多少字节没被拿走。
+    pub fn available(&self) -> usize {
+        self.available.load(Ordering::Relaxed)
+    }
+
+    /// 拿 `bytes` 字节的额度，不够时返回 None，不等待。
+    pub fn try_take(self: &Arc<Self>, bytes: usize) -> Option<Permit> {
+        let mut left = self.available.load(Ordering::Relaxed);
+        loop {
+            let rest = left.checked_sub(bytes)?;
+            match self.available.compare_exchange_weak(
+                left,
+                rest,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(Permit {
+                        budget: self.clone(),
+                        bytes,
+                    });
+                }
+                Err(now) => left = now,
+            }
+        }
+    }
+}
+
+/// 从 [`ByteBudget`] 拿到的一份额度，丢掉时还回去。
+pub struct Permit {
+    budget: Arc<ByteBudget>,
+    bytes: usize,
+}
+
+impl Permit {
+    /// 这份额度有多少字节。
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// 从这份里分出 `bytes` 字节，成为单独的一份（比如截短的包把多出来的先还回去）。不够分时返回 None。
+    pub fn split(&mut self, bytes: usize) -> Option<Permit> {
+        self.bytes = self.bytes.checked_sub(bytes)?;
+        Some(Permit {
+            budget: self.budget.clone(),
+            bytes,
+        })
+    }
+
+    /// 把同一个预算的另一份并进来，之后一起还（比如分片拼成了整个包）。
+    pub fn merge(&mut self, mut other: Permit) {
+        assert!(
+            Arc::ptr_eq(&self.budget, &other.budget),
+            "不能合并两个预算的额度"
+        );
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget
+                .available
+                .fetch_add(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 /// `limits.udp-buffer` 的预算，交给流上的通道（读到大的帧时先申请额度再收）。
 /// 申请不到时调用 `rejected`，记进统计里的 `udp_buffer_rejects`（和别处预算不够丢包一样）。
 #[derive(Clone)]
 pub struct Budget {
-    bytes: Arc<Semaphore>,
+    bytes: Arc<ByteBudget>,
     rejected: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Budget {
-    pub fn new(bytes: Arc<Semaphore>, rejected: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn new(bytes: Arc<ByteBudget>, rejected: impl Fn() + Send + Sync + 'static) -> Self {
         Budget {
             bytes,
             rejected: Arc::new(rejected),
@@ -83,10 +168,8 @@ impl Budget {
     }
 
     /// 申请 `len` 字节的额度，不够时记一次拒绝、返回 None。
-    pub fn try_acquire(&self, len: usize) -> Option<OwnedSemaphorePermit> {
-        let permit = u32::try_from(len)
-            .ok()
-            .and_then(|len| self.bytes.clone().try_acquire_many_owned(len).ok());
+    pub fn try_acquire(&self, len: usize) -> Option<Permit> {
+        let permit = self.bytes.try_take(len);
         if permit.is_none() {
             (self.rejected)();
         }
@@ -117,19 +200,18 @@ pub struct Held {
     start: usize,
     /// 紧挨着数据前面存的原包包头有几个字节，见 [`set_quote`](Self::set_quote)。0 是没有。
     quote: u8,
-    _budget: OwnedSemaphorePermit,
+    permit: Permit,
 }
 
 impl Held {
     /// 先拿预算再复制，预算不够时不复制、返回 None，这个包就丢了。
-    pub fn new(budget: &Arc<Semaphore>, data: &[u8]) -> Option<Self> {
+    pub fn new(budget: &Arc<ByteBudget>, data: &[u8]) -> Option<Self> {
         Self::with_headroom(budget, data, 0)
     }
 
     /// 同 [`new`](Self::new)，数据前面留出 `headroom` 字节的空位。
-    pub fn with_headroom(budget: &Arc<Semaphore>, data: &[u8], headroom: usize) -> Option<Self> {
-        let len = u32::try_from(charge(data.len())).ok()?;
-        let _budget = budget.clone().try_acquire_many_owned(len).ok()?;
+    pub fn with_headroom(budget: &Arc<ByteBudget>, data: &[u8], headroom: usize) -> Option<Self> {
+        let permit = budget.try_take(charge(data.len()))?;
         let mut buf = Vec::with_capacity(headroom + data.len());
         buf.resize(headroom, 0);
         buf.extend_from_slice(data);
@@ -137,7 +219,7 @@ impl Held {
             buf,
             start: headroom,
             quote: 0,
-            _budget,
+            permit,
         })
     }
 
@@ -175,10 +257,15 @@ impl Held {
         self.buf.shrink_to_fit();
         // 按截短后的长度重新算（见 with_headroom），分出多余的部分丢掉就还回去了
         let keep = charge(len);
-        let held = self._budget.num_permits();
+        let held = self.permit.bytes();
         if held > keep {
-            drop(self._budget.split(held - keep));
+            drop(self.permit.split(held - keep));
         }
+    }
+
+    /// 数据已经复制到了别处、还没发出去：丢掉这份数据，只留着它的预算，发完再还。
+    pub fn into_permit(self) -> Permit {
+        self.permit
     }
 
     /// 在数据前面加上 `head`。空位不够时挪一次数据。会覆盖 [`set_quote`](Self::set_quote) 存的包头。
@@ -419,12 +506,15 @@ pub trait Protect: Send + Sync {
 #[derive(Clone, Default)]
 pub struct Dialer {
     protect: Option<Arc<dyn Protect>>,
+    /// 这个实例的入站监听的地址，见 [`own_listener`](Self::own_listener)。
+    listens: Arc<Vec<SocketAddr>>,
 }
 
 impl std::fmt::Debug for Dialer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Dialer")
             .field("protected", &self.protect.is_some())
+            .field("listens", &self.listens)
             .finish()
     }
 }
@@ -434,7 +524,35 @@ impl Dialer {
     pub fn new(protect: Arc<dyn Protect>) -> Self {
         Dialer {
             protect: Some(protect),
+            listens: Arc::default(),
         }
+    }
+
+    /// 记下这个实例的入站监听在哪些地址上（配置里写的；端口写 0 的事先不知道实际端口，不算）。
+    /// 要在建出站之前记下：出站拿着的是它的克隆。
+    pub fn listening(mut self, listens: impl IntoIterator<Item = SocketAddr>) -> Self {
+        self.listens = Arc::new(listens.into_iter().filter(|a| a.port() != 0).collect());
+        self
+    }
+
+    /// 连 `dst` 会不会连到这个实例自己的入站：端口相同，IP 相同；入站监听的是通配地址时，
+    /// IP 是本机的就算（环回、未指定、本机网卡上的地址）。IPv4 映射的 IPv6 地址按 IPv4 比。
+    ///
+    /// direct 出站不连这样的地址：direct 入站的目标就是它自己的监听地址，路由最后走直连时会连回自己，
+    /// 一圈一圈地占满连接、映射的名额（docs/design/mode.md 第 7 节）。
+    pub fn own_listener(&self, dst: SocketAddr) -> bool {
+        let ip = dst.ip().to_canonical();
+        let mut wildcard = false;
+        for listen in self.listens.iter().filter(|l| l.port() == dst.port()) {
+            let at = listen.ip().to_canonical();
+            if at == ip || ip.is_unspecified() {
+                return true;
+            }
+            // 监听 IPv6 的通配地址时 IPv4 也收（双栈），反过来不行
+            wildcard |= at.is_unspecified() && (at.is_ipv6() || ip.is_ipv4());
+        }
+        // 绑得上就是本机的地址。只在端口对上通配地址的监听时才试，平时不多花系统调用
+        wildcard && (ip.is_loopback() || std::net::UdpSocket::bind((ip, 0)).is_ok())
     }
 
     /// 发往 `dst` 的 socket 会被保护到哪块网卡，见 [`Protect::interface_for`]。
@@ -517,42 +635,69 @@ impl Dialer {
     pub async fn tcp_any(
         &self,
         ips: &[IpAddr],
-        mut late: Option<Late>,
+        late: Option<Late>,
         port: u16,
     ) -> io::Result<TcpStream> {
-        let mut queue = VecDeque::from(interleave(ips));
-        let mut attempts = Attempts::default();
-        let mut error = None;
-        loop {
-            if attempts.0.is_empty() {
-                match queue.pop_front() {
-                    Some(ip) => attempts.start(self, SocketAddr::new(ip, port)),
-                    // 全部失败，返回最后一个错误
-                    None if late.is_none() => {
-                        return Err(error.unwrap_or_else(|| {
-                            io::Error::new(io::ErrorKind::NotFound, "没有能连的 IP")
-                        }));
-                    }
-                    None => {}
+        race(ips, late, port, |addr| self.tcp(addr)).await
+    }
+}
+
+/// [`Dialer::tcp_any`] 的竞速：`connect` 连一个地址。单独拿出来，计时可以用假的连接测。
+async fn race<'a, T, F>(
+    ips: &[IpAddr],
+    mut late: Option<Late>,
+    port: u16,
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>> + Send + 'a,
+{
+    let mut queue = VecDeque::from(interleave(ips));
+    let mut attempts = Attempts(Vec::new());
+    let mut error = None;
+    // 下一个尝试最晚什么时候开始：上一个开始之后 ATTEMPT_DELAY（RFC 8305 第 5 节）。只在开始新的尝试时重新定：
+    // 晚到的解析结果、别的尝试失败都不让它从头计时，否则一种协议不通的网络上下一个尝试会被一推再推
+    let delay = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(delay);
+    // 马上开始下一个：第一个，或者刚有一个尝试失败了
+    let mut start = true;
+    loop {
+        if start || attempts.0.is_empty() {
+            start = false;
+            match queue.pop_front() {
+                Some(ip) => {
+                    attempts
+                        .0
+                        .push(Box::pin(connect(SocketAddr::new(ip, port))));
+                    delay
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + ATTEMPT_DELAY);
                 }
+                // 全部失败，返回最后一个错误
+                None if attempts.0.is_empty() && late.is_none() => {
+                    return Err(error.unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "没有能连的 IP")
+                    }));
+                }
+                None => {}
             }
-            tokio::select! {
-                result = attempts.next(), if !attempts.0.is_empty() => match result {
-                    // 返回时其余还在进行的尝试跟着 attempts 一起丢掉
-                    Ok(stream) => return Ok(stream),
-                    // 下一轮开始下一个
-                    Err(e) => error = Some(e),
-                },
-                _ = tokio::time::sleep(ATTEMPT_DELAY), if !queue.is_empty() => {
-                    let ip = queue.pop_front().expect("刚检查过不为空");
-                    attempts.start(self, SocketAddr::new(ip, port));
+        }
+        tokio::select! {
+            result = attempts.next(), if !attempts.0.is_empty() => match result {
+                // 返回时其余还在进行的尝试跟着 attempts 一起丢掉
+                Ok(stream) => return Ok(stream),
+                // 不等计时，马上开始下一个
+                Err(e) => {
+                    error = Some(e);
+                    start = true;
                 }
-                found = arrive(&mut late) => {
-                    late = None;
-                    // 晚到的是另一种协议，从它开始和剩下的交替
-                    let rest: Vec<_> = found.into_iter().chain(queue).collect();
-                    queue = interleave(&rest).into();
-                }
+            },
+            () = &mut delay, if !queue.is_empty() => start = true,
+            found = arrive(&mut late) => {
+                late = None;
+                // 晚到的是另一种协议，从它开始和剩下的交替
+                let rest: Vec<_> = found.into_iter().chain(queue).collect();
+                queue = interleave(&rest).into();
             }
         }
     }
@@ -573,6 +718,44 @@ pub fn configure_tcp(stream: &TcpStream) {
     }
 }
 
+/// UDP socket 的发送缓冲至少多大：放得下最大的包（[`MAX_PACKET`]）。Apple 平台上发送缓冲同时是单个包的上限，
+/// 默认只有 9216 字节（`net.inet.udp.maxdgram`），更大的包 `sendto` 直接报 EMSGSIZE。
+const UDP_SEND_BUFFER: usize = MAX_PACKET;
+
+/// 桌面上 UDP socket 的接收缓冲至少多大：约是 2.5 Gbit/s 下 3 毫秒的包，收包的任务被调度耽搁一下也不丢。
+/// 手机上用系统默认的，不多占内核内存。
+#[cfg(desktop)]
+const UDP_RECV_BUFFER: usize = 1 << 20;
+
+/// 内核里每个 UDP socket（连出去的、入站监听的）建好后都这样设置：发送缓冲放得下最大的包，
+/// 桌面上接收缓冲接得住一阵突发。只调大不调小（有的系统默认值本来就更大）。设置失败不影响使用，只记一条日志。
+pub fn configure_udp(socket: &UdpSocket) {
+    let socket = SockRef::from(socket);
+    if let Err(e) = raise(socket.send_buffer_size(), UDP_SEND_BUFFER, |n| {
+        socket.set_send_buffer_size(n)
+    }) {
+        tracing::debug!("调大 UDP 发送缓冲失败: {e}");
+    }
+    #[cfg(desktop)]
+    if let Err(e) = raise(socket.recv_buffer_size(), UDP_RECV_BUFFER, |n| {
+        socket.set_recv_buffer_size(n)
+    }) {
+        tracing::debug!("调大 UDP 接收缓冲失败: {e}");
+    }
+}
+
+/// 缓冲现在的大小（`now`）不到 `at_least` 时才调成 `at_least`。
+fn raise(
+    now: io::Result<usize>,
+    at_least: usize,
+    set: impl FnOnce(usize) -> io::Result<()>,
+) -> io::Result<()> {
+    if now? < at_least {
+        set(at_least)?;
+    }
+    Ok(())
+}
+
 /// UDP socket 收包时报的这个错可以忽略，socket 还能用：Windows 上，之前发出的包收到
 /// "端口不可达"后，下一次收包会报 ConnectionReset。
 pub fn udp_reset(e: &io::Error) -> bool {
@@ -584,7 +767,9 @@ fn udp_dual_stack() -> io::Result<UdpSocket> {
     socket.set_only_v6(false)?;
     socket.set_nonblocking(true)?;
     socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
-    UdpSocket::from_std(socket.into())
+    let socket = UdpSocket::from_std(socket.into())?;
+    configure_udp(&socket);
+    Ok(socket)
 }
 
 async fn udp_bind(ipv6: bool) -> io::Result<UdpSocket> {
@@ -593,7 +778,9 @@ async fn udp_bind(ipv6: bool) -> io::Result<UdpSocket> {
     } else {
         (Ipv4Addr::UNSPECIFIED, 0).into()
     };
-    UdpSocket::bind(local).await
+    let socket = UdpSocket::bind(local).await?;
+    configure_udp(&socket);
+    Ok(socket)
 }
 
 /// 立刻发一个 UDP 包，不等 socket 可写：系统的发送缓冲满了就返回 `WouldBlock`，这个包就丢了。
@@ -625,16 +812,11 @@ async fn arrive(late: &mut Option<Late>) -> Vec<IpAddr> {
 }
 
 /// 同时进行的连接尝试。在调用方的 future 里轮询，不另开任务：连接被取消（比如停止内核）时它们一起结束。
-#[derive(Default)]
-struct Attempts<'a>(Vec<Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + 'a>>>);
+struct Attempts<'a, T>(Vec<Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>>);
 
-impl<'a> Attempts<'a> {
-    fn start(&mut self, dialer: &'a Dialer, addr: SocketAddr) {
-        self.0.push(Box::pin(dialer.tcp(addr)));
-    }
-
+impl<T> Attempts<'_, T> {
     /// 等下一个结束的尝试。尝试最多几个，每次唤醒都挨个查一遍就行。
-    async fn next(&mut self) -> io::Result<TcpStream> {
+    async fn next(&mut self) -> io::Result<T> {
         poll_fn(|cx| {
             for i in 0..self.0.len() {
                 if let Poll::Ready(result) = self.0[i].as_mut().poll(cx) {
@@ -698,33 +880,170 @@ mod tests {
         );
     }
 
+    /// 内核建的 UDP socket（双栈的、连接的）都能发最大的包：Apple 上默认的发送缓冲只有 9216 字节，
+    /// 更大的包 sendto 直接报 EMSGSIZE。
+    #[tokio::test]
+    async fn udp_sockets_send_large_packets() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = peer.local_addr().unwrap();
+        let dialer = Dialer::default();
+        let (unconnected, dual_stack) = dialer.udp_unconnected(None).await.unwrap();
+        let to = match dual_stack {
+            true => SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), addr.port()),
+            false => addr,
+        };
+        let connected = dialer.udp(addr).await.unwrap();
+        let mut buf = vec![0u8; MAX_PACKET];
+        // IPv4 的 UDP 载荷最多 65507 字节
+        for len in [20_000, 65_507] {
+            let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            udp_send_now(&unconnected, &data, Some(to)).unwrap();
+            udp_send_now(&connected, &data, None).unwrap();
+            for _ in 0..2 {
+                let (n, _) = peer.recv_from(&mut buf).await.unwrap();
+                assert!(buf[..n] == data[..], "收到 {n} 字节");
+            }
+        }
+    }
+
+    /// 认得出连过去就是连回自己入站的地址：具体 IP 要相同（IPv4 映射的 IPv6 也算），
+    /// 通配地址的监听认本机的地址；端口不同、别人的地址、端口写 0 的监听都不算。
+    #[test]
+    fn own_listeners() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let dialer = Dialer::default().listening([
+            a("127.0.0.1:1053"),
+            a("0.0.0.0:2053"),
+            a("[::]:3053"),
+            a("0.0.0.0:0"),
+        ]);
+        assert!(dialer.own_listener(a("127.0.0.1:1053")));
+        assert!(
+            dialer.own_listener(a("[::ffff:127.0.0.1]:1053")),
+            "IPv4 映射的地址"
+        );
+        assert!(
+            dialer.own_listener(a("0.0.0.0:1053")),
+            "未指定的地址就是本机"
+        );
+        assert!(
+            !dialer.own_listener(a("127.0.0.2:1053")),
+            "监听的是具体的 IP"
+        );
+        assert!(!dialer.own_listener(a("127.0.0.1:1054")), "端口不同");
+        assert!(
+            dialer.own_listener(a("127.0.0.1:2053")),
+            "通配地址的监听，环回"
+        );
+        assert!(
+            !dialer.own_listener(a("[::1]:2053")),
+            "IPv4 的通配地址不收 IPv6"
+        );
+        assert!(!dialer.own_listener(a("192.0.2.1:2053")), "别人的地址");
+        assert!(dialer.own_listener(a("[::1]:3053")));
+        assert!(
+            dialer.own_listener(a("127.0.0.1:3053")),
+            "IPv6 的通配地址双栈，也收 IPv4"
+        );
+        assert!(
+            !dialer.own_listener(a("127.0.0.1:0")),
+            "端口写 0 的监听不知道实际端口"
+        );
+        // 本机网卡上的地址（有默认路由时才找得到）
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        if probe.connect("192.0.2.1:9").is_ok()
+            && let Ok(local) = probe.local_addr()
+            && !local.ip().is_unspecified()
+        {
+            assert!(
+                dialer.own_listener(SocketAddr::new(local.ip(), 2053)),
+                "{local}"
+            );
+            assert!(
+                !dialer.own_listener(SocketAddr::new(local.ip(), 1053)),
+                "{local}"
+            );
+        }
+        assert!(!Dialer::default().own_listener(a("127.0.0.1:1053")));
+    }
+
+    /// 拿多少还多少：不够时拿不到也不扣；分出去、并回来的额度各自还对数；空的额度也能拿。
+    #[test]
+    fn byte_budget_accounting() {
+        let budget = Arc::new(ByteBudget::new(100));
+        let mut a = budget.try_take(60).unwrap();
+        assert!(budget.try_take(41).is_none(), "不够");
+        assert_eq!(budget.available(), 40);
+        let empty = budget.try_take(0).unwrap();
+        assert_eq!(empty.bytes(), 0);
+        let b = budget.try_take(40).unwrap();
+        assert_eq!(budget.available(), 0);
+
+        let part = a.split(25).unwrap();
+        assert!(a.split(36).is_none(), "不够分");
+        assert_eq!((a.bytes(), part.bytes()), (35, 25));
+        drop(part);
+        assert_eq!(budget.available(), 25);
+        a.merge(b);
+        assert_eq!(a.bytes(), 75);
+        drop((a, empty));
+        assert_eq!(budget.available(), 100);
+    }
+
+    /// 很多线程同时拿、还，最后一个字节不多不少：拿不到的不扣，还的不丢。
+    #[test]
+    fn byte_budget_concurrent() {
+        let total = 1000;
+        let budget = Arc::new(ByteBudget::new(total));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let budget = budget.clone();
+                std::thread::spawn(move || {
+                    let mut held = Vec::new();
+                    for n in 0..20_000 {
+                        if let Some(permit) = budget.try_take(1 + (i + n) % 97) {
+                            held.push(permit);
+                        }
+                        if held.len() > 4 {
+                            held.swap_remove(n % held.len());
+                        }
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(budget.available(), total);
+    }
+
     /// 预算按数据算（小包最少 MIN_PACKET_CHARGE），空位不算；加包头不挪数据，空位不够时也对。
     #[test]
     fn held_prepend() {
-        let budget = Arc::new(Semaphore::new(MIN_PACKET_CHARGE + 6));
+        let budget = Arc::new(ByteBudget::new(MIN_PACKET_CHARGE + 6));
         let mut held = Held::with_headroom(&budget, b"data", 4).unwrap();
-        assert_eq!(budget.available_permits(), 6);
+        assert_eq!(budget.available(), 6);
         held.prepend(b"hd");
         assert_eq!(held.data(), b"hddata");
         held.prepend(b"xyz");
         assert_eq!(held.data(), b"xyzhddata");
         assert!(Held::new(&budget, &[0; 7]).is_none(), "超出预算");
         drop(held);
-        assert_eq!(budget.available_permits(), MIN_PACKET_CHARGE + 6);
+        assert_eq!(budget.available(), MIN_PACKET_CHARGE + 6);
     }
 
     /// 原包包头存在空位里、不算预算；放不下就不存；加了代理协议的包头（原地或者挪数据）后就没有了，
     /// 数据只有包头和载荷。
     #[test]
     fn held_quote() {
-        let budget = Arc::new(Semaphore::new(MIN_PACKET_CHARGE + 96));
+        let budget = Arc::new(ByteBudget::new(MIN_PACKET_CHARGE + 96));
         let mut held = Held::with_headroom(&budget, b"data", 8).unwrap();
         assert_eq!(held.quote(), None);
         assert!(!held.set_quote(&[1; 9]), "空位放不下");
         assert!(held.set_quote(&[1, 2, 3]));
         assert_eq!(held.quote(), Some(&[1, 2, 3][..]));
         assert_eq!(held.data(), b"data");
-        assert_eq!(budget.available_permits(), 96, "包头不算预算");
+        assert_eq!(budget.available(), 96, "包头不算预算");
         held.prepend(b"hd");
         assert_eq!(held.quote(), None, "原地加包头后就没有了");
         assert_eq!(held.data(), b"hddata");
@@ -736,7 +1055,7 @@ mod tests {
         assert_eq!(held.quote(), None, "挪数据后也没有了");
         assert_eq!(held.data(), b"longheaddata");
         drop(held);
-        assert_eq!(budget.available_permits(), MIN_PACKET_CHARGE + 96);
+        assert_eq!(budget.available(), MIN_PACKET_CHARGE + 96);
     }
 
     #[test]
@@ -746,6 +1065,58 @@ mod tests {
         let expected = vec![ip("::1"), ip("1.1.1.1"), ip("::2"), ip("::3")];
         assert_eq!(interleave(&input), expected);
         assert_eq!(interleave(&[]), Vec::<IpAddr>::new());
+    }
+
+    /// 假的连接：连 `ip` 时怎么样。Ok、Err 都在给定的毫秒后出结果，None 是一直连不上（黑洞）。
+    fn fake(plan: &[(IpAddr, Option<Result<u64, u64>>)], addr: SocketAddr) -> FakeConnect {
+        let outcome = plan.iter().find(|(ip, _)| *ip == addr.ip()).unwrap().1;
+        Box::pin(async move {
+            match outcome {
+                None => std::future::pending().await,
+                Some(Ok(ms)) => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    Ok(addr)
+                }
+                Some(Err(ms)) => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    Err(io::ErrorKind::ConnectionRefused.into())
+                }
+            }
+        })
+    }
+
+    type FakeConnect = Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>>;
+
+    /// RFC 8305：下一个尝试在上一个开始后 ATTEMPT_DELAY 开始，晚到的解析结果不让它重新计时；
+    /// 某个尝试失败了，下一个马上开始，不管还有没有别的在连。
+    #[tokio::test(start_paused = true)]
+    async fn attempt_timing() {
+        let v6 = |n| IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, n]);
+        let v4 = |n| IpAddr::from([192, 0, 2, n]);
+        let ms = Duration::from_millis;
+
+        // IPv6 是黑洞，A 记录 200ms 时才到：IPv4 在 250ms 开始，不是 450ms
+        let plan = [(v6(1), None), (v4(1), Some(Ok(0)))];
+        let late: Late = Box::pin(async move {
+            tokio::time::sleep(ms(200)).await;
+            vec![v4(1)]
+        });
+        let start = tokio::time::Instant::now();
+        let got = race(&[v6(1)], Some(late), 443, |a| fake(&plan, a)).await;
+        assert_eq!(got.unwrap().ip(), v4(1));
+        assert_eq!(start.elapsed(), ms(250));
+
+        // 第一个是黑洞；第二个 250ms 开始，100ms 后被拒绝：第三个在 350ms 马上开始，不是 600ms
+        let plan = [(v6(1), None), (v4(1), Some(Err(100))), (v6(2), Some(Ok(0)))];
+        let start = tokio::time::Instant::now();
+        let got = race(&[v6(1), v6(2), v4(1)], None, 443, |a| fake(&plan, a)).await;
+        assert_eq!(got.unwrap().ip(), v6(2));
+        assert_eq!(start.elapsed(), ms(350));
+
+        // 都失败：返回最后一个错误
+        let plan = [(v4(1), Some(Err(10))), (v4(2), Some(Err(20)))];
+        let got = race(&[v4(1), v4(2)], None, 443, |a| fake(&plan, a)).await;
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
     }
 
     /// 手上的 IP 都连不上时，等晚到的解析结果，用它连上。

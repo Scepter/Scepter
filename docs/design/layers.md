@@ -213,7 +213,7 @@ endpoints:
   不改 `PacketRecv`，不另起泵任务、不多一次复制。来源是域名的包丢掉，IPv4 映射的 IPv6 换回 IPv4。
 - **通道断了**一律报 `BrokenPipe`（下一跳报的种类可能恰好是 quinn 会忽略的 `ConnectionReset`），之后一直报它。
 - **预算在构造时注入。** 纯 TCP 的 hysteria2 业务、TUN 直通到 WireGuard 的首包都没有调用方给的预算，所以 `UdpBuffer`
-  （信号量 + 拒绝计数）在建出站之前建好，出站、DNS、Tunnel 共用同一份；拒绝回调只拿着计数器，不拿着 Tunnel。
+  （字节预算 + 拒绝计数）在建出站之前建好，出站、DNS、Tunnel 共用同一份；拒绝回调只拿着计数器，不拿着 Tunnel。
 - 选到的末端是 direct（没有更深的 detour）时和不写一样用本机 socket（`server::outer_path`，同 `Server::connect`）。
 - 节点自己的域名仍由节点自己解析，交给下一跳的是 IP（第 2 节）。
 

@@ -191,7 +191,7 @@ async fn attempts<T>(
 mod tests {
     use std::sync::Arc;
 
-    use tokio::sync::{Semaphore, mpsc};
+    use tokio::sync::mpsc;
 
     use super::*;
     use crate::dial::{Held, PacketFuture, PacketRecv, PacketSend};
@@ -232,7 +232,7 @@ mod tests {
     }
 
     fn budget(bytes: usize) -> Budget {
-        Budget::new(Arc::new(Semaphore::new(bytes)), || {})
+        Budget::new(Arc::new(crate::dial::ByteBudget::new(bytes)), || {})
     }
 
     fn reply(query: &[u8]) -> Vec<u8> {
