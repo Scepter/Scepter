@@ -31,7 +31,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::wireguard::{TcpReturn, WireGuard};
+use super::wireguard::{Run, TcpReturn, WireGuard};
 
 /// 每条连接的收发缓冲最小多大（栈里连接多时新连接拿到的）。
 const MIN_BUFFER: usize = 32 << 10;
@@ -63,6 +63,8 @@ pub struct Stack {
     wake: Notify,
     /// 隧道交回来的内层 TCP 包（按本地端口分派给这里）。
     tx: TcpReturn,
+    /// 协议栈属于哪次运行：包只经这次运行发，运行结束后不会发进之后新启动的运行。
+    run: Run,
     /// 协议栈的时间从这里起算（单调时钟）。smoltcp 自己的 `Instant::now()` 读系统墙上时间，
     /// 系统时间一调，重传、超时、保活的计时全乱。
     epoch: Instant,
@@ -167,8 +169,8 @@ impl Outbox {
 }
 
 impl Stack {
-    /// 建一个接口（本端地址是端点的地址），起驱动任务，返回它和驱动任务。
-    pub fn start(wg: &Arc<WireGuard>) -> (Arc<Stack>, JoinHandle<()>) {
+    /// 在 `run` 这次运行上建一个接口（本端地址是端点的地址），起驱动任务，返回它和驱动任务。
+    pub fn start(wg: &Arc<WireGuard>, run: Run) -> (Arc<Stack>, JoinHandle<()>) {
         let mut device = Queues {
             rx: VecDeque::new(),
             tx: Outbox::default(),
@@ -206,6 +208,7 @@ impl Stack {
             dead: std::sync::atomic::AtomicBool::new(false),
             wake: Notify::new(),
             tx,
+            run,
             epoch,
             max_buffer: wg.tcp_buffer(),
             max_closing: wg.tcp_closing(),
@@ -494,7 +497,7 @@ async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) 
             wg.close_tcp(port, &stack.tx);
         }
         for packet in out.packets() {
-            if let Err(e) = wg.send_ip(packet) {
+            if let Err(e) = stack.run.send_ip(packet) {
                 tracing::trace!("WireGuard 的 TCP 包发不出去: {e}");
             }
         }
@@ -1052,7 +1055,7 @@ outbounds: [{{ tag: direct, type: direct }}]
     #[tokio::test(start_paused = true)]
     async fn stack_clock_is_monotonic() {
         let (wg, _tunnel) = endpoint("127.0.0.1:9".parse().unwrap());
-        let (stack, driver) = Stack::start(&wg);
+        let (stack, driver) = Stack::start(&wg, Run::ended());
         let start = Instant::now();
         let connected = tokio::time::timeout(
             SOCKET_TIMEOUT * 2,
@@ -1076,7 +1079,7 @@ outbounds: [{{ tag: direct, type: direct }}]
         let (wg, _tunnel) = endpoint_with("127.0.0.1:9".parse().unwrap(), &limits);
         let max = wg.tcp_closing();
         assert_eq!(max, 16);
-        let (stack, driver) = Stack::start(&wg);
+        let (stack, driver) = Stack::start(&wg, Run::ended());
         // 一条连出去的连接：没有对端，连接的 future 停在握手上，丢掉它就是 drop 了一条占着端口的连接
         let remote: SocketAddr = "10.77.0.9:80".parse().unwrap();
         let mut connecting = Box::pin(stack.connect(&wg, remote));

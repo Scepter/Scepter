@@ -153,6 +153,42 @@ struct Running {
     stack: Mutex<Option<Arc<Stack>>>,
 }
 
+/// 一次运行（[`WireGuard::prepare_for`] 核对过路径的那一次）。已经选定在这次运行上的数据路径（TUN 直通的连接、
+/// 用户态协议栈、UDP 通道）都经它发包：运行结束（换网、停止、外层断了）以后发不出去，不会悄悄发进之后新启动的运行
+/// （那次运行的 detour 路径可能不一样，连接表、回环检查都没按它判断过）。只拿弱引用，不让结束的运行一直占着 socket。
+#[derive(Clone)]
+pub struct Run(Weak<Running>);
+
+impl Run {
+    /// 经这次运行发一个内层 IP 包（已经是本端地址发出的）。运行已经结束时返回错误。
+    pub fn send_ip(&self, packet: &[u8]) -> io::Result<()> {
+        self.running()?.send_ip(packet)
+    }
+
+    /// 这次运行还在。
+    pub fn is_alive(&self) -> bool {
+        self.running().is_ok()
+    }
+
+    /// 一次已经结束的运行（测试里不起端点用协议栈）。
+    #[cfg(test)]
+    pub(crate) fn ended() -> Run {
+        Run(Weak::new())
+    }
+
+    fn running(&self) -> io::Result<Arc<Running>> {
+        self.0
+            .upgrade()
+            .filter(|r| !r.dead.load(Ordering::Relaxed))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "WireGuard 的这次运行已经结束（换网、停止或者外层断了）",
+                )
+            })
+    }
+}
+
 /// 定下的 detour 路径（[`WireGuard::detour_path`]）。
 struct Plan {
     /// 清掉时核对：启动失败只清自己用的那份，不清换网后别人新定的。
@@ -450,14 +486,15 @@ impl WireGuard {
 
     /// 准备好收发，并核对这次运行走的就是 `via`（业务操作选出的路径，连接表、回环检查按它判断过）：
     /// 选路之后运行可能作废、重新选了别的路径（外层断了、换网），这时放弃这次操作，不走一条没检查过的路径。
-    pub async fn prepare_for(self: &Arc<Self>, via: Via<'_>, dns: &Dns) -> io::Result<()> {
+    /// 返回核对过的这次运行：这次操作的包都经它发（[`Run`]）。
+    pub async fn prepare_for(self: &Arc<Self>, via: Via<'_>, dns: &Dns) -> io::Result<Run> {
         self.prepare(dns).await?;
         let want = match via {
             Via::Local => Vec::new(),
             Via::Detour(picked) => picked.path(),
         };
         match self.current() {
-            Some(running) if running.path == want => Ok(()),
+            Some(running) if running.path == want => Ok(Run(Arc::downgrade(&running))),
             Some(_) => Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 format!("WireGuard {} 的 detour 刚换了路径，放弃这次连接", self.tag),
@@ -700,30 +737,6 @@ impl WireGuard {
         Ok(running)
     }
 
-    /// 同 [`send_ip`](Self::send_ip)，但只在运行代次还是 `generation` 时发（UDP 通道：换网重启后不借新的运行发）。
-    fn send_ip_in(&self, generation: u64, packet: &[u8]) -> io::Result<()> {
-        let running = {
-            let slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
-            // stop 在这把锁下增代、摘下运行：这里看到的代次和运行是一致的
-            if self.generation.load(Ordering::Relaxed) != generation {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "WireGuard 换网重启过了",
-                ));
-            }
-            slot.as_ref()
-                .filter(|r| !r.dead.load(Ordering::Relaxed))
-                .cloned()
-        };
-        let running = running.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotConnected,
-                format!("WireGuard {} 没在运行", self.tag),
-            )
-        })?;
-        running.send_ip(packet)
-    }
-
     /// 发一个内层 IP 包（已经是本端地址发出的）。没在运行时返回错误（调用方之前应当 [`prepare`](Self::prepare) 过）。
     pub fn send_ip(&self, packet: &[u8]) -> io::Result<()> {
         let running = self.current().ok_or_else(|| {
@@ -799,8 +812,8 @@ impl WireGuard {
         dns: &Dns,
     ) -> io::Result<WgStream> {
         let ip = self.resolve_target(dial, dns, None).await?;
-        self.prepare_for(via, dns).await?;
-        let stack = self.stack()?;
+        let run = self.prepare_for(via, dns).await?;
+        let stack = self.stack_of(&run.running()?)?;
         // 隧道已经准备好，这时连不上（被拒、超时）是目标的问题：经它 detour 时可以换下一个地址
         stack
             .connect(self, SocketAddr::new(ip, dial.dst.port()))
@@ -808,7 +821,7 @@ impl WireGuard {
             .map_err(super::server::mark_target)
     }
 
-    /// 这次运行的用户态协议栈，没有就建一个（驱动任务随这次运行结束）。
+    /// 现在这次运行的用户态协议栈，没有就建一个（驱动任务随这次运行结束）。
     pub fn stack(self: &Arc<Self>) -> io::Result<Arc<Stack>> {
         let running = self.current().ok_or_else(|| {
             io::Error::new(
@@ -816,11 +829,16 @@ impl WireGuard {
                 format!("WireGuard {} 没在运行", self.tag),
             )
         })?;
+        self.stack_of(&running)
+    }
+
+    /// `running` 这次运行的用户态协议栈，没有就建一个：协议栈的包只经这次运行发。
+    fn stack_of(self: &Arc<Self>, running: &Arc<Running>) -> io::Result<Arc<Stack>> {
         let mut slot = running.stack.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(stack) = &*slot {
             return Ok(stack.clone());
         }
-        let (stack, driver) = Stack::start(self);
+        let (stack, driver) = Stack::start(self, Run(Arc::downgrade(running)));
         running
             .tasks
             .lock()
@@ -847,14 +865,13 @@ impl WireGuard {
 
     /// 建一个 UDP 报文通道：分一个本地端口，内层包自己构造。
     pub async fn connect_packet(self: &Arc<Self>, via: Via<'_>, dns: &Dns) -> io::Result<Packet> {
-        let generation = self.generation.load(Ordering::Relaxed);
-        self.prepare_for(via, dns).await?;
+        let run = self.prepare_for(via, dns).await?;
         let (tx, rx) = mpsc::channel(CHANNEL_QUEUE);
         let weak = tx.downgrade();
         let port = {
             let mut udp = self.shared.udp.lock().unwrap_or_else(|e| e.into_inner());
-            // 准备好之后又停了（换网）：停止清表在这把锁下，这里登记的就没人清了，通道永远不会关
-            if self.generation.load(Ordering::Relaxed) != generation {
+            // 准备好之后又停了（换网）：停止清表、标记运行结束都在这把锁下，这里登记的就没人清了，通道永远不会关
+            if !run.is_alive() {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "准备期间网络变了",
@@ -891,7 +908,7 @@ impl WireGuard {
             Box::new(UdpSend {
                 wg: self.clone(),
                 port,
-                generation,
+                run,
                 _owner: owner.clone(),
             }),
             Box::new(UdpRecv {
@@ -1631,8 +1648,8 @@ impl Drop for PortOwner {
 struct UdpSend {
     wg: Arc<WireGuard>,
     port: u16,
-    /// 登记时的运行代次：换网后这个端口不再归它（回包不会交回来），不再发。
-    generation: u64,
+    /// 登记时的那次运行：换网、外层断了以后这个端口不再归它（回包不会交回来），不再发，也不借之后新的运行发。
+    run: Run,
     _owner: Arc<PortOwner>,
 }
 
@@ -1666,7 +1683,7 @@ impl PacketSend for UdpSend {
         builder
             .write(&mut inner, packet.data())
             .map_err(|e| io::Error::other(e.to_string()))?;
-        self.wg.send_ip_in(self.generation, &inner)
+        self.run.send_ip(&inner)
     }
 }
 
@@ -2011,7 +2028,7 @@ outbounds: [{{ tag: direct, type: direct }}]
     async fn reset_and_resolve() {
         let mut peer = fake::Peer::new().await;
         let (wg, tunnel) = endpoint(peer.addr()).await;
-        let (_send, mut recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
+        let (mut old_send, mut recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
         wg.reset();
         let closed = tokio::time::timeout(Duration::from_secs(1), recv.ready())
             .await
@@ -2027,6 +2044,12 @@ outbounds: [{{ tag: direct, type: direct }}]
             .await
             .unwrap();
         assert!(inner.ends_with(b"again"), "重新握手后照常发");
+        // 换网前的通道不借新的运行发
+        assert!(
+            old_send
+                .send_to(Held::new(&budget, b"stale").unwrap(), &to)
+                .is_err()
+        );
 
         let dial = |dst: &'static str| {
             let dst = Box::leak(Box::new(Address::parse(dst).unwrap()));
