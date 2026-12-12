@@ -457,6 +457,12 @@ impl Tunnel {
         &self.dns
     }
 
+    /// 这次运行从现在开始：连接表、流量历史、运行时长从这里算起。建好以后可能放了一阵才启动
+    /// （托管模式下要等 App 设置网卡），那段时间不算运行。
+    pub fn begin(&mut self) {
+        self.connections = Arc::default();
+    }
+
     /// 连接表，见 [`connections`]。
     pub fn connections(&self) -> &Connections {
         &self.connections

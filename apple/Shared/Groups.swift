@@ -91,7 +91,7 @@ enum SavedSelections {
         selections.append(SavedSelection(group: group, member: member))
     }
 
-    /// 交给 scepter_start、scepter_config_groups 的 JSON 对象 {"分组": "成员"}。逐项编码，不经过 Swift 的字典。
+    /// 交给 scepter_prepare、scepter_config_groups 的 JSON 对象 {"分组": "成员"}。逐项编码，不经过 Swift 的字典。
     /// 同一个分组出现多次时，内核取后面的。
     static func json(_ selections: [SavedSelection]) -> String {
         let encoder = JSONEncoder()

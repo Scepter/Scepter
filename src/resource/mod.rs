@@ -18,9 +18,10 @@ mod http;
 mod remote;
 
 pub use cache::Cache;
+pub(crate) use remote::prepare_local;
 pub use remote::{
     ItemResult, RemoteSet, RemoteUrl, Remotes, SetStatus, UpdateReport, UpdateRequest,
-    VersionStatus, check_interval, lock_path, prepare_local, refresh, status, update,
+    VersionStatus, check_interval, lock_path, refresh, status, update,
 };
 
 /// 本地的资源来源（`url` 的见 [`remote`]）。

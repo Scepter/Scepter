@@ -1,6 +1,37 @@
 import Darwin
 import NetworkExtension
 
+/// 准备好的内核（scepter_prepare）：检查过的配置和名单、建好的内核，和它的网卡设置。设置好网卡后交给 scepter_start，
+/// 启动的就是这里检查过的那一份。最后一个引用放掉时释放（启动过的只剩外壳）：持有它的闭包都结束了才释放，
+/// 不会和正在进行的 scepter_start 同时发生。
+final class PreparedKernel {
+    let handle: OpaquePointer
+    let settings: TunnelSettings
+
+    /// 会阻塞一会儿：整份检查，配置里有远程规则集时先做本地准备（不联网，docs/design/rule-set.md 7.5），在后台队列上调用。
+    init(config: String, selections: String, mode: String?) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        let resources = try AppGroup.directory().path
+        let cache = try AppGroup.cacheDirectory().path
+        guard let handle = scepter_prepare(config, resources, cache, selections, mode, &error) else {
+            throw rustFailure("准备内核", error)
+        }
+        do {
+            guard let json = scepter_prepared_settings(handle) else { throw scepterError("读不到网卡设置") }
+            defer { scepter_string_free(json) }
+            settings = try JSONDecoder().decode(TunnelSettings.self, from: Data(bytes: json, count: strlen(json)))
+        } catch {
+            scepter_prepared_free(handle)
+            throw error
+        }
+        self.handle = handle
+    }
+
+    deinit {
+        scepter_prepared_free(handle)
+    }
+}
+
 // 路由由内核按配置的 auto-route、route-exclude 算好，这里只负责装进系统。
 struct TunnelSettings: Decodable {
     struct Network: Decodable {
@@ -19,18 +50,6 @@ struct TunnelSettings: Decodable {
     let ipv6: Family?
     let mtu: Int
     let dns: [String]
-
-    /// 会阻塞一会儿：配置里有远程规则集时，内核先做本地准备（不联网，docs/design/rule-set.md 7.5），在后台队列上调用。
-    static func parse(_ config: String, selections: String) throws -> TunnelSettings {
-        var error: UnsafeMutablePointer<CChar>?
-        let resources = try AppGroup.directory().path
-        let cache = try AppGroup.cacheDirectory().path
-        guard let json = scepter_tun_settings(config, resources, cache, selections, &error) else {
-            throw rustFailure("解析配置", error)
-        }
-        defer { scepter_string_free(json) }
-        return try JSONDecoder().decode(Self.self, from: Data(bytes: json, count: strlen(json)))
-    }
 
     private static func ipv4Mask(_ prefix: Int) throws -> String {
         guard (0...32).contains(prefix) else { throw scepterError("无效的 IPv4 前缀 /\(prefix)") }

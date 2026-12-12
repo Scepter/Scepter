@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use tokio::task::JoinSet;
 
-#[cfg(desktop)]
-use crate::config::InboundConfig;
-use crate::config::{self, Config};
+use crate::config::{Config, HostedTun, InboundConfig};
 use crate::control::{Control, Selections};
 use crate::dial::Dialer;
 use crate::inbound::{self, Server};
@@ -30,12 +28,21 @@ pub struct Instance {
     takeovers: Vec<platform::Takeover>,
 }
 
-impl Instance {
-    /// 按配置启动。必须在 tokio 运行时里调用。
-    ///
-    /// 配置错误、端口被占用等问题会在这里直接返回，而不是启动后才在后台报错。
-    #[cfg(desktop)]
-    pub async fn start(config: Config) -> anyhow::Result<Self> {
+/// 准备好、还没运行的实例（桌面）：配置检查过，远程规则集换好，运行时对象建好（只建这一次）。
+/// 不监听、不改系统、不起任务；用 [`Instance::start`] 启动，只能启动一次。
+#[cfg(desktop)]
+pub struct Prepared {
+    tunnel: Tunnel,
+    inbounds: Vec<InboundConfig>,
+    /// 开了 auto-route 时：内核自己的 socket 绑定物理网卡，也监控默认网卡的变化。
+    network: Option<Arc<platform::Network>>,
+}
+
+#[cfg(desktop)]
+impl Prepared {
+    /// 不联网：远程规则集用已经下载好的（docs/design/rule-set.md 7.5，CLI 在这之前调
+    /// [`Config::update_resources`] 下载缺的）。必须在 tokio 运行时里调用（auto-route 时要监听网卡）。
+    pub fn new(config: Config) -> anyhow::Result<Self> {
         // 开了 auto-route，系统的默认路由会指向 TUN，内核自己的 socket 要绑定物理网卡才不会绕回来
         let auto_route = config
             .inbounds
@@ -47,20 +54,75 @@ impl Instance {
         } else {
             (None, Dialer::default())
         };
-        // 远程规则集：不联网，把下载好的新版本检查后换上；还没下载的报错（docs/design/rule-set.md 7.5，
-        // CLI 在这之前调 Config::update_resources 下载缺的）
-        crate::resource::prepare_local(&config, &dialer, &Selections::new(), false)?;
-        let tunnel = Arc::new(config::build::build(&config, &dialer)?);
+        let tunnel = crate::resource::prepare_local(&config, &dialer, &Selections::new(), false)?;
         // 接受对端主动访问的 WireGuard 端点也是入站
         if config.inbounds.is_empty() && !tunnel.endpoints().iter().any(|wg| wg.wants_inbound()) {
             anyhow::bail!("没有配置任何入站");
         }
+        Ok(Prepared {
+            tunnel,
+            inbounds: config.inbounds,
+            network,
+        })
+    }
+}
 
+/// 托管模式下准备好的实例，同 [`Prepared`]，另带 App 要给网卡做的设置（[`settings`](Self::settings)）。
+/// App 拿着它去设置网卡，设置好了用 [`Instance::start_hosted`] 启动：检查的就是启动的，中间配置、名单文件再变也不影响。
+/// 不需要 tokio 运行时，可以在别的线程上建好再交过去。
+pub struct HostedPrepared {
+    tunnel: Tunnel,
+    inbounds: Vec<InboundConfig>,
+    settings: HostedTun,
+}
+
+impl HostedPrepared {
+    /// 按托管模式检查（要正好一个 TUN 入站，见 `build_with`），不联网：远程规则集用已经下载好的，
+    /// 还没下载的报错（docs/design/rule-set.md 7.5）。
+    ///
+    /// `selections` 是宿主保存的分组选择（见 [`Selections`]），没有就传空的；
+    /// `mode` 是宿主保存的出站模式，没有就用配置的 `route.default-mode`。
+    pub fn new(
+        config: Config,
+        selections: &Selections,
+        mode: Option<Mode>,
+    ) -> anyhow::Result<Self> {
+        let tunnel = crate::resource::prepare_local(&config, &Dialer::default(), selections, true)?;
+        // 入站开始接流量之前就是保存的模式
+        if let Some(mode) = mode {
+            tunnel.router().set_mode(mode);
+        }
+        Ok(HostedPrepared {
+            settings: config.hosted_tun(),
+            tunnel,
+            inbounds: config.inbounds,
+        })
+    }
+
+    /// App 要给网卡做的设置。
+    pub fn settings(&self) -> &HostedTun {
+        &self.settings
+    }
+}
+
+impl Instance {
+    /// 启动准备好的实例。必须在 tokio 运行时里调用。
+    ///
+    /// 端口被占用等问题会在这里直接返回，而不是启动后才在后台报错。
+    #[cfg(desktop)]
+    pub async fn start(prepared: Prepared) -> anyhow::Result<Self> {
+        let Prepared {
+            mut tunnel,
+            inbounds,
+            network,
+        } = prepared;
+        tunnel.begin();
+        let tunnel = Arc::new(tunnel);
         // 先把所有端口都监听上，全部成功后再开始服务；中途失败时，已监听的端口随 servers 一起释放，
         // 对系统的修改随 takeovers 一起撤销
         let mut servers = Vec::new();
         let mut takeovers = Vec::new();
-        for inbound in config.inbounds {
+        for inbound in inbounds {
             let (server, takeover) =
                 inbound::bind(inbound, tunnel.clone(), network.as_deref()).await?;
             servers.push(server);
@@ -86,37 +148,29 @@ impl Instance {
         })
     }
 
-    /// 托管模式：App 打开网卡、设置好路由和 DNS（iOS / macOS 的 Network Extension），
+    /// 托管模式：App 按 [`HostedPrepared::settings`] 打开网卡、设置好路由和 DNS（iOS / macOS 的 Network Extension），
     /// 把网卡的 fd 交给内核。内核复制一份自己用，`tun_fd` 仍归调用方；运行期间调用方不能再从它收包
     /// （副本和它共用收包队列），也不要改它的非阻塞设置。必须在 tokio 运行时里调用。
     ///
-    /// 配置要能通过 [`Config::hosted_tun`] 的检查。内核自己的 socket 不做防回环处理：
-    /// Network Extension 进程自己建的 socket 本来就不走隧道（没开 `includeAllNetworks` 时）。
-    /// 返回时所有入站都已经监听好，入站任务已经开始运行。
-    ///
-    /// `selections` 是宿主保存的分组选择（见 [`Selections`]），没有就传空的；
-    /// `mode` 是宿主保存的出站模式，没有就用配置的 `route.default-mode`。
+    /// 内核自己的 socket 不做防回环处理：Network Extension 进程自己建的 socket 本来就不走隧道
+    /// （没开 `includeAllNetworks` 时）。返回时所有入站都已经监听好，入站任务已经开始运行。
     ///
     /// 只支持 Apple 系统（iOS、macOS）：tun-rs 对交来的 fd 有要求（Linux 上要是 `IFF_NO_PI` 的 TUN），
     /// Apple 上内核会先确认它是 utun；Android 的 VpnService 以后再加。
     #[cfg(target_vendor = "apple")]
     pub async fn start_hosted(
-        config: Config,
+        prepared: HostedPrepared,
         tun_fd: std::os::fd::BorrowedFd<'_>,
-        selections: &Selections,
-        mode: Option<Mode>,
     ) -> anyhow::Result<Self> {
-        let tunnel = Arc::new(config::build::build_hosted(
-            &config,
-            &Dialer::default(),
-            selections,
-        )?);
-        // 入站开始接流量之前就是保存的模式
-        if let Some(mode) = mode {
-            tunnel.router().set_mode(mode);
-        }
+        let HostedPrepared {
+            mut tunnel,
+            inbounds,
+            ..
+        } = prepared;
+        tunnel.begin();
+        let tunnel = Arc::new(tunnel);
         let mut servers = Vec::new();
-        for inbound in config.inbounds {
+        for inbound in inbounds {
             servers.push(inbound::bind_hosted(inbound, tunnel.clone(), tun_fd).await?);
         }
         Ok(Instance {
@@ -195,11 +249,51 @@ fn spawn(tunnel: &Arc<Tunnel>, servers: Vec<Server>) -> JoinSet<anyhow::Result<(
     tasks
 }
 
-/// 启动的 future 要能交给 `tokio::spawn`（嵌入内核的程序可能这么用）：准备远程规则集不能让它丢掉 `Send`。
+/// 启动的 future 要能交给 `tokio::spawn`（嵌入内核的程序可能这么用）。
 #[cfg(desktop)]
 #[allow(dead_code)]
 fn start_is_send(
-    config: Config,
+    prepared: Prepared,
 ) -> impl std::future::Future<Output = anyhow::Result<Instance>> + Send {
-    Instance::start(config)
+    Instance::start(prepared)
+}
+
+/// 准备好的实例要能交给别的线程：App 在后台队列上准备、在生命周期队列上启动。
+#[allow(dead_code)]
+fn prepared_is_send(prepared: HostedPrepared) -> impl Send {
+    prepared
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// 检查的就是启动的：准备好以后名单文件没了也照样启动（不再读）；运行时长从启动算起，不含放着的那段。
+    #[tokio::test]
+    async fn starts_what_was_checked() {
+        let dir = std::env::temp_dir().join(format!("scepter-prepared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("list.yaml"),
+            "rule-set-version: 1\nentries:\n  domain: [+.a.example]\n",
+        )
+        .unwrap();
+        let text = "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:1' }], final: d }
+inbounds: [{ tag: in, type: socks, listen: '127.0.0.1:0' }]
+outbounds: [{ tag: direct, type: direct }]
+rule-sets: [{ tag: list, path: list.yaml }]
+route:
+  rules: [{ match: { rule-set: list }, action: { type: reject } }]
+  final: direct";
+        let config =
+            Config::parse_with(text, &crate::Defaults::default().with_resource_dir(&dir)).unwrap();
+        let prepared = Prepared::new(config).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let instance = Instance::start(prepared).await.unwrap();
+        assert!(instance.control().stats().uptime_ms < 200);
+        instance.stop().await;
+    }
 }

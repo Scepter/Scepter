@@ -29,52 +29,25 @@ use crate::session::Address;
 use crate::session::Network;
 use crate::tunnel::{Groups, Tunnel, UdpBuffer};
 
-/// `dialer` 是内核建向外 socket 的地方，交给 DNS 和出站。
-#[cfg_attr(not(desktop), allow(dead_code))]
+/// 测试用：桌面、没有保存的选择、名单都从磁盘读。
+#[cfg(test)]
 pub fn build(config: &Config, dialer: &Dialer) -> anyhow::Result<Tunnel> {
-    build_with(config, dialer, &Selections::new(), false, None)
+    build_with(config, dialer, &Selections::new(), false, &Overrides::new())
 }
 
-/// 托管模式（见 `Instance::start_hosted`）：网卡、路由、DNS 都由 App 设置。
-/// 要正好一个 TUN 入站，而且不能开 `auto-route`（`strict-route`、`route-exclude` 要和它一起用）。
-/// `selections` 是启动时恢复的分组选择，见 [`Selections`]。
-pub fn build_hosted(
-    config: &Config,
-    dialer: &Dialer,
-    selections: &Selections,
-) -> anyhow::Result<Tunnel> {
-    build_with(config, dialer, selections, true, None)
-}
-
-/// 准备阶段的检查（docs/design/rule-set.md 7.4）：远程名单按 `overrides` 换成候选版本或待下载，其余照常，
-/// 整份走一遍 `build`（预算、引用、环都查），不留下运行时对象。
-pub(crate) fn check_with(
+/// 把配置建成运行时对象，同时做完所有检查。不监听、不起任务、不联网（[`Tunnel`] 建好后可以放着，启动时再用）。
+///
+/// - `dialer` 是内核建向外 socket 的地方，交给 DNS 和出站；
+/// - `selections` 是宿主保存的分组选择（见 [`Selections`]）；
+/// - `hosted`：托管模式（见 `Instance::start_hosted`），网卡、路由、DNS 都由 App 设置：要正好一个 TUN 入站，
+///   而且不能开 `strict-route`；
+/// - `overrides`：远程名单换成候选版本或待下载（docs/design/rule-set.md 7.4），空的是都从缓存目录读当前版本。
+pub(crate) fn build_with(
     config: &Config,
     dialer: &Dialer,
     selections: &Selections,
     hosted: bool,
     overrides: &Overrides,
-) -> anyhow::Result<()> {
-    build_with(config, dialer, selections, hosted, Some(overrides)).map(drop)
-}
-
-/// 准备阶段下载用的临时运行时对象：还没下载的远程名单待下载（永远不匹配），只用它的出站和 DNS 下载，不接流量。
-pub(crate) fn build_for_prepare(
-    config: &Config,
-    dialer: &Dialer,
-    selections: &Selections,
-    hosted: bool,
-    overrides: &Overrides,
-) -> anyhow::Result<Tunnel> {
-    build_with(config, dialer, selections, hosted, Some(overrides))
-}
-
-fn build_with(
-    config: &Config,
-    dialer: &Dialer,
-    selections: &Selections,
-    hosted: bool,
-    overrides: Option<&Overrides>,
 ) -> anyhow::Result<Tunnel> {
     check_limits(&config.limits)?;
 
@@ -104,7 +77,7 @@ fn build_with(
         Sources {
             resource_dir: config.resource_dir.as_deref(),
             cache_dir: config.cache_dir.as_deref(),
-            overrides,
+            overrides: Some(overrides),
         },
     )?;
     let dns = Arc::new(Dns::with_rule_sets(
@@ -411,7 +384,7 @@ fn system_dns_rule(tag: &str, address: &[IpNet]) -> anyhow::Result<Rule> {
     )
 }
 
-/// 检查 TUN 入站的设置。`hosted`：托管模式，路由、DNS 由 App 按内核给的设置（`Config::hosted_tun`）装进系统。
+/// 检查 TUN 入站的设置。`hosted`：托管模式，路由、DNS 由 App 按内核给的设置（[`HostedTun`](super::HostedTun)）装进系统。
 fn check_tun(tun: &TunConfig, hosted: bool) -> anyhow::Result<()> {
     check_tun_address(&tun.address)?;
     // 网卡接不住的流量不让走，NE 里要靠 includeAllNetworks 之类的开关，还没做
@@ -475,7 +448,7 @@ fn check_fake_ip(fake: &[IpNet], tuns: &[&TunConfig], hosted: bool) -> anyhow::R
             );
         }
     }
-    // 托管模式下没开 auto-route 时，地址池会加进网卡的路由（Config::hosted_tun）
+    // 托管模式下没开 auto-route 时，地址池会加进网卡的路由（HostedTun）
     if !fake.is_empty() && !hosted && !tuns.iter().any(|t| t.auto_route) {
         tracing::warn!(
             "配了 fake-ip，但没有 TUN 入站开 auto-route：发往假 IP 的流量要自己设置路由，才能进网卡"
@@ -904,7 +877,13 @@ route: {{ final: direct }}"
             .collect();
         let config = Config::parse(&text)?;
         // 和 NE 启动时一样走托管模式（App 的预览对照的就是它）
-        let built = build_hosted(&config, &Dialer::default(), &selections);
+        let built = build_with(
+            &config,
+            &Dialer::default(),
+            &selections,
+            true,
+            &Overrides::new(),
+        );
         // 离线预览和启动共用分组规则（docs/design/groups.md 第 8 节）：这些配置只有分组可能写错，
         // 两条路径要么都失败，要么得到相同的分组
         let preview = config.preview_groups(&selections);

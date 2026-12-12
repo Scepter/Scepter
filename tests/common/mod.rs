@@ -7,7 +7,7 @@ pub mod trojan;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use scepter::{Config, Instance};
+use scepter::{Config, Instance, Prepared};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -15,7 +15,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(5);
 pub const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 pub async fn start(text: &str) -> Instance {
-    Instance::start(Config::parse(text).unwrap()).await.unwrap()
+    let prepared = Prepared::new(Config::parse(text).unwrap()).unwrap();
+    Instance::start(prepared).await.unwrap()
 }
 
 /// 拿一个当前空闲的端口。

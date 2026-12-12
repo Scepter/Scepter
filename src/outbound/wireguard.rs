@@ -1885,12 +1885,15 @@ outbounds: [{{ tag: direct, type: direct }}]
             l.local_addr().unwrap().port()
         };
         let upstream = crate::Instance::start(
-            Config::parse(&format!(
-                "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+            crate::Prepared::new(
+                Config::parse(&format!(
+                    "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{socks_port}' }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route: {{ final: direct }}"
-            ))
+                ))
+                .unwrap(),
+            )
             .unwrap(),
         )
         .await

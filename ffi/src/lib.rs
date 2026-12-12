@@ -258,19 +258,29 @@ pub unsafe extern "C" fn scepter_config_mode(
     unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
 }
 
-// ---------- 网卡设置 ----------
+// ---------- 准备 ----------
+
+/// 准备好的实例（[`scepter_prepare`]）：设置网卡时读 [`scepter_prepared_settings`]，设置好了交给
+/// `scepter_start` 取走。只能启动一次；句柄本身用 [`scepter_prepared_free`] 释放。
+pub struct Prepared {
+    /// 被 `scepter_start` 取走后是 None（不管启动成没成功）。
+    inner: Mutex<Option<scepter::HostedPrepared>>,
+    /// 网卡设置的 JSON，准备时算好：取走之后也能读。
+    settings: CString,
+}
 
 /// # Safety
-/// `config` 指向 NUL 结尾的字符串；`resource_dir`、`cache_dir`、`selections` 为 NULL 或指向 NUL 结尾的字符串；
+/// `config` 指向 NUL 结尾的字符串；`resource_dir`、`cache_dir`、`selections`、`mode` 为 NULL 或指向 NUL 结尾的字符串；
 /// `err` 为 NULL 或可写。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scepter_tun_settings(
+pub unsafe extern "C" fn scepter_prepare(
     config: *const c_char,
     resource_dir: *const c_char,
     cache_dir: *const c_char,
     selections: *const c_char,
+    mode: *const c_char,
     err: *mut *mut c_char,
-) -> *mut c_char {
+) -> *mut Prepared {
     let result = guard(|| {
         // SAFETY: 调用方保证
         let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
@@ -278,41 +288,73 @@ pub unsafe extern "C" fn scepter_tun_settings(
         let config = parse_config_in(text, unsafe { opt_str(resource_dir) }?, unsafe {
             opt_str(cache_dir)
         }?)?;
-        // 远程规则集：不联网，把下载好的新版本检查后换上；还没下载的报错（docs/design/rule-set.md 7.5）
-        if config.rule_sets.iter().any(|c| c.url.is_some()) {
-            // SAFETY: 调用方保证
-            let selections = parse_selections(unsafe { opt_str(selections) }?);
-            config.prepare_hosted(&selections)?;
-        }
-        let tun = config.hosted_tun()?;
-        let nets = |nets: &[IpNet], v6: bool| -> Vec<serde_json::Value> {
-            nets.iter()
-                .filter(|n| n.addr().is_ipv6() == v6)
-                .map(|n| serde_json::json!({ "address": n.addr().to_string(), "prefix": n.prefix_len() }))
-                .collect()
-        };
-        // 每种 IP 一个对象，网卡没有这种 IP 的地址时是 null
-        let family = |v6: bool| -> serde_json::Value {
-            let Some(address) = tun.address.iter().find(|n| n.addr().is_ipv6() == v6) else {
-                return serde_json::Value::Null;
-            };
-            serde_json::json!({
-                "address": address.addr().to_string(),
-                "prefix": address.prefix_len(),
-                "routes": nets(&tun.routes, v6),
-                "exclude": nets(&tun.route_exclude, v6),
-            })
-        };
-        let json = serde_json::json!({
-            "ipv4": family(false),
-            "ipv6": family(true),
-            "mtu": tun.mtu,
-            "dns": tun.dns.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        });
-        Ok(to_cstring(json.to_string().into_bytes()).into_raw())
+        // SAFETY: 调用方保证
+        let selections = parse_selections(unsafe { opt_str(selections) }?);
+        // SAFETY: 调用方保证
+        let mode = parse_mode(unsafe { opt_str(mode) }?);
+        let prepared = scepter::HostedPrepared::new(config, &selections, mode)?;
+        let settings = to_cstring(settings_json(prepared.settings()).into_bytes());
+        Ok(Box::into_raw(Box::new(Prepared {
+            inner: Mutex::new(Some(prepared)),
+            settings,
+        })))
     });
     // SAFETY: 调用方保证
     unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+}
+
+/// 网卡设置的 JSON（格式见 include/scepter.h）。
+fn settings_json(tun: &scepter::HostedTun) -> String {
+    let nets = |nets: &[IpNet], v6: bool| -> Vec<serde_json::Value> {
+        nets.iter()
+            .filter(|n| n.addr().is_ipv6() == v6)
+            .map(|n| serde_json::json!({ "address": n.addr().to_string(), "prefix": n.prefix_len() }))
+            .collect()
+    };
+    // 每种 IP 一个对象，网卡没有这种 IP 的地址时是 null
+    let family = |v6: bool| -> serde_json::Value {
+        let Some(address) = tun.address.iter().find(|n| n.addr().is_ipv6() == v6) else {
+            return serde_json::Value::Null;
+        };
+        serde_json::json!({
+            "address": address.addr().to_string(),
+            "prefix": address.prefix_len(),
+            "routes": nets(&tun.routes, v6),
+            "exclude": nets(&tun.route_exclude, v6),
+        })
+    };
+    serde_json::json!({
+        "ipv4": family(false),
+        "ipv6": family(true),
+        "mtu": tun.mtu,
+        "dns": tun.dns.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+/// 网卡设置，见 include/scepter.h。返回的字符串用 `scepter_string_free` 释放。
+///
+/// # Safety
+/// `prepared` 是 [`scepter_prepare`] 返回的、还没释放的句柄。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scepter_prepared_settings(prepared: *const Prepared) -> *mut c_char {
+    // SAFETY: 调用方保证
+    match unsafe { prepared.as_ref() } {
+        Some(p) => p.settings.clone().into_raw(),
+        None => ptr::null_mut(),
+    }
+}
+
+/// 释放准备好的实例（启动过的只剩外壳）。NULL 时什么都不做。不需要 tokio 运行时。
+///
+/// # Safety
+/// `prepared` 为 NULL 或 [`scepter_prepare`] 返回的、还没释放的句柄，释放时没有别的调用在用它。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scepter_prepared_free(prepared: *mut Prepared) {
+    if !prepared.is_null() {
+        // SAFETY: 调用方保证
+        drop(unsafe { Box::from_raw(prepared) });
+    }
 }
 
 /// 一次更新的取消句柄（[`scepter_cancel_new`]）：宿主在开始前建好，要取消时触发。
@@ -487,16 +529,12 @@ mod instance {
     }
 
     /// # Safety
-    /// `config` 指向 NUL 结尾的字符串；`resource_dir`、`cache_dir`、`selections`、`mode` 为 NULL 或指向 NUL 结尾的字符串；
+    /// `prepared` 是 [`scepter_prepare`](super::scepter_prepare) 返回的、还没释放的句柄；
     /// `tun_fd` 是打开的 fd，调用期间有效；`err` 为 NULL 或可写；
     /// `exit_ctx` 由调用方保证在 `on_exit` 调用期间可用。
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn scepter_start(
-        config: *const c_char,
-        resource_dir: *const c_char,
-        cache_dir: *const c_char,
-        selections: *const c_char,
-        mode: *const c_char,
+        prepared: *mut super::Prepared,
         tun_fd: i32,
         on_exit: Option<ExitFn>,
         exit_ctx: *mut c_void,
@@ -508,15 +546,14 @@ mod instance {
         };
         let result = guard(|| {
             // SAFETY: 调用方保证
-            let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
-            // SAFETY: 调用方保证
-            let config = parse_config_in(text, unsafe { opt_str(resource_dir) }?, unsafe {
-                opt_str(cache_dir)
-            }?)?;
-            // SAFETY: 调用方保证
-            let selections = parse_selections(unsafe { opt_str(selections) }?);
-            // SAFETY: 调用方保证
-            let mode = parse_mode(unsafe { opt_str(mode) }?);
+            let prepared = unsafe { prepared.as_ref() }.context("prepared 是 NULL")?;
+            // 不管下面成不成功，都不能再用它启动
+            let prepared = prepared
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .context("这份准备好的实例已经启动过")?;
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .thread_name("scepter")
@@ -528,12 +565,7 @@ mod instance {
             }
             // SAFETY: 调用方保证 fd 在调用期间打开；内核只在启动时复制它
             let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(tun_fd) };
-            let instance = runtime.block_on(scepter::Instance::start_hosted(
-                config,
-                fd,
-                &selections,
-                mode,
-            ))?;
+            let instance = runtime.block_on(scepter::Instance::start_hosted(prepared, fd))?;
             let control = instance.control();
             let (stop, mut stopped) = oneshot::channel();
             let (done_tx, done) = mpsc::channel();
@@ -912,7 +944,8 @@ route: { final: direct }";
         let text = include_str!("../../apple/config-ios.yaml");
         let config = scepter::Config::parse_with(text, &ne_defaults(true)).unwrap();
         assert_eq!(config.limits.udp_mappings, 512, "iOS 上是受限环境的 limits");
-        let tun = config.hosted_tun().unwrap();
+        let prepared = scepter::HostedPrepared::new(config, &Default::default(), None).unwrap();
+        let tun = prepared.settings();
         assert_eq!(tun.mtu, 4064);
         assert_eq!(tun.routes, vec!["0.0.0.0/0".parse().unwrap()]);
         assert_eq!(
@@ -922,6 +955,35 @@ route: { final: direct }";
         // macOS 的 NE：mtu 一样，limits 和桌面一样
         let config = scepter::Config::parse_with(text, &ne_defaults(false)).unwrap();
         assert_eq!(config.limits.udp_mappings, 1024);
+    }
+
+    /// 准备一次、取网卡设置、释放（不需要 tokio 运行时）：准备失败时返回 NULL，错误在 `err` 里。
+    unsafe fn settings_of(
+        config: *const c_char,
+        resource_dir: *const c_char,
+        cache_dir: *const c_char,
+        selections: *const c_char,
+        err: *mut *mut c_char,
+    ) -> *mut c_char {
+        // SAFETY: 调用方保证
+        let prepared = unsafe {
+            scepter_prepare(
+                config,
+                resource_dir,
+                cache_dir,
+                selections,
+                ptr::null(),
+                err,
+            )
+        };
+        if prepared.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: 刚准备好
+        let json = unsafe { scepter_prepared_settings(prepared) };
+        // SAFETY: 只释放一次
+        unsafe { scepter_prepared_free(prepared) };
+        json
     }
 
     fn take(s: *mut c_char) -> String {
@@ -936,7 +998,7 @@ route: { final: direct }";
         let config = CString::new(CONFIG).unwrap();
         let mut err = ptr::dangling_mut::<c_char>();
         let json = unsafe {
-            scepter_tun_settings(
+            settings_of(
                 config.as_ptr(),
                 ptr::null(),
                 ptr::null(),
@@ -963,7 +1025,7 @@ route: { final: direct }";
 
         let bad = CString::new(CONFIG.replace("auto-route: true", "strict-route: true")).unwrap();
         let json = unsafe {
-            scepter_tun_settings(
+            settings_of(
                 bad.as_ptr(),
                 ptr::null(),
                 ptr::null(),
@@ -976,7 +1038,7 @@ route: { final: direct }";
         // err 为 NULL 时不写
         assert!(
             unsafe {
-                scepter_tun_settings(
+                settings_of(
                     ptr::null(),
                     ptr::null(),
                     ptr::null(),
@@ -990,7 +1052,7 @@ route: { final: direct }";
 
     /// 规则集的 path 相对传进来的资源目录；没传时只能用 inline。
     #[test]
-    fn tun_settings_resource_dir() {
+    fn prepare_resource_dir() {
         let dir = std::env::temp_dir().join(format!("scepter-ffi-rules-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1006,7 +1068,7 @@ route: { final: direct }";
         let root = CString::new(dir.to_str().unwrap()).unwrap();
         let mut err = ptr::null_mut();
         let json = unsafe {
-            scepter_tun_settings(
+            settings_of(
                 config.as_ptr(),
                 root.as_ptr(),
                 ptr::null(),
@@ -1017,7 +1079,7 @@ route: { final: direct }";
         assert!(err.is_null());
         take(json);
         let json = unsafe {
-            scepter_tun_settings(
+            settings_of(
                 config.as_ptr(),
                 ptr::null(),
                 ptr::null(),
@@ -1034,7 +1096,7 @@ route: { final: direct }";
         ))
         .unwrap();
         let json = unsafe {
-            scepter_tun_settings(
+            settings_of(
                 remote.as_ptr(),
                 ptr::null(),
                 ptr::null(),
@@ -1047,7 +1109,7 @@ route: { final: direct }";
         // 有缓存目录、但还没下载：预检不联网，直接报"还没下载"
         let cache = CString::new(dir.join("cache").to_str().unwrap()).unwrap();
         let json = unsafe {
-            scepter_tun_settings(
+            settings_of(
                 remote.as_ptr(),
                 root.as_ptr(),
                 cache.as_ptr(),
@@ -1142,22 +1204,33 @@ route: { final: proxy }";
         use super::instance::{scepter_start, scepter_stop};
         let config = CString::new(CONFIG).unwrap();
         let mut err = ptr::null_mut();
-        let instance = unsafe {
-            scepter_start(
+        let prepared = unsafe {
+            scepter_prepare(
                 config.as_ptr(),
                 ptr::null(),
                 ptr::null(),
                 ptr::null(),
                 ptr::null(),
-                -1,
-                None,
-                ptr::null_mut(),
                 &mut err,
             )
         };
-        assert!(instance.is_null());
+        assert!(!prepared.is_null());
+        let start = |err: &mut *mut c_char| unsafe {
+            scepter_start(prepared, -1, None, ptr::null_mut(), err)
+        };
+        assert!(start(&mut err).is_null());
         assert!(take(err).contains("tun_fd -1"));
+        // 启动失败也取走了：不能再启动，设置照样能读
+        assert!(start(&mut err).is_null());
+        assert!(take(err).contains("已经启动过"));
+        assert!(take(unsafe { scepter_prepared_settings(prepared) }).contains("\"mtu\":1500"));
+        unsafe { scepter_prepared_free(prepared) };
+        assert!(
+            unsafe { scepter_start(ptr::null_mut(), 3, None, ptr::null_mut(), &mut err) }.is_null()
+        );
+        assert!(take(err).contains("NULL"));
         unsafe { scepter_stop(ptr::null_mut()) };
+        unsafe { scepter_prepared_free(ptr::null_mut()) };
     }
 
     /// 保存的选择坏了不影响启动；NULL 句柄报错而不是崩溃。

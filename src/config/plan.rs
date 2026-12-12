@@ -15,7 +15,7 @@ use crate::health::{Condition, TestUrl};
 use crate::outbound::GroupKind;
 
 /// 分组最多嵌套几层（只有节点的分组是 1 层）。实际配置很少超过 3 层；限制它是为了建分组的递归不会耗尽栈：
-/// 预检（`Config::hosted_tun`）、预览也走这里，栈溢出没法当成配置错误返回给 App。
+/// 准备（`HostedPrepared`）、预览也走这里，栈溢出没法当成配置错误返回给 App。
 pub(super) const MAX_GROUP_DEPTH: usize = 16;
 
 /// 规划好的一个分组。

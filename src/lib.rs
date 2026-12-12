@@ -11,9 +11,11 @@
 //! - **不创建 tokio 运行时**：由调用方提供。C 接口（`ffi/`）由 FFI 层创建运行时。
 //! - **能被外部停止**：[`Instance::stop`] 要把内核起的任务全部停掉，不能留下后台任务。
 //! - **跟系统打交道的事做成可替换的**：比如 TUN 入站，桌面版自己创建网卡（`Instance::start`），
-//!   托管模式从 App 拿一个 fd（`Instance::start_hosted`，App 先用 [`Config::hosted_tun`] 拿到网卡设置）。
+//!   托管模式从 App 拿一个 fd（`Instance::start_hosted`，App 先用 [`HostedPrepared`] 拿到网卡设置）。
+//! - **检查的就是启动的**：配置先准备成 [`HostedPrepared`]（桌面是 `Prepared`），检查、建好运行时对象只做一次，
+//!   启动时直接用它，不再重新解析、读名单。
 //!
-//! 对外接口保持很小：[`Config`]、[`Instance`]，运行中查看、控制用的 [`Control`]，和日志缓冲 [`logs`]。
+//! 对外接口保持很小：[`Config`]、准备好的实例、[`Instance`]，运行中查看、控制用的 [`Control`]，和日志缓冲 [`logs`]。
 //! 其余模块都是内部实现。
 //! C 接口和 staticlib 在单独的 `ffi/` crate 里，不放进内核。
 
@@ -39,11 +41,13 @@ mod sniff;
 mod transport;
 mod tunnel;
 
-pub use crate::config::{Config, Defaults, GroupPreview};
+pub use crate::config::{Config, Defaults, GroupPreview, HostedTun};
 pub use crate::control::{
     ConnectionInfo, ConnectionPage, Control, GroupInfo, MemberInfo, Selections, Stats, TrafficPage,
 };
-pub use crate::instance::Instance;
+#[cfg(desktop)]
+pub use crate::instance::Prepared;
+pub use crate::instance::{HostedPrepared, Instance};
 pub use crate::mode::{Mode, ModeInfo};
 #[cfg(target_vendor = "apple")]
 pub use crate::platform::find_utun;

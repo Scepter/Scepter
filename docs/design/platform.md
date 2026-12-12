@@ -37,9 +37,10 @@
 
 ### 托管模式（iOS / macOS 的 Network Extension）
 
-`Instance::start_hosted(config, fd, selections, mode)`：网卡由 App 打开，路由、系统 DNS 由 App 装进系统，内核只复制一份 fd
-（`F_DUPFD_CLOEXEC`）来收发包。`Config::hosted_tun` 做同样的检查，返回 App 要给网卡做的设置（地址、MTU、DNS、
-要进和不进网卡的路由）。哪些流量进隧道由内核按配置决定，`auto-route`、`route-exclude` 的含义和桌面上一样，
+先 `HostedPrepared::new(config, selections, mode)`：按托管模式检查、换上下载好的远程规则集、建好内核要用的一切
+（不监听、不起任务），带着 App 要给网卡做的设置（地址、MTU、DNS、要进和不进网卡的路由）。App 按设置打开网卡、
+把路由和系统 DNS 装进系统后，`Instance::start_hosted(prepared, fd)` 启动的就是这一份，不再重新解析、读名单；
+内核只复制一份 fd（`F_DUPFD_CLOEXEC`）来收发包。准备好的实例只能启动一次。哪些流量进隧道由内核按配置决定，`auto-route`、`route-exclude` 的含义和桌面上一样，
 App 只负责装（iOS 上是 `includedRoutes`、`excludedRoutes`）；`strict-route` 托管模式下还不支持。
 
 - NE 不直接给 utun 的 fd，要扫一遍进程的 fd 找 utun 控制 socket（`platform::find_utun`，C 接口 `scepter_find_utun`）。
@@ -76,8 +77,8 @@ App 只负责装（iOS 上是 `includedRoutes`、`excludedRoutes`）；`strict-r
      （哪怕写成和桌面默认值一样），没写的用 `defaults`：`limits` 按项补，每个 tun 入站没写 `mtu` 时补 `tun_mtu`。
      实现上一次按类型解析：`limits` 先读成每项是 `Option` 的输入（写成 `null` 照样报错，不当成没写），
      tun 的 `mtu` 同样；解析完再补齐。补齐的函数逐项列出，以后加了一项而忘了接上时编译不过。
-   - 选哪一份是平台事实，放在平台胶水层（`ffi/src/lib.rs` 的 `parse_config`）一处，`scepter_tun_settings` 和
-     `scepter_start` 共用，所以装到网卡上的 MTU 和内核用的一致：Apple 的 NE 里 `tun_mtu = 4064`（utun 超过它会变慢，
+   - 选哪一份是平台事实，放在平台胶水层（`ffi/src/lib.rs` 的 `parse_config`）一处，`scepter_prepare` 用它解析，
+     装到网卡上的 MTU 和内核用的是同一份配置里的同一个值：Apple 的 NE 里 `tun_mtu = 4064`（utun 超过它会变慢，
      iOS 上实测，macOS 上待验证）；只有 iOS 用受限的 `limits`，macOS 的 NE 没有 iOS 那样的内存上限，先和桌面一样。
      以后 Android 的胶水层同样在一处选。
    - `apple/config-ios.yaml` 不再抄一份 `limits` 和 `mtu`。

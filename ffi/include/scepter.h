@@ -7,7 +7,7 @@
 // - 返回的 `char *`（包括写进 `*err` 的错误）只读，不要修改；用原来的指针调用 scepter_string_free 释放一次。
 // - `err` 可以是 NULL（不要错误信息）。成功时 `*err` 被置成 NULL。
 // - Rust 的 panic 不会穿过这些函数：有 `err` 参数的函数把它当成错误返回，其他函数忽略它。
-// - scepter_start / scepter_stop 会阻塞，要在普通线程（比如 GCD 的后台队列）上调用，
+// - scepter_prepare / scepter_start / scepter_stop 会阻塞，要在普通线程（比如 GCD 的后台队列）上调用，
 //   不能在主线程、内核的回调里、或者别的 tokio 运行时的任务里调用。
 #ifndef SCEPTER_H
 #define SCEPTER_H
@@ -55,11 +55,30 @@ char *scepter_logs(uint64_t since, uint32_t limit, char **err);
 
 typedef struct scepter_cancel scepter_cancel;
 
-// 配置里没写的项用这个平台的默认值，scepter_tun_settings 和 scepter_start 一样：tun 的 mtu 默认 4064；
-// iOS 上 limits 默认是内存受限环境的取值（docs/design/README.md 第 4.7 节），macOS 上和桌面一样。
+typedef struct scepter_prepared scepter_prepared;
 
-// 检查配置，返回 NE 需要的网卡设置（JSON）。失败返回 NULL，错误写进 *err。
-// 配置里必须正好有一个 tun 入站，而且不能开 strict-route（托管模式下还不支持）。
+// 准备一次启动：检查配置、换上下载好的远程规则集、建好内核要用的一切，但不监听、不起线程、不碰网络。
+// 返回的句柄交给 scepter_prepared_settings 拿网卡设置、交给 scepter_start 启动：启动的就是这里检查过的那一份，
+// 之间配置或名单文件再变也不影响它（下次准备才看到）。失败返回 NULL，错误写进 *err。
+// 不管启动没启动、成没成功，句柄都要用 scepter_prepared_free 释放一次。
+//
+// 配置里没写的项用这个平台的默认值：tun 的 mtu 默认 4064；iOS 上 limits 默认是内存受限环境的取值
+// （docs/design/README.md 第 4.7 节），macOS 上和桌面一样。配置里必须正好有一个 tun 入站，而且不能开 strict-route。
+// `resource_dir` 是资源目录（规则集的 path 相对它，docs/design/rule-set.md 第 6 节），可以是 NULL（只能用 inline）。
+// 调用期间调用方要保证没有别人改这个目录（内核检查路径不越界和打开文件之间不加锁）。
+// `cache_dir` 是缓存目录（url 的规则集下载到这里，7.4 节），可以是 NULL（不能用 url）。
+// 配置里有 url 的规则集时做启动前的本地准备（不联网，docs/design/rule-set.md 7.5）：把下载好的新版本和其余名单
+// 整份检查后换上；有名单还没下载就返回 NULL（错误是"规则集 x 还没下载"），下载用 scepter_update_resources。
+// `selections` 是上次保存的分组选择，JSON 对象 {"分组 tag": "成员 tag"}，可以是 NULL。
+// 分组或成员已经不在配置里的项忽略（成员不在时回到 default / 第一个），格式不对时整个忽略，都只记一条警告，
+// 不会让准备失败。只应当保存用户自己切换过的分组，见 scepter_select。
+// `mode` 是上次保存的出站模式（rule、global、direct），可以是 NULL（用配置的 route.default-mode）；
+// 认不出来时记一条警告，用配置的。只应当保存用户自己切换过的模式，见 scepter_set_mode。
+// 要整份检查几次（每次几十毫秒），在 GCD 的后台队列上调用。不需要在 scepter_start 的线程上调用。
+scepter_prepared *scepter_prepare(const char *config, const char *resource_dir, const char *cache_dir,
+                                  const char *selections, const char *mode, char **err);
+
+// 准备好的实例的网卡设置（JSON），启动前后都能读，可以读多次。用 scepter_string_free 释放；`prepared` 是 NULL 时返回 NULL。
 // {"ipv4":{"address":"172.19.0.1","prefix":30,
 //          "routes":[{"address":"0.0.0.0","prefix":0}],
 //          "exclude":[{"address":"192.168.0.0","prefix":16}]},
@@ -68,16 +87,12 @@ typedef struct scepter_cancel scepter_cancel;
 //  "dns":["172.19.0.2"]}
 // ipv4 / ipv6：网卡没有这种 IP 的地址时是 null。routes 是要进网卡的路由（includedRoutes），
 // exclude 是不进网卡的网段（excludedRoutes）：开了 auto-route 时 routes 是这种 IP 的默认路由、
-// exclude 来自 route-exclude；没开时都是空数组，只有网卡自己的网段进来，和桌面上一样。
-// dns 只有开了 system-dns 时才有（网卡地址的下一个），否则是空数组。
-// `resource_dir` 是资源目录（规则集的 path 相对它，docs/design/rule-set.md 第 6 节），可以是 NULL（只能用 inline）。
-// 要和 scepter_start 传同一个。调用期间调用方要保证没有别人改这个目录（内核检查路径不越界和打开文件之间不加锁）。
-// `cache_dir` 是缓存目录（url 的规则集下载到这里，7.4 节），可以是 NULL（不能用 url），要和 scepter_start 传同一个。
-// 配置里有 url 的规则集时，先做启动前的本地准备（不联网，docs/design/rule-set.md 7.5）：把下载好的新版本和其余名单
-// 整份检查后换上；有名单还没下载就返回 NULL（错误是"规则集 x 还没下载"），下载用 scepter_update_resources。
-// 要整份检查几次（每次几十毫秒），在 GCD 的后台队列上调用。`selections` 同 scepter_start，可以是 NULL。
-char *scepter_tun_settings(const char *config, const char *resource_dir, const char *cache_dir,
-                           const char *selections, char **err);
+// exclude 来自 route-exclude；没开时 routes 是 fake-ip 地址池里这种 IP 的网段（没有 fake-ip 时为空），
+// exclude 是空数组。dns 只有开了 system-dns 时才有（网卡地址的下一个），否则是空数组。
+char *scepter_prepared_settings(const scepter_prepared *prepared);
+
+// 释放准备好的实例。NULL 时什么都不做。不能和用着它的 scepter_start、scepter_prepared_settings 同时调用。
+void scepter_prepared_free(scepter_prepared *prepared);
 
 // 远程规则集（url）的状态，磁盘上的版本（不是隧道正在用的）。不联网、不需要实例，可以在任何线程上调用。
 // 失败返回 NULL，错误写进 *err。时间都是 Unix 秒，size 是字节：
@@ -88,9 +103,9 @@ char *scepter_tun_settings(const char *config, const char *resource_dir, const c
 // due：预计下次检查（validated-at + interval），只是预计。
 char *scepter_resources(const char *config, const char *resource_dir, const char *cache_dir, char **err);
 
-// 更新远程规则集：联网下载，只写成候选版本，下次启动时 scepter_tun_settings 换上。不需要实例，不开隧道也行。
+// 更新远程规则集：联网下载，只写成候选版本，下次准备时（scepter_prepare）换上。不需要实例，不开隧道也行。
 // 会阻塞，在普通线程上调用；可以和运行中的扩展同时进行（缓存目录有跨进程锁）。
-// `selections` 同 scepter_start（detour 是分组时按它选）；`tags` 是 JSON 字符串数组，NULL 是全部；
+// `selections` 同 scepter_prepare（detour 是分组时按它选）；`tags` 是 JSON 字符串数组，NULL 是全部；
 // `all` 为 0 时只下还没有可用版本的，非 0 时全部（有版本的带 If-None-Match）；`cancel` 可以是 NULL。
 // 配置不对、缓存目录打不开时返回 NULL；每份的下载失败写在报告里：
 // {"items":[{"tag":"geosite:cn","ok":true,"changed":true,"error":null}],
@@ -109,9 +124,9 @@ void scepter_cancel_fire(const scepter_cancel *cancel);
 void scepter_cancel_free(scepter_cancel *cancel);
 
 // 不需要实例：从配置和保存的分组选择算出各分组启动时的状态，给 App 在隧道没运行时显示、预选（不测速）。
-// 规则和 scepter_start 完全相同（default、保存的成员不在了回到 default、嵌套……），但只检查分组：
-// 路由、DNS、TUN 的错误要到 scepter_start 才报。不起线程、不碰网络，可以在任何线程上调用（内核的回调里除外）。
-// `selections` 和 scepter_start 的一样：JSON 对象 {"分组 tag": "成员 tag"}，可以是 NULL，格式不对时整个忽略。
+// 规则和 scepter_prepare 完全相同（default、保存的成员不在了回到 default、嵌套……），但只检查分组：
+// 路由、DNS、TUN 的错误要到 scepter_prepare 才报。不起线程、不碰网络，可以在任何线程上调用（内核的回调里除外）。
+// `selections` 和 scepter_prepare 的一样：JSON 对象 {"分组 tag": "成员 tag"}，可以是 NULL，格式不对时整个忽略。
 // 成功返回 JSON 数组（按配置里的书写顺序，没有分组时是 []），配置或分组有错返回 NULL，错误写进 *err：
 // [{"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],
 //   "selected":"auto"},
@@ -123,8 +138,8 @@ void scepter_cancel_free(scepter_cancel *cancel);
 char *scepter_config_groups(const char *config, const char *selections, char **err);
 
 // 不需要实例：启动时的出站模式和它的两个目标（docs/design/mode.md），给 App 在隧道没运行时显示、预选。
-// 目标的默认值和检查和 scepter_start 相同（同一份代码）。线程要求同 scepter_config_groups。
-// `mode` 和 scepter_start 的一样：保存的模式，NULL 时用配置的 route.default-mode。
+// 目标的默认值和检查和 scepter_prepare 相同（同一份代码）。线程要求同 scepter_config_groups。
+// `mode` 和 scepter_prepare 的一样：保存的模式，NULL 时用配置的 route.default-mode。
 // 成功返回 JSON，配置有错返回 NULL，错误写进 *err：
 // {"mode":"rule","global":"select","direct":"direct"}
 // global 是全局模式交给的节点或分组，direct 是直连模式交给的 direct 节点（配置里没有时是内核自己建的 "/direct"）。
@@ -136,21 +151,16 @@ int32_t scepter_find_utun(char **err);
 
 typedef struct scepter_instance scepter_instance;
 
-// 启动内核。`tun_fd` 是 NE 的 utun fd（scepter_find_utun 找到的）：内核复制一份自己用（FD_CLOEXEC），原来的 fd 仍归调用方。
+// 启动准备好的实例（scepter_prepare），在系统按 scepter_prepared_settings 设置好网卡之后调用。
+// 不管成没成功都取走了 `prepared` 里的内容：不能再用它启动（再调用返回 NULL），句柄仍由调用方用
+// scepter_prepared_free 释放（可以在这之后马上释放）。
+// `tun_fd` 是 NE 的 utun fd（scepter_find_utun 找到的）：内核复制一份自己用（FD_CLOEXEC），原来的 fd 仍归调用方。
 // 运行期间调用方不能再从这个 fd 收包（副本和它共用收包队列），也不要改它的非阻塞设置。
 // 返回时所有入站都已经监听好，入站任务已经开始运行（马上开始收包）。失败返回 NULL，错误写进 *err。
 // `on_exit` 可以是 NULL；`exit_ctx` 要一直有效，直到这个 instance 的 scepter_stop 返回。
-//
-// `selections` 是上次保存的分组选择，JSON 对象 {"分组 tag": "成员 tag"}，可以是 NULL。
-// 在入站开始收包之前生效。分组或成员已经不在配置里的项忽略（成员不在时回到 default / 第一个），
-// 格式不对时整个忽略，都只记一条警告，不会让启动失败。只应当保存用户自己切换过的分组，见 scepter_select。
-// `mode` 是上次保存的出站模式（rule、global、direct），可以是 NULL（用配置的 route.default-mode）；
-// 认不出来时记一条警告，用配置的。只应当保存用户自己切换过的模式，见 scepter_set_mode。
-// `resource_dir`、`cache_dir` 同 scepter_tun_settings（这里只读缓存，不下载；运行中按 interval 在后台刷新，
-// 刷新下来的新版本下次启动时由 scepter_tun_settings 换上）。
-scepter_instance *scepter_start(const char *config, const char *resource_dir, const char *cache_dir,
-                                const char *selections, const char *mode, int32_t tun_fd,
-                                scepter_exit_fn on_exit, void *exit_ctx, char **err);
+// 远程规则集只用准备时换上的；运行中按 interval 在后台刷新，刷新下来的新版本下次准备时换上。
+scepter_instance *scepter_start(scepter_prepared *prepared, int32_t tun_fd, scepter_exit_fn on_exit,
+                                void *exit_ctx, char **err);
 
 // 同一个 instance 上的 scepter_groups、scepter_select、scepter_mode、scepter_set_mode、scepter_probe、scepter_network_changed、scepter_stats、
 // scepter_traffic、scepter_connections、scepter_close_connection、scepter_close_all_connections、scepter_stop 必须由调用方串行

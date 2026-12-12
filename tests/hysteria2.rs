@@ -424,12 +424,9 @@ inbounds: []
 outbounds: [{{ tag: proxy, type: hysteria2, server: '127.0.0.1:443', {fields} }}]
 route: {{ final: proxy }}"
         );
-        let err = match scepter::Config::parse(&text) {
+        let err = match scepter::Config::parse(&text).and_then(scepter::Prepared::new) {
             Err(e) => format!("{e:#}"),
-            Ok(config) => match Instance::start(config).await {
-                Err(e) => format!("{e:#}"),
-                Ok(_) => panic!("{fields} 应该报错"),
-            },
+            Ok(_) => panic!("{fields} 应该报错"),
         };
         assert!(err.contains(want), "{fields}: {err}");
     }

@@ -209,12 +209,6 @@ impl Config {
         })
     }
 
-    /// 托管模式启动前的本地准备（docs/design/rule-set.md 7.5）：不联网，把下载好的远程规则集新版本检查后换上；
-    /// 有还没下载的就报错。预检时在 [`hosted_tun`](Self::hosted_tun) 之前调用。`selections` 和启动时传入的一样。
-    pub fn prepare_hosted(&self, selections: &crate::Selections) -> anyhow::Result<()> {
-        crate::resource::prepare_local(self, &crate::dial::Dialer::default(), selections, true)
-    }
-
     /// 更新远程规则集（docs/design/rule-set.md 7.5）：不需要实例、不开隧道也行，下载的只写成候选版本，
     /// 下次启动的本地准备再换上。必须在 tokio 运行时里调用。
     pub async fn update_resources(
@@ -229,10 +223,8 @@ impl Config {
         crate::resource::status(self)
     }
 
-    /// 按托管模式检查整份配置（和 `Instance::start_hosted` 启动时的检查一样），
-    /// 返回 App 要给网卡做的设置。App 在打开网卡之前调用。
-    pub fn hosted_tun(&self) -> anyhow::Result<HostedTun> {
-        build::build_hosted(self, &Default::default(), &Default::default())?;
+    /// 托管模式下 App 要给网卡做的设置。配置已经按托管模式检查过（`build_with` 的 `hosted`）。
+    pub(crate) fn hosted_tun(&self) -> HostedTun {
         let tun = self
             .inbounds
             .iter()
@@ -240,11 +232,11 @@ impl Config {
                 InboundConfig::Tun(tun) => Some(tun),
                 _ => None,
             })
-            .expect("build_hosted 检查过正好一个 TUN 入站");
+            .expect("按托管模式检查过：正好一个 TUN 入站");
         let dns = if tun.system_dns {
             tun.address
                 .iter()
-                .map(|net| tun_peer(net).expect("build_hosted 检查过"))
+                .map(|net| tun_peer(net).expect("按托管模式检查过"))
                 .collect()
         } else {
             Vec::new()
@@ -288,13 +280,13 @@ impl Config {
                 .collect();
             (fake, Vec::new())
         };
-        Ok(HostedTun {
+        HostedTun {
             address: tun.address.clone(),
             mtu: tun.mtu(),
             dns,
             routes,
             route_exclude,
-        })
+        }
     }
 }
 
@@ -332,7 +324,7 @@ pub struct TunConfig {
     pub system_dns: bool,
     /// 把系统的默认路由指向网卡，`address` 里有的那种 IP 全部进网卡（本机网段除外）。
     /// 内核自己连出去的 socket 会绑定物理网卡（Linux 上是打标记），不会绕回网卡。
-    /// 托管模式下由 App 按 [`Config::hosted_tun`] 给的路由装进系统，NE 进程自己的 socket 本来就不进隧道。
+    /// 托管模式下由 App 按 [`HostedTun`] 给的路由装进系统，NE 进程自己的 socket 本来就不进隧道。
     #[serde(default)]
     pub auto_route: bool,
     /// 开了 `auto-route` 时不进网卡的网段。
@@ -1816,6 +1808,12 @@ outbounds: [{ tag: d, type: direct }]"
         );
     }
 
+    /// 按托管模式准备，返回网卡设置。
+    fn hosted(config: Config) -> anyhow::Result<HostedTun> {
+        let prepared = crate::HostedPrepared::new(config, &Default::default(), None)?;
+        Ok(prepared.settings().clone())
+    }
+
     #[test]
     fn hosted_tun() {
         let config = |inbounds: &str| {
@@ -1827,10 +1825,9 @@ route: {{ final: direct }}"
             ))
             .unwrap()
         };
-        let tun = config(
+        let tun = hosted(config(
             "[{ tag: t, type: tun, system-dns: true, mtu: 1500, address: [10.0.0.1/30, 'fd00::1/126'] }]",
-        )
-        .hosted_tun()
+        ))
         .unwrap();
         assert_eq!(tun.mtu, 1500);
         assert_eq!(
@@ -1841,15 +1838,14 @@ route: {{ final: direct }}"
             ]
         );
         assert!(tun.routes.is_empty(), "没开 auto-route 时不装路由");
-        let tun = config("[{ tag: t, type: tun }]").hosted_tun().unwrap();
+        let tun = hosted(config("[{ tag: t, type: tun }]")).unwrap();
         assert_eq!(tun.address, default_tun_address());
         assert!(tun.dns.is_empty(), "没开 system-dns");
 
         // auto-route：只给 address 有的那种 IP 装默认路由，route-exclude 也只留这种 IP 的
-        let tun = config(
+        let tun = hosted(config(
             "[{ tag: t, type: tun, auto-route: true, route-exclude: [192.168.0.0/16, 'fd00::/8'] }]",
-        )
-        .hosted_tun()
+        ))
         .unwrap();
         let nets = |v: &[&str]| {
             v.iter()
@@ -1858,10 +1854,9 @@ route: {{ final: direct }}"
         };
         assert_eq!(tun.routes, nets(&["0.0.0.0/0"]));
         assert_eq!(tun.route_exclude, nets(&["192.168.0.0/16"]));
-        let tun = config(
+        let tun = hosted(config(
             "[{ tag: t, type: tun, auto-route: true, address: [10.0.0.1/30, 'fd00::1/126'] }]",
-        )
-        .hosted_tun()
+        ))
         .unwrap();
         assert_eq!(tun.routes, nets(&["0.0.0.0/0", "::/0"]));
 
@@ -1871,11 +1866,11 @@ route: {{ final: direct }}"
             "[{ tag: t, type: tun, auto-route: true, strict-route: true }]",
             "[{ tag: t, type: tun, route-exclude: 192.168.0.0/16 }]",
         ] {
-            assert!(config(bad).hosted_tun().is_err(), "{bad}");
+            assert!(hosted(config(bad)).is_err(), "{bad}");
         }
         // 托管模式下 TUN 之外的入站照常可以有
         let mixed = "[{ tag: t, type: tun }, { tag: s, type: socks, listen: '127.0.0.1:1080' }]";
-        assert!(config(mixed).hosted_tun().is_ok());
+        assert!(hosted(config(mixed)).is_ok());
     }
 
     /// fake-ip 和 TUN：没开 auto-route 的托管网卡只接管地址池（网卡有的那种 IP）；地址池不能和网卡网段、
@@ -1895,17 +1890,15 @@ route: {{ final: direct }}"
             ))
             .unwrap()
         };
-        let tun = config("[{ tag: t, type: tun }]").hosted_tun().unwrap();
+        let tun = hosted(config("[{ tag: t, type: tun }]")).unwrap();
         assert_eq!(tun.routes, vec!["198.18.0.0/15".parse::<IpNet>().unwrap()]);
-        let tun = config("[{ tag: t, type: tun, auto-route: true }]")
-            .hosted_tun()
-            .unwrap();
+        let tun = hosted(config("[{ tag: t, type: tun, auto-route: true }]")).unwrap();
         assert_eq!(tun.routes, vec!["0.0.0.0/0".parse::<IpNet>().unwrap()]);
         for bad in [
             "[{ tag: t, type: tun, address: 198.19.0.1/30 }]",
             "[{ tag: t, type: tun, auto-route: true, route-exclude: 198.0.0.0/8 }]",
         ] {
-            assert!(config(bad).hosted_tun().is_err(), "{bad}");
+            assert!(hosted(config(bad)).is_err(), "{bad}");
         }
     }
 }

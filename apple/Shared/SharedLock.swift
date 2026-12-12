@@ -124,7 +124,7 @@ struct SavedPolicy: Sendable {
         )
     }
 
-    /// 交给 scepter_start、scepter_config_groups 的分组选择。
+    /// 交给 scepter_prepare、scepter_config_groups 的分组选择。
     var selectionsJSON: String { SavedSelections.json(selections) }
 }
 

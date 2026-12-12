@@ -16,6 +16,7 @@ use tokio::time::Instant;
 
 use super::cache::{self, Cache, Version};
 use super::http::{self, BodyBudget, Response};
+use crate::config::build::build_with;
 use crate::config::{Config, RuleSetConfig};
 use crate::control::Selections;
 use crate::dial::Dialer;
@@ -302,7 +303,7 @@ fn load_slots(config: &Config, cache: &Cache) -> anyhow::Result<Vec<Slot>> {
     Ok(slots)
 }
 
-/// 检查用的上下文：和随后的启动走同一条 `build`。
+/// 检查用的上下文：检查就是建出启动要用的运行时对象，通过的那一份直接拿去启动。
 struct Checker<'a> {
     config: &'a Config,
     dialer: &'a Dialer,
@@ -311,7 +312,7 @@ struct Checker<'a> {
 }
 
 impl Checker<'_> {
-    fn check(&self, slots: &[Slot], chosen: &[usize]) -> anyhow::Result<()> {
+    fn check(&self, slots: &[Slot], chosen: &[usize]) -> anyhow::Result<Tunnel> {
         let overrides: Overrides = chosen
             .iter()
             .map(|&i| {
@@ -319,7 +320,7 @@ impl Checker<'_> {
                 (slots[i].tag.clone(), Override::Text(text))
             })
             .collect();
-        crate::config::build::check_with(
+        crate::config::build::build_with(
             self.config,
             self.dialer,
             self.selections,
@@ -330,8 +331,9 @@ impl Checker<'_> {
 
     /// 决定换上哪些候选（docs/design/rule-set.md 7.4 的 ②）：检查的就是最终要用的那一组。
     /// 没有当前版本的必须用候选；其余的先全部试，不行就从必需的那组开始逐个加（必需的那组自己不过也继续试，
-    /// 有的候选让条目变少）。返回选中的；没有能启动的组合时返回错误。
-    fn decide(&self, slots: &[Slot], quiet: bool) -> anyhow::Result<Vec<usize>> {
+    /// 有的候选让条目变少）。返回选中的和用它们建好的运行时对象；没有能启动的组合时返回错误。
+    /// 同时最多留着一份建好的：通过的新组合换掉上一份。
+    fn decide(&self, slots: &[Slot], quiet: bool) -> anyhow::Result<(Vec<usize>, Tunnel)> {
         let required: Vec<usize> = (0..slots.len())
             .filter(|&i| !slots[i].current && slots[i].candidate.is_some())
             .collect();
@@ -339,15 +341,15 @@ impl Checker<'_> {
             .filter(|&i| slots[i].current && slots[i].candidate.is_some())
             .collect();
         let all: Vec<usize> = required.iter().chain(&optional).copied().collect();
-        if self.check(slots, &all).is_ok() {
-            return Ok(all);
+        if let Ok(tunnel) = self.check(slots, &all) {
+            return Ok((all, tunnel));
         }
         let mut chosen = required;
         let mut last = self.check(slots, &chosen);
         for &i in &optional {
             chosen.push(i);
             match self.check(slots, &chosen) {
-                Ok(()) => last = Ok(()),
+                Ok(tunnel) => last = Ok(tunnel),
                 Err(e) => {
                     chosen.pop();
                     if last.is_ok() && !quiet {
@@ -359,7 +361,7 @@ impl Checker<'_> {
                 }
             }
         }
-        last.map(|()| chosen)
+        last.map(|tunnel| (chosen, tunnel))
     }
 }
 
@@ -377,16 +379,18 @@ fn missing(slots: &[Slot]) -> Vec<String> {
         .collect()
 }
 
-/// 启动前的本地准备（docs/design/rule-set.md 7.5）：不联网。把候选和其余名单整份检查，通过的换上。
+/// 启动前的本地准备（docs/design/rule-set.md 7.5）：不联网。把候选和其余名单整份检查，通过的换上，
+/// 返回用换上的这一组名单建好的运行时对象：检查用的就是启动用的，只建这一次，之后名单文件再变也不影响它。
 /// 有名单还没下载就报错。整段持缓存目录的锁（`current` 只有这里会改）。
-pub fn prepare_local(
+pub(crate) fn prepare_local(
     config: &Config,
     dialer: &Dialer,
     selections: &Selections,
     hosted: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Tunnel> {
+    let build = || build_with(config, dialer, selections, hosted, &Overrides::new());
     if remotes(config).is_empty() {
-        return Ok(());
+        return build();
     }
     let (Some(dir), Some(lock)) = (config.cache_dir.as_deref(), lock_path(config)) else {
         bail!("配置里有 url 规则集，但宿主没给缓存目录");
@@ -412,10 +416,10 @@ pub fn prepare_local(
         .filter(|&i| slots[i].candidate.is_some())
         .collect();
     if with_candidate.is_empty() {
-        return Ok(());
+        return build();
     }
-    let chosen = match checker.decide(&slots, false) {
-        Ok(chosen) => chosen,
+    let (chosen, tunnel) = match checker.decide(&slots, false) {
+        Ok(decided) => decided,
         Err(e) => {
             // 没有能启动的组合：丢掉必需的那些候选（下次重新下载，上游可能已经改好），其余的留着
             for &i in &required {
@@ -457,7 +461,7 @@ pub fn prepare_local(
     for (i, _) in &written {
         cache.collect(&slots[*i].manifest);
     }
-    Ok(())
+    Ok(tunnel)
 }
 
 /// 一份名单这次下载的结果。
@@ -758,13 +762,7 @@ async fn update_with(
                 .collect()
         };
         let build = |overrides: &Overrides| {
-            crate::config::build::build_for_prepare(
-                config,
-                dialer,
-                req.selections,
-                req.hosted,
-                overrides,
-            )
+            build_with(config, dialer, req.selections, req.hosted, overrides)
         };
         let temp = build(&pending(false))
             .or_else(|_| build(&pending(true)))
@@ -820,7 +818,8 @@ async fn update_with(
             selections: req.selections,
             hosted: req.hosted,
         };
-        match checker.decide(&slots, true) {
+        // 只读的检查：建出来的运行时对象马上放掉
+        match checker.decide(&slots, true).map(|(chosen, _)| chosen) {
             Ok(chosen) => {
                 let rejected = (0..slots.len())
                     .filter(|i| slots[*i].candidate.is_some() && !chosen.contains(i))
@@ -1157,7 +1156,7 @@ mod tests {
     }
 
     fn start(config: &Config) -> anyhow::Result<()> {
-        prepare_local(config, &Dialer::default(), &Selections::new(), false)
+        prepare_local(config, &Dialer::default(), &Selections::new(), false).map(drop)
     }
 
     fn manifest(config: &Config, tag: &str) -> cache::Manifest {

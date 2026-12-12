@@ -225,7 +225,7 @@ DNS 规则里写分组的 tag 时报错，而不是：
 
 | 规则 | 说明 |
 |---|---|
-| 启动 | `Instance` 启动成功（入站都监听好）后才开始，停止时第一个取消。**`build` 不起任何任务**：`Config::hosted_tun` 预检也会 `build` 一次，在那里起任务的话预检就会开始测速 |
+| 启动 | `Instance` 启动成功（入站都监听好）后才开始，停止时第一个取消。**`build` 不起任何任务**：准备（`HostedPrepared`）时就 `build` 好，要等 App 设置完网卡才启动，在那里起任务的话没启动就开始测速 |
 | 定时 | 活跃的自动分组按自己的 `interval` 到期（一轮开始时算下一次），到期时把每个直接成员**现在的**叶节点放进队列（成员是分组时只测它选中的那个，和评分时看的一致）。各分组错开一点，避免同时测 |
 | 空闲 | 分组超过 `idle` 没有新的 `pick` 经过（新连接、新 flow；已有的长连接、长 flow 不算），到期也不测。从没被用过的分组一开始就是空闲的。再被经过时排一次补测（同时来的多个只排一次；`pick` 不等它，先用现有结果）。面板查询、测试本身、父组测试时展开到它，都不算经过 |
 | 去重 | 同一个测试条件（节点，`url`，`expect`，`timeout`）同时只测一次，几个分组一起要也只测一次 |
@@ -306,8 +306,8 @@ Rust：`Instance::control()` 返回一个可以 clone 的 `Control`，在 `Insta
 | `Control::groups()` | `scepter_groups(instance, err) -> char*` | JSON 快照，按配置里的书写顺序（界面照这个顺序列；内部建分组、重新计算用的依赖顺序不对外）：每个分组的类型、成员（按顺序，带配置里的 `type`）、当前选中、每个成员的健康状态和延迟（还没测过是 `null`；是最近一次发布的整轮结果，见 6.3"结果"）。只读内存，不发包、不推进 load-balance、不算"用到"分组 |
 | `Control::select(group, member)` | `scepter_select(instance, group, member, err) -> int32_t` | 只对 selector；只能选直接成员。返回后新连接就用新选择 |
 | `Control::probe(group, done)` | `scepter_probe(instance, group, done, ctx, err) -> int32_t` | 立即测一个分组，见 6.3 的"手动"。放进队列就返回 0；之后 `done(ctx, ok)` 正好调一次：`ok` 为 1 是这一轮测完、选择已经按新结果算过，为 0 是中断。在内核的线程上调，最晚在 `scepter_stop` 返回前；回调里只能投递，不能调本实例的其他函数。返回 -1（分组不存在、已停止）时不调 `done`。`done` 不能为 NULL。单独测一个节点没有测试条件可用，不提供 |
-| `Instance::start_hosted(…, selections)` | `scepter_start(config, selections, …)` | 启动时恢复选中项，`selections` 是 JSON 对象，可以是 NULL。直接改 `scepter_start` 的签名，不留旧的：静态库和 App 在同一个仓库里一起编译，没有别的调用方 |
-| `Config::preview_groups(selections)` | `scepter_config_groups(config, selections, err) -> char*` | 不需要实例：只从配置和保存的选择算出各分组启动时的状态（7.1）。JSON 数组，按配置里的书写顺序：`[{"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],"selected":"auto"}]`，没有健康字段，成员只有 tag 和配置里的 `type`，自动分组的 `selected` 是 `null`。没有分组时是 `[]`。配置反序列化失败或分组检查失败返回 NULL，错误写进 `err`。配置按和 `scepter_start` 一样的平台默认值解析；`selections` 是 JSON 对象（不是文件里的数组，见第 7 节），NULL、格式不对和 `scepter_start` 一样处理（共用同一个函数）。返回值和错误串都用 `scepter_string_free` 释放。不起任务、不需要 tokio 运行时 |
+| `HostedPrepared::new(config, selections, mode)` | `scepter_prepare(config, …, selections, mode, err)` | 准备时恢复选中项，`selections` 是 JSON 对象，可以是 NULL。启动（`scepter_start`）用的就是准备好的这一份 |
+| `Config::preview_groups(selections)` | `scepter_config_groups(config, selections, err) -> char*` | 不需要实例：只从配置和保存的选择算出各分组启动时的状态（7.1）。JSON 数组，按配置里的书写顺序：`[{"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],"selected":"auto"}]`，没有健康字段，成员只有 tag 和配置里的 `type`，自动分组的 `selected` 是 `null`。没有分组时是 `[]`。配置反序列化失败或分组检查失败返回 NULL，错误写进 `err`。配置按和 `scepter_prepare` 一样的平台默认值解析；`selections` 是 JSON 对象（不是文件里的数组，见第 7 节），NULL、格式不对和 `scepter_prepare` 一样处理（共用同一个函数）。返回值和错误串都用 `scepter_string_free` 释放。不起任务、不需要 tokio 运行时 |
 
 **预览和启动共用一份分组规则。** 分组规划（`config::plan`）只做不依赖 `Node`、`Dns` 的部分：节点、端点、分组 tag 的唯一性（共用一个名字空间）、`/` 和 NUL 检查、点名展开（前向引用、不能重复、不能为空、引用不存在）、全图判环、最多 16 层、自动分组不能经过 load-balance、各策略参数的检查、selector 的初始选择（先检查 `default`，写错了就报配置错，保存的选择有效也一样；再按保存的 → `default` → 第一个）。结果是按依赖顺序（内层在前）排的分组（tag、种类、直接成员 tag、初始选中下标、检查过的参数、`ui`），加上书写顺序（`listing`，前者的下标）。
 

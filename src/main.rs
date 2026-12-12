@@ -55,7 +55,7 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("远程规则集没准备好：{}", failed.join("；"));
     }
 
-    let mut instance = scepter::Instance::start(config).await?;
+    let mut instance = scepter::Instance::start(scepter::Prepared::new(config)?).await?;
 
     // 内核出错或收到退出信号，都先停干净再退出：开了 auto-route 时要把路由、DNS 改回来
     let result = tokio::select! {
