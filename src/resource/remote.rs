@@ -224,10 +224,10 @@ impl Fetcher for Net {
     }
 }
 
-/// 正文要是 UTF-8、能按名单格式整份解析。
-fn check_body(tag: &str, body: Vec<u8>) -> anyhow::Result<String> {
+/// 正文要是 UTF-8、能按名单格式整份解析（只检查，不建索引）。
+fn check_body(body: Vec<u8>) -> anyhow::Result<String> {
     let text = String::from_utf8(body).context("不是 UTF-8")?;
-    RuleSet::check(tag, &text)?;
+    RuleSet::check(&text)?;
     Ok(text)
 }
 
@@ -593,7 +593,7 @@ async fn fetch_one(set: &RemoteSet, ctx: &FetchCtx<'_>, conditional: bool) -> It
             Response::NotModified => Ok(None),
             Response::Ok { body, etag } => {
                 taken = body.len();
-                Ok(Some((check_body(&set.tag, body)?, etag)))
+                Ok(Some((check_body(body)?, etag)))
             }
         }
     }

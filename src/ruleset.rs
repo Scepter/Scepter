@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use ipnet::IpNet;
+use regex::bytes::RegexSet;
 
 use crate::config::{RuleSetConfig, RuleSetEntries};
 use crate::domain::{self, DomainPattern, DomainSet, DomainSetBuilder, Wildcard};
@@ -128,12 +129,18 @@ fn source_limit(budget: &Budget) -> (usize, String) {
 
 /// 计入原文额度后解析。
 fn parse_text(tag: &str, text: &str, budget: &mut Budget) -> anyhow::Result<RuleSet> {
+    charge_source(text, budget)?;
+    RuleSet::parse(tag, text, budget)
+}
+
+/// 原文计入额度，超出时报错。
+fn charge_source(text: &str, budget: &mut Budget) -> anyhow::Result<()> {
     let (limit, note) = source_limit(budget);
     if text.len() > limit {
         bail!("太大：{note}（这次最多还能有 {limit} 字节）");
     }
     budget.source += text.len();
-    RuleSet::parse(tag, text, budget)
+    Ok(())
 }
 
 fn load_one(
@@ -260,28 +267,23 @@ impl RuleSet {
         }
     }
 
-    /// 只检查格式（下载下来的原文），单独计上限。
-    pub(crate) fn check(tag: &str, text: &str) -> anyhow::Result<()> {
-        parse_text(tag, text, &mut Budget::default()).map(drop)
+    /// 只检查格式（下载下来的原文），单独计上限：报的错和加载时一样，但不建索引。
+    /// 检查完就丢掉的索引不值得建：大名单的有几 MiB，运行中刷新时会叠在正在用的那份和正文上。
+    pub(crate) fn check(text: &str) -> anyhow::Result<()> {
+        let mut budget = Budget::default();
+        charge_source(text, &mut budget)?;
+        let mut builder = Builder {
+            check_only: true,
+            ..Default::default()
+        };
+        read(text, &mut builder, &mut budget)?;
+        builder.check()
     }
 
     /// 解析一个文件的原文。出错时说明是第几行。
     fn parse(tag: &str, text: &str, budget: &mut Budget) -> anyhow::Result<Self> {
-        let mut reader = Reader::default();
         let mut builder = Builder::default();
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        // lines() 认 `\n` 和 `\r\n`，行尾不算进行长
-        for (i, raw) in text.lines().enumerate() {
-            let line = i + 1;
-            reader.line(line, raw, &mut builder, budget).map_err(|e| {
-                if e.is::<EmptyField>() {
-                    e
-                } else {
-                    e.context(format!("第 {line} 行"))
-                }
-            })?;
-        }
-        reader.finish()?;
+        read(text, &mut builder, budget)?;
         builder.finish(tag)
     }
 
@@ -346,6 +348,24 @@ impl RuleSet {
     }
 }
 
+/// 逐行读文件的原文，每个值交给 `builder`。出错时说明是第几行。
+fn read(text: &str, builder: &mut Builder, budget: &mut Budget) -> anyhow::Result<()> {
+    let mut reader = Reader::default();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // lines() 认 `\n` 和 `\r\n`，行尾不算进行长
+    for (i, raw) in text.lines().enumerate() {
+        let line = i + 1;
+        reader.line(line, raw, builder, budget).map_err(|e| {
+            if e.is::<EmptyField>() {
+                e
+            } else {
+                e.context(format!("第 {line} 行"))
+            }
+        })?;
+    }
+    reader.finish()
+}
+
 fn in_ranges<T: Copy + Ord>(ranges: &[(T, T)], x: T) -> bool {
     let i = ranges.partition_point(|&(start, _)| start <= x);
     i > 0 && ranges[i - 1].1 >= x
@@ -406,6 +426,9 @@ impl Field {
 /// 检查、收集条目，最后建索引。文件和 `inline` 共用。
 #[derive(Default)]
 struct Builder {
+    /// 只检查（[`RuleSet::check`]）：每个值照样检查、计上限，但名字、网段、关键字、通配都不留，
+    /// 只留合成一组时还要检查的正则（个数有上限）。
+    check_only: bool,
     domains: DomainSetBuilder,
     regexes: Vec<String>,
     v4: Vec<(u32, u32)>,
@@ -418,8 +441,14 @@ impl Builder {
     fn value(&mut self, field: Field, value: &str, budget: &mut Budget) -> anyhow::Result<()> {
         Budget::charge(&mut budget.entries, ENTRY_LIMIT, 1, "条目数")?;
         domain::check_text(value)?;
+        let keep = !self.check_only;
         match field {
-            Field::Domain => self.domains.pattern(DomainPattern::parse(value)?)?,
+            Field::Domain => {
+                let pattern = DomainPattern::parse(value)?;
+                if keep {
+                    self.domains.pattern(pattern)?;
+                }
+            }
             Field::Keyword => {
                 Budget::charge(&mut budget.keywords, KEYWORD_LIMIT, 1, "关键字个数")?;
                 let keyword = domain::parse_keyword(value)?;
@@ -429,11 +458,16 @@ impl Builder {
                     keyword.len(),
                     "关键字字节数",
                 )?;
-                self.domains.keyword(keyword);
+                if keep {
+                    self.domains.keyword(keyword);
+                }
             }
             Field::Wildcard => {
                 Budget::charge(&mut budget.wildcards, WILDCARD_LIMIT, 1, "通配个数")?;
-                self.domains.wildcard(Wildcard::parse(value)?);
+                let wildcard = Wildcard::parse(value)?;
+                if keep {
+                    self.domains.wildcard(wildcard);
+                }
             }
             Field::Regex => {
                 Budget::charge(&mut budget.regexes, REGEX_LIMIT, 1, "正则个数")?;
@@ -442,12 +476,13 @@ impl Builder {
                 self.regexes.push(value.to_string());
             }
             Field::Cidr => match cidr(value)? {
-                IpNet::V4(net) => self
+                IpNet::V4(net) if keep => self
                     .v4
                     .push((u32::from(net.network()), u32::from(net.broadcast()))),
-                IpNet::V6(net) => self
+                IpNet::V6(net) if keep => self
                     .v6
                     .push((u128::from(net.network()), u128::from(net.broadcast()))),
+                _ => {}
             },
         }
         self.entries += 1;
@@ -455,20 +490,9 @@ impl Builder {
     }
 
     fn finish(mut self, tag: &str) -> anyhow::Result<RuleSet> {
-        if self.entries == 0 {
-            bail!("一个条目都没有");
-        }
+        let regexes = self.regex_set()?;
         merge(&mut self.v4, |x: u32| x.checked_add(1));
         merge(&mut self.v6, |x: u128| x.checked_add(1));
-        self.regexes.sort_unstable();
-        self.regexes.dedup();
-        let regexes = match self.regexes.len() {
-            0 => None,
-            n => Some(
-                domain::regex_set(&self.regexes)
-                    .with_context(|| format!("domain-regex 的 {n} 项合成一组时超出编译上限"))?,
-            ),
-        };
         Ok(RuleSet {
             tag: tag.to_string(),
             domains: self.domains.finish(regexes)?,
@@ -476,6 +500,27 @@ impl Builder {
             v6: self.v6,
             pending: false,
         })
+    }
+
+    /// 只检查时的收尾：报的错和 [`finish`](Self::finish) 一样。不建的那几样在上限之内建不出错
+    /// （名字索引只是排序、去重；关键字自动机在 [`KEYWORD_BYTES_LIMIT`] 之内远到不了它的状态数上限）。
+    fn check(mut self) -> anyhow::Result<()> {
+        self.regex_set().map(drop)
+    }
+
+    /// 收尾的公共部分：空名单报错；正则去重后合成一组（超出编译上限报错）。
+    fn regex_set(&mut self) -> anyhow::Result<Option<RegexSet>> {
+        if self.entries == 0 {
+            bail!("一个条目都没有");
+        }
+        self.regexes.sort_unstable();
+        self.regexes.dedup();
+        match self.regexes.len() {
+            0 => Ok(None),
+            n => domain::regex_set(&self.regexes)
+                .map(Some)
+                .with_context(|| format!("domain-regex 的 {n} 项合成一组时超出编译上限")),
+        }
     }
 }
 
@@ -1183,6 +1228,65 @@ mod tests {
         assert!(error(&comment).contains("第 4 行"));
     }
 
+    /// 只检查（下载下来的原文，不建索引）和整份解析的结果一样：写对的都通过，写错的报一样的错。
+    #[test]
+    fn check_reports_like_parse() {
+        let numbered = |field: &str, n: usize| -> String {
+            let items: Vec<String> = (0..n).map(|i| format!("{field} x{i}y")).collect();
+            doc(&items.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let mut texts = vec![
+            String::new(),
+            "# 只有注释\n".into(),
+            HEAD.into(),
+            "rule-set-version: 1\n".into(),
+            "rule-set-version: 2\nentries:\n  domain: a".into(),
+            "spectra-rule-set 1\ndomain a.test".into(),
+            "payload:\n  - DOMAIN,a.test".into(),
+            doc(&[
+                "domain a.test",
+                "domain +.b.test",
+                "domain .",
+                "domain-keyword cdn",
+                "domain-wildcard *.w.test",
+                "domain-regex ^r\\d$",
+                "domain-regex ^r\\d$",
+                "ip-cidr 10.0.0.0/8",
+                "ip-cidr 2001:db8::/32",
+            ]),
+            doc(&["domain ok.test", "domain *.a.test"]),
+            doc(&["domain a..test"]),
+            doc(&["domain-wildcard [ab].com"]),
+            doc(&["domain-regex ("]),
+            doc(&[&format!(
+                "domain-regex {}",
+                "a".repeat(domain::REGEX_SOURCE_LIMIT + 1)
+            )]),
+            doc(&["ip-cidr 1.2.3.4/33"]),
+            doc(&["ip-cidr 010.0.0.0/8"]),
+            format!("{HEAD}  domain:\n  ip-cidr: 10.0.0.0/8"),
+            format!("{HEAD}  domain: {}", "a".repeat(LINE_LIMIT)),
+            format!("{HEAD}  domain: [a.test, b.test"),
+            format!("{HEAD}  domain-keyword: 123"),
+            format!("{HEAD}  port: 443"),
+            numbered("domain-regex", REGEX_LIMIT + 1),
+            numbered("domain-wildcard", WILDCARD_LIMIT + 1),
+            numbered("domain-keyword", KEYWORD_LIMIT + 1),
+            "#".repeat(SOURCE_LIMIT + 1),
+        ];
+        texts.push(numbered("domain", 3000));
+        for text in &texts {
+            let parsed = parse_text("t", text, &mut Budget::default()).map(drop);
+            let checked = RuleSet::check(text);
+            assert_eq!(
+                checked.map_err(|e| format!("{e:#}")),
+                parsed.map_err(|e| format!("{e:#}")),
+                "{}",
+                domain::preview(text)
+            );
+        }
+    }
+
     #[test]
     fn budgets() {
         let mut budget = Budget::default();
@@ -1599,6 +1703,9 @@ mod tests {
             ));
         }
         let start = Instant::now();
+        RuleSet::check(&text).unwrap();
+        let check = start.elapsed();
+        let start = Instant::now();
         let set = RuleSet::parse("large", &text, &mut Budget::default()).unwrap();
         let parse = start.elapsed();
         let bytes = set.domains.name_bytes();
@@ -1626,7 +1733,7 @@ mod tests {
         }
         let per_ip = start.elapsed() / 1_000_000;
         println!(
-            "原文 {} KiB，解析+建索引 {parse:?}，名字索引 {} KiB，IPv4 区间 {}；域名一次 {per_domain:?}，IP 一次 {per_ip:?}（{hits}）",
+            "原文 {} KiB，只检查 {check:?}，解析+建索引 {parse:?}，名字索引 {} KiB，IPv4 区间 {}；域名一次 {per_domain:?}，IP 一次 {per_ip:?}（{hits}）",
             text.len() / 1024,
             bytes / 1024,
             set.v4.len(),
