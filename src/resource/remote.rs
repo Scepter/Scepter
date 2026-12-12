@@ -408,7 +408,12 @@ pub(crate) fn prepare_local(
         Ok(())
     };
     live()?;
-    let build = || build_with(config, dialer, selections, hosted, &Overrides::new());
+    // 没有要换的候选：照常建，建完再看一次取消（建要几十毫秒）
+    let build = || {
+        let tunnel = build_with(config, dialer, selections, hosted, &Overrides::new())?;
+        live()?;
+        Ok(tunnel)
+    };
     if remotes(config).is_empty() {
         return build();
     }

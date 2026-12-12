@@ -121,11 +121,26 @@ struct Strict {
 }
 
 impl Strict {
-    fn check(text: &str) -> Result<(), serde_yaml_ng::Error> {
+    /// serde_yaml 自己解析内置标签（`!!int x`）出错时，错误里带着原值（可能是口令）：这类错误只留字段路径和位置。
+    fn check(text: &str) -> anyhow::Result<()> {
         serde::de::DeserializeSeed::deserialize(
             Strict { in_list: false },
             serde_yaml_ng::Deserializer::from_str(text),
         )
+        .map_err(|e| {
+            let msg = e.to_string();
+            let Some(i) = ["invalid value:", "invalid type:"]
+                .iter()
+                .find_map(|kind| msg.find(kind))
+            else {
+                return anyhow::Error::new(e);
+            };
+            let at = e
+                .location()
+                .map(|l| format!(" at line {} column {}", l.line(), l.column()))
+                .unwrap_or_default();
+            anyhow::anyhow!("{}值的写法或类型不对，这里不显示它的值{at}", &msg[..i])
+        })
     }
 }
 
@@ -1758,6 +1773,10 @@ route: { final: direct }";
             "1234567890123456789012345678901234567890123",
             "!!int 98765432",
             "!custom S-TAG",
+            "!!int S-INT",
+            "!!bool S-BOOL",
+            "!!float S-FLOAT",
+            "!!null S-NULL",
         ] {
             let text = format!(
                 "dns: {{ servers: [{{ tag: d, address: 'udp://1.1.1.1' }}], final: d }}
