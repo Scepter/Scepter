@@ -388,10 +388,21 @@ impl DomainPattern {
             return Ok(DomainPattern::Exact(String::new()));
         }
         // 先认 `+.` 再去掉末尾的点：否则 `+.` 会变成 `+`
-        let (suffix, name) = match s.strip_prefix("+.") {
-            Some(rest) => (true, normalize(rest)),
-            None => (false, normalize(s)),
+        let (suffix, rest) = match s.strip_prefix("+.") {
+            Some(rest) => (true, rest),
+            None => (false, s),
         };
+        // 主机名里只有这几种 ASCII 字符。别的多半是把 URL、`host:port` 抄了进来：路由、DNS 看到的都是
+        // 规范化的主机名，这样的规则永远不会命中。非 ASCII 的不拦：socks 客户端可以直接发 UTF-8 主机名
+        if let Some(c) = rest
+            .chars()
+            .find(|&c| c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        {
+            bail!(
+                "不能有 {c:?}：domain 只写主机名，不带协议、端口、路径（端口写在 port 里，IP 和网段写在 ip-cidr 里）"
+            );
+        }
+        let name = normalize(rest);
         if name.is_empty() {
             bail!(if suffix {
                 "+. 后面要有域名"
@@ -401,6 +412,10 @@ impl DomainPattern {
         }
         if name.starts_with('.') || name.contains("..") {
             bail!("有空的标签（开头的点或连续的点）");
+        }
+        // 目标是 IP 的连接按 IP 路由（写成域名的 IP 也换成了 IP），不会拿它当域名来比
+        if name.parse::<std::net::IpAddr>().is_ok() {
+            bail!("这是 IP 地址：写在 ip-cidr 里（单个地址写 /32）");
         }
         Ok(if suffix {
             DomainPattern::Suffix(name)
@@ -840,6 +855,37 @@ mod tests {
         assert!(error(&[".."], &[], &[], &[]).contains("没有域名"));
         assert!(error(&["+..a.com"], &[], &[], &[]).contains("空的标签"));
         assert!(error(&["a..com"], &[], &[], &[]).contains("空的标签"));
+        // 抄进来的 URL、host:port、IP：主机名不会是这样，永远不会命中
+        for (bad, why) in [
+            ("example.com:443", "':'"),
+            ("https://a.com", "':'"),
+            ("+.a.com/", "'/'"),
+            ("user@a.com", "'@'"),
+            ("[::1]", "'['"),
+            ("a+b.com", "'+'"),
+            ("1.2.3.4", "IP 地址"),
+            ("+.10.0.0.1.", "IP 地址"),
+        ] {
+            let e = error(&["ok.com", bad], &[], &[], &[]);
+            assert!(
+                e.contains("match.domain 第 2 项") && e.contains(why),
+                "{bad}: {e}"
+            );
+        }
+        // 这些是主机名：下划线、Punycode、socks 发来的 UTF-8 主机名、数字标签
+        let m = matcher(
+            &[
+                "_sip._tcp.example",
+                "xn--fiqs8s.cn",
+                "中文.example",
+                "+.1.2.3",
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        assert!(m.matches("_sip._tcp.example") && m.matches("中文.example"));
+        assert!(m.matches("a.1.2.3") && !m.matches("1.2.3.4"));
         // 太长的原文只显示开头
         let e = error(&[], &[], &[], &[&format!("({}", "a".repeat(1000))]);
         assert!(e.contains("…（共 1001 字节）") && e.len() < 400, "{e}");
