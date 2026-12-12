@@ -1,0 +1,902 @@
+//! 驱动和流的测试：
+//! - 对着本机的 quinn 服务端（rustls，和客户端的 BoringSSL 后端是两套实现）测流控、部分写、开流名额、GOAWAY、
+//!   FIN/RESET/STOP 的时序、取消、关闭后的释放；
+//! - 不起驱动、测试自己扮演驱动，多线程反复制造"检查队列和登记 waker 之间有人放进数据"这类时序，测有没有丢唤醒。
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
+
+use bytes::Bytes;
+use quinn_proto::{ClientConfig, EndpointConfig, StreamId, TransportConfig, VarInt};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::task::JoinHandle;
+
+use super::driver::{Action, Config, Connection, DRAIN_LIMIT, Handler, OpenError};
+use super::socket::{Outer, Sockets};
+use super::stream::{self, Limits, RecvEnd, Stream, StreamError};
+use super::{cc, crypto};
+use crate::transport::tls::{Connector, Trust};
+
+const NAME: &str = "quic.test";
+const WAIT: Duration = Duration::from_secs(10);
+
+/// 本机的 quinn 服务端。
+struct Server {
+    endpoint: quinn::Endpoint,
+    addr: SocketAddr,
+    cert: String,
+}
+
+fn server(transport: quinn::TransportConfig) -> Server {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let params = rcgen::CertificateParams::new(vec![NAME.to_owned()]).unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(cert.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+    )
+    .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(Arc::new(transport));
+    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    Server {
+        addr: endpoint.local_addr().unwrap(),
+        endpoint,
+        cert: cert.pem(),
+    }
+}
+
+impl Server {
+    async fn accept(&self) -> quinn::Connection {
+        let incoming = tokio::time::timeout(WAIT, self.endpoint.accept())
+            .await
+            .expect("没有连接进来")
+            .unwrap();
+        incoming.await.unwrap()
+    }
+}
+
+/// 记下对方单向流和 datagram 的 handler。单向流里出现 `GOAWAY` 就报 GOAWAY。
+#[derive(Clone, Default)]
+struct Recorder {
+    uni: Arc<Mutex<Vec<u8>>>,
+    goaway: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Handler for Recorder {
+    fn uni(&mut self, _id: StreamId, data: &[u8], _end: bool) -> Action {
+        let mut uni = self.uni.lock().unwrap();
+        uni.extend_from_slice(data);
+        let goaway =
+            uni.windows(6).any(|w| w == b"GOAWAY") && !self.goaway.swap(true, Ordering::SeqCst);
+        Action {
+            goaway,
+            close: None,
+        }
+    }
+
+    fn datagrams(&mut self, batch: &mut Vec<Bytes>) {
+        batch.clear();
+    }
+
+    fn deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    fn on_timeout(&mut self, _now: std::time::Instant) {}
+
+    fn closed(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+async fn client(
+    server: &Server,
+    limits: Limits,
+    transport: TransportConfig,
+) -> (Connection, JoinHandle<()>, Recorder) {
+    client_to(server.addr, &server.cert, limits, transport).await
+}
+
+async fn client_to(
+    addr: SocketAddr,
+    cert: &str,
+    limits: Limits,
+    mut transport: TransportConfig,
+) -> (Connection, JoinHandle<()>, Recorder) {
+    // 没有证书时（不会回话的对方）不校验
+    let trust = match cert {
+        "" => Trust::Insecure,
+        pem => Trust::Pem(pem.to_owned()),
+    };
+    let connector = Connector::quic(trust, NAME, &["h3"]).unwrap();
+    let mut client = ClientConfig::new(Arc::new(crypto::ClientConfig::new(Arc::new(connector))));
+    transport
+        .max_concurrent_bidi_streams(VarInt::from_u32(0))
+        .max_concurrent_uni_streams(VarInt::from_u32(8));
+    client.transport_config(Arc::new(transport));
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(addr).await.unwrap();
+    let recorder = Recorder::default();
+    let config = Config {
+        endpoint: EndpointConfig::new(Arc::new(crypto::HmacKey::random())),
+        client,
+        server_name: NAME.to_owned(),
+        sockets: Sockets::new(Outer::Udp(socket), addr, None),
+        cc: cc::Handle::default(),
+        limits,
+        hop: None,
+    };
+    let (conn, task) = Connection::connect(config, Box::new(recorder.clone())).unwrap();
+    (conn, task, recorder)
+}
+
+async fn connected(
+    server: &Server,
+    limits: Limits,
+    transport: TransportConfig,
+) -> (Connection, JoinHandle<()>, Recorder) {
+    let (conn, task, recorder) = client(server, limits, transport).await;
+    tokio::time::timeout(WAIT, conn.handshake())
+        .await
+        .expect("握手超时")
+        .expect("握手失败");
+    (conn, task, recorder)
+}
+
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+async fn read_all(stream: &mut Stream) -> Result<Vec<u8>, StreamError> {
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.read_chunk(usize::MAX).await? {
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// 大量数据两个方向来回，多线程运行时（驱动和应用在不同线程上）：数据不错、不丢、不重。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn echo_both_directions() {
+    let server = server(quinn::TransportConfig::default());
+    let accept = async {
+        let conn = server.accept().await;
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        tokio::io::copy(&mut recv, &mut send).await.unwrap();
+        send.finish().unwrap();
+        conn
+    };
+    let data = pattern(3 << 20, 1);
+    let run = async {
+        let (conn, _task, _) =
+            connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+        let mut stream = conn
+            .open_bi(Bytes::from_static(b"head"), false)
+            .await
+            .unwrap();
+        let mut sent = b"head".to_vec();
+        sent.extend_from_slice(&data);
+        let (mut r, mut w) = tokio::io::split(&mut stream);
+        let write = async {
+            w.write_all(&data).await.unwrap();
+            w.shutdown().await.unwrap();
+        };
+        let read = async {
+            let mut got = Vec::new();
+            r.read_to_end(&mut got).await.unwrap();
+            got
+        };
+        let ((), got) = tokio::join!(write, read);
+        assert!(
+            got == sent,
+            "回来的数据不对（{} 对 {} 字节）",
+            got.len(),
+            sent.len()
+        );
+        conn
+    };
+    let (_server_conn, _conn) = tokio::time::timeout(WAIT * 3, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+}
+
+/// 对方的窗口很小：quinn-proto 每次只收下一部分（`write_chunks` 写进半个块），之后等 MAX_DATA 再接着交。
+/// 对方收到的数据和写的一样，不重不漏。
+#[tokio::test]
+async fn partial_writes_keep_order() {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .stream_receive_window(quinn::VarInt::from_u32(1500))
+        .receive_window(quinn::VarInt::from_u32(4000));
+    let server = server(transport);
+    let data = pattern(300_000, 7);
+    let accept = async {
+        let conn = server.accept().await;
+        let (_send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 700];
+        loop {
+            match recv.read(&mut buf).await.unwrap() {
+                Some(n) => got.extend_from_slice(&buf[..n]),
+                None => break,
+            }
+            // 读得慢：窗口一点点打开
+            tokio::task::yield_now().await;
+        }
+        (conn, got)
+    };
+    let run = async {
+        let (conn, _task, _) =
+            connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+        let mut stream = conn.open_bi(Bytes::new(), false).await.unwrap();
+        // 写的块和窗口错开（7 KiB 一块）
+        for chunk in data.chunks(7 * 1024) {
+            stream.write_all(chunk).await.unwrap();
+        }
+        stream.shutdown().await.unwrap();
+        (conn, stream)
+    };
+    let ((_c, got), _keep) = tokio::time::timeout(WAIT * 3, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+    assert!(
+        got == data,
+        "对方收到 {} 字节，写了 {}",
+        got.len(),
+        data.len()
+    );
+}
+
+/// 服务端在 `count` 条流上各发 `size` 字节。
+async fn serve_downloads(server: &Server, count: usize, size: usize) -> quinn::Connection {
+    let conn = server.accept().await;
+    for i in 0..count {
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut first = [0u8; 1];
+        recv.read_exact(&mut first).await.unwrap();
+        let data = pattern(size, i as u8);
+        tokio::spawn(async move {
+            let _ = send.write_all(&data).await;
+            let _ = send.finish();
+        });
+    }
+    conn
+}
+
+/// 一条流不读，另一条流一直下载：不读的那条只预读到上限（剩下的靠流控挡在对方），读的那条不受影响。
+/// 很多条不读的流把合计的预读额度用完了，读的流照样能读（读的一方在等时不受合计的限制）。
+#[tokio::test]
+async fn unread_stream_bounded_others_progress() {
+    let server = server(quinn::TransportConfig::default());
+    let limits = Limits {
+        stream: 16 * 1024,
+        prefetch: 48 * 1024,
+    };
+    let size = 2 << 20;
+    let mut transport = TransportConfig::default();
+    transport
+        .receive_window(quinn::VarInt::from_u32(16 << 20))
+        .stream_receive_window(quinn::VarInt::from_u32(256 << 10));
+    let accept = serve_downloads(&server, 5, size);
+    let run = async {
+        let (conn, _task, _) = connected(&server, limits, transport).await;
+        // 四条不读的
+        let mut idle = Vec::new();
+        for i in 0..4u8 {
+            idle.push(conn.open_bi(Bytes::from(vec![i]), false).await.unwrap());
+        }
+        let mut busy = conn.open_bi(Bytes::from_static(&[4]), false).await.unwrap();
+        // 等不读的流把预读额度占满
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let got = read_all(&mut busy).await.unwrap();
+        assert!(got == pattern(size, 4), "读的流数据不对");
+        // 不读的流各自不超过每条流的上限；合计不超过合计的上限加上读的那条
+        for s in &idle {
+            let queued = stream_rx_len(s);
+            assert!(queued <= limits.stream, "不读的流预读了 {queued}");
+        }
+        assert!(
+            conn.prefetched() <= limits.prefetch + limits.stream,
+            "{}",
+            conn.prefetched()
+        );
+        drop(idle);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(conn.prefetched(), 0, "流放掉以后预读的额度没还回来");
+        conn
+    };
+    let (_s, _c) = tokio::time::timeout(WAIT * 3, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+}
+
+fn stream_rx_len(stream: &Stream) -> usize {
+    stream::test_shared(stream).rx_len()
+}
+
+/// 流名额用完时开流要等；等的时候取消了就不会开；名额还回来以后等着的能开。
+#[tokio::test]
+async fn open_waits_for_stream_credit() {
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
+    let server = server(transport);
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    let endpoint = server.endpoint.clone();
+    let accept = async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let got = recv.read_to_end(1024).await.unwrap();
+                send.write_all(&got).await.unwrap();
+                send.finish().unwrap();
+            });
+        }
+    };
+    tokio::spawn(accept);
+    let (conn, _task, _) =
+        connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+    // 第一条流不结束：一直占着名额
+    let mut first = conn
+        .open_bi(Bytes::from_static(b"one"), false)
+        .await
+        .unwrap();
+    // 名额用完了：开不了
+    let waiting = tokio::time::timeout(
+        Duration::from_millis(200),
+        conn.open_bi(Bytes::from_static(b"two"), true),
+    )
+    .await;
+    assert!(waiting.is_err(), "名额用完了还开成了");
+    // 取消了的不会再开；再开一个等着
+    let third = tokio::spawn({
+        let conn = conn.clone();
+        async move {
+            let mut s = conn
+                .open_bi(Bytes::from_static(b"three"), true)
+                .await
+                .unwrap();
+            read_all(&mut s).await.unwrap()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!third.is_finished());
+    // 第一条流两个方向都结束，对方还回名额
+    first.shutdown().await.unwrap();
+    assert_eq!(read_all(&mut first).await.unwrap(), b"one");
+    drop(first);
+    let got = tokio::time::timeout(WAIT, third)
+        .await
+        .expect("名额还回来以后没开成")
+        .unwrap();
+    assert_eq!(got, b"three");
+    assert_eq!(accepted.load(Ordering::SeqCst), 2, "取消了的流也开了");
+}
+
+/// 等名额时对方发了 GOAWAY：开流失败（请求没发），之后的也不开。
+#[tokio::test]
+async fn goaway_fails_waiting_open() {
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(0));
+    let server = server(transport);
+    let (conn, _task, recorder) = {
+        let accept = server.accept();
+        let client = connected(&server, Limits::new(4 << 20), TransportConfig::default());
+        let (server_conn, client) = tokio::join!(accept, client);
+        let waiting = tokio::spawn({
+            let conn = client.0.clone();
+            async move {
+                conn.open_bi(Bytes::from_static(b"req"), false)
+                    .await
+                    .map(drop)
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        let mut control = server_conn.open_uni().await.unwrap();
+        control.write_all(b"GOAWAY").await.unwrap();
+        let result = tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+        assert!(matches!(result, Err(OpenError::Goaway)), "{result:?}");
+        // 留着服务端的连接到测试结束
+        std::mem::forget(server_conn);
+        client
+    };
+    assert!(recorder.goaway.load(Ordering::SeqCst));
+    assert!(conn.goaway());
+    let later = conn.open_bi(Bytes::new(), false).await;
+    assert!(matches!(later, Err(OpenError::Goaway)));
+}
+
+/// 对方发了一部分数据后 RESET：读的一方读到的是发出的数据的前缀，然后是 RESET 的错误码。
+#[tokio::test]
+async fn reset_after_partial_data() {
+    let server = server(quinn::TransportConfig::default());
+    let data = pattern(10_000, 3);
+    let accept = async {
+        let conn = server.accept().await;
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut first = [0u8; 1];
+        recv.read_exact(&mut first).await.unwrap();
+        send.write_all(&data).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        send.reset(quinn::VarInt::from_u32(7)).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        conn
+    };
+    let run = async {
+        let (conn, _task, _) =
+            connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+        let mut stream = conn.open_bi(Bytes::from_static(b"x"), false).await.unwrap();
+        let mut got = Vec::new();
+        let error = loop {
+            match stream.read_chunk(usize::MAX).await {
+                Ok(Some(chunk)) => got.extend_from_slice(&chunk),
+                Ok(None) => panic!("RESET 的流读到了 FIN"),
+                Err(e) => break e,
+            }
+        };
+        (conn, got, error)
+    };
+    let (_s, (_c, got, error)) = tokio::time::timeout(WAIT, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+    assert!(data.starts_with(&got), "读到的不是发出的数据的前缀");
+    assert!(
+        matches!(error, StreamError::Reset(code) if code == VarInt::from_u32(7)),
+        "{error:?}"
+    );
+}
+
+/// 发送队列满着（对方的窗口很小）时对方 STOP_SENDING：等着写的一方被叫醒、报错，之后写也报错。
+#[tokio::test]
+async fn peer_stop_wakes_blocked_writer() {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .stream_receive_window(quinn::VarInt::from_u32(2000))
+        .receive_window(quinn::VarInt::from_u32(4000));
+    let server = server(transport);
+    let accept = async {
+        let conn = server.accept().await;
+        let (_send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut first = [0u8; 1];
+        recv.read_exact(&mut first).await.unwrap();
+        // 等客户端的发送队列满了再停
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        recv.stop(quinn::VarInt::from_u32(9)).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        conn
+    };
+    let run = async {
+        let (conn, _task, _) =
+            connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+        let mut stream = conn.open_bi(Bytes::from_static(b"x"), false).await.unwrap();
+        let data = vec![0u8; 1 << 20];
+        let result = stream.write_all(&data).await;
+        let after = stream.write_all(b"more").await;
+        (conn, result, after)
+    };
+    let (_s, (_c, result, after)) = tokio::time::timeout(WAIT, async { tokio::join!(accept, run) })
+        .await
+        .expect("写的一方没被叫醒");
+    let e = result.expect_err("对方停了还写成了");
+    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}");
+    assert!(after.is_err());
+}
+
+/// 数据和 FIN 一起到：读完数据再读到结尾。
+#[tokio::test]
+async fn fin_with_data() {
+    let server = server(quinn::TransportConfig::default());
+    let accept = async {
+        let conn = server.accept().await;
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut first = [0u8; 1];
+        recv.read_exact(&mut first).await.unwrap();
+        send.write_all(b"abc").await.unwrap();
+        send.finish().unwrap();
+        conn
+    };
+    let run = async {
+        let (conn, _task, _) =
+            connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+        let mut stream = conn.open_bi(Bytes::from_static(b"x"), true).await.unwrap();
+        let got = read_all(&mut stream).await.unwrap();
+        (conn, got)
+    };
+    let (_s, (_c, got)) = tokio::time::timeout(WAIT, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+    assert_eq!(got, b"abc");
+}
+
+/// 握手中取消（对方一直不回）：句柄都放掉以后连接关掉，驱动任务在关闭排空的上限内退出。
+#[tokio::test]
+async fn cancel_during_handshake() {
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    let (conn, task, recorder) =
+        client_to(addr, "", Limits::new(4 << 20), TransportConfig::default()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), conn.handshake())
+            .await
+            .is_err()
+    );
+    drop(conn);
+    tokio::time::timeout(DRAIN_LIMIT + Duration::from_secs(2), task)
+        .await
+        .expect("驱动没有退出")
+        .unwrap();
+    assert!(recorder.closed.load(Ordering::SeqCst));
+}
+
+/// 等服务器回答时取消（流放掉）：对方看到流结束（FIN）、不再收（STOP_SENDING），驱动忘掉这条流。
+#[tokio::test]
+async fn cancel_while_waiting_reply() {
+    let server = server(quinn::TransportConfig::default());
+    let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+    let accept = async {
+        let conn = server.accept().await;
+        let (send, mut recv) = conn.accept_bi().await.unwrap();
+        let got = recv.read_to_end(1024).await.unwrap();
+        let code = send.stopped().await.unwrap();
+        let _ = stopped_tx.send((got, code));
+        conn
+    };
+    let run = async {
+        let (conn, _task, _) =
+            connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+        let mut stream = conn
+            .open_bi(Bytes::from_static(b"req"), false)
+            .await
+            .unwrap();
+        let waited =
+            tokio::time::timeout(Duration::from_millis(100), stream.read_chunk(usize::MAX)).await;
+        assert!(waited.is_err());
+        drop(stream);
+        let seen = tokio::time::timeout(WAIT, stopped_rx)
+            .await
+            .expect("对方没看到流结束")
+            .unwrap();
+        (conn, seen)
+    };
+    let (_s, (_c, (got, code))) = tokio::time::timeout(WAIT, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+    assert_eq!(got, b"req");
+    assert_eq!(code, Some(quinn::VarInt::from_u32(0)));
+}
+
+/// 关连接：读的一方先读完已经到了的数据再报错，写的一方报错，开流失败；驱动在上限内退出；
+/// 流都放掉以后预读额度全还回来。
+#[tokio::test]
+async fn close_fails_everything_and_releases() {
+    let server = server(quinn::TransportConfig::default());
+    let accept = async {
+        let conn = server.accept().await;
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut first = [0u8; 1];
+        recv.read_exact(&mut first).await.unwrap();
+        send.write_all(b"arrived").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        conn
+    };
+    let run = async {
+        let (conn, task, recorder) =
+            connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+        let mut stream = conn.open_bi(Bytes::from_static(b"x"), false).await.unwrap();
+        // 等数据到了
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        conn.close(VarInt::from_u32(0));
+        let mut got = Vec::new();
+        let error = loop {
+            match stream.read_chunk(usize::MAX).await {
+                Ok(Some(chunk)) => got.extend_from_slice(&chunk),
+                Ok(None) => panic!("关了的连接读到了 FIN"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(got, b"arrived");
+        assert!(matches!(error, StreamError::ConnectionLost(_)), "{error:?}");
+        assert!(stream.write_all(b"y").await.is_err());
+        assert!(matches!(
+            conn.open_bi(Bytes::new(), false).await,
+            Err(OpenError::Lost(_))
+        ));
+        assert!(conn.close_reason().is_some());
+        tokio::time::timeout(DRAIN_LIMIT + Duration::from_secs(1), task)
+            .await
+            .expect("驱动没有退出")
+            .unwrap();
+        assert!(recorder.closed.load(Ordering::SeqCst));
+        drop(stream);
+        assert_eq!(conn.prefetched(), 0);
+        conn
+    };
+    let (_s, _c) = tokio::time::timeout(WAIT, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+}
+
+/// 请求交没交给 quinn-proto（判断能不能换连接重试）：对方的连接窗口是 0 时开了流也交不出去，
+/// 这时连接断了，流报连接断了、而且没有提交过；正常的连接上开流就提交了。
+#[tokio::test]
+async fn submitted_only_when_handed() {
+    let mut transport = quinn::TransportConfig::default();
+    transport.receive_window(quinn::VarInt::from_u32(0));
+    let server = server(transport);
+    let accept = async {
+        let conn = server.accept().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        conn.close(quinn::VarInt::from_u32(1), b"bye");
+        conn
+    };
+    let run = async {
+        let (conn, _task, _) =
+            connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+        let mut stream = conn
+            .open_bi(Bytes::from_static(b"request"), false)
+            .await
+            .unwrap();
+        let error = read_all(&mut stream)
+            .await
+            .expect_err("连接断了还读到了结尾");
+        (conn, stream, error)
+    };
+    let (_s, (_c, stream, error)) = tokio::time::timeout(WAIT, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+    assert!(matches!(error, StreamError::ConnectionLost(_)), "{error:?}");
+    assert!(!stream.submitted(), "窗口是 0 时请求不可能交出去");
+
+    let server = self::server(quinn::TransportConfig::default());
+    let accept = server.accept();
+    let run = async {
+        let (conn, _task, _) =
+            connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+        let stream = conn
+            .open_bi(Bytes::from_static(b"request"), false)
+            .await
+            .unwrap();
+        (conn, stream)
+    };
+    let (_s, (_c, stream)) = tokio::join!(accept, run);
+    assert!(stream.submitted());
+}
+
+// ---- 不起驱动，测试自己扮演驱动 ----
+
+/// 计被叫醒几次、能唤醒停着的线程的 waker。
+struct ThreadWaker {
+    thread: std::thread::Thread,
+    wakes: AtomicUsize,
+}
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        self.thread.unpark();
+    }
+}
+
+fn thread_waker() -> (Arc<ThreadWaker>, Waker) {
+    let w = Arc::new(ThreadWaker {
+        thread: std::thread::current(),
+        wakes: AtomicUsize::new(0),
+    });
+    (w.clone(), Waker::from(w))
+}
+
+fn detached_stream(conn: &Connection, id: u64) -> (Arc<stream::Shared>, Stream) {
+    let shared = stream::Shared::new(
+        StreamId::from(VarInt::from_u64(id).unwrap()),
+        Bytes::new(),
+        false,
+        true,
+    );
+    let s = Stream::new(shared.clone(), conn.clone());
+    (shared, s)
+}
+
+/// 在线程里跑，超时就算挂住了（丢了唤醒）。
+fn run_with_watchdog<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(30))
+        .unwrap_or_else(|_| panic!("{name}：挂住了（丢了唤醒？）"))
+}
+
+/// 读的一方查队列、登记 waker 的同时，驱动在另一个线程里一块块放数据：每一块都读到，不会停在等待里。
+#[test]
+fn reader_never_misses_a_push() {
+    run_with_watchdog("读", || {
+        let conn = Connection::detached(Limits::new(4 << 20));
+        let (shared, mut stream) = detached_stream(&conn, 0);
+        const N: usize = 20_000;
+        let producer = std::thread::spawn({
+            let conn = conn.clone();
+            move || {
+                let mut wakers = Vec::new();
+                let mut chunks = Vec::new();
+                for i in 0..N {
+                    chunks.push(Bytes::from(vec![(i % 251) as u8]));
+                    conn.prefetch_add(1);
+                    let end = (i == N - 1).then_some(RecvEnd::Fin);
+                    shared.rx_push(&mut chunks, 1, false, end, &mut wakers);
+                    for w in wakers.drain(..) {
+                        w.wake();
+                    }
+                    if i % 64 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        });
+        let (_counter, waker) = thread_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut got = 0;
+        loop {
+            match stream.poll_read_chunk(&mut cx, usize::MAX) {
+                Poll::Ready(Ok(Some(chunk))) => {
+                    assert_eq!(chunk[0], (got % 251) as u8);
+                    got += 1;
+                }
+                Poll::Ready(Ok(None)) => break,
+                Poll::Ready(Err(e)) => panic!("{e}"),
+                Poll::Pending => std::thread::park(),
+            }
+        }
+        producer.join().unwrap();
+        assert_eq!(got, N);
+        assert_eq!(conn.prefetched(), 0);
+    });
+}
+
+/// 写的一方查空间、登记 waker 的同时，驱动在另一个线程里取走数据：写的不会停在等待里；
+/// 应用每次有事都把流放进待办名单（同一条最多一次），驱动清标志和取走是一步，不会漏掉中间写的。
+#[test]
+fn writer_never_misses_a_drain() {
+    run_with_watchdog("写", || {
+        let limits = Limits {
+            stream: 4096,
+            prefetch: 16 * 4096,
+        };
+        let conn = Connection::detached(limits);
+        let (_shared, mut stream) = detached_stream(&conn, 0);
+        const TOTAL: usize = 4 << 20;
+        let done = Arc::new(AtomicBool::new(false));
+        let driver = std::thread::spawn({
+            let conn = conn.clone();
+            let done = done.clone();
+            move || {
+                let mut out = Vec::with_capacity(TOTAL);
+                let mut chunks = Vec::new();
+                let mut wakers = Vec::new();
+                while out.len() < TOTAL {
+                    let notified = conn.take_notified();
+                    if notified.is_empty() {
+                        assert!(
+                            !done.load(Ordering::SeqCst) || out.len() == TOTAL,
+                            "写完了，名单里却没有这条流"
+                        );
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    for s in notified {
+                        let _ = s.take_work(&mut chunks);
+                        let n: usize = chunks.iter().map(Bytes::len).sum();
+                        for c in chunks.drain(..) {
+                            out.extend_from_slice(&c);
+                        }
+                        s.tx_done(&mut chunks, n, false, None, limits.stream, &mut wakers);
+                        for w in wakers.drain(..) {
+                            w.wake();
+                        }
+                    }
+                }
+                out
+            }
+        });
+        let (_counter, waker) = thread_waker();
+        let mut cx = Context::from_waker(&waker);
+        let data = pattern(TOTAL, 9);
+        let mut at = 0;
+        while at < TOTAL {
+            let end = (at + 1000).min(TOTAL);
+            match stream.poll_write(&mut cx, &data[at..end]) {
+                Poll::Ready(Ok(n)) => at += n,
+                Poll::Ready(Err(e)) => panic!("{e}"),
+                Poll::Pending => std::thread::park(),
+            }
+        }
+        // 等全部交出去（flush 的语义）
+        loop {
+            match stream.poll_flush(&mut cx) {
+                Poll::Ready(r) => break r.unwrap(),
+                Poll::Pending => std::thread::park(),
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+        let out = driver.join().unwrap();
+        assert!(out == data, "驱动收到的数据不对");
+    });
+}
+
+/// 驱动说"还有没搬的"之后又搬空了（其实没有了）：在等的读的一方也要被叫醒（关了写方向的 TCP 流在等它判断结尾）。
+#[test]
+fn reader_woken_when_unread_clears() {
+    let conn = Connection::detached(Limits::new(4 << 20));
+    let (shared, mut stream) = detached_stream(&conn, 0);
+    let mut wakers = Vec::new();
+    shared.rx_push(&mut Vec::new(), 0, true, None, &mut wakers);
+    let (counter, waker) = thread_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(stream.poll_read_chunk(&mut cx, 10).is_pending());
+    assert!(stream.has_unread());
+    // 读的一方在等、还有没搬的：要通知驱动
+    assert_eq!(conn.take_notified().len(), 1);
+    shared.rx_push(&mut Vec::new(), 0, false, None, &mut wakers);
+    for w in wakers.drain(..) {
+        w.wake();
+    }
+    assert_eq!(counter.wakes.load(Ordering::SeqCst), 1);
+    assert!(!stream.has_unread());
+}
+
+/// 应用交来的 datagram 太多（驱动没来得及取）：满了丢新的，返回 `Full`。
+#[test]
+fn datagram_queue_full() {
+    let conn = Connection::detached(Limits::new(4 << 20));
+    let mut sent = 0;
+    loop {
+        match conn.send_datagram(Bytes::from(vec![0u8; 1200])) {
+            Ok(()) => sent += 1200,
+            Err(super::driver::DatagramError::Full) => break,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert!((200_000..=256 * 1024).contains(&sent), "{sent}");
+}
+
+/// 关了写方向（finish）以后不能再写；放掉的流会把 FIN 和停止接收交给驱动。
+#[test]
+fn drop_requests_finish_and_stop() {
+    let conn = Connection::detached(Limits::new(4 << 20));
+    let (shared, mut stream) = detached_stream(&conn, 0);
+    let (_c, waker) = thread_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(
+        stream.poll_write(&mut cx, b"abc"),
+        Poll::Ready(Ok(3))
+    ));
+    drop(stream);
+    assert_eq!(conn.take_notified().len(), 1);
+    let mut chunks = Vec::new();
+    let work = shared.take_work(&mut chunks);
+    assert_eq!(chunks.len(), 1, "drop 之前写的数据照样要交出去");
+    assert!(work.fin && work.dropped);
+    assert_eq!(work.stop, Some(VarInt::from_u32(0)));
+}

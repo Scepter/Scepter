@@ -1,28 +1,24 @@
-//! QUIC 连接下面的 UDP socket（quinn 的 `AsyncUdpSocket`），见 docs/design/hysteria2.md：
-//! - 受保护的 socket（[`Dialer::udp`](crate::dial::Dialer::udp)，不被 TUN 吸回来），连接到服务器；
+//! QUIC 连接下面的 UDP 收发，由连接的驱动（[`super::driver`]）独占，见 docs/design/hysteria2.md：
+//! - 外层是受保护的 socket（[`Dialer::udp`](crate::dial::Dialer::udp)，不被 TUN 吸回来，已经 connect 到服务器），
 //!   或者经 detour 时下一跳的报文通道（[`dial::outer`]，docs/design/layers.md 第 8 节）；
-//! - 端口跳跃：[`Socket::hop`] 换一个新的本地 socket、连到新的端口，旧的留着收一会儿在途的包。
-//!   quinn 只看到一个不变的对端地址，换端口对它是透明的；
-//! - Salamander 混淆：发出前混淆、收到后解开；
-//! - Brutal 的 pacing：按 [`cc::Handle::pace`] 的速率放行（quinn 自己的 pacer 按窗口放行，Brutal 下会快一倍）。
-//!   很小的包（纯 ACK 一类）不受限：上行限得很低、下行很快时，ACK 被卡住会拖慢下行。
+//! - 端口跳跃：[`Sockets::hop`] 换上连到新端口的外层，旧的留着收在途的包。两个都有包时轮流收，旧的不会被新的饿死。
+//!   quinn-proto 只看到一个不变的对端地址，换端口对它是透明的；
+//! - Salamander 混淆：发出前混淆、收到后原地解开；
+//! - 错误分两种：已经 connect 的 socket 收到 ICMP 报错（对方端口不可达、主机或网络不可达）只说明之前某个包没送到，
+//!   当作丢了一个包；socket 本身失效、detour 的通道断了才是外层坏了（[`Sockets::poll_recv`] 返回错误）。
+//!
+//! 现在每次收发一个包（iOS 只能这样）。批量收发（Linux 的 GSO/GRO、macOS 的 sendmsg_x）以后加在这一层：
+//! 驱动一轮里收一批、发一批，接口不用变。
 
-use std::fmt;
-use std::future::Future;
-use std::io::{self, IoSliceMut};
+use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use quinn::udp::{RecvMeta, Transmit};
-use quinn::{AsyncUdpSocket, UdpPoller};
-use tokio::io::{Interest, ReadBuf};
+use bytes::{Buf, BufMut, BytesMut};
 use tokio::net::UdpSocket;
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
 
-use super::cc;
 use crate::dial::{self, OuterRecv, OuterSend};
 use crate::protocol::hysteria2::{SALT_LEN, Salamander};
 
@@ -36,380 +32,318 @@ pub enum Outer {
     },
 }
 
-/// [`Outer`] 装进 [`Socket`] 以后的样子（两端可以分别加锁：发在 quinn 的各个任务里，收只在 endpoint 的驱动里）。
-#[derive(Clone)]
-enum Lower {
-    Udp(Arc<UdpSocket>),
-    Channel(Arc<Channel>),
+/// 混淆多占的字节（盐）。QUIC 的 MTU 要扣掉它。
+pub const OBFS_OVERHEAD: u16 = SALT_LEN as u16;
+
+/// 收包缓冲多大：对方的 QUIC 包不超过我们在传输参数里给的 1472 字节（`max_udp_payload_size` 的默认值），
+/// 混淆时再加盐。每个包一块，直接交给 quinn-proto（流的数据就是这块缓冲的切片，不再复制）；
+/// 取 1536 是分配器本来就会给的大小，大小和实际收到的包差不多，quinn-proto 按包长记的内存不会差太多。
+const RECV_BUFFER: usize = 1536;
+
+/// 一个外层一次最多连着处理多少个要丢掉的包（ICMP 报错、解不开的混淆包、来源不对的包），满了先让出。
+const MAX_DISCARDS: usize = 16;
+
+/// 驱动独占的收发：现在的外层和跳端口前的外层。
+pub struct Sockets {
+    /// quinn-proto 看到的对端地址（第一次连上的那个），收到的包都说是它发来的。
+    peer: SocketAddr,
+    /// 本机 socket 设上了"不分片"：quinn-proto 只在这时探测路径 MTU，否则一直用 1200 字节的包。
+    dont_fragment: bool,
+    obfs: Option<Salamander>,
+    current: Lower,
+    /// 上一次跳端口前的外层：还在途的回包从它收。
+    previous: Option<Lower>,
+    /// 下一个包先从旧的外层收（两个都有包时轮流）。
+    previous_first: bool,
+    /// 收包缓冲：上一次没用上的留着下次用。
+    spare: Option<BytesMut>,
+    /// 混淆后的包（发送用）。
+    sealed: Vec<u8>,
 }
 
-struct Channel {
-    send: Mutex<OuterSend>,
-    recv: Mutex<OuterRecv>,
-    /// 这个通道发往的服务器地址：收到的包来源要是它。
-    peer: SocketAddr,
+enum Lower {
+    Udp(UdpSocket),
+    Channel {
+        send: OuterSend,
+        recv: OuterRecv,
+        /// 这个通道发往的服务器地址：收到的包来源要是它。
+        peer: SocketAddr,
+    },
 }
 
 impl From<Outer> for Lower {
     fn from(outer: Outer) -> Self {
         match outer {
-            Outer::Udp(socket) => Lower::Udp(Arc::new(socket)),
-            Outer::Channel { send, recv, peer } => Lower::Channel(Arc::new(Channel {
-                send: Mutex::new(send),
-                recv: Mutex::new(recv),
-                peer,
-            })),
+            Outer::Udp(socket) => Lower::Udp(socket),
+            Outer::Channel { send, recv, peer } => Lower::Channel { send, recv, peer },
         }
     }
 }
 
-impl Lower {
-    fn same(&self, other: &Lower) -> bool {
-        match (self, other) {
-            (Lower::Udp(a), Lower::Udp(b)) => Arc::ptr_eq(a, b),
-            (Lower::Channel(a), Lower::Channel(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
+/// 一个外层这次收包的结果。
+enum Received {
+    Packet(BytesMut),
+    /// 没有包了（已经登记了可读的唤醒）。
+    Empty,
+    /// 连着丢了很多包，先让出（调用方要自己安排下一轮）。
+    Busy,
 }
 
-/// pacing 一次最多放行多少：速率 × 2ms，至少 10 个包（和 quinn 的 pacer 一样的量级）。
-const BURST_INTERVAL: Duration = Duration::from_millis(2);
-const MIN_BURST_PACKETS: u64 = 10;
-const BURST_PACKET: u64 = 1500;
-/// 不超过这么大的包不受 pacing 限制（也不扣额度）：纯 ACK、PING 这类控制包。
-/// 加密后的包分不出内容，按大小近似（数据包一般都大得多）。
-const SMALL_PACKET: usize = 128;
-
-pub struct Socket {
-    /// quinn 看到的对端地址（第一次连上的那个），收到的包都说是它发来的。
-    peer: SocketAddr,
-    local: SocketAddr,
-    /// 设上了"不分片"（DF）：quinn 只在这时探测路径 MTU，否则一直用 1200 字节的包。
-    dont_fragment: bool,
-    obfs: Option<Salamander>,
-    cc: cc::Handle,
-    state: Mutex<State>,
-}
-
-struct State {
-    /// 现在发包用的外层（socket 已经 connect 到服务器的某个端口）。
-    current: Lower,
-    /// 上一次跳跃前的外层：还在途的回包从它收。
-    previous: Option<Lower>,
-    /// 收包的任务等在旧的 socket 上时，跳跃后要叫醒它去等新的。
-    recv_waker: Option<Waker>,
-    bucket: Bucket,
-    /// 上一个包因为 pacing 没发出去时它要多少额度，quinn 等可写时按它算要等多久。
-    blocked: Option<u64>,
-}
-
-impl fmt::Debug for Socket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Socket")
-            .field("peer", &self.peer)
-            .field("obfs", &self.obfs.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Socket {
-    /// `peer` 是 quinn 看到的服务器地址（第一次连上的那个）。本机 socket 已经 connect 到它。
-    /// 经 detour 时不设"不分片"：中间还有别的协议的包头，quinn 不探测路径 MTU，一直用 1200 字节的包。
-    pub fn new(
-        outer: Outer,
-        peer: SocketAddr,
-        obfs: Option<Salamander>,
-        cc: cc::Handle,
-    ) -> io::Result<Self> {
-        let (local, dont_fragment) = match &outer {
-            Outer::Udp(socket) => (
-                socket.local_addr()?,
-                set_dont_fragment(socket, peer.is_ipv6()),
-            ),
-            // quinn 按本地地址的地址族决定怎么写对端地址：和服务器同一族的通配地址
-            Outer::Channel { .. } => {
-                let any: std::net::IpAddr = if peer.is_ipv6() {
-                    std::net::Ipv6Addr::UNSPECIFIED.into()
-                } else {
-                    std::net::Ipv4Addr::UNSPECIFIED.into()
-                };
-                (SocketAddr::new(any, 0), false)
-            }
+impl Sockets {
+    /// `peer` 是 quinn-proto 看到的服务器地址（第一次连上的那个）。本机 socket 已经 connect 到它。
+    /// 经 detour 时不设"不分片"：中间还有别的协议的包头，不探测路径 MTU，一直用 1200 字节的包。
+    pub fn new(outer: Outer, peer: SocketAddr, obfs: Option<Salamander>) -> Self {
+        let dont_fragment = match &outer {
+            Outer::Udp(socket) => set_dont_fragment(socket, peer.is_ipv6()),
+            Outer::Channel { .. } => false,
         };
-        Ok(Socket {
+        Sockets {
             peer,
-            local,
             dont_fragment,
             obfs,
-            cc,
-            state: Mutex::new(State {
-                current: outer.into(),
-                previous: None,
-                recv_waker: None,
-                bucket: Bucket::default(),
-                blocked: None,
-            }),
-        })
+            current: outer.into(),
+            previous: None,
+            previous_first: false,
+            spare: None,
+            sealed: Vec::new(),
+        }
+    }
+
+    pub fn peer(&self) -> SocketAddr {
+        self.peer
+    }
+
+    /// 能探测路径 MTU（包不会被分片）。
+    pub fn dont_fragment(&self) -> bool {
+        self.dont_fragment
     }
 
     /// 端口跳跃：之后从 `outer`（连到新的端口）发；上一个留着收包，再上一个关掉。
-    pub fn hop(&self, outer: Outer) {
+    /// 还没发出去的包（驱动手里的）之后从新的外层发，不会发两次。
+    pub fn hop(&mut self, outer: Outer) {
         if let Outer::Udp(socket) = &outer
             && self.dont_fragment
         {
             set_dont_fragment(socket, self.peer.is_ipv6());
         }
-        let mut state = self.lock();
-        let old = std::mem::replace(&mut state.current, outer.into());
-        state.previous = Some(old);
-        if let Some(waker) = state.recv_waker.take() {
-            waker.wake();
-        }
+        let old = std::mem::replace(&mut self.current, outer.into());
+        self.previous = Some(old);
+        self.previous_first = true;
     }
 
     /// 现在的外层连到的服务器地址（测试用）。
     #[cfg(test)]
     pub fn target(&self) -> io::Result<SocketAddr> {
-        match &self.state.lock().unwrap().current {
+        match &self.current {
             Lower::Udp(socket) => socket.peer_addr(),
-            Lower::Channel(channel) => Ok(channel.peer),
+            Lower::Channel { peer, .. } => Ok(*peer),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-impl Socket {
-    /// 从本机 socket 收一个包进 `buf`，返回长度。要丢掉的包（解不开的混淆包、ICMP 报的不可达）跳过接着收。
-    fn recv_udp(
-        &self,
-        socket: &UdpSocket,
-        cx: &mut Context,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        loop {
-            // Some(长度)：收到一个包；None：收到一个要丢掉的包
-            let received = match &self.obfs {
-                None => recv(socket, cx, buf).map_ok(Some),
-                // 混淆的包比 QUIC 包多 8 字节的盐：先收进大的缓冲，解开后再放进 quinn 的
-                Some(obfs) => dial::with_scratch(|scratch| {
-                    let n = match recv(socket, cx, scratch) {
-                        Poll::Ready(Ok(n)) => n,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
-                    };
-                    Poll::Ready(Ok(open(obfs, &mut scratch[..n], buf)))
-                }),
-            };
-            return match received {
-                Poll::Ready(Ok(Some(n))) => Poll::Ready(Ok(n)),
-                Poll::Ready(Ok(None)) => continue,
-                // 对方（或跳到的端口）不可达的 ICMP：connect 过的 UDP socket 会在收包时报出来，
-                // 只说明之前某个包没送到，不是 socket 坏了
-                Poll::Ready(Err(e))
-                    if dial::udp_reset(&e) || e.kind() == io::ErrorKind::ConnectionRefused =>
-                {
-                    continue;
+    /// 收一个包（已经解开混淆）。两个外层都有包时轮流收。都没有包时返回 `Pending`，两个都登记了可读的唤醒；
+    /// 连着丢了很多包时也返回 `Pending`，但已经安排了马上再来。
+    /// 现在的外层坏了返回错误（连接跟着结束）；旧的坏了只是不再收它。
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<BytesMut>> {
+        let mut busy = false;
+        for previous in [self.previous_first, !self.previous_first] {
+            if previous && self.previous.is_none() {
+                continue;
+            }
+            match self.recv_from(cx, previous) {
+                Ok(Received::Packet(packet)) => {
+                    // 下一个包先看另一个外层
+                    self.previous_first = !previous && self.previous.is_some();
+                    return Poll::Ready(Ok(packet));
                 }
-                other => other.map_ok(|n| n.unwrap_or(0)),
-            };
-        }
-    }
-
-    /// 从 detour 的报文通道收一个包。来源不是这个通道发往的服务器的丢掉（同 socks5 中继经 detour 的核对）。
-    /// 通道断了返回 `BrokenPipe`：现在的外层断了，quinn 的 endpoint 驱动随之结束，连接立刻报错。
-    /// 暂时没有包一定返回 `Pending`（quinn 只忽略 `ConnectionReset`，别的错误都会结束驱动）。
-    fn recv_channel(
-        &self,
-        channel: &Channel,
-        cx: &mut Context,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let mut recv = channel.recv.lock().unwrap_or_else(|e| e.into_inner());
-        for _ in 0..dial::READ_BATCH {
-            let received = dial::with_scratch(|scratch| {
-                let (range, from) = match recv.poll_recv(cx, scratch) {
-                    Poll::Ready(Ok(received)) => received,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
-                };
-                if from != channel.peer {
-                    tracing::trace!(
-                        "丢掉 detour 通道上不是服务器 {} 发来的包（{from}）",
-                        channel.peer
-                    );
-                    return Poll::Ready(Ok(None));
+                Ok(Received::Empty) => {}
+                Ok(Received::Busy) => busy = true,
+                Err(e) if previous => {
+                    tracing::trace!("端口跳跃前的外层收包出错，不再收它: {e}");
+                    self.previous = None;
                 }
-                let packet = &mut scratch[range];
-                Poll::Ready(Ok(match &self.obfs {
-                    None => buf.get_mut(..packet.len()).map(|dst| {
-                        dst.copy_from_slice(packet);
-                        packet.len()
-                    }),
-                    Some(obfs) => open(obfs, packet, buf),
-                }))
-            });
-            match received {
-                Poll::Ready(Ok(Some(n))) => return Poll::Ready(Ok(n)),
-                Poll::Ready(Ok(None)) => continue,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+                Err(e) => return Poll::Ready(Err(e)),
             }
         }
-        cx.waker().wake_by_ref();
+        if busy {
+            cx.waker().wake_by_ref();
+        }
         Poll::Pending
     }
-}
 
-/// 解开混淆的包，放进 quinn 的缓冲 `dst`，返回长度。太短、解不开、放不下的是 None（丢掉）。
-fn open(obfs: &Salamander, packet: &mut [u8], dst: &mut [u8]) -> Option<usize> {
-    let range = obfs.open(packet)?;
-    let dst = dst.get_mut(..range.len())?;
-    dst.copy_from_slice(&packet[range]);
-    Some(dst.len())
-}
-
-impl AsyncUdpSocket for Socket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Poller {
-            socket: self,
-            sleep: None,
-        })
+    fn recv_from(&mut self, cx: &mut Context<'_>, previous: bool) -> io::Result<Received> {
+        let lower = if previous {
+            self.previous.as_mut().expect("调用方看过")
+        } else {
+            &mut self.current
+        };
+        let obfs = self.obfs.as_ref();
+        for _ in 0..MAX_DISCARDS {
+            let packet = match lower {
+                Lower::Udp(socket) => {
+                    let buf = self
+                        .spare
+                        .get_or_insert_with(|| BytesMut::with_capacity(RECV_BUFFER));
+                    match recv_udp(socket, cx, buf)? {
+                        Some(()) => self.spare.take().expect("刚收进去"),
+                        None => return Ok(Received::Empty),
+                    }
+                }
+                Lower::Channel { recv, peer, .. } => match recv_channel(recv, *peer, cx)? {
+                    Some(Some(packet)) => packet,
+                    Some(None) => continue,
+                    None => return Ok(Received::Empty),
+                },
+            };
+            match open(obfs, packet) {
+                Some(packet) => return Ok(Received::Packet(packet)),
+                None => continue,
+            }
+        }
+        Ok(Received::Busy)
     }
 
-    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let len = transmit.contents.len();
-        let socket = {
-            let mut state = self.lock();
-            if len > SMALL_PACKET
-                && !state
-                    .bucket
-                    .take(self.cc.pace(), len as u64, Instant::now())
-            {
-                state.blocked = Some(len as u64);
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            state.blocked = None;
-            state.current.clone()
-        };
-        let socket = match socket {
-            Lower::Udp(socket) => socket,
-            Lower::Channel(channel) => {
-                // 经 detour：交给下一跳就算发出去了。预算不够、下一跳的队列满了都当作丢在路上（QUIC 自己会重传），
-                // 不能回 WouldBlock：通道没有"可写"的通知，quinn 会一直等下去
-                let mut send = channel.send.lock().unwrap_or_else(|e| e.into_inner());
-                let sent = match &self.obfs {
-                    None => send.send(transmit.contents, channel.peer),
-                    Some(obfs) => SEAL.with_borrow_mut(|buf| {
-                        obfs.seal(transmit.contents, buf);
-                        send.send(buf, channel.peer)
-                    }),
-                };
-                if let Err(e) = sent {
+    /// 发一个包（混淆在这里做）。发出去了，或者当作丢在路上了（单个包的错误：QUIC 自己会重传），返回 `Ready`；
+    /// socket 的发送缓冲满了返回 `Pending`（已经登记了可写的唤醒），包还在调用方手里，之后重发同一个。
+    /// detour 的通道没有"可写"的通知，交给下一跳就算发出去了（下一跳的队列满了、预算不够都当作丢了）。
+    pub fn poll_send(&mut self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<()> {
+        match &mut self.current {
+            Lower::Udp(socket) => loop {
+                match socket.poll_send_ready(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    // 只在运行时要关时才会出错：这个包就丢了
+                    Poll::Ready(Err(_)) => return Poll::Ready(()),
+                    Poll::Ready(Ok(())) => {}
+                }
+                let data = seal(self.obfs.as_ref(), packet, &mut self.sealed);
+                match socket.try_send(data) {
+                    Ok(_) => return Poll::Ready(()),
+                    // tokio 清掉了可写状态，再等一次（真的不可写时会登记唤醒）
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    // 别的错误（网络不可达、对方拒绝、包太大）当作发出去了丢在路上
+                    Err(e) => {
+                        tracing::trace!("QUIC 的 UDP 包发不出去: {e}");
+                        return Poll::Ready(());
+                    }
+                }
+            },
+            Lower::Channel { send, peer, .. } => {
+                let data = seal(self.obfs.as_ref(), packet, &mut self.sealed);
+                if let Err(e) = send.send(data, *peer) {
                     tracing::trace!("QUIC 的包经 detour 发不出去: {e}");
                 }
-                return Ok(());
-            }
-        };
-        // 系统调用包在 try_io 里：它返回 WouldBlock 时 tokio 清掉可写状态，quinn 接着等 poll_writable 才会真的等
-        let sent = match &self.obfs {
-            None => socket.try_io(Interest::WRITABLE, || {
-                socket2::SockRef::from(&*socket).send(transmit.contents)
-            }),
-            Some(obfs) => SEAL.with_borrow_mut(|buf| {
-                obfs.seal(transmit.contents, buf);
-                socket.try_io(Interest::WRITABLE, || {
-                    socket2::SockRef::from(&*socket).send(buf)
-                })
-            }),
-        };
-        match sent {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                // 没发出去：额度还回去
-                if len > SMALL_PACKET {
-                    self.lock().bucket.refund(len as u64);
-                }
-                Err(e)
-            }
-            // 别的错误（网络不可达、对方拒绝）当作发出去了丢在路上：QUIC 自己会重传、超时
-            Err(e) => {
-                tracing::trace!("QUIC 的 UDP 包发不出去: {e}");
-                Ok(())
+                Poll::Ready(())
             }
         }
     }
 
-    fn poll_recv(
-        &self,
-        cx: &mut Context,
-        bufs: &mut [IoSliceMut<'_>],
-        meta: &mut [RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        let (current, previous) = {
-            let mut state = self.lock();
-            state.recv_waker = Some(cx.waker().clone());
-            (state.current.clone(), state.previous.clone())
+    /// 立刻发一个包，发不出去就算了（quinn-proto 的无状态应答一类：不值得排队）。
+    pub fn send_now(&mut self, packet: &[u8]) {
+        let data = seal(self.obfs.as_ref(), packet, &mut self.sealed);
+        let sent = match &mut self.current {
+            Lower::Udp(socket) => dial::udp_send_now(socket, data, None),
+            Lower::Channel { send, peer, .. } => send.send(data, *peer),
         };
-        let buf = &mut bufs[0];
-        for lower in std::iter::once(&current).chain(previous.as_ref()) {
-            let is_current = lower.same(&current);
-            let received = match lower {
-                Lower::Udp(socket) => self.recv_udp(socket, cx, buf),
-                Lower::Channel(channel) => self.recv_channel(channel, cx, buf),
-            };
-            match received {
-                Poll::Ready(Ok(len)) => {
-                    meta[0] = RecvMeta {
-                        addr: self.peer,
-                        len,
-                        stride: len,
-                        ecn: None,
-                        dst_ip: None,
-                    };
-                    return Poll::Ready(Ok(1));
-                }
-                // 现在的外层坏了：连接跟着结束。按此刻的 current 核对（快照之后可能刚跳了端口，坏的已经是旧的）
-                Poll::Ready(Err(e)) => {
-                    let mut state = self.lock();
-                    if is_current && state.current.same(lower) {
-                        return Poll::Ready(Err(e));
-                    }
-                    // 旧的外层坏了不影响现在的：不再收它（还是它的话）
-                    tracing::trace!("端口跳跃前的外层收包出错: {e}");
-                    if state.previous.as_ref().is_some_and(|p| p.same(lower)) {
-                        state.previous = None;
-                    }
-                }
-                Poll::Pending => {}
-            }
+        if let Err(e) = sent {
+            tracing::trace!("QUIC 的应答包发不出去: {e}");
         }
-        Poll::Pending
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(self.local)
-    }
-
-    fn may_fragment(&self) -> bool {
-        !self.dont_fragment
     }
 }
 
-/// 收一个包进 `buf`，返回长度。
-fn recv(socket: &UdpSocket, cx: &mut Context, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-    let mut read = ReadBuf::new(buf);
-    match socket.poll_recv(cx, &mut read) {
-        Poll::Ready(Ok(())) => Poll::Ready(Ok(read.filled().len())),
-        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-        Poll::Pending => Poll::Pending,
+/// 混淆（没开混淆时原样返回）。
+fn seal<'a>(obfs: Option<&Salamander>, packet: &'a [u8], out: &'a mut Vec<u8>) -> &'a [u8] {
+    match obfs {
+        None => packet,
+        Some(obfs) => {
+            obfs.seal(packet, out);
+            out
+        }
     }
 }
 
-/// 给 socket 设上"不分片"（IPv4 的 DF、IPv6 不在本机分片），让 quinn 能探测路径 MTU。设不上返回 false。
+/// 原地解开混淆（去掉盐）。太短的包返回 None（丢掉）。
+fn open(obfs: Option<&Salamander>, mut packet: BytesMut) -> Option<BytesMut> {
+    let Some(obfs) = obfs else {
+        return Some(packet);
+    };
+    let range = obfs.open(&mut packet)?;
+    packet.truncate(range.end);
+    // 只挪起点，不分配（split_to 会把缓冲转成共享的，多一次分配）
+    packet.advance(range.start);
+    Some(packet)
+}
+
+/// 从本机 socket 收一个包进 `buf`（空的，有容量）：`Some(())` 收到了，`None` 没有包了（已经登记了唤醒）。
+/// ICMP 报错（之前某个包没送到）当作没收到、接着收；socket 本身坏了返回错误。
+fn recv_udp(
+    socket: &UdpSocket,
+    cx: &mut Context<'_>,
+    buf: &mut BytesMut,
+) -> io::Result<Option<()>> {
+    for _ in 0..MAX_DISCARDS {
+        match socket.poll_recv_ready(cx) {
+            Poll::Pending => return Ok(None),
+            Poll::Ready(Err(e)) => return Err(e),
+            Poll::Ready(Ok(())) => {}
+        }
+        match socket.try_recv_buf(buf) {
+            Ok(_) => return Ok(Some(())),
+            // tokio 清掉了可读状态：回去登记唤醒
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) if transient(&e) => {
+                tracing::trace!("QUIC 的 socket 报了一个包没送到: {e}");
+                buf.clear();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    // 连着报了很多错：让出，马上再来
+    cx.waker().wake_by_ref();
+    Ok(None)
+}
+
+/// 从 detour 的报文通道收一个包：`Some(Some(包))`，`Some(None)` 是要丢掉的包（来源不是服务器），
+/// `None` 是没有包了（已经登记了唤醒）。通道断了返回 `BrokenPipe`。
+fn recv_channel(
+    recv: &mut OuterRecv,
+    peer: SocketAddr,
+    cx: &mut Context<'_>,
+) -> io::Result<Option<Option<BytesMut>>> {
+    dial::with_scratch(|scratch| match recv.poll_recv(cx, scratch) {
+        Poll::Pending => Ok(None),
+        Poll::Ready(Err(e)) => Err(e),
+        Poll::Ready(Ok((range, from))) => {
+            if from != peer {
+                tracing::trace!("丢掉 detour 通道上不是服务器 {peer} 发来的包（{from}）");
+                return Ok(Some(None));
+            }
+            let mut packet = BytesMut::with_capacity(range.len());
+            packet.put_slice(&scratch[range]);
+            Ok(Some(Some(packet)))
+        }
+    })
+}
+
+/// 已经 connect 的 UDP socket 收包时报的这些错都来自对方或路径发回的 ICMP，只说明之前某个包没送到，socket 还能用。
+/// 每个 ICMP 只报一次，报过就清掉了，不会一直报（收的一方还限了一次连着处理多少个）。
+fn transient(e: &io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = e.raw_os_error() {
+        return [libc::EHOSTDOWN, libc::EMSGSIZE].contains(&code);
+    }
+    false
+}
+
+/// 给 socket 设上"不分片"（IPv4 的 DF、IPv6 不在本机分片），让 quinn-proto 能探测路径 MTU。设不上返回 false。
 fn set_dont_fragment(socket: &UdpSocket, v6: bool) -> bool {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let (level, name, value) = if v6 {
@@ -467,64 +401,20 @@ fn set_dont_fragment(socket: &UdpSocket, v6: bool) -> bool {
     }
 }
 
-thread_local! {
-    /// 混淆后的包：每个线程一块，发完就不用了（同 dial::with_scratch 的道理）。
-    static SEAL: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+// ---- Brutal 的 pacing ----
 
-/// 混淆多占的字节（盐）。quinn 的 MTU 要扣掉它。
-pub const OBFS_OVERHEAD: u16 = SALT_LEN as u16;
+/// pacing 一次最多放行多少：速率 × 2ms，至少 10 个包（和 quinn-proto 的 pacer 一样的量级）。
+const BURST_INTERVAL: Duration = Duration::from_millis(2);
+const MIN_BURST_PACKETS: u64 = 10;
+const BURST_PACKET: u64 = 1500;
+/// 不超过这么大的包不受 pacing 限制（也不扣额度）：纯 ACK、PING 这类控制包。
+/// 加密后的包分不出内容，按大小近似（数据包一般都大得多）。
+pub const SMALL_PACKET: usize = 128;
 
-/// quinn 等 socket 可写时用的。
-struct Poller {
-    socket: Arc<Socket>,
-    sleep: Option<Pin<Box<Sleep>>>,
-}
-
-impl fmt::Debug for Poller {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Poller").finish_non_exhaustive()
-    }
-}
-
-impl UdpPoller for Poller {
-    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        // 上一个包被 pacing 挡住了：先等额度够它
-        let (wait, current) = {
-            let mut state = this.socket.lock();
-            let wait = match state.blocked {
-                Some(need) => {
-                    let now = Instant::now();
-                    state
-                        .bucket
-                        .wait(this.socket.cc.pace(), need, now)
-                        .map(|d| now + d)
-                }
-                None => None,
-            };
-            (wait, state.current.clone())
-        };
-        if let Some(at) = wait {
-            let sleep = this
-                .sleep
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
-            sleep.as_mut().reset(at);
-            if sleep.as_mut().poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-        }
-        match current {
-            Lower::Udp(socket) => socket.poll_send_ready(cx),
-            // 报文通道不等待（满了就丢），没有可写的通知
-            Lower::Channel(_) => Poll::Ready(Ok(())),
-        }
-    }
-}
-
-/// pacing 的令牌桶（字节，留着小数：频繁地取不会把零头丢掉）。速率是 0 时不限。
+/// Brutal 的 pacing（[`cc::Handle::pace`](super::cc::Handle::pace) 给的速率）：quinn-proto 的 pacer 按"窗口 / RTT"放行，
+/// Brutal 下会快一倍，所以驱动发包前按这个令牌桶卡（字节，留着小数：频繁地取不会把零头丢掉）。速率是 0 时不限。
 #[derive(Default)]
-struct Bucket {
+pub struct Bucket {
     tokens: f64,
     last: Option<Instant>,
 }
@@ -548,7 +438,7 @@ impl Bucket {
     }
 
     /// 有 `len` 字节的额度就扣掉，返回 true。
-    fn take(&mut self, rate: u64, len: u64, now: Instant) -> bool {
+    pub fn take(&mut self, rate: u64, len: u64, now: Instant) -> bool {
         if rate == 0 {
             return true;
         }
@@ -560,12 +450,13 @@ impl Bucket {
         true
     }
 
-    fn refund(&mut self, len: u64) {
+    /// 扣了额度的包没发出去（socket 满了）：额度还回去。
+    pub fn refund(&mut self, len: u64) {
         self.tokens += len as f64;
     }
 
     /// 还要等多久才够 `need` 字节，不用等是 None。
-    fn wait(&mut self, rate: u64, need: u64, now: Instant) -> Option<Duration> {
+    pub fn wait(&mut self, rate: u64, need: u64, now: Instant) -> Option<Duration> {
         if rate == 0 {
             return None;
         }
@@ -577,6 +468,8 @@ impl Bucket {
 
 #[cfg(test)]
 mod tests {
+    use std::future::poll_fn;
+
     use super::*;
 
     #[test]
@@ -621,6 +514,14 @@ mod tests {
         assert_eq!(sent as f64, cap);
     }
 
+    async fn send(sockets: &mut Sockets, data: &[u8]) {
+        poll_fn(|cx| sockets.poll_send(cx, data)).await
+    }
+
+    async fn recv(sockets: &mut Sockets) -> io::Result<BytesMut> {
+        poll_fn(|cx| sockets.poll_recv(cx)).await
+    }
+
     #[tokio::test]
     async fn hop_and_obfs() {
         let server_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -629,32 +530,8 @@ mod tests {
         let b = server_b.local_addr().unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.connect(a).await.unwrap();
-        let socket = Arc::new(
-            Socket::new(
-                Outer::Udp(client),
-                a,
-                Some(Salamander::new(b"pass")),
-                cc::Handle::default(),
-            )
-            .unwrap(),
-        );
-        // 同 quinn：先等可写再发（刚建的 socket 在 tokio 里还没有可写状态）
-        let mut poller = socket.clone().create_io_poller();
-        let mut send = async |data: &[u8]| {
-            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
-                .await
-                .unwrap();
-            socket
-                .try_send(&Transmit {
-                    destination: a,
-                    ecn: None,
-                    contents: data,
-                    segment_size: None,
-                    src_ip: None,
-                })
-                .unwrap()
-        };
-        send(b"hello").await;
+        let mut sockets = Sockets::new(Outer::Udp(client), a, Some(Salamander::new(b"pass")));
+        send(&mut sockets, b"hello").await;
         let mut buf = [0u8; 64];
         let (n, from) = server_a.recv_from(&mut buf).await.unwrap();
         assert_eq!(n, 5 + SALT_LEN);
@@ -665,9 +542,9 @@ mod tests {
         // 跳到 b：之后从新的 socket 发往 b；a 回给旧 socket 的包照样收到
         let next = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         next.connect(b).await.unwrap();
-        socket.hop(Outer::Udp(next));
-        assert_eq!(socket.target().unwrap(), b);
-        send(b"world").await;
+        sockets.hop(Outer::Udp(next));
+        assert_eq!(sockets.target().unwrap(), b);
+        send(&mut sockets, b"world").await;
         let (n, _) = server_b.recv_from(&mut buf).await.unwrap();
         let r = obfs.open(&mut buf[..n]).unwrap();
         assert_eq!(&buf[r], b"world");
@@ -675,16 +552,60 @@ mod tests {
         let mut sealed = Vec::new();
         obfs.seal(b"late", &mut sealed);
         server_a.send_to(&sealed, from).await.unwrap();
-        let mut rbuf = [0u8; 64];
-        let mut meta = [RecvMeta::default()];
-        let n = std::future::poll_fn(|cx| {
-            let mut bufs = [IoSliceMut::new(&mut rbuf)];
-            socket.poll_recv(cx, &mut bufs, &mut meta)
-        })
-        .await
-        .unwrap();
-        assert_eq!(n, 1);
-        assert_eq!(meta[0].addr, a);
-        assert_eq!(&rbuf[..meta[0].len], b"late");
+        assert_eq!(&recv(&mut sockets).await.unwrap()[..], b"late");
+        // 解不开的（太短）丢掉，不影响后面的
+        server_a.send_to(&[1, 2, 3], from).await.unwrap();
+        obfs.seal(b"after", &mut sealed);
+        server_a.send_to(&sealed, from).await.unwrap();
+        assert_eq!(&recv(&mut sockets).await.unwrap()[..], b"after");
+    }
+
+    /// 新的外层一直有包时，旧的外层里的包照样轮得到（两个轮流收）。
+    #[tokio::test]
+    async fn previous_not_starved() {
+        let server_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let a = server_a.local_addr().unwrap();
+        let b = server_b.local_addr().unwrap();
+        let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        old.connect(a).await.unwrap();
+        let old_addr = old.local_addr().unwrap();
+        let mut sockets = Sockets::new(Outer::Udp(old), a, None);
+        let next = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        next.connect(b).await.unwrap();
+        let next_addr = next.local_addr().unwrap();
+        sockets.hop(Outer::Udp(next));
+        for i in 0..20u8 {
+            server_b.send_to(&[b'n', i], next_addr).await.unwrap();
+        }
+        for i in 0..3u8 {
+            server_a.send_to(&[b'o', i], old_addr).await.unwrap();
+        }
+        // 等包都到了 socket 里
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut first = Vec::new();
+        for _ in 0..6 {
+            first.push(recv(&mut sockets).await.unwrap()[0]);
+        }
+        assert_eq!(first.iter().filter(|&&c| c == b'o').count(), 3, "{first:?}");
+    }
+
+    /// 连到一个没人听的端口：ICMP 端口不可达只当丢了一个包，socket 照样能收后面的包。
+    #[tokio::test]
+    async fn icmp_errors_are_transient() {
+        let closed = {
+            let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            s.local_addr().unwrap()
+        };
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(closed).await.unwrap();
+        let mut sockets = Sockets::new(Outer::Udp(client), closed, None);
+        for _ in 0..5 {
+            send(&mut sockets, b"x").await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // 没有包可收，也不报错
+        let got = tokio::time::timeout(Duration::from_millis(100), recv(&mut sockets)).await;
+        assert!(got.is_err(), "{got:?}");
     }
 }
