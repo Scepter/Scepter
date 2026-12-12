@@ -2,15 +2,18 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::message::RecordType;
 
-type Key = (String, String, RecordType);
+/// （服务器的序号，域名，记录类型）。查一次只复制两个引用计数，不分配：服务器用序号，域名是查询时就有的 `Arc<str>`。
+/// 合并查询（`flight`）也用它当 key。
+pub type Key = (usize, Arc<str>, RecordType);
 
 struct Entry {
-    ips: Vec<IpAddr>,
+    /// 命中时只复制引用计数，不复制地址。
+    ips: Arc<[IpAddr]>,
     expires: Instant,
 }
 
@@ -57,27 +60,17 @@ impl Cache {
         self.inner.lock().unwrap().entries.len()
     }
 
-    pub fn get(&self, server: &str, domain: &str, rtype: RecordType) -> Option<Vec<IpAddr>> {
-        let key = (server.to_string(), domain.to_string(), rtype);
+    pub fn get(&self, key: &Key) -> Option<Arc<[IpAddr]>> {
         let inner = self.inner.lock().unwrap();
-        let entry = inner.entries.get(&key)?;
+        let entry = inner.entries.get(key)?;
         (entry.expires > Instant::now()).then(|| entry.ips.clone())
     }
 
     /// 写入一条。`network` 是查询发出时的 [`network`](Self::network)，之后换过网就不写。
-    pub fn insert(
-        &self,
-        server: &str,
-        domain: &str,
-        rtype: RecordType,
-        ips: Vec<IpAddr>,
-        ttl: u32,
-        network: u64,
-    ) {
+    pub fn insert(&self, key: Key, ips: Arc<[IpAddr]>, ttl: u32, network: u64) {
         if ttl == 0 {
             return;
         }
-        let key = (server.to_string(), domain.to_string(), rtype);
         let entry = Entry {
             ips,
             expires: Instant::now() + Duration::from_secs(ttl.into()),
@@ -105,40 +98,45 @@ impl Cache {
 mod tests {
     use super::*;
 
+    /// 服务器 `server` 上 `x.com` 的 A 记录。
+    fn key(server: usize) -> Key {
+        (server, "x.com".into(), RecordType::A)
+    }
+
     #[test]
     fn bounded() {
         let cache = Cache::new(2);
-        let ip = vec![IpAddr::from([1, 1, 1, 1])];
-        cache.insert("a", "x.com", RecordType::A, ip.clone(), 60, 0);
-        cache.insert("b", "x.com", RecordType::A, ip.clone(), 60, 0);
-        assert_eq!(cache.get("a", "x.com", RecordType::A), Some(ip.clone()));
+        let ip: Arc<[IpAddr]> = [IpAddr::from([1, 1, 1, 1])].into();
+        cache.insert(key(1), ip.clone(), 60, 0);
+        cache.insert(key(2), ip.clone(), 60, 0);
+        assert_eq!(cache.get(&key(1)), Some(ip.clone()));
         // 不同服务器分开存
-        assert_eq!(cache.get("c", "x.com", RecordType::A), None);
+        assert_eq!(cache.get(&key(3)), None);
 
-        // 满了：挤掉最早的 a
-        cache.insert("c", "x.com", RecordType::A, ip.clone(), 60, 0);
+        // 满了：挤掉最早的 1
+        cache.insert(key(3), ip.clone(), 60, 0);
         assert_eq!(cache.inner.lock().unwrap().entries.len(), 2);
-        assert_eq!(cache.get("a", "x.com", RecordType::A), None);
+        assert_eq!(cache.get(&key(1)), None);
         // 更新已有的不挤掉别的
-        cache.insert("b", "x.com", RecordType::A, ip.clone(), 60, 0);
-        assert_eq!(cache.get("c", "x.com", RecordType::A), Some(ip.clone()));
+        cache.insert(key(2), ip.clone(), 60, 0);
+        assert_eq!(cache.get(&key(3)), Some(ip.clone()));
         assert_eq!(cache.inner.lock().unwrap().order.len(), 2);
 
         // TTL 为 0 不缓存
-        cache.insert("d", "x.com", RecordType::A, ip, 0, 0);
-        assert_eq!(cache.get("d", "x.com", RecordType::A), None);
+        cache.insert(key(4), ip, 0, 0);
+        assert_eq!(cache.get(&key(4)), None);
     }
 
     /// 换网之前发出的查询，回来时不写缓存。
     #[test]
     fn stale_network_is_not_written() {
         let cache = Cache::new(8);
-        let ip = vec!["1.1.1.1".parse().unwrap()];
+        let ip: Arc<[IpAddr]> = ["1.1.1.1".parse().unwrap()].into();
         let before = cache.network();
         cache.network_changed();
-        cache.insert("a", "x.com", RecordType::A, ip.clone(), 60, before);
-        assert!(cache.get("a", "x.com", RecordType::A).is_none());
-        cache.insert("a", "x.com", RecordType::A, ip.clone(), 60, cache.network());
-        assert_eq!(cache.get("a", "x.com", RecordType::A), Some(ip));
+        cache.insert(key(1), ip.clone(), 60, before);
+        assert!(cache.get(&key(1)).is_none());
+        cache.insert(key(1), ip.clone(), 60, cache.network());
+        assert_eq!(cache.get(&key(1)), Some(ip));
     }
 }

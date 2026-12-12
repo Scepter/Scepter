@@ -18,8 +18,8 @@ const MAX_NEGATIVE: Duration = Duration::from_secs(60);
 /// 查到了最多缓存多久。
 const MAX_POSITIVE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// （服务器的 tag，查的名字，端口，节点发的 ALPN，按 TLS 的线上格式）：后两项影响哪些记录能用。
-pub type Key = (Arc<str>, Arc<str>, u16, Arc<[u8]>);
+/// （服务器的序号，查的名字，端口，节点发的 ALPN，按 TLS 的线上格式）：后两项影响哪些记录能用。
+pub type Key = (usize, Arc<str>, u16, Arc<[u8]>);
 /// 能用的 ECHConfigList，按优先级排好。空 = 没有。
 pub type Candidates = Arc<[Vec<u8>]>;
 /// 合并的查询给每个等待者一份结果。
@@ -100,7 +100,7 @@ mod tests {
     use super::*;
 
     fn key(n: &str) -> Key {
-        ("d".into(), n.into(), 443, b"\x08http/1.1"[..].into())
+        (0, n.into(), 443, b"\x08http/1.1"[..].into())
     }
 
     #[tokio::test(start_paused = true)]

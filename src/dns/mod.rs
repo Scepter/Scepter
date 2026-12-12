@@ -147,6 +147,8 @@ pub enum Via {
 /// 一台 DNS 服务器：上游，或者 fake-ip。
 pub struct Server {
     pub tag: String,
+    /// 在配置里的序号：缓存、合并查询的 key 用它，不用每次复制 tag。
+    id: usize,
     kind: Kind,
     /// 查询带上的客户端子网（ECS）。
     ecs: Option<ClientSubnet>,
@@ -180,6 +182,7 @@ impl fmt::Debug for Server {
 
 impl Server {
     fn new(
+        id: usize,
         config: &DnsServerConfig,
         limits: &LimitsConfig,
         dialer: &Dialer,
@@ -201,6 +204,7 @@ impl Server {
             }
             return Ok(Server {
                 tag: tag.clone(),
+                id,
                 kind: Kind::Fake(Arc::new(fake)),
                 ecs: None,
                 detour: None,
@@ -224,6 +228,7 @@ impl Server {
             .with_context(|| format!("DNS 服务器 {tag}：client-subnet"))?;
         Ok(Server {
             tag: tag.clone(),
+            id,
             kind,
             ecs,
             detour: config.detour.clone().map(|d| (d, OnceLock::new())),
@@ -433,7 +438,7 @@ pub enum Reversed {
 struct Upstream {
     cache: Cache,
     /// 在途的查询，相同的（服务器, 域名, 类型）合并成一个，见 [`flight`]。
-    flights: Arc<Flights<FlightKey, FlightResult>>,
+    flights: Arc<Flights<cache::Key, FlightResult>>,
     /// 发给上游、还在等应答的查询的名额，见 [`LimitsConfig::dns_inflight`]。
     inflight: Semaphore,
     inflight_limit: usize,
@@ -463,11 +468,11 @@ impl Dns {
     ) -> anyhow::Result<Self> {
         let mut servers = HashMap::new();
         let mut fake = None;
-        for c in &config.servers {
+        for (id, c) in config.servers.iter().enumerate() {
             if c.tag == POLICY {
                 bail!("DNS 服务器不能叫 `{POLICY}`，这个名字留给直连出站的 resolve.server");
             }
-            let server = Arc::new(Server::new(c, limits, dialer)?);
+            let server = Arc::new(Server::new(id, c, limits, dialer)?);
             if let Some(pool) = server.fake() {
                 // 映射表全内核一份：两个池的话，连接反查时还得猜是哪个
                 if fake.replace(pool.clone()).is_some() {
@@ -847,7 +852,7 @@ impl Dns {
         for result in [v4, v6].into_iter().flatten() {
             match result {
                 Ok(found) => {
-                    for ip in found {
+                    for &ip in found.iter() {
                         add(&mut ips, &[], ip);
                     }
                 }
@@ -908,7 +913,7 @@ impl Dns {
             wire.push(proto.len().min(255) as u8);
             wire.extend(proto.as_bytes().iter().take(255));
         }
-        let key: ech::Key = (server.tag.as_str().into(), name.into(), port, wire.into());
+        let key: ech::Key = (server.id, name.into(), port, wire.into());
         if let Some(value) = upstream.ech.get(&key) {
             return Ok(value);
         }
@@ -941,10 +946,8 @@ impl Drop for Dns {
     }
 }
 
-/// 合并查询的 key：服务器、域名（已经 normalize）、记录类型。
-type FlightKey = (Arc<str>, Arc<str>, RecordType);
-/// 合并的查询给每个等待者一份结果。`io::Error` 不能复制，只带着种类和消息。
-type FlightResult = Result<Vec<IpAddr>, (io::ErrorKind, String)>;
+/// 合并的查询给每个等待者一份结果（地址只复制引用计数）。`io::Error` 不能复制，只带着种类和消息。
+type FlightResult = Result<Arc<[IpAddr]>, (io::ErrorKind, String)>;
 
 impl Upstream {
     /// 查一种记录：先看缓存，没有的话和同时在查同一个的合并（[`flight`]），只发一个查询。
@@ -954,17 +957,17 @@ impl Upstream {
         domain: &Arc<str>,
         rtype: RecordType,
     ) -> Pending {
-        if let Some(ips) = self.cache.get(&server.tag, domain, rtype) {
+        let key = (server.id, domain.clone(), rtype);
+        if let Some(ips) = self.cache.get(&key) {
             return Box::pin(std::future::ready(Ok(ips)));
         }
-        let key = (server.tag.as_str().into(), domain.clone(), rtype);
-        let (upstream, server, name) = (self.clone(), server.clone(), domain.clone());
+        let (upstream, server, query) = (self.clone(), server.clone(), key.clone());
         let quiet = is_quiet();
         let shared = self.flights.join(key, &self.drivers, move || {
             // 合并的查询由哪个等待者、或者推动它的任务轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
             Box::pin(QUIET.scope(quiet, async move {
                 upstream
-                    .ask(&server, &name, rtype)
+                    .ask(&server, query)
                     .await
                     .map_err(|e| (e.kind(), e.to_string()))
             }))
@@ -981,11 +984,12 @@ impl Upstream {
     /// AAAA 里的 IPv4 映射地址（`::ffff:a.b.c.d`）在这里就去掉，缓存、合并的查询、"先查到的那种"的判断
     /// （[`both`]）看到的都是去掉以后的：否则只有映射地址的 AAAA 先回来时会被当成"已经有地址"，
     /// 有效的 A 反而不等了。只影响内核自己的解析（路由、拨号），转发给客户端的应答原样不动。
-    async fn ask(&self, server: &Server, domain: &str, rtype: RecordType) -> IpResult {
+    async fn ask(&self, server: &Server, key: cache::Key) -> IpResult {
         // 合并前看过缓存，这期间别的查询可能刚写进去
-        if let Some(ips) = self.cache.get(&server.tag, domain, rtype) {
+        if let Some(ips) = self.cache.get(&key) {
             return Ok(ips);
         }
+        let (domain, rtype) = (&*key.1, key.2);
         // 旧网络上的应答最后才回来时，不能盖掉新网络刚查到的（见 Cache::network）
         let network = self.cache.network();
         let ecs = server.ecs.as_ref();
@@ -1007,11 +1011,11 @@ impl Upstream {
             })
             .await?;
         answer.ips.retain(|ip| !is_mapped(ip));
+        let ips: Arc<[IpAddr]> = answer.ips.into();
         if let Some(ttl) = answer.ttl {
-            self.cache
-                .insert(&server.tag, domain, rtype, answer.ips.clone(), ttl, network);
+            self.cache.insert(key, ips.clone(), ttl, network);
         }
-        Ok(answer.ips)
+        Ok(ips)
     }
 
     /// 真的问上游要 HTTPS 记录，查到了（或者确定没有）写进缓存。
@@ -1268,8 +1272,8 @@ impl Upstream {
     }
 }
 
-/// 一种记录（A 或 AAAA）的查询结果。为空表示没有这种记录。
-type IpResult = io::Result<Vec<IpAddr>>;
+/// 一种记录（A 或 AAAA）的查询结果。为空表示没有这种记录。缓存、合并的查询里的同一份，只复制引用计数。
+type IpResult = io::Result<Arc<[IpAddr]>>;
 
 /// 拨号时没等到的那种记录，还在查。查到的 IP 已经去掉了和先到的重复的；查询失败时是空的。
 /// 有总时限（[`QUERY_TIMEOUT`]），不会一直等下去。丢掉它不会取消查询：查询由任务推动着查完，
@@ -1288,7 +1292,7 @@ fn resolved(
     for result in [v4, v6] {
         match result {
             Ok(found) => {
-                for ip in found {
+                for &ip in found.iter() {
                     add(&mut ips, &[], ip);
                 }
             }
@@ -1316,7 +1320,7 @@ fn late_ips(pending: Pending, known: Vec<IpAddr>, domain: Arc<str>) -> Late {
         match pending.await {
             Ok(found) => {
                 let mut ips = Vec::new();
-                for ip in found {
+                for &ip in found.iter() {
                     add(&mut ips, &known, ip);
                 }
                 tracing::debug!("{domain} 晚到的结果 {ips:?}");
@@ -1374,7 +1378,7 @@ where
     match first {
         Ok(ips) if !ips.is_empty() => match timeout(wait, &mut other).await {
             Ok(result) => (result, None),
-            Err(_) => (Ok(Vec::new()), Some(other)),
+            Err(_) => (Ok(Arc::from([])), Some(other)),
         },
         _ => (other.await, None),
     }
@@ -1874,7 +1878,7 @@ dns:
     #[tokio::test(start_paused = true)]
     async fn late_family() {
         fn after(ms: u64, ips: &[&str]) -> Pending {
-            let ips: Vec<IpAddr> = ips.iter().map(|ip| ip.parse().unwrap()).collect();
+            let ips: Arc<[IpAddr]> = ips.iter().map(|ip| ip.parse().unwrap()).collect();
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 Ok(ips)
