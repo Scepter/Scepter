@@ -318,17 +318,34 @@ fn build_outbounds(
 }
 
 pub(super) fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
+    // 逐项解构（不用 `..`）：以后加了一项，这里编译不过，要决定它怎么检查。
+    // 结构、默认值和配置的读取（`LimitsInput`）也都逐项写全，加了一项而漏接哪一处都编译不过
+    let LimitsConfig {
+        udp_mappings,
+        udp_flows,
+        udp_timeout,
+        udp_buffer,
+        dns_cache,
+        dns_inflight,
+        tcp_connections,
+        udp_channels,
+        probes,
+        fake_ip,
+        reverse_mapping,
+        quic_window,
+        relay_buffer,
+    } = *limits;
     let counts = [
-        ("udp-mappings", limits.udp_mappings),
-        ("udp-flows", limits.udp_flows),
-        ("udp-buffer", limits.udp_buffer),
-        ("dns-cache", limits.dns_cache),
-        ("dns-inflight", limits.dns_inflight),
-        ("tcp-connections", limits.tcp_connections),
-        ("udp-channels", limits.udp_channels),
-        ("probes", limits.probes),
-        ("fake-ip", limits.fake_ip),
-        ("reverse-mapping", limits.reverse_mapping),
+        ("udp-mappings", udp_mappings),
+        ("udp-flows", udp_flows),
+        ("udp-buffer", udp_buffer),
+        ("dns-cache", dns_cache),
+        ("dns-inflight", dns_inflight),
+        ("tcp-connections", tcp_connections),
+        ("udp-channels", udp_channels),
+        ("probes", probes),
+        ("fake-ip", fake_ip),
+        ("reverse-mapping", reverse_mapping),
     ];
     for (name, n) in counts {
         if n == 0 {
@@ -340,25 +357,25 @@ pub(super) fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
         }
     }
     // fake-ip 的代数数组一开始就按槽数分配（每个 8 字节），太大的话启动时（包括 App 的预检）就要占很多内存
-    if limits.fake_ip > 1 << 20 {
+    if fake_ip > 1 << 20 {
         bail!("limits.fake-ip 最多 1048576");
     }
-    if limits.udp_timeout < Duration::from_secs(2 * 60) {
+    if udp_timeout < Duration::from_secs(2 * 60) {
         bail!("limits.udp-timeout 不能少于 2m（RFC 4787 REQ-5）");
     }
     // 计时器按"现在 + 超时"算，太大会溢出 panic；再长的空闲也没有意义
-    if limits.udp_timeout > Duration::from_secs(24 * 60 * 60) {
+    if udp_timeout > Duration::from_secs(24 * 60 * 60) {
         bail!("limits.udp-timeout 不能超过 24h");
     }
-    if limits.udp_buffer < dial::MAX_PACKET {
+    if udp_buffer < dial::MAX_PACKET {
         bail!("limits.udp-buffer 至少要 64KiB，否则大的 UDP 包永远排不进去");
     }
     // 单个流是它的四分之一，再小一个往返只能传几个包
-    if limits.quic_window < 256 << 10 {
+    if quic_window < 256 << 10 {
         bail!("limits.quic-window 至少要 256KiB");
     }
     // 下限是起步的大小；上限防止写错单位（每条连接两个方向各一个）
-    if !(8 << 10..=1 << 20).contains(&limits.relay_buffer) {
+    if !(8 << 10..=1 << 20).contains(&relay_buffer) {
         bail!("limits.relay-buffer 要在 8KiB 到 1MiB 之间");
     }
     Ok(())
