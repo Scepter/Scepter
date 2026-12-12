@@ -509,18 +509,20 @@ pub fn check_client_subnet(response: &[u8], sent: &[u8]) -> io::Result<()> {
 /// 把我们加的 ECS 从应答里去掉，客户端看到的和它自己问的一样（第 7 节）。`remove_opt`：OPT 也是我们加的，
 /// 整个去掉（客户端没带 OPT 时应答不该有，RFC 6891 7），但带着扩展错误码时留着（不然错误码就丢了）。
 /// 截断的应答不在这里处理（调用方换成本地重建的）。上游没回显 ECS、也不用去 OPT 时原样返回。
-/// 去不掉（签过名、OPT 不是最后一条）时返回 None：原样交出去会把配置的子网告诉客户端。
+/// 回显了 ECS 却去不掉（签过名、OPT 不是最后一条）时返回 None：原样交出去会把配置的子网告诉客户端。
+/// 没回显时只是多一个我们加的 OPT，去不掉就带着它原样返回，不为它丢掉能用的答案。
 pub fn strip_client_subnet(response: Vec<u8>, remove_opt: bool) -> Option<Vec<u8>> {
     let extra = additional(&response).ok()?;
     let Some(opt) = &extra.opt else {
         return Some(response);
     };
     let echoed = options(opt.data).any(|(code, _)| code == OPTION_CLIENT_SUBNET);
-    // 没有要去掉的：上游忽略了 ECS，OPT 也是客户端自己的
-    if !echoed && !remove_opt {
+    let editable = !extra.signed && extra.editable;
+    // 没有子网要藏：上游忽略了 ECS，OPT 是客户端自己的，或者是我们加的但改不了
+    if !echoed && (!remove_opt || !editable) {
         return Some(response);
     }
-    if extra.signed || !extra.editable {
+    if !editable {
         return None;
     }
     if remove_opt && opt.flags >> 24 == 0 {
@@ -2155,6 +2157,12 @@ mod tests {
             strip_client_subnet(ignored.clone(), false).unwrap(),
             ignored
         );
+        // 上游没回显 ECS、OPT 是我们加的但去不掉（不在最后、签过名）：没有子网会泄露，多带着 OPT 交出去，不换成 SERVFAIL
+        assert_eq!(strip_client_subnet(ignored.clone(), true).unwrap(), ignored);
+        let mut signed = with_opt_record(&r, 1232, 0, &[]);
+        signed[11] += 1;
+        signed.extend_from_slice(&[0, 0, 250, 0, 255, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(strip_client_subnet(signed.clone(), true).unwrap(), signed);
     }
 
     #[test]
