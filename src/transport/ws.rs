@@ -971,7 +971,10 @@ where
     }
 }
 
-/// 握手 nonce 和掩码用的系统随机数（RFC 6455 5.3 要求掩码不可预测）。一次取一批，用完再取。
+/// 握手 nonce 和掩码用的随机数（RFC 6455 5.3、10.3 要求掩码不可预测）。一次取一批，用完再取。
+///
+/// 取自 BoringSSL 的 `RAND_bytes`：每个线程一个 CTR-DRBG，用系统熵播种、定期重播，平时不进系统调用。
+/// 直接取系统随机数的话每 8 帧一次 `getentropy`，ws 上行时它占到 CPU 的几个百分点。
 #[derive(Default)]
 struct Random {
     pool: [u8; 32],
@@ -982,8 +985,8 @@ impl Random {
     fn fill(&mut self, out: &mut [u8]) -> io::Result<()> {
         for byte in out {
             if self.used == 0 || self.used == self.pool.len() {
-                getrandom::fill(&mut self.pool)
-                    .map_err(|e| io::Error::other(format!("取不到系统随机数: {e}")))?;
+                boring::rand::rand_bytes(&mut self.pool)
+                    .map_err(|e| io::Error::other(format!("取不到随机数: {e}")))?;
                 self.used = 0;
             }
             *byte = self.pool[self.used];
@@ -1013,6 +1016,18 @@ mod tests {
                 .collect();
             assert_eq!(fast, slow, "长度 {len}");
         }
+    }
+
+    /// 随机数不是常量：连续两批不一样，也不全是 0（随机源坏了最先是这个样子）。跨过一次补池。
+    #[test]
+    fn random_varies() {
+        let mut random = Random::default();
+        let (mut a, mut b) = ([0u8; 24], [0u8; 24]);
+        random.fill(&mut a).unwrap();
+        random.fill(&mut b).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, [0; 24]);
+        assert_ne!(b, [0; 24]);
     }
 
     /// 测试用的服务端：读完请求头，回 101，返回请求头和流。

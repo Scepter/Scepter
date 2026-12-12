@@ -72,7 +72,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolver → Happy Eyeballs，
 | **BoringSSL**（boring / tokio-boring 5.6） | 第一版用的是 rustls + aws-lc-rs；为了 ECH 和 `client-fingerprint` 换成了 BoringSSL（rustls 的 ClientHello 定制不了），理由和实测见 [tls.md](tls.md) 第 1 节 | rustls：做不了指纹 |
 | **webpki-root-certs**（内置 Mozilla 根证书，完整 DER） | 五个平台一样，Android 不用接 JNI；节点和测试站基本都是公共 CA | 系统根：跟随系统信任（企业 CA），要各平台的宿主配合。需要时再加，用户可以先用 `trusted-certificate` |
 | **自己写 WebSocket** | 见 3.2 | tokio-tungstenite：按消息收发，默认每连接预分配 128 KiB 读缓冲（iOS 768 个 UDP 通道就是 96 MiB 的名义容量），还要再包一层才能当流用 |
-| sha2（SHA224）、sha1 + base64（ws 握手）、getrandom（掩码种子） | 都很小 | |
+| sha2（SHA224）、sha1 + base64（ws 握手）；掩码用 BoringSSL 的 `RAND_bytes` | 都很小；BoringSSL 本来就链进来了 | |
 | rcgen（只在测试里） | 测试时现签证书，不用维护过期的固定证书 | |
 
 ---
@@ -113,7 +113,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolver → Happy Eyeballs，
 - 读：二进制帧和它的续帧的载荷按顺序交出，不按消息聚合；读缓冲 1 KiB，只放帧头和控制帧，载荷直接读进调用方的缓冲。分片的顺序要对（孤立的续帧、分片中间开始新消息都是错误），控制帧可以插在分片中间。文本帧、服务器加了掩码的帧、扩展位、长度最高位是 1 的帧都是协议错误。ping 回 pong（只回最新的），收到 close 见 3.1；帧之间底层 EOF 当成 EOF（有的服务器不发 close 直接断），半个帧头、半个控制帧、帧中间、分片消息中间 EOF 都是 `UnexpectedEof`。
 - 写：每次 `poll_write` 编成一个加掩码的二进制帧（最多 16 KiB 载荷），帧进了写缓冲就返回字节数，下一次写之前先发完上一个帧：同一条流继续被驱动时，接受过的字节不会重复编码。之后底层写失败由下一次 write / flush 报告（不在已经接受了数据的那次返回错误，免得调用方重试时发两遍）。连接被取消或者底层出错时，线上可能留下半个帧，这条流就不能再用了。写缓冲发完后缩回 4 KiB。
 - 控制帧（pong、close）编进写缓冲后，发完还要 flush 底层：TLS 这类有缓冲的流不 flush 就不会发出去，对方在等 pong 时会一直等。读的时候也推进它们，应用不写也能发出去。
-- 掩码和握手的 nonce 用系统随机数（RFC 6455 5.3 要求掩码不可预测），一次取 32 字节用完再取，取不到就报错。
+- 掩码和握手的 nonce 用 BoringSSL 的 `RAND_bytes`（RFC 6455 5.3、10.3 要求掩码不可预测）：每个线程一个用系统熵播种、定期重播的 CTR-DRBG，平时不进系统调用（直接取系统随机数时每 8 帧一次 `getentropy`）。一次取 32 字节用完再取，取不到就报错。
 - 读写共用内部状态，一条流只能在一个任务里用（`copy_bidirectional`、UDP 通道的收包任务都是这样），不能拆给两个任务。
 
 比 tungstenite 省的是：不按消息聚合（大消息不会整个放进内存），没有每连接的大块预分配，不用再包一层适配成流。
