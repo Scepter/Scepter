@@ -12,6 +12,7 @@
 //! - 读：二进制帧和它的续帧的载荷按顺序原样交出，不按消息聚合，载荷直接读进调用方的缓冲；
 //!   ping 回 pong（发完还 flush 底层，TLS 这类有缓冲的流不 flush 就不会发出去）；收到 close 回一个 close，
 //!   之后读是 EOF、写报错。帧之间底层 EOF 也当成 EOF（有的服务器不发 close 直接断），帧中间是错误。
+//!   这只管底层交上来的 EOF：底层自己报的错照旧是错，比如 TLS 没收到 close_notify 就断了是 `UnexpectedEof`（tls.rs）。
 //! - 关闭写方向（`poll_shutdown`）就是关掉整个连接：WebSocket 没有半关闭。发 close 帧，之后读是 EOF，
 //!   再关底层的写方向。只关写方向、等下行的话，要等客户端先关的服务（客户端关了、服务器还开着 keep-alive）
 //!   和客户端互相等，这条连接一直占着 TCP 名额。连接 drop 时不发 close 帧，底层直接断开（docs/design/trojan.md 3.1）。
