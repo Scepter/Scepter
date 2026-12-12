@@ -228,11 +228,19 @@ impl Fetcher for Net {
     }
 }
 
-/// 正文要是 UTF-8、能按名单格式整份解析（只检查，不建索引）。
-fn check_body(body: Vec<u8>) -> anyhow::Result<String> {
+/// 下载下来、检查过的正文。
+struct Fetched {
+    text: String,
+    etag: Option<String>,
+    /// 永远不会命中、加载时会跳过的条目数（[`RuleSet::check`]）。
+    skipped: usize,
+}
+
+/// 正文要是 UTF-8、能按名单格式整份解析（只检查，不建索引）。返回正文和跳过的条目数。
+fn check_body(body: Vec<u8>) -> anyhow::Result<(String, usize)> {
     let text = String::from_utf8(body).context("不是 UTF-8")?;
-    RuleSet::check(&text)?;
-    Ok(text)
+    let skipped = RuleSet::check(&text)?;
+    Ok((text, skipped))
 }
 
 /// 缓存目录的跨进程锁文件（docs/design/rule-set.md 7.5）：放在资源目录里（不会被系统清理），没有时放缓存目录里。
@@ -582,12 +590,17 @@ async fn fetch_one(set: &RemoteSet, ctx: &FetchCtx<'_>, conditional: bool) -> It
     // 下载、检查都在锁外
     // 正文从共用的额度里扣了多少：这一份用完（写进缓存或者丢掉）就还
     let mut taken = 0;
-    let downloaded: anyhow::Result<Option<(String, Option<String>)>> = async {
+    let downloaded: anyhow::Result<Option<Fetched>> = async {
         match fetcher.fetch(set, dns, etag.as_deref(), budget).await? {
             Response::NotModified => Ok(None),
             Response::Ok { body, etag } => {
                 taken = body.len();
-                Ok(Some((blocking(move || check_body(body)).await?, etag)))
+                let (text, skipped) = blocking(move || check_body(body)).await?;
+                Ok(Some(Fetched {
+                    text,
+                    etag,
+                    skipped,
+                }))
             }
         }
     }
@@ -625,7 +638,7 @@ async fn merge(
     cache: &Cache,
     lock: &std::path::Path,
     base: Option<String>,
-    downloaded: anyhow::Result<Option<(String, Option<String>)>>,
+    downloaded: anyhow::Result<Option<Fetched>>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> ItemResult {
     let failed = |e: anyhow::Error| ItemResult {
@@ -652,7 +665,7 @@ fn merge_locked(
     tag: &str,
     raw: &str,
     base: Option<String>,
-    downloaded: anyhow::Result<Option<(String, Option<String>)>>,
+    downloaded: anyhow::Result<Option<Fetched>>,
 ) -> anyhow::Result<ItemResult> {
     let result = |ok, changed, error: Option<String>| ItemResult {
         tag: tag.to_string(),
@@ -708,7 +721,11 @@ fn merge_locked(
             }
             result(true, false, None)
         }
-        Ok(Some((text, etag))) => {
+        Ok(Some(Fetched {
+            text,
+            etag,
+            skipped,
+        })) => {
             m.error = None;
             // 同样的内容、正文完整时不重写，丢了就补上
             let written = cache.write_body(tag, raw, text.as_bytes())?;
@@ -733,8 +750,12 @@ fn merge_locked(
                 v.fetched_at = now;
                 stamp(&mut v);
                 m.candidate = Some(v);
+                let note = match skipped {
+                    0 => String::new(),
+                    n => format!("，{n} 个永远不会命中的条目加载时跳过"),
+                };
                 tracing::info!(
-                    "规则集 {tag}：已下载新版本（{} 字节），下次启动生效",
+                    "规则集 {tag}：已下载新版本（{} 字节{note}），下次启动生效",
                     text.len()
                 );
                 true
@@ -1301,6 +1322,19 @@ mod tests {
         assert_eq!(st[0].url, url("a"));
         assert_eq!(st[0].current.as_ref().unwrap().size, LIST.len() as u64);
         assert!(st[0].candidate.is_none() && st[0].error.is_none() && st[0].due.is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 名单里有永远不会命中的条目（`domain` 写成 URL、IP，`ip-cidr` 整个是 IPv4 映射地址）：下载、启动都照常，
+    /// 这些条目跳过，不连累整份名单。
+    #[tokio::test]
+    async fn unmatchable_entries_do_not_reject_the_list() {
+        let (dir, config) = setup("unmatchable", &["a"]);
+        let list = "rule-set-version: 1\nentries:\n  domain: [+.a.test, 'a.test:443', '1.1.1.1']\n  ip-cidr: ['::ffff:0:0/96']\n";
+        let r = update(&config, &Fake::new(vec![("a", ok(list, None))]), false).await;
+        assert!(r.ready && r.items[0].ok && r.items[0].changed, "{r:?}");
+        let tunnel = start(&config).unwrap();
+        assert!(hits(&tunnel, "x.a.test") && !hits(&tunnel, "b.test"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

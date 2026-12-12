@@ -50,7 +50,15 @@ impl DomainMatcher {
     /// 都没问题才去重、建索引，所以报的总是写错的那一项。
     pub fn new(fields: DomainFields) -> anyhow::Result<Self> {
         let mut builder = DomainSetBuilder::default();
-        for pattern in parse_all("domain", fields.domain, DomainPattern::parse)? {
+        // 配置是用户自己写的：永远不会命中的也当写错，报出来（规则集文件里的跳过，见 crate::ruleset）
+        let domains = parse_all("domain", fields.domain, |s| {
+            let pattern = DomainPattern::parse(s)?;
+            match pattern.unmatchable() {
+                Some(why) => bail!("{why}"),
+                None => Ok(pattern),
+            }
+        })?;
+        for pattern in domains {
             builder.pattern(pattern)?;
         }
         for keyword in parse_all("domain-keyword", fields.keyword, parse_keyword)? {
@@ -379,6 +387,8 @@ pub(crate) enum DomainPattern<'a> {
 }
 
 impl<'a> DomainPattern<'a> {
+    /// 检查写法、规范化。写法没错、但永远不会命中的（[`unmatchable`](Self::unmatchable)）不在这里拦：
+    /// 配置里手写的报错，规则集文件里的跳过（docs/design/rule-set.md 3.3），由调用方决定。
     pub(crate) fn parse(s: &'a str) -> anyhow::Result<Self> {
         // 正常的域名里没有这两个字符，多半是想写通配符；真要匹配字面的 `*`（DNS 查询名可以有）用正则
         if s.contains(['*', '?']) {
@@ -391,21 +401,10 @@ impl<'a> DomainPattern<'a> {
             return Ok(DomainPattern::Exact(Cow::Borrowed("")));
         }
         // 先认 `+.` 再去掉末尾的点：否则 `+.` 会变成 `+`
-        let (suffix, rest) = match s.strip_prefix("+.") {
-            Some(rest) => (true, rest),
-            None => (false, s),
+        let (suffix, name) = match s.strip_prefix("+.") {
+            Some(rest) => (true, normalized(rest)),
+            None => (false, normalized(s)),
         };
-        // 主机名里只有这几种 ASCII 字符。别的多半是把 URL、`host:port` 抄了进来：路由、DNS 看到的都是
-        // 规范化的主机名，这样的规则永远不会命中。非 ASCII 的不拦：socks 客户端可以直接发 UTF-8 主机名
-        if let Some(c) = rest
-            .chars()
-            .find(|&c| c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
-        {
-            bail!(
-                "不能有 {c:?}：domain 只写主机名，不带协议、端口、路径（端口写在 port 里，IP 和网段写在 ip-cidr 里）"
-            );
-        }
-        let name = normalized(rest);
         if name.is_empty() {
             bail!(if suffix {
                 "+. 后面要有域名"
@@ -416,15 +415,48 @@ impl<'a> DomainPattern<'a> {
         if name.starts_with('.') || name.contains("..") {
             bail!("有空的标签（开头的点或连续的点）");
         }
-        // 目标是 IP 的连接按 IP 路由（写成域名的 IP 也换成了 IP），不会拿它当域名来比
-        if name.parse::<std::net::IpAddr>().is_ok() {
-            bail!("这是 IP 地址：写在 ip-cidr 里（单个地址写 /32）");
-        }
         Ok(if suffix {
             DomainPattern::Suffix(name)
         } else {
             DomainPattern::Exact(name)
         })
+    }
+
+    /// 写法没错、但永远不会命中的名字，说明为什么：路由、DNS 拿来比的都是规范化的主机名，目标是 IP 的按 IP 路由。
+    pub(crate) fn unmatchable(&self) -> Option<Unmatchable> {
+        let (DomainPattern::Exact(name) | DomainPattern::Suffix(name)) = self;
+        // 主机名里只有这几种 ASCII 字符，别的多半是把 URL、`host:port` 抄了进来。
+        // 非 ASCII 的不算：socks 客户端可以直接发 UTF-8 主机名
+        if let Some(b) = name.bytes().find(|&b| {
+            b.is_ascii() && !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        }) {
+            return Some(Unmatchable::Char(char::from(b)));
+        }
+        // 写成域名的 IP 在路由前就换成了 IP，不会拿它当域名来比
+        name.parse::<std::net::IpAddr>()
+            .is_ok()
+            .then_some(Unmatchable::Ip)
+    }
+}
+
+/// 永远不会命中的 `domain`（[`DomainPattern::unmatchable`]）。显示出来是报错时的说明。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unmatchable {
+    /// 有主机名里没有的 ASCII 字符。
+    Char(char),
+    /// 整个是 IP 地址。
+    Ip,
+}
+
+impl std::fmt::Display for Unmatchable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unmatchable::Char(c) => write!(
+                f,
+                "不能有 {c:?}：domain 只写主机名，不带协议、端口、路径（端口写在 port 里，IP 和网段写在 ip-cidr 里）"
+            ),
+            Unmatchable::Ip => f.write_str("这是 IP 地址：写在 ip-cidr 里（单个地址写 /32）"),
+        }
     }
 }
 
@@ -531,34 +563,18 @@ fn build_regexes(items: &[String]) -> anyhow::Result<Option<RegexSet>> {
 }
 
 /// 检查一个正则（长度、语法、编译上限），返回只有它一项的一组。规则集也用它逐行检查。
-/// 超出资源上限（太长、编译后太大）时错误是 [`RegexLimit`]，规则集据此整份报错，而不是当成写错的跳过。
 pub(crate) fn check_regex(s: &str) -> anyhow::Result<RegexSet> {
     if s.len() > REGEX_SOURCE_LIMIT {
-        return Err(RegexLimit(format!("正则太长：最多 {REGEX_SOURCE_LIMIT} 字节")).into());
+        bail!("正则太长：最多 {REGEX_SOURCE_LIMIT} 字节");
     }
     regex_set(&[s]).map_err(|e| match e {
-        regex::Error::CompiledTooBig(limit) => {
-            RegexLimit(format!("正则写法不对: 编译后超出上限 {limit} 字节")).into()
-        }
         // 嵌套超限只能从语法错误的说明里认出来（regex 没有单独的错误种类）
         regex::Error::Syntax(msg) if msg.contains("maximum number of nested") => {
-            RegexLimit(format!("正则写法不对: 嵌套超过 {REGEX_NEST_LIMIT} 层")).into()
+            anyhow::anyhow!("正则写法不对: 嵌套超过 {REGEX_NEST_LIMIT} 层")
         }
         e => regex_error(s, e),
     })
 }
-
-/// 一个正则超出资源上限。
-#[derive(Debug)]
-pub(crate) struct RegexLimit(String);
-
-impl std::fmt::Display for RegexLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for RegexLimit {}
 
 /// 语法错误的说明里带着整个模式和指向出错位置的 `^`。模式太长时只留最后的原因（`error: …` 那一行），
 /// 原文的开头已经在外层的上下文里了（[`preview`]）。
@@ -927,9 +943,9 @@ mod tests {
         error(&[], &[], &[], &[r"\p{Han}"]);
         error(&[], &[], &[], &["a(?=b)"]);
         // 原文很短、展开很大
-        assert!(error(&[], &[], &[], &["(a{100}){100}"]).contains("正则写法不对"));
+        assert!(error(&[], &[], &[], &["(a{100}){100}"]).contains("正则写法不对: 编译后超出上限"));
         assert!(error(&[], &[], &[], &[&"a".repeat(REGEX_SOURCE_LIMIT + 1)]).contains("太长"));
         let deep = format!("{}a{}", "(".repeat(100), ")".repeat(100));
-        error(&[], &[], &[], &[&deep]);
+        assert!(error(&[], &[], &[], &[&deep]).contains("正则写法不对: 嵌套超过 64 层"));
     }
 }
