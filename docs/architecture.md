@@ -229,9 +229,9 @@ ping 走路由规则已经实现（[design/icmp.md](design/icmp.md)，`tunnel/ec
 
 | 问题 | 设计 |
 |---|---|
-| 首包判决 | TUN 的包级 flow（Echo、以后直通 endpoint 的 TCP/UDP）在首包上路由一次、`pick` 一次，结果归 flow 所有；缺 DNS 时扣住首包异步续判，不回落 |
+| 首包判决 | TUN 的包级 flow（Echo、直通 endpoint 的 TCP，以后还有直通的 UDP）在首包上路由一次、`pick` 一次，结果归 flow 所有；缺 DNS 时扣住首包异步续判，不回落 |
 | endpoint 是什么 | 一个运行时，出站侧是普通节点（`Outbound::Node`），开放对端主动访问后同一个 tag 也是入站来源 |
-| TUN → endpoint | 包级直通，不经过用户态 TCP 栈（iOS 主路径）；用户态栈给 socks / direct 入站的 TCP 和 UDP、DNS detour、健康检查、必须先读字节流的 TUN TCP 用 |
+| TUN → endpoint | TUN 的 TCP 包级直通，不经过用户态 TCP 栈（iOS 主路径）。UDP（TUN 的也是）经 UDP 映射进端点的 UDP 通道，Echo 经端点的 ping 后端，都不用用户态栈；TUN 的 UDP 包级直通还没做。用户态 TCP 栈只给 socks / direct 入站的 TCP、经它的 TCP DNS、健康检查和必须先读字节流的 TUN TCP 用 |
 | 对端主动访问 | `accept` 在路由之前，出站模式不能扩大它 |
 
 ## 6. 已知的简化

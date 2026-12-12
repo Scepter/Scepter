@@ -10,7 +10,7 @@
 //! - 端点要一开始就运行（不等出站用到）：换网后运行被丢掉，这里隔一会儿重新准备。
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use etherparse::{Icmpv4Type, Icmpv6Type, NetSlice, PacketBuilder, SlicedPacket, TransportSlice};
@@ -40,7 +40,7 @@ pub async fn serve(wg: Arc<WireGuard>, tunnel: Arc<Tunnel>) -> anyhow::Result<()
     let mut state = State {
         handshakes: Default::default(),
         tasks: Default::default(),
-        stack: None,
+        stack: Weak::new(),
         epoch: 0,
         done: done_tx,
     };
@@ -90,8 +90,9 @@ struct State {
     handshakes: std::collections::HashSet<Key>,
     /// 连接的任务（握手、路由、转发）。
     tasks: tokio::task::JoinSet<()>,
-    /// 上一次用的协议栈：换网后是新的，握手表作废。
-    stack: Option<Arc<super::wgstack::Stack>>,
+    /// 上一次用的协议栈：换网后是新的，握手表作废。只拿弱引用、只用来比是不是同一个：
+    /// 拿着它的话，换网后旧栈（连同它的缓冲）要等对端下一个 TCP 包来了才放。
+    stack: Weak<super::wgstack::Stack>,
     /// 换了几次栈：握手结束的通知带着它，旧栈的通知不动新表。
     epoch: u64,
     /// 握手结束（连上、失败、任务被取消或者 panic）的通知。
@@ -185,9 +186,10 @@ fn handle(
                 return;
             }
             let Ok(stack) = wg.stack() else { return };
-            if !state.stack.as_ref().is_some_and(|s| Arc::ptr_eq(s, &stack)) {
+            // 弱引用留着那块分配：旧栈释放了，新栈也不会分到同一个地址
+            if !std::ptr::eq(state.stack.as_ptr(), Arc::as_ptr(&stack)) {
                 state.handshakes.clear();
-                state.stack = Some(stack.clone());
+                state.stack = Arc::downgrade(&stack);
                 state.epoch += 1;
             }
             let key = (SocketAddr::new(src, tcp.source_port()), port);

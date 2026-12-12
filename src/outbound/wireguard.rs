@@ -523,7 +523,8 @@ impl WireGuard {
 
     /// 用户态 TCP 在关的连接（已经 drop、还在等对端关完）最多几条：`limits.tcp-connections` 的四分之一，
     /// 至少 [`MIN_TCP_CLOSING`]（桌面 256，受限环境 48）。它们不再占 TCP 名额，但还占着收发缓冲，
-    /// 要另有硬上限，满了最早的那条直接删掉。
+    /// 要另有硬上限，满了最早的那条直接删掉。每个用户态栈（每次运行一个）各算一份，几个端点不共用
+    /// （docs/design/endpoint.md 第 5 节的「最坏内存」）。
     pub fn tcp_closing(&self) -> usize {
         self.tcp_closing
     }
@@ -2365,6 +2366,64 @@ route: {{ final: direct }}",
                 .is_err(),
             "不在准入里的端口没有回应"
         );
+        serving.abort();
+        for task in wg.shutdown() {
+            let _ = task.await;
+        }
+    }
+
+    /// 对端主动连过 TCP 之后换网：旧的协议栈（连同它的缓冲）随旧运行释放，接受任务不拿着它等对端下一个 TCP 包。
+    #[tokio::test]
+    async fn accept_releases_stopped_stack() {
+        let port = {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: direct, type: direct }}]
+endpoints:
+  - tag: wg
+    type: wireguard
+    address: [10.77.0.2/32]
+    private-key: '{}'
+    listen-port: {port}
+    peers:
+      - public-key: '{}'
+        allowed-ips: [10.77.0.9/32]
+    accept:
+      - {{ network: tcp, port: 8443 }}
+route: {{ final: direct }}",
+            fake::private_b64(fake::OURS),
+            fake::public_b64(fake::THEIRS)
+        );
+        let config = Config::parse(&text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let wg = tunnel.endpoints().pop().unwrap();
+        let serving = tokio::spawn(super::super::wgaccept::serve(wg.clone(), tunnel.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut peer = fake::Peer::new().await;
+        peer.connect_to(SocketAddr::from(([127, 0, 0, 1], port)));
+        let mut syn = Vec::new();
+        PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+            .tcp(40000, 8443, 1000, 65535)
+            .syn()
+            .write(&mut syn, &[])
+            .unwrap();
+        peer.send(&syn).await;
+        tokio::time::timeout(Duration::from_secs(5), peer.recv())
+            .await
+            .expect("SYN-ACK");
+        let stack = Arc::downgrade(&wg.stack().unwrap());
+        wg.reset();
+        let released = tokio::time::timeout(Duration::from_secs(2), async {
+            while stack.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(released.is_ok(), "换网后旧的协议栈没有释放");
         serving.abort();
         for task in wg.shutdown() {
             let _ = task.await;
