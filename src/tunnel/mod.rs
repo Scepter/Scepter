@@ -244,15 +244,12 @@ impl Tunnel {
         limits: &LimitsConfig,
         buffer: UdpBuffer,
     ) -> Self {
+        // DNS 经 detour 用报文通道问上游时，发的包也用 udp-buffer 的预算（docs/design/dns-detour.md 第 5 节）
+        dns.bind_budget(buffer.budget());
         let UdpBuffer {
             semaphore: udp_buffer,
             rejects,
         } = buffer;
-        // DNS 经 detour 用报文通道问上游时，发的包也用 udp-buffer 的预算（docs/design/dns-detour.md 第 5 节）
-        dns.bind_budget(Budget::new(udp_buffer.clone(), {
-            let rejects = rejects.clone();
-            move || rejects.note(Reject::UdpBuffer)
-        }));
         Tunnel {
             router,
             dns,
