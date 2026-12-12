@@ -76,7 +76,7 @@ route:
 |---|---|
 | `Control` | `mode() -> ModeInfo { mode, global, direct }`（后两个是正在运行的内核里目标出站的 tag），`set_mode(Mode)` |
 | 离线预览 | `Config::preview_mode(saved) -> ModeInfo`，和启动用同一份解析代码（`route.global` / `direct` 的默认值、校验） |
-| FFI | `scepter_start` 加一个 `mode` 参数（NULL = 用配置的；保存的值认不出来时警告后用配置的）；`scepter_mode`；`scepter_set_mode`（值不对报错）；`scepter_config_mode(config, mode)` 离线预览 |
+| FFI | `scepter_prepare` 带 `mode` 参数（NULL = 用配置的；保存的值认不出来时警告后用配置的）；`scepter_mode`；`scepter_set_mode`（值不对报错）；`scepter_config_mode(config, mode)` 离线预览 |
 | IPC | 版本 3。`GroupsSnapshot` 带上 `mode`（同一次运行、同一个 revision 里一起取）；新命令 `setMode(mode)`，有副作用要带 run，回复沿用 `.selected(snapshot, saveError)` |
 | App | 首页「出站模式」三张卡片（规则 / 全局 / 直连），全局、直连在下面写实际目标。不依赖分组：没有分组、只有节点的配置也能切换。在线经 NE 切换，离线写 `mode.json`，和分组的预选走同一个提交队列、同样的校验（点击时的配置摘要）和失败处理；模式保存失败的记录不分配置：启动时不管现在是哪份配置都拦一次；之后任何一次保存成功都清掉它（在线保存成功只清点击之前那段离线里记下的，回复晚到、界面已经回到离线时也清）。在线切换先等点击之前受理的离线预选写完，迟到的离线写入不会盖掉在线保存的。在线切换生效但没能保存时，显示本轮已切换、下次启动会回到旧的模式 |
 | NE 启动 | 配置、分组选择、模式在同一次持锁里读出来（`StartInputs`），第一条连接就是保存的模式 |

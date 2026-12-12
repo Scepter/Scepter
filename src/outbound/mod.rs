@@ -59,13 +59,7 @@ impl Outbound {
     /// 配置里的 `type`。
     pub fn kind(&self) -> &'static str {
         match self {
-            Outbound::Node(node) => match node.kind {
-                Kind::Direct(_) => "direct",
-                Kind::Socks(_) => "socks",
-                Kind::Trojan(_) => "trojan",
-                Kind::Hysteria2(_) => "hysteria2",
-                Kind::WireGuard(_) => "wireguard",
-            },
+            Outbound::Node(node) => node.type_name,
             Outbound::Group(group) => group.kind(),
         }
     }
@@ -154,6 +148,8 @@ impl WeakOutbound {
 /// 真正拨号的出站。
 pub struct Node {
     pub tag: String,
+    /// 配置里的 `type`。
+    type_name: &'static str,
     kind: Kind,
     /// 配置里的 `detour`：经过哪个出站连到自己的服务器（docs/design/layers.md）。
     detour: Option<String>,
@@ -239,7 +235,7 @@ impl Node {
                 &c.detour,
             ),
         };
-        Self::with(config.tag(), kind, detour)
+        Self::with(config.tag(), config.kind(), kind, detour)
     }
 
     /// 端点的出站侧。
@@ -255,16 +251,18 @@ impl Node {
                 &c.detour,
             ),
         };
-        Self::with(config.tag(), kind, detour)
+        Self::with(config.tag(), config.kind(), kind, detour)
     }
 
     fn with(
         tag: &str,
+        type_name: &'static str,
         kind: anyhow::Result<Kind>,
         detour: &Option<String>,
     ) -> anyhow::Result<Self> {
         Ok(Node {
             tag: tag.to_string(),
+            type_name,
             kind: kind.with_context(|| format!("{tag} 配置错误"))?,
             detour: detour.clone(),
             detour_target: OnceLock::new(),

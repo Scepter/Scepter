@@ -1041,11 +1041,11 @@ mod tests {
         assert!(err("{}").contains("一个条目都没有"));
         let long = format!("{{ domain-keyword: {} }}", "k".repeat(LINE_LIMIT + 1));
         assert!(err(&long).contains("domain-keyword 第 1 项"));
-        // 不认识的字段、写成字符串（以前的名单原文）：配置解析时报错
+        // 不认识的字段、不是映射：配置解析时报错
         assert!(serde_yaml_ng::from_str::<RuleSetEntries>("{ port: 443 }").is_err());
         let c = serde_yaml_ng::from_str::<RuleSetConfig>("{ tag: a, inline: 'DOMAIN,a.com' }");
         let e = c.err().unwrap().to_string();
-        assert!(e.contains("inline 要写成映射"), "{e}");
+        assert!(e.contains("要写成映射"), "{e}");
     }
 
     /// 写法和 `match` 一样：精确、后缀、根、末尾的点、大小写。

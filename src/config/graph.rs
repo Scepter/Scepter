@@ -225,11 +225,16 @@ fn cycle(stack: &[Frame], edge: Edge, next: Vertex) -> anyhow::Error {
     )
 }
 
-/// 一个出站能向上转发什么：`any` 是至少一条可能的路径能，`all` 是每条都能（分组的成员不同、detour 是分组时不一样）。
+/// 一个出站能向上转发什么。分组的成员不同、detour 是分组时，不同的路径能力不同：每样都分别记
+/// `any`（至少一条路径能）和 `all`（每条都能）。
 #[derive(Clone, Copy)]
 struct Avail {
+    /// 转发 TCP（向下一层提供流）。
     tcp: Reach,
+    /// 转发 UDP（提供报文）。
     udp: Reach,
+    /// 同一条路径两样都能：要两样的（socks 的 UDP）要看它，不能拿两条不同路径各满足一样凑数。
+    both: Reach,
 }
 
 #[derive(Clone, Copy)]
@@ -247,22 +252,48 @@ impl Reach {
         any: false,
         all: false,
     };
+
+    /// 分组：成员的能力合起来。
+    fn merge(&mut self, member: Reach) {
+        self.any |= member.any;
+        self.all &= member.all;
+    }
 }
 
 /// 本机 socket：流和报文都有。
 const LOCAL: Avail = Avail {
     tcp: Reach::YES,
     udp: Reach::YES,
+    both: Reach::YES,
 };
 
-/// 下一跳 `below` 满足 `needs` 的程度。两样都要时按每样各自的 any 算：可能放过实际上没有一条路径同时满足的情况，
-/// 不会误报。
+/// 下一跳 `below` 满足 `needs` 的程度。
 fn meets(needs: Lower, below: Avail) -> Reach {
-    let pick = |need: bool, r: Reach| if need { r } else { Reach::YES };
-    let (s, p) = (pick(needs.stream, below.tcp), pick(needs.packet, below.udp));
-    Reach {
-        any: s.any && p.any,
-        all: s.all && p.all,
+    match (needs.stream, needs.packet) {
+        (true, true) => below.both,
+        (true, false) => below.tcp,
+        (false, true) => below.udp,
+        (false, false) => Reach::YES,
+    }
+}
+
+/// 每个出站能向上转发什么（[`check_carriage`] 算出来的），检查路由规则时再用。
+pub(super) struct Carried(HashMap<String, Avail>);
+
+impl Carried {
+    /// 显式只匹配 UDP 的路由规则，交给的出站要能转发 UDP：一定不能的报错，部分路径不能的记警告。
+    /// 没限定网络的规则（包括 `final`）不查：TCP 照样能走。
+    pub(super) fn check_udp_target(&self, rule: &str, outbound: &str) -> anyhow::Result<()> {
+        let udp = self.0[outbound].udp;
+        if !udp.any {
+            bail!("{rule}只匹配 UDP，交给的 `{outbound}` 不能转发 UDP");
+        }
+        if !udp.all {
+            tracing::warn!(
+                "{rule}只匹配 UDP，交给的 `{outbound}` 有些路径不能转发 UDP，选到它们时 UDP 不通"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -275,7 +306,7 @@ pub(super) fn check_carriage(
     dns: &Dns,
     outbounds: &HashMap<String, Outbound>,
     order: &[&str],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Carried> {
     let mut memo = HashMap::new();
     for tag in order {
         avail(tag, outbounds, &mut memo)?;
@@ -296,7 +327,7 @@ pub(super) fn check_carriage(
             );
         }
     }
-    Ok(())
+    Ok(Carried(memo))
 }
 
 /// 出站 `tag` 能提供什么，算过的记在 `memo` 里。没有环（先查过），递归深度受 detour、分组的层数限制。
@@ -310,22 +341,20 @@ fn avail(
     }
     let a = match &outbounds[tag] {
         Outbound::Group(group) => {
+            let none = Reach {
+                any: false,
+                all: true,
+            };
             let mut a = Avail {
-                tcp: Reach {
-                    any: false,
-                    all: true,
-                },
-                udp: Reach {
-                    any: false,
-                    all: true,
-                },
+                tcp: none,
+                udp: none,
+                both: none,
             };
             for m in group.members() {
                 let m = avail(m.tag(), outbounds, memo)?;
-                for (acc, r) in [(&mut a.tcp, m.tcp), (&mut a.udp, m.udp)] {
-                    acc.any |= r.any;
-                    acc.all &= r.all;
-                }
+                a.tcp.merge(m.tcp);
+                a.udp.merge(m.udp);
+                a.both.merge(m.both);
             }
             a
         }
@@ -349,8 +378,8 @@ fn avail(
                     describe(carriage.tcp)
                 );
             }
-            let udp = match carriage.udp {
-                None => Reach::NO,
+            let (udp, both) = match carriage.udp {
+                None => (Reach::NO, Reach::NO),
                 Some(needs) => {
                     let udp = meets(needs, below);
                     if !udp.all {
@@ -360,10 +389,15 @@ fn avail(
                             if udp.any { "有些" } else { "所有" }
                         );
                     }
-                    udp
+                    // 同一条路径上两样都能：TCP 和 UDP 的要求合起来
+                    let all = Lower {
+                        stream: carriage.tcp.stream || needs.stream,
+                        packet: carriage.tcp.packet || needs.packet,
+                    };
+                    (udp, meets(all, below))
                 }
             };
-            Avail { tcp, udp }
+            Avail { tcp, udp, both }
         }
     };
     memo.insert(tag.to_owned(), a);
@@ -384,6 +418,10 @@ mod tests {
 
     /// `nodes` 是 outbounds 里的几项（每项一行，缩进两格），`servers` 是 dns.servers 里另加的几项。
     fn check(servers: &str, nodes: &str, groups: &str) -> anyhow::Result<()> {
+        check_with(servers, nodes, groups, "[]")
+    }
+
+    fn check_with(servers: &str, nodes: &str, groups: &str, rules: &str) -> anyhow::Result<()> {
         let text = format!(
             "dns:
   servers:
@@ -395,7 +433,7 @@ outbounds:
   - {{ tag: direct, type: direct }}
 {nodes}
 groups: [{groups}]
-route: {{ final: direct }}"
+route: {{ rules: {rules}, final: direct }}"
         );
         build(&Config::parse(&text)?, &Default::default()).map(drop)
     }
@@ -450,6 +488,26 @@ route: {{ final: direct }}"
             "    - { tag: u, address: 'tcp://8.8.8.8', detour: t }",
             NO_UDP,
             "",
+        )
+        .unwrap();
+    }
+
+    /// 只匹配 UDP 的路由规则交给一定不能转发 UDP 的出站：报错。没限定网络的照常。
+    #[test]
+    fn udp_rule_target() {
+        let rule = |network: &str| {
+            format!(
+                "[{{ match: {{ network: {network} }}, action: {{ type: route, outbound: t }} }}]"
+            )
+        };
+        let e = check_with("", NO_UDP, "", &rule("udp")).unwrap_err();
+        assert!(format!("{e:#}").contains("不能转发 UDP"), "{e:#}");
+        check_with("", NO_UDP, "", &rule("[tcp, udp]")).unwrap();
+        check_with(
+            "",
+            NO_UDP,
+            "",
+            "[{ match: {}, action: { type: route, outbound: t } }]",
         )
         .unwrap();
     }

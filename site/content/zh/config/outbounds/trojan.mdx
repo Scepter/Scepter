@@ -169,4 +169,4 @@ UDP 数据包封装在 Trojan 连接中发往服务器。
 | `tls: { server-name: hk.example.com }` | `写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密` |
 | `tls: { enabled: false, server-name: hk.example.com }` | `tls.enabled 是 false，不能再写别的 TLS 设置` |
 | `transport: { type: ws }` 且 `tls.alpn: h2` | ``alpn 里的 `h2` 用不了：WebSocket 现在只能跑在 http/1.1 上（HTTP/2 上的 WebSocket 暂不支持）`` |
-| `tls: null` | `要写成映射（{ 字段: 值 }）` |
+| `tls: null` | `不能写成 null，不要这一项就别写` |

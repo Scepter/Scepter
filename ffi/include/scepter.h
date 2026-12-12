@@ -74,9 +74,12 @@ typedef struct scepter_prepared scepter_prepared;
 // 不会让准备失败。只应当保存用户自己切换过的分组，见 scepter_select。
 // `mode` 是上次保存的出站模式（rule、global、direct），可以是 NULL（用配置的 route.default-mode）；
 // 认不出来时记一条警告，用配置的。只应当保存用户自己切换过的模式，见 scepter_set_mode。
+// `cancel` 可以是 NULL：这一轮启动被停止时触发它，等缓存目录的锁的准备拿到锁后不再换上或丢掉名单，返回错误"已取消"
+// （已经提交的不回滚）。调用期间不能释放它。
 // 要整份检查几次（每次几十毫秒），在 GCD 的后台队列上调用。不需要在 scepter_start 的线程上调用。
 scepter_prepared *scepter_prepare(const char *config, const char *resource_dir, const char *cache_dir,
-                                  const char *selections, const char *mode, char **err);
+                                  const char *selections, const char *mode, const scepter_cancel *cancel,
+                                  char **err);
 
 // 准备好的实例的网卡设置（JSON），启动前后都能读，可以读多次。用 scepter_string_free 释放；`prepared` 是 NULL 时返回 NULL。
 // {"ipv4":{"address":"172.19.0.1","prefix":30,
@@ -116,7 +119,7 @@ char *scepter_update_resources(const char *config, const char *resource_dir, con
                                const char *selections, const char *tags, int32_t all,
                                const scepter_cancel *cancel, char **err);
 
-// 一次更新的取消句柄，见 scepter_update_resources。触发后尽快返回（已经下完的照样保留），
+// 取消句柄，见 scepter_update_resources、scepter_prepare。触发后尽快返回（已经下完的照样保留），
 // 触发在调用之前也算数。用 scepter_cancel_free 释放（不能还有调用在用它）。
 // scepter_cancel_fire 可以在任何线程上调用，可以重复调用。
 scepter_cancel *scepter_cancel_new(void);
@@ -131,7 +134,7 @@ void scepter_cancel_free(scepter_cancel *cancel);
 // [{"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],
 //   "selected":"auto"},
 //  {"tag":"auto","type":"url-test","members":[{"tag":"hk","type":"trojan"}],"selected":null}]
-// members 是直接成员，按配置顺序（去掉重复），type 是成员在配置里的 type；selected 是启动时选中的直接成员，只有 selector 有：
+// members 是直接成员，按配置顺序（成员不能重复），type 是成员在配置里的 type；selected 是启动时选中的直接成员，只有 selector 有：
 // 按保存的 → default → 第一个。url-test、fallback、load-balance 是 null：还没有测试结果，不算选择。
 // 配置里写了 ui 的分组多一个 "ui"，没写的字段是默认值，比如 "ui":{"hidden":true}；没写 ui 就没有这一项，成员不带 ui。
 // 隐藏的分组照样在数组里，界面自己决定列不列（docs/design/groups.md 2.1）。和 scepter_groups 相同。
@@ -182,7 +185,7 @@ char *scepter_groups(const scepter_instance *instance, char **err);
 
 // 把 selector 分组 `group` 切换到它的直接成员 `member`。成功返回 0，失败返回 -1，错误写进 *err。
 // 之后的连接用新选择，已有的连接不受影响。内核不保存选择：成功后由 App 记下 {group: member}，
-// 下次传给 scepter_start。
+// 下次传给 scepter_prepare。
 int32_t scepter_select(const scepter_instance *instance, const char *group, const char *member,
                        char **err);
 
@@ -191,7 +194,7 @@ char *scepter_mode(const scepter_instance *instance, char **err);
 
 // 切换出站模式：`mode` 是 rule、global 或 direct。成功返回 0，失败（认不出来）返回 -1，错误写进 *err。
 // 之后路由的连接用新模式；已有的连接不关（要马上生效就 scepter_close_all_connections），DNS 缓存不清。
-// 内核不保存模式：成功后由 App 记下来，下次传给 scepter_start。
+// 内核不保存模式：成功后由 App 记下来，下次传给 scepter_prepare。
 int32_t scepter_set_mode(const scepter_instance *instance, const char *mode, char **err);
 
 // 测速完成的通知。`ok` 为 1：这一轮测完、选择已经按新结果算过，之后用 scepter_groups 读结果；为 0：中断（内核停了）。

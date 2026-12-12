@@ -90,13 +90,13 @@ pub(crate) fn build_with(
     let checker = Arc::new(Checker::default());
     let buffer = UdpBuffer::new(&config.limits);
     let budget = buffer.budget();
+    let index = plan::index(config)?;
     let (outbounds, groups) = build_outbounds(
         config,
+        plan::plan(&index, selections)?,
         &dns,
         dialer,
-        &config.limits,
         &budget,
-        selections,
         &checker,
     )?;
     let endpoints: Vec<Arc<crate::outbound::WireGuard>> = outbounds
@@ -145,7 +145,7 @@ pub(crate) fn build_with(
     // DNS 服务器和节点的 detour 指向出站：出站建好以后再绑上，并检查 DNS 和出站之间的拨号依赖有没有环
     graph::check_cycles(&dns, &outbounds, &order)?;
     let mut detours = dns.bind(&outbounds)?;
-    graph::check_carriage(&dns, &outbounds, &order)?;
+    let carried = graph::check_carriage(&dns, &outbounds, &order)?;
     // 节点只弱引用 detour，被引用的出站由实例强持有（只被 detour 引用的节点也要活着）
     for o in outbounds.values() {
         if let Outbound::Node(node) = o
@@ -189,9 +189,16 @@ pub(crate) fn build_with(
         let rule = build_rule(c, i + 1, &outbound, &check_inbound, &rule_sets)
             .with_context(|| format!("第 {} 条路由规则", i + 1))?;
         rules.push(rule);
+        let network = &c.matcher.network;
+        if let ActionConfig::Route { outbound, .. } = &c.action
+            && !network.is_empty()
+            && network.iter().all(|&n| n == Network::Udp)
+        {
+            carried.check_udp_target(&format!("第 {} 条路由规则", i + 1), outbound)?;
+        }
     }
     let final_outbound = outbound(&config.route.final_outbound).context("route.final")?;
-    let targets = plan::mode_targets(config)?;
+    let targets = plan::mode_targets(&index)?;
     let direct = match targets.direct {
         Some(tag) => outbound(tag)?,
         None => {
@@ -264,18 +271,15 @@ type Outbounds = (HashMap<String, Outbound>, Groups);
 /// 这里只把成员 tag 换成对象。
 fn build_outbounds(
     config: &Config,
+    plan: plan::Plan<'_>,
     dns: &Arc<Dns>,
     dialer: &Dialer,
-    limits: &crate::config::LimitsConfig,
     budget: &Budget,
-    selections: &Selections,
     checker: &Arc<Checker>,
 ) -> anyhow::Result<Outbounds> {
-    let plan = plan::plan(config, selections)?;
-
     let mut built = HashMap::new();
     for c in &config.outbounds {
-        let node = Node::new(c, dns, dialer, limits, budget)?;
+        let node = Node::new(c, dns, dialer, &config.limits, budget)?;
         built.insert(c.tag().to_string(), Outbound::Node(Arc::new(node)));
     }
     for c in &config.endpoints {

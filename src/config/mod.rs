@@ -8,7 +8,7 @@ mod plan;
 mod secret;
 
 pub use plan::{GroupPreview, MemberPreview};
-pub use secret::{Secret, Url};
+pub use secret::{Secret, Url, mask_url};
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -111,8 +111,75 @@ impl Config {
     /// 从文本解析，没写的项用 `defaults`：`limits` 按项补，每个 tun 入站没写 `mtu` 时用 `defaults.tun_mtu`。
     /// 写了的照旧按写的（包括写成和桌面默认值一样的）。
     pub fn parse_with(text: &str, defaults: &Defaults) -> anyhow::Result<Self> {
+        Strict::check(text).context("配置格式错误")?;
         let input: ConfigInput = serde_yaml_ng::from_str(text).context("配置格式错误")?;
         Ok(input.resolve(defaults))
+    }
+}
+
+/// 解析前先整份过一遍，查两件和字段无关的事，错误带行列号：
+/// - 不能有 `null`（`~`、空着）：写了却没生效比报错更难发现（比如 `detour: null` 悄悄变成本机直连），
+///   必填的字符串还会被读成字面的 `"null"`。不要这一项就别写，要全匹配写 `match: {}`。
+/// - 列表里不能直接套列表：配置里没有这种字段，而 serde 在带 `type` 标签的项里按字段顺序也接受序列
+///   （`accept: [[]]` 会被读成什么都不限的准入）。
+struct Strict {
+    in_list: bool,
+}
+
+impl Strict {
+    fn check(text: &str) -> Result<(), serde_yaml_ng::Error> {
+        serde::de::DeserializeSeed::deserialize(
+            Strict { in_list: false },
+            serde_yaml_ng::Deserializer::from_str(text),
+        )
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for Strict {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Strict {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("值、列表或映射")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Err(E::custom("不能写成 null，不要这一项就别写"))
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
+        self.visit_unit()
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        if self.in_list {
+            return Err(A::Error::custom("列表里不能直接套列表"));
+        }
+        while seq.next_element_seed(Strict { in_list: true })?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key_seed(Strict { in_list: false })?.is_some() {
+            map.next_value_seed(Strict { in_list: false })?;
+        }
+        Ok(())
     }
 }
 
@@ -189,7 +256,7 @@ impl Config {
         &self,
         selections: &crate::Selections,
     ) -> anyhow::Result<Vec<GroupPreview>> {
-        let plan = plan::plan(self, selections)?;
+        let plan = plan::plan(&plan::index(self)?, selections)?;
         let kinds = self.targets().map(|c| (c.tag(), c.kind())).collect();
         Ok(plan
             .listing
@@ -201,7 +268,7 @@ impl Config {
     /// 启动时的出站模式和它的两个目标，给 App 在隧道没运行时显示、预选（docs/design/mode.md 第 6 节）。
     /// 目标的默认值和检查与启动时是同一份代码。`saved` 是宿主保存的模式，和启动时传入的一样。
     pub fn preview_mode(&self, saved: Option<Mode>) -> anyhow::Result<ModeInfo> {
-        let targets = plan::mode_targets(self)?;
+        let targets = plan::mode_targets(&plan::index(self)?)?;
         Ok(ModeInfo {
             mode: saved.unwrap_or(self.route.default_mode),
             global: targets.global.to_string(),
@@ -338,7 +405,7 @@ pub struct TunConfig {
     /// 网卡的 MTU，1280 到 65535。大的 MTU 让系统少切分 TCP 段、少分片 UDP 包，
     /// 系统发出去时还会按真实网络重新切分，所以桌面上默认用 9000。
     /// `None` 是没写：经过 [`Config`] 解析时已经按 [`Defaults::tun_mtu`] 补上，用的时候读 [`mtu()`](Self::mtu)。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub mtu: Option<u16>,
 }
 
@@ -395,7 +462,7 @@ pub enum NodeConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct DirectConfig {
     pub tag: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "mapping")]
     pub resolve: DirectResolveConfig,
 }
 
@@ -431,18 +498,18 @@ pub struct WireGuardConfig {
     /// 本端私钥（base64）。
     pub private_key: Secret,
     /// 内层 IP 包最大多大，不写是 1420（WireGuard 的常用值）。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub mtu: Option<u16>,
     /// 对端的 `server` 是域名时用哪个 DNS 服务器解析，不写时按分流表选（purpose=node）。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub server_resolver: Option<String>,
     pub peers: Vec<WireGuardPeerConfig>,
     /// 外层 UDP 监听的端口：写了才能让对端主动握手（对端可以不写 `server`，从它发来的包认地址）。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub listen_port: Option<u16>,
     /// 外层 UDP 经过哪个出站发出，不写是本机直接发。和 `listen-port` 不能同时写，每个对端都要写 `server`。
     /// 见 docs/design/layers.md 第 8 节。写成 `null` 报错：不能悄悄变成直连。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub detour: Option<String>,
     /// 允许对端主动新建哪些内层 flow（docs/design/endpoint.md 第 6 节），默认空：都不允许。
     /// 在路由之前判断，出站模式不能扩大它。这一版只接受发往端点自己内层地址的 flow。
@@ -468,17 +535,17 @@ pub struct AcceptConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WireGuardPeerConfig {
     /// 握手的外层 UDP 地址 `host:port`。只等对端连过来（端点写了 `listen-port`）时可以不写。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub server: Option<String>,
     /// 对端公钥（base64）。
     pub public_key: String,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub pre_shared_key: Option<Secret>,
     /// 这个对端承载哪些内层地址（也是从它收到的包允许的内层源地址），至少一个。
     #[serde(deserialize_with = "one_or_more")]
     pub allowed_ips: Vec<IpNet>,
     /// 多久发一次保活包（`25s`），不写不发。
-    #[serde(default, deserialize_with = "optional_duration")]
+    #[serde(default, deserialize_with = "present_duration")]
     pub keepalive: Option<Duration>,
 }
 
@@ -581,7 +648,7 @@ pub struct SelectorConfig {
     /// 点名的目标（节点、端点或分组），可以写在后面，不能重复。
     pub members: Vec<String>,
     /// 没有保存过选择时用哪个，必须是直接成员。不写就是第一个。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub default: Option<String>,
     #[serde(default, deserialize_with = "present_map")]
     pub ui: Option<GroupUi>,
@@ -651,16 +718,16 @@ pub struct SocksOutboundConfig {
     pub tag: String,
     pub server: String,
     /// `server` 是域名时用哪个 DNS 服务器解析它。不写时按分流表选（purpose=node）。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub server_resolver: Option<String>,
     /// 用户名密码认证（RFC 1929），两个要么都写，要么都不写。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub username: Option<String>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub password: Option<Secret>,
     /// 经过哪个出站连到 `server`，不写是本机直接连。见 docs/design/layers.md。
     /// 写成 `null` 报错：不能悄悄变成直连。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub detour: Option<String>,
     /// 不写就不套 TLS。
     /// 写成 `null` 报错（不当成没写）。
@@ -679,7 +746,7 @@ pub struct TrojanOutboundConfig {
     pub server: String,
     /// 同 socks：`server` 是域名时用哪个 DNS 服务器解析它，不写时按分流表选。
     /// 动态 ECH 没写 `tls.ech.resolver` 时只继承这里写出来的；两个都没写时按 ECH 的查询名另外查分流表。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub server_resolver: Option<String>,
     pub password: Secret,
     /// 是否经过它转发 UDP。
@@ -687,7 +754,7 @@ pub struct TrojanOutboundConfig {
     pub udp: bool,
     /// 经过哪个出站连到 `server`，不写是本机直接连。见 docs/design/layers.md。
     /// 写成 `null` 报错：不能悄悄变成直连。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub detour: Option<String>,
     /// 必须写，`enabled` 也要写：明文 trojan 要明确写 `enabled: false`，不替你决定加不加密。
     #[serde(deserialize_with = "mapping")]
@@ -705,7 +772,7 @@ pub struct Hysteria2OutboundConfig {
     /// `host:port`。端口跳跃时这个端口也在跳跃的范围里。
     pub server: String,
     /// 同 trojan：`server` 是域名时用哪个 DNS 服务器解析它，不写时按分流表选。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub server_resolver: Option<String>,
     /// 认证用的密码（`Hysteria-Auth` 头）。
     pub password: Secret,
@@ -719,20 +786,20 @@ pub struct Hysteria2OutboundConfig {
     #[serde(default, deserialize_with = "present_bandwidth")]
     pub down: Option<u64>,
     /// 端口跳跃：除了 `server` 的端口，还可以用哪些（`20000-50000`、`443,8443,9000-9100`）。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub hop_ports: Option<String>,
     /// 多久换一次端口，默认 30s，最短 5s。只有写了 `hop-ports` 才能写。
     #[serde(default, deserialize_with = "present_duration")]
     pub hop_interval: Option<Duration>,
     /// 混淆。不写就不混淆。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_map")]
     pub obfs: Option<ObfsConfig>,
     /// QUIC 的 TLS（docs/design/tls.md 第 6 节）。不写用默认（内置根证书、校验 server 的主机名）。
     #[serde(default, deserialize_with = "present_map")]
     pub tls: Option<TlsConfig>,
     /// QUIC 的 UDP 包经过哪个出站发出，不写是本机直接发。见 docs/design/layers.md 第 8 节。
     /// 写成 `null` 报错：不能悄悄变成直连。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub detour: Option<String>,
 }
 
@@ -755,16 +822,16 @@ fn yes() -> bool {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct TlsConfig {
     /// TLS 可选的场景（TCP 上的节点）必须写，`false` 时不能再写别的字段；QUIC、加密 DNS 只能是 `true`。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub enabled: Option<bool>,
     /// SNI 和证书校验用的名字，不写由场景给（节点是 server 的主机名，DNS 是地址里的 IP）。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub server_name: Option<String>,
     /// 按偏好排序的 ALPN，不写由场景定。
     #[serde(default, deserialize_with = "present_list")]
     pub alpn: Option<Vec<String>>,
     /// 服务器身份四选一（tls.md 6.2）：只信任这些证书（PEM 文本，CA 或自签的服务器证书）。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub trusted_certificate: Option<String>,
     /// 只按服务器叶子证书（完整 DER）的 SHA-256 认，命中任一个就行。
     #[serde(default, deserialize_with = "present_list")]
@@ -773,10 +840,10 @@ pub struct TlsConfig {
     #[serde(default, deserialize_with = "present_list")]
     pub public_key_sha256: Option<Vec<String>>,
     /// 不校验服务器身份。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub insecure: Option<bool>,
     /// ClientHello 照着谁的样子发：`default`（默认，BoringSSL 自己的）或 `chrome`。见 docs/design/tls.md 第 2 节。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub client_fingerprint: Option<String>,
     /// Encrypted Client Hello，见 docs/design/tls.md 第 3 节。
     #[serde(default, deserialize_with = "present_map")]
@@ -788,17 +855,17 @@ pub struct TlsConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct EchConfig {
     /// 写了 `ech` 就必须写（`ech: {}` 不能悄悄当成没开）；`false` 时不能再写别的。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub enabled: Option<bool>,
     /// 写死的 ECHConfigList（标准 base64，含 2 字节总长度）。不写就查 DNS 的 HTTPS 记录。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub config: Option<String>,
     /// 查谁的 HTTPS 记录，默认 `tls.server-name`。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub query_name: Option<String>,
     /// 用哪个 DNS 服务器查。不写时用节点写出来的 `server-resolver`，也没写时按查询名查分流表（purpose=node），
     /// 不沿用按节点地址选出的那台。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub resolver: Option<String>,
 }
 
@@ -816,7 +883,7 @@ pub struct WsConfig {
     #[serde(default = "root_path")]
     pub path: Url,
     /// `Host` 头，不写用 TLS 的名字。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub host: Option<String>,
     /// 其他请求头，按书写顺序发出。
     #[serde(default, deserialize_with = "ordered_map")]
@@ -825,7 +892,7 @@ pub struct WsConfig {
     #[serde(default)]
     pub max_early_data: usize,
     /// early data 放在哪个请求头里（常见的约定是 `Sec-WebSocket-Protocol`）。不写就接在路径后面。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub early_data_header_name: Option<String>,
 }
 
@@ -916,27 +983,27 @@ pub struct DnsConfig {
 pub struct DnsServerConfig {
     pub tag: String,
     /// 不写是普通的上游服务器，要写 `address`。
-    #[serde(rename = "type", default, deserialize_with = "present")]
+    #[serde(rename = "type", default)]
     pub kind: Option<DnsServerKind>,
     /// 普通上游的地址：`udp://`、`tcp://`、`tls://`、`https://` 加 IP（docs/design/dns-transport.md 第 2 节）。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub address: Option<Url>,
     /// `tls://`、`https://` 的 TLS 设置（和节点同一个块，docs/design/tls.md 第 6 节）。
     #[serde(default, deserialize_with = "present_map")]
     pub tls: Option<TlsConfig>,
     /// 查询本身从哪个出站（节点或分组）发出，不写时本机直接发。见 docs/design/dns-detour.md。
     /// 写成 `null` 报错：不能悄悄变成直连。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub detour: Option<String>,
     /// 发给这台上游的查询带上的客户端子网（ECS，RFC 7871）：网段，或者 IP（IPv4 取 /24、IPv6 取 /56）。
     /// 客户端查询里原有的 ECS 换成它。见 docs/design/dns-transport.md 第 7 节。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub client_subnet: Option<String>,
     /// fake-ip 的 IPv4 地址池。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub inet4_range: Option<Ipv4Net>,
     /// fake-ip 的 IPv6 地址池。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub inet6_range: Option<Ipv6Net>,
 }
 
@@ -1057,10 +1124,10 @@ pub struct RouteConfig {
     #[serde(default)]
     pub default_mode: Mode,
     /// 全局模式交给谁（节点或分组），没写是 `final`。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub global: Option<String>,
     /// 直连模式交给谁，要是 `type: direct` 的节点。没写是第一个 direct 节点，一个也没有时内核自己建一个。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub direct: Option<String>,
 }
 
@@ -1081,7 +1148,7 @@ pub enum ActionConfig {
     /// 交给出站（节点、端点或分组）。写了 `override` 时先把目标改成它再交出：条件只按原目标判断一次。
     Route {
         outbound: String,
-        #[serde(default, rename = "override", deserialize_with = "present")]
+        #[serde(default, rename = "override")]
         override_dst: Option<String>,
     },
     /// 把目标改成这个地址（`host:port`），用来做端口转发、反向代理，然后继续匹配：后面的规则看到的是新目标。
@@ -1157,19 +1224,19 @@ pub struct MatchConfig {
 pub struct RuleSetConfig {
     pub tag: String,
     /// 直接写在配置里的名单：字段同文件里的 `entries`。
-    #[serde(default, deserialize_with = "inline_entries")]
+    #[serde(default, deserialize_with = "present_map")]
     pub inline: Option<RuleSetEntries>,
     /// 资源目录下的相对路径（文件格式见 docs/design/rule-set.md 第 3 节）。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub path: Option<String>,
     /// 远程名单（https），下载到缓存目录，下载下来的新版本下次启动生效（docs/design/rule-set.md 7.4）。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub url: Option<Url>,
     /// `url` 多久刷新一次，默认 24h，最少 1h。
     #[serde(default, deserialize_with = "opt_duration_ms")]
     pub interval: Option<Duration>,
     /// 下载 `url` 经哪个出站（节点或分组），不写用直连模式的目标。
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     pub detour: Option<String>,
 }
 
@@ -1188,23 +1255,6 @@ pub struct RuleSetEntries {
     pub domain_regex: Vec<String>,
     #[serde(default, deserialize_with = "one_or_more")]
     pub ip_cidr: Vec<String>,
-}
-
-/// `inline` 是一个映射。以前是名单原文（字符串），写成字符串时说清楚怎么改。
-fn inline_entries<'de, D>(deserializer: D) -> Result<Option<RuleSetEntries>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
-    if value.is_string() {
-        return Err(D::Error::custom(
-            "inline 要写成映射，比如 `inline: { domain: [+.a.com], ip-cidr: 10.0.0.0/8 }`\
-             （不再是名单原文；别的格式的名单用 Worker 转换，docs/design/rule-set.md 第 10 节）",
-        ));
-    }
-    serde_yaml_ng::from_value(value)
-        .map(Some)
-        .map_err(D::Error::custom)
 }
 
 impl MatchConfig {
@@ -1321,31 +1371,31 @@ impl LimitsConfig {
 }
 
 /// 配置里写的 `limits`，没写的项是 `None`，由 [`resolve`](Self::resolve) 用默认值补齐。
-/// 各项的含义见 [`LimitsConfig`]。写成 `null` 和写错类型一样报错，不当成没写。
+/// 各项的含义见 [`LimitsConfig`]。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct LimitsInput {
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     udp_mappings: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     udp_flows: Option<usize>,
     #[serde(default, deserialize_with = "present_duration")]
     udp_timeout: Option<Duration>,
     #[serde(default, deserialize_with = "present_size")]
     udp_buffer: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     dns_cache: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     dns_inflight: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     tcp_connections: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     udp_channels: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     probes: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     fake_ip: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     reverse_mapping: Option<usize>,
     #[serde(default, deserialize_with = "present_size")]
     quic_window: Option<usize>,
@@ -1381,18 +1431,6 @@ impl LimitsInput {
     }
 }
 
-/// 写了的字段必须有值：写成 `null`（`~`、空着）报错，不当成没写——"写了却没生效"比报错更难发现
-/// （比如 `detour: null` 悄悄变成本机直连）。没写时由 `#[serde(default)]` 给 `None`。
-/// 先按 `Option<T>` 解析：直接按 `T` 解析的话，YAML 会把裸 `null` 当成字符串 `"null"`。
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    match Option::<T>::deserialize(deserializer)? {
-        Some(value) => Ok(Some(value)),
-        None => Err(D::Error::custom("不能写成 null，不要这一项就别写")),
-    }
-}
-
 fn present_duration<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Duration>, D::Error> {
@@ -1409,10 +1447,6 @@ fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::E
     with_unit(&text, &[("s", 1), ("m", 60), ("h", 60 * 60)])
         .map(Duration::from_secs)
         .ok_or_else(|| D::Error::custom(format!("时长 `{text}` 要写成 30s、5m、1h 这样")))
-}
-
-fn optional_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
-    duration(d).map(Some)
 }
 
 fn present_bandwidth<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -1515,49 +1549,36 @@ where
     }
 }
 
-/// 可以不写的设置块：只能写成映射。带 `type` 标签的出站按字段顺序也接受序列（`tls: [false]` 会被当成
-/// `enabled: false`），绕过"按名字写字段"的规则；写成 `null` 也报错。
-fn present_map<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: DeserializeOwned,
-{
-    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
-    if value.is_null() {
-        return Err(D::Error::custom("不能写成 null，不要这一项就别写"));
-    }
-    mapping_value(value).map(Some)
-}
-
-/// 必须写的设置块，同 [`present_map`] 只能写成映射。
+/// 设置块（结构体）只能写成映射：带 `type` 标签的项里 serde 按字段顺序也接受序列（`tls: [false]` 会被当成
+/// `enabled: false`），绕过"按名字写字段"的规则。直接写在映射里的结构体字段不用它（serde_yaml 自己就拒绝序列）。
 fn mapping<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: DeserializeOwned,
 {
-    mapping_value(serde_yaml_ng::Value::deserialize(deserializer)?)
-}
-
-fn mapping_value<T: DeserializeOwned, E: serde::de::Error>(
-    value: serde_yaml_ng::Value,
-) -> Result<T, E> {
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
     if !value.is_mapping() {
-        return Err(E::custom("要写成映射（{ 字段: 值 }）"));
+        return Err(D::Error::custom("要写成映射（{ 字段: 值 }）"));
     }
-    serde_yaml_ng::from_value(value).map_err(E::custom)
+    serde_yaml_ng::from_value(value).map_err(D::Error::custom)
 }
 
-/// 可以不写的"一个值或非空列表"：写成 `null` 或 `[]` 都报错。
+/// 可以不写的设置块，同 [`mapping`]。
+fn present_map<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    mapping(deserializer).map(Some)
+}
+
+/// 可以不写的"一个值或非空列表"。
 fn present_list<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
 where
     D: Deserializer<'de>,
     T: DeserializeOwned,
 {
-    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
-    if value.is_null() {
-        return Err(D::Error::custom("不能写成 null，不要这一项就别写"));
-    }
-    one_or_more(value).map(Some).map_err(D::Error::custom)
+    one_or_more(deserializer).map(Some)
 }
 
 /// 同 [`one_or_many`]，但写出来的列表不能是空的。条件里"没写"是不限制，`[]` 容易被当成"谁都不行"，
@@ -1679,11 +1700,57 @@ route: {{ final: x }}
             "{ type: override, target: 'a.example:443', outbound: x }",
             "{ type: sniff, protocol: tls, outbound: x }",
             "{ type: route }",
-            "{ type: route, outbound: x, override: null }",
             "hijack-dns",
         ] {
             assert!(action(bad).is_err(), "{bad}");
         }
+    }
+
+    /// 整份配置里不能有 null，列表里不能直接套列表；错误带位置。
+    #[test]
+    fn strict() {
+        let base = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+";
+        let e = |tail: &str| format!("{:#}", parse_err(&format!("{base}{tail}")));
+        for (tail, want) in [
+            ("route: { final: null }", "route.final: 不能写成 null"),
+            (
+                "route:\n  rules:\n    - match:\n      action: { type: reject }\n  final: direct",
+                "match: 不能写成 null",
+            ),
+            (
+                "route:\n  rules:\n  final: direct",
+                "route.rules: 不能写成 null",
+            ),
+            (
+                "limits: { probes: ~ }\nroute: { final: direct }",
+                "limits.probes",
+            ),
+            ("route: [[], direct]", "列表里不能直接套列表"),
+        ] {
+            let e = e(tail);
+            assert!(e.contains(want) && e.contains("line"), "{tail}: {e}");
+        }
+        // 带 type 标签的项里，结构体也不能写成序列
+        let text = base.replace("type: direct }", "type: direct, resolve: [] }");
+        assert!(
+            format!(
+                "{:#}",
+                parse_err(&format!("{text}route: {{ final: direct }}"))
+            )
+            .contains("映射")
+        );
+        let wg = "endpoints:
+  - { tag: w, type: wireguard, address: 10.0.0.2/32, private-key: k, listen-port: 51820,
+      peers: [{ public-key: k, allowed-ips: 10.0.0.1/32 }], accept: [[]] }
+route: { final: direct }";
+        assert!(e(wg).contains("列表里不能直接套列表"));
+    }
+
+    fn parse_err(text: &str) -> anyhow::Error {
+        Config::parse(text).expect_err(text)
     }
 
     /// 写空列表报错，不写是不限制。
@@ -1810,7 +1877,8 @@ outbounds: [{ tag: d, type: direct }]"
 
     /// 按托管模式准备，返回网卡设置。
     fn hosted(config: Config) -> anyhow::Result<HostedTun> {
-        let prepared = crate::HostedPrepared::new(config, &Default::default(), None)?;
+        let prepared =
+            crate::HostedPrepared::new(config, &Default::default(), None, &Default::default())?;
         Ok(prepared.settings().clone())
     }
 

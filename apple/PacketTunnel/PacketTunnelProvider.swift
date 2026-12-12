@@ -2,16 +2,32 @@ import NetworkExtension
 
 private final class TunnelRun {
     weak var provider: PacketTunnelProvider?
-    /// 这一轮已经结束（启动失败、被停止）：后台队列上还没开始的预检就不做了（它会换上下载好的规则集，有写盘的副作用）。
+    /// 这一轮已经结束（启动失败、被停止）：后台队列上还没开始的准备就不做了（它会换上下载好的规则集，有写盘的副作用）。
     private let lock = NSLock()
     private var ended = false
+    /// 结束时触发：已经在等缓存目录的锁的准备拿到锁后也不再改名单（docs/design/rule-set.md 7.5）。
+    /// 准备的闭包强持有这一轮，句柄在准备返回之前不会被释放。
+    let cancel = scepter_cancel_new()
+    /// 准备好的内核只由这一轮持有：启动时取走，结束时放掉。系统迟迟不回调网卡设置时，也不会让它留在系统的闭包里。
+    /// 只在生命周期队列上读写。
+    var prepared: PreparedKernel?
 
     init(_ provider: PacketTunnelProvider) {
         self.provider = provider
     }
 
+    deinit {
+        scepter_cancel_free(cancel)
+    }
+
     var isEnded: Bool { lock.withLock { ended } }
-    func end() { lock.withLock { ended = true } }
+
+    /// 在生命周期队列上调用。
+    func end() {
+        lock.withLock { ended = true }
+        scepter_cancel_fire(cancel)
+        prepared = nil
+    }
 }
 
 private let rustExit: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void = {
@@ -92,14 +108,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 DispatchQueue.global(qos: .userInitiated).async { [weak self, weak run] in
                     guard let run, !run.isEnded else { return }
                     let prepared = Result {
-                        try PreparedKernel(config: config, selections: saved.selectionsJSON, mode: saved.mode?.rawValue)
+                        try PreparedKernel(
+                            config: config, selections: saved.selectionsJSON, mode: saved.mode?.rawValue,
+                            cancel: run.cancel
+                        )
                     }
                     guard let self else { return }
                     self.queue.async { [weak run] in
                         guard let run, case .starting(let current, _) = self.state, current === run else { return }
                         do {
                             let prepared = try prepared.get()
-                            self.applySettings(try prepared.settings.networkSettings(), to: run, prepared: prepared, digest: digest)
+                            run.prepared = prepared
+                            self.applySettings(try prepared.settings.networkSettings(), to: run, digest: digest)
                         } catch {
                             self.failStart(run, error: error)
                         }
@@ -111,13 +131,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func applySettings(
-        _ settings: NEPacketTunnelNetworkSettings, to run: TunnelRun, prepared: PreparedKernel, digest: Data
-    ) {
+    private func applySettings(_ settings: NEPacketTunnelNetworkSettings, to run: TunnelRun, digest: Data) {
         setTunnelNetworkSettings(settings) { [weak self, weak run] error in
             guard let self, let run else { return }
             self.queue.async {
-                self.settingsApplied(to: run, prepared: prepared, digest: digest, error: error)
+                self.settingsApplied(to: run, digest: digest, error: error)
             }
         }
         // 系统若一直没有回调，让这次启动也能以可诊断的错误结束。
@@ -127,8 +145,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func settingsApplied(to run: TunnelRun, prepared: PreparedKernel, digest: Data, error: Error?) {
-        guard case .starting(let current, let completion) = state, current === run else { return }
+    private func settingsApplied(to run: TunnelRun, digest: Data, error: Error?) {
+        guard case .starting(let current, let completion) = state, current === run, let prepared = run.prepared else {
+            return
+        }
+        // 不管成不成功都取走了，这一轮不再持有它
+        run.prepared = nil
         do {
             if let error { throw scepterError("应用隧道网络设置失败，\(error.localizedDescription)") }
             var detail: UnsafeMutablePointer<CChar>?
@@ -137,7 +159,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             let context = Unmanaged.passRetained(run)
             // NE 持有原 fd。Rust 用 F_DUPFD_CLOEXEC 复制，并在停止时关闭自己的副本。
-            guard let instance = scepter_start(prepared.handle, fd, rustExit, context.toOpaque(), &detail) else {
+            let started = withExtendedLifetime(prepared) {
+                scepter_start(prepared.handle, fd, rustExit, context.toOpaque(), &detail)
+            }
+            guard let instance = started else {
                 context.release()
                 throw rustFailure("启动内核", detail)
             }

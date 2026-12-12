@@ -54,7 +54,13 @@ impl Prepared {
         } else {
             (None, Dialer::default())
         };
-        let tunnel = crate::resource::prepare_local(&config, &dialer, &Selections::new(), false)?;
+        let tunnel = crate::resource::prepare_local(
+            &config,
+            &dialer,
+            &Selections::new(),
+            false,
+            &Default::default(),
+        )?;
         // 接受对端主动访问的 WireGuard 端点也是入站
         if config.inbounds.is_empty() && !tunnel.endpoints().iter().any(|wg| wg.wants_inbound()) {
             anyhow::bail!("没有配置任何入站");
@@ -81,13 +87,16 @@ impl HostedPrepared {
     /// 还没下载的报错（docs/design/rule-set.md 7.5）。
     ///
     /// `selections` 是宿主保存的分组选择（见 [`Selections`]），没有就传空的；
-    /// `mode` 是宿主保存的出站模式，没有就用配置的 `route.default-mode`。
+    /// `mode` 是宿主保存的出站模式，没有就用配置的 `route.default-mode`；
+    /// `cancel` 是这一轮启动的取消：触发后不再改远程规则集的缓存，返回错误。
     pub fn new(
         config: Config,
         selections: &Selections,
         mode: Option<Mode>,
+        cancel: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Self> {
-        let tunnel = crate::resource::prepare_local(&config, &Dialer::default(), selections, true)?;
+        let tunnel =
+            crate::resource::prepare_local(&config, &Dialer::default(), selections, true, cancel)?;
         // 入站开始接流量之前就是保存的模式
         if let Some(mode) = mode {
             tunnel.router().set_mode(mode);

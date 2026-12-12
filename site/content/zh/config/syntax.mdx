@@ -44,7 +44,7 @@ match: { port: [80, 443] }
 detour: null   # 报错：不能写成 null，不要这一项就别写
 ```
 
-原因：若 `detour: null` 被当作未写，原本经代理的连接会变为直连，且不易察觉。随字段不同，报错是上面这条或 `invalid type: unit value, …`。
+原因：若 `detour: null` 被当作未写，原本经代理的连接会变为直连，且不易察觉。报错带字段路径和行号，例如 `route.final: 不能写成 null，不要这一项就别写 at line 12 column 10`。
 
 ## 时长
 
@@ -85,7 +85,7 @@ IPv6 地址带端口时加方括号。节点的 `server` 等远端地址端口�
 
 ## 机密字段
 
-Trojan 和 Hysteria 2 的 `password`、Hysteria 2 的 `obfs.password`、WireGuard 的 `private-key` 与 `pre-shared-key`、WebSocket 的 `headers` 值只接受字符串。纯数字须加引号：
+SOCKS、Trojan 和 Hysteria 2 的 `password`、Hysteria 2 的 `obfs.password`、WireGuard 的 `private-key` 与 `pre-shared-key`、WebSocket 的 `headers` 值只接受字符串。纯数字须加引号：
 
 ```yaml
 password: "12345678"   # 不加引号的 12345678 会被当成数字，加载时报错

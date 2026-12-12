@@ -233,7 +233,6 @@ mod tests {
         assert!(check("{ enabled: true }", HY2).unwrap());
         assert!(err("{ enabled: false }", HY2).contains("协议限制"));
         assert!(err("{ enabled: false }", DOT).contains("协议限制"));
-        assert!(err("{ enabled: null }", HY2).contains("null"));
     }
 
     #[test]

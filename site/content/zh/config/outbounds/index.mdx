@@ -38,7 +38,7 @@ import { Callout } from 'nextra/components'
 ```yaml
 outbounds:
   - tag: hk                       # 字符串，必填
-    type: trojan                  # 必填
+    type: socks                   # 必填
     server: hk.example.com:443    # 主机:端口，必填
     server-resolver: local        # DNS 服务器的 tag；默认按分流表选
     detour: jp                    # 出站的 tag；默认本机直接连接
@@ -78,6 +78,7 @@ outbounds:
 - `trojan` 经 `detour` 建立 TCP 连接，UDP 也封装在这条连接里。
 - `socks` 的控制连接经 `detour` 建立 TCP 连接，UDP 中继的数据包经 `detour` 的 UDP 通道发出；`detour` 不能转发 UDP 时，本节点的 UDP 不可用。
 - `hysteria2` 和 WireGuard 的外层是 UDP，数据包经 `detour` 的 UDP 通道发出，`detour` 必须能转发 UDP。
+- 加载时按上面的要求检查：`detour` 的所有路径都满足不了（例如 `hysteria2` 经 `udp: false` 的 `trojan`）时报错；`detour` 是分组、只有部分成员满足不了时记警告，选到它们时连接失败。
 - `detour` 是分组时：`socks`、`trojan` 每次建立连接按分组当时的选择决定路径；WireGuard 在一次运行（从握手建立到外层断开或换网）中固定使用当时选定的路径，分组切换只影响下一次运行。
 - 一条依赖链最多经过 8 层 `detour`。
 - 不能写成 `null`：`detour: null` 报错，不会被当作直接连接。

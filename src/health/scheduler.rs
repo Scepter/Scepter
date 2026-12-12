@@ -45,25 +45,7 @@ pub fn run(tunnel: Arc<Tunnel>) -> impl Future<Output = ()> + Send + 'static {
 }
 
 async fn schedule(tunnel: Arc<Tunnel>) {
-    let checker = tunnel.checker().clone();
-    let groups = tunnel.groups().len();
-    let mut scheduler = Scheduler {
-        limit: tunnel.probe_limit(),
-        tunnel,
-        checker,
-        next_due: vec![None; groups],
-        rounds: vec![HashSet::new(); groups],
-        unpublished: vec![false; groups],
-        deferred: BTreeSet::new(),
-        waiting: (0..groups).map(|_| Vec::new()).collect(),
-        armed: (0..groups).map(|_| Vec::new()).collect(),
-        queue: VecDeque::new(),
-        queued: HashSet::new(),
-        running: HashSet::new(),
-        restarts: HashMap::new(),
-        probes: JoinSet::new(),
-    };
-    scheduler.run().await
+    Scheduler::new(tunnel).run().await
 }
 
 /// 测试期间 detour 换了路径时最多重测几次（见 [`Scheduler::finished`]）。
@@ -102,6 +84,27 @@ struct Scheduler {
 }
 
 impl Scheduler {
+    fn new(tunnel: Arc<Tunnel>) -> Self {
+        let checker = tunnel.checker().clone();
+        let groups = tunnel.groups().len();
+        Scheduler {
+            limit: tunnel.probe_limit(),
+            tunnel,
+            checker,
+            next_due: vec![None; groups],
+            rounds: vec![HashSet::new(); groups],
+            unpublished: vec![false; groups],
+            deferred: BTreeSet::new(),
+            waiting: (0..groups).map(|_| Vec::new()).collect(),
+            armed: (0..groups).map(|_| Vec::new()).collect(),
+            queue: VecDeque::new(),
+            queued: HashSet::new(),
+            running: HashSet::new(),
+            restarts: HashMap::new(),
+            probes: JoinSet::new(),
+        }
+    }
+
     async fn run(&mut self) {
         loop {
             self.dispatch();
@@ -366,6 +369,9 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{Failure, Group, Key, Scheduler};
 
     use crate::config::{Config, build::build};
 
@@ -396,5 +402,78 @@ route: { final: g }";
                 .checker()
                 .probe(0, Box::new(|_| panic!("没受理不通知")))
         );
+    }
+
+    /// 父组自己的一轮测完了、子组还在测（这个中间状态不发布）时再要一次父组：推迟到子组发布、父组按新选择
+    /// 算过之后的下一轮；第一次的通知在父组发布时到，正好一次。不起探测任务，按顺序喂结果，结果是确定的。
+    #[tokio::test]
+    async fn request_while_waiting_for_child_is_deferred() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds:
+  - { tag: a, type: socks, server: '127.0.0.1:1' }
+  - { tag: b, type: socks, server: '127.0.0.1:2' }
+  - { tag: z, type: socks, server: '127.0.0.1:3' }
+groups:
+  - { tag: p, type: url-test, members: [c, z], url: 'http://probe.test/', tolerance: 1s }
+  - { tag: c, type: fallback, members: [a, b], url: 'http://probe.test/' }
+route: { final: p }";
+        let tunnel = Arc::new(build(&Config::parse(text).unwrap(), &Default::default()).unwrap());
+        let group = |tag: &str| {
+            tunnel
+                .groups()
+                .iter()
+                .find(|g| g.tag() == tag)
+                .unwrap()
+                .clone()
+        };
+        let (p, c) = (group("p"), group("c"));
+        let checker = tunnel.checker().clone();
+        checker.start();
+        let mut scheduler = Scheduler::new(tunnel.clone());
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let probe = |id: usize, name: &'static str| {
+            let calls = calls.clone();
+            assert!(checker.probe(
+                id,
+                Box::new(move |ok| calls.lock().unwrap().push((name, ok)))
+            ));
+        };
+        // 按 `group` 这一轮要测的键，给出结果（a 不通，其余通）
+        let finish = |scheduler: &mut Scheduler, group: &Group| {
+            for m in group.members() {
+                let node = m.peek_node();
+                let result = if node.tag == "a" {
+                    Err(Failure::Dial("不通".into()))
+                } else {
+                    Ok(Duration::from_millis(10))
+                };
+                let key = Key {
+                    node,
+                    condition: group.condition().clone(),
+                };
+                scheduler.finished(key, None, result);
+            }
+        };
+        probe(c.id(), "c");
+        probe(p.id(), "first");
+        scheduler.dispatch();
+        // p 自己的一轮测完（c 现在是 a，不通；z 通），c 还在测：p 不算、不通知
+        finish(&mut scheduler, &p);
+        assert!(scheduler.unpublished[p.id()] && calls.lock().unwrap().is_empty());
+        // 这时再要一次 p：推迟
+        probe(p.id(), "second");
+        scheduler.dispatch();
+        assert!(scheduler.deferred.contains(&p.id()));
+        // c 测完：c 换到 b，p 按它算（容差内留在 c），第一次通知到；推迟的那次开始新的一轮
+        finish(&mut scheduler, &c);
+        scheduler.dispatch();
+        assert_eq!(c.info().selected, "b");
+        assert_eq!(p.info().selected, "c");
+        assert_eq!(*calls.lock().unwrap(), [("c", true), ("first", true)]);
+        assert!(!scheduler.rounds[p.id()].is_empty(), "第二次开始了新的一轮");
+        finish(&mut scheduler, &p);
+        assert_eq!(calls.lock().unwrap().last(), Some(&("second", true)));
+        assert_eq!(calls.lock().unwrap().len(), 3);
     }
 }

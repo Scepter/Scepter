@@ -88,6 +88,8 @@ dns:
 
 这台服务器的查询经哪个出站发出，可以是节点、分组或 WireGuard 端点。是分组时，每次查询按分组当前的选择发出。经 `detour` 发出的查询不经过路由规则，不受出站模式影响。不能写成 `null`。
 
+`udp://` 的服务器经 `detour` 时要求它能转发 UDP，`tcp://`、`tls://`、`https://` 要求它能转发 TCP。加载时检查：`detour` 的所有路径都不能时报错（例如 `udp://` 经 `udp: false` 的 `trojan`），只有部分不能时记警告。
+
 `detour` 可能与节点的域名解析构成拨号依赖环，加载时检查，见[分流表](/zh/config/dns/rules#拨号依赖环)。
 
 ### client-subnet

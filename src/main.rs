@@ -42,6 +42,8 @@ async fn main() -> anyhow::Result<()> {
             tags: None,
             all: false,
             hosted: false,
+            // 下面 Prepared::new 就要检查
+            verify: false,
             cancel: Default::default(),
         })
         .await?;

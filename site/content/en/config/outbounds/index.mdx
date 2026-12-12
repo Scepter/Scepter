@@ -38,7 +38,7 @@ The proxy nodes `socks`, `trojan` and `hysteria2` share the four fields below, w
 ```yaml
 outbounds:
   - tag: hk                       # string, required
-    type: trojan                  # required
+    type: socks                   # required
     server: hk.example.com:443    # host:port, required
     server-resolver: local        # DNS server tag; default chosen by the DNS rules
     detour: jp                    # outbound tag; default dials from this host
@@ -78,6 +78,7 @@ Connects to `server` through another outbound (node, group or endpoint), which c
 - `trojan` opens a TCP connection through `detour`, and its UDP is carried inside that connection.
 - `socks` opens its control connection through `detour` over TCP and sends the packets of its UDP relay through the UDP channel of `detour`. If `detour` cannot carry UDP, UDP through this node is unavailable.
 - The outer layer of `hysteria2` and WireGuard is UDP; their packets go through the UDP channel of `detour`, which must be able to carry UDP.
+- These requirements are checked at load time: if no path of `detour` can meet them (for example `hysteria2` through a `trojan` with `udp: false`), loading fails; if `detour` is a group and only some members fall short, a warning is logged and connections fail when those members are selected.
 - When `detour` is a group, `socks` and `trojan` follow the group's current choice each time they connect. WireGuard keeps the path chosen at the start of a run (from handshake until the outer layer breaks or the network changes); switching the group affects only the next run.
 - A dependency chain can pass through at most 8 levels of `detour`.
 - `detour: null` is an error; it is not treated as dialing from this host.

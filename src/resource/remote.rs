@@ -332,7 +332,6 @@ impl Checker<'_> {
     /// 决定换上哪些候选（docs/design/rule-set.md 7.4 的 ②）：检查的就是最终要用的那一组。
     /// 没有当前版本的必须用候选；其余的先全部试，不行就从必需的那组开始逐个加（必需的那组自己不过也继续试，
     /// 有的候选让条目变少）。返回选中的和用它们建好的运行时对象；没有能启动的组合时返回错误。
-    /// 同时最多留着一份建好的：通过的新组合换掉上一份。
     fn decide(&self, slots: &[Slot], quiet: bool) -> anyhow::Result<(Vec<usize>, Tunnel)> {
         let required: Vec<usize> = (0..slots.len())
             .filter(|&i| !slots[i].current && slots[i].candidate.is_some())
@@ -344,12 +343,17 @@ impl Checker<'_> {
         if let Ok(tunnel) = self.check(slots, &all) {
             return Ok((all, tunnel));
         }
+        // 逐个加：同时只留一份建好的（大的名单建一份就不小），试下一个组合之前放掉上一份。
+        // `last` 是到目前为止选中的组合能不能过，`Some` 是它建好的那份还留着
         let mut chosen = required;
-        let mut last = self.check(slots, &chosen);
+        let mut last = self.check(slots, &chosen).map(Some);
         for &i in &optional {
             chosen.push(i);
+            if let Ok(kept) = &mut last {
+                *kept = None;
+            }
             match self.check(slots, &chosen) {
-                Ok(tunnel) => last = Ok(tunnel),
+                Ok(tunnel) => last = Ok(Some(tunnel)),
                 Err(e) => {
                     chosen.pop();
                     if last.is_ok() && !quiet {
@@ -361,7 +365,12 @@ impl Checker<'_> {
                 }
             }
         }
-        last.map(|tunnel| (chosen, tunnel))
+        let tunnel = match last? {
+            Some(tunnel) => tunnel,
+            // 最后试的那个没过，选中的组合之前建过、已经放掉了：再建一次
+            None => self.check(slots, &chosen)?,
+        };
+        Ok((chosen, tunnel))
     }
 }
 
@@ -382,11 +391,15 @@ fn missing(slots: &[Slot]) -> Vec<String> {
 /// 启动前的本地准备（docs/design/rule-set.md 7.5）：不联网。把候选和其余名单整份检查，通过的换上，
 /// 返回用换上的这一组名单建好的运行时对象：检查用的就是启动用的，只建这一次，之后名单文件再变也不影响它。
 /// 有名单还没下载就报错。整段持缓存目录的锁（`current` 只有这里会改）。
+///
+/// `cancel` 触发后不再改缓存（拿到锁时、提交前各看一次）：等锁的过程中这一轮启动已经被停止的，不能再按它的配置
+/// 换上或丢掉候选。已经提交的不回滚。
 pub(crate) fn prepare_local(
     config: &Config,
     dialer: &Dialer,
     selections: &Selections,
     hosted: bool,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<Tunnel> {
     let build = || build_with(config, dialer, selections, hosted, &Overrides::new());
     if remotes(config).is_empty() {
@@ -397,6 +410,11 @@ pub(crate) fn prepare_local(
     };
     let cache = Cache::open(dir)?;
     let _lock = cache::Lock::acquire(&lock)?;
+    let live = || match cancel.is_cancelled() {
+        true => Err(anyhow::anyhow!(CANCELLED)),
+        false => Ok(()),
+    };
+    live()?;
     let mut slots = load_slots(config, &cache)?;
     let lacking = missing(&slots);
     if !lacking.is_empty() {
@@ -421,6 +439,7 @@ pub(crate) fn prepare_local(
     let (chosen, tunnel) = match checker.decide(&slots, false) {
         Ok(decided) => decided,
         Err(e) => {
+            live()?;
             // 没有能启动的组合：丢掉必需的那些候选（下次重新下载，上游可能已经改好），其余的留着
             for &i in &required {
                 slots[i].manifest.candidate = None;
@@ -431,6 +450,7 @@ pub(crate) fn prepare_local(
             return Err(e.context("远程规则集合起来检查不过"));
         }
     };
+    live()?;
     // 全部决定了才提交：先把清单都写好，全部成功再删旧正文；换上的有一份写不进去就恢复已经写好的、报错
     let mut written: Vec<(usize, cache::Manifest)> = Vec::new();
     for &i in &with_candidate {
@@ -490,7 +510,7 @@ impl ItemResult {
 #[serde(rename_all = "kebab-case")]
 pub struct UpdateReport {
     pub items: Vec<ItemResult>,
-    /// 下次启动的本地准备会成功：每份都有可用的版本，整份检查通过。
+    /// 下次启动的本地准备会成功：每份都有可用的版本，整份检查通过（没要求检查时只看前一条）。
     pub ready: bool,
     /// 还没有可用版本的。
     pub missing: Vec<String>,
@@ -509,6 +529,9 @@ pub struct UpdateRequest<'a> {
     pub all: bool,
     /// 和随后的启动一样（检查走同一条 build）。
     pub hosted: bool,
+    /// 下载完再整份检查一遍下次启动能不能成功（`check_error`、`rejected`）。紧接着就启动的不用：启动的本地准备
+    /// 本来就要检查，这里再建一遍只是白费。
+    pub verify: bool,
     pub cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -811,7 +834,7 @@ async fn update_with(
     }
     let slots = load_slots(config, &cache)?;
     let missing = missing(&slots);
-    let (check_error, rejected) = if missing.is_empty() {
+    let (check_error, rejected) = if missing.is_empty() && req.verify {
         let checker = Checker {
             config,
             dialer,
@@ -1070,7 +1093,8 @@ mod tests {
         text
     }
 
-    /// 几份 url 名单（`https://lists.test/<tag>.yaml`），第一份被 DNS 规则引用。缓存目录、资源目录都在临时目录里。
+    /// 几份 url 名单（`https://lists.test/<tag>.yaml`），第一份被 DNS 规则引用（命中的问 `hit`，见 [`hits`]）。
+    /// 缓存目录、资源目录都在临时目录里。
     fn setup(name: &str, tags: &[&str]) -> (PathBuf, Config) {
         let dir =
             std::env::temp_dir().join(format!("scepter-remote-{name}-{}", std::process::id()));
@@ -1080,7 +1104,7 @@ mod tests {
             .map(|t| format!("{{ tag: {t}, url: '{}' }}", url(t)))
             .collect();
         let text = format!(
-            "dns:\n  servers: [{{ tag: local, address: 'udp://127.0.0.1:9' }}]\n  rules:\n    - {{ match: {{ rule-set: {} }}, server: local }}\n  final: local\n\
+            "dns:\n  servers: [{{ tag: hit, address: 'udp://127.0.0.1:9' }}, {{ tag: miss, address: 'udp://127.0.0.1:8' }}]\n  rules:\n    - {{ match: {{ rule-set: {} }}, server: hit }}\n  final: miss\n\
              inbounds: []\noutbounds: [{{ tag: direct, type: direct }}]\n\
              rule-sets: [{}]\nroute: {{ rules: [], final: direct }}\n",
             tags[0],
@@ -1148,6 +1172,7 @@ mod tests {
             tags: None,
             all,
             hosted: false,
+            verify: true,
             cancel: Default::default(),
         };
         update_with(config, &Dialer::default(), req, fake)
@@ -1155,8 +1180,26 @@ mod tests {
             .unwrap()
     }
 
-    fn start(config: &Config) -> anyhow::Result<()> {
-        prepare_local(config, &Dialer::default(), &Selections::new(), false).map(drop)
+    /// 启动前的本地准备，返回要启动的那份运行时对象。
+    fn start(config: &Config) -> anyhow::Result<Tunnel> {
+        prepare_local(
+            config,
+            &Dialer::default(),
+            &Selections::new(),
+            false,
+            &Default::default(),
+        )
+    }
+
+    /// 要启动的运行时对象里，第一份名单（DNS 规则引用的那份）有没有 `name`。
+    fn hits(tunnel: &Tunnel, name: &str) -> bool {
+        let query = crate::dns::Query {
+            domain: name,
+            inbound: None,
+            purpose: crate::dns::Purpose::Route,
+            qtype: None,
+        };
+        tunnel.dns().pick_why(&query).unwrap().0.tag == "hit"
     }
 
     fn manifest(config: &Config, tag: &str) -> cache::Manifest {
@@ -1182,7 +1225,7 @@ mod tests {
     async fn download_is_separate_from_start() {
         let (dir, config) = setup("first", &["a"]);
         // 没下载过：启动（本地准备）不联网，直接报错
-        let e = format!("{:#}", start(&config).unwrap_err());
+        let e = format!("{:#}", start(&config).err().unwrap());
         assert!(e.contains("还没下载") && e.contains("a"), "{e}");
         // 下载失败：逐份报，不 ready，清单记下错误
         let r = update(
@@ -1211,11 +1254,11 @@ mod tests {
         let m = manifest(&config, "a");
         assert!(m.current.is_none() && m.candidate.is_some() && m.error.is_none());
         // 启动时换上
-        start(&config).unwrap();
+        let tunnel = start(&config).unwrap();
         let m = manifest(&config, "a");
         assert_eq!(m.current.as_ref().unwrap().etag.as_deref(), Some("\"v1\""));
         assert!(m.candidate.is_none());
-        crate::config::build::build(&config, &Dialer::default()).unwrap();
+        assert!(hits(&tunnel, "a.test"));
         // missing 范围：有版本的不再下载
         let r = update(&config, &Fake::new(vec![]), false).await;
         assert!(r.ready && r.items.is_empty());
@@ -1254,8 +1297,9 @@ mod tests {
         update(&config, &fake, true).await;
         assert_eq!(fake.etags.lock().unwrap()[0].as_deref(), Some("\"v2\""));
         // 启动：检查通过，换上
-        start(&config).unwrap();
+        let tunnel = start(&config).unwrap();
         assert_eq!(current_text(&config, "a"), LIST2);
+        assert!(hits(&tunnel, "b.test") && !hits(&tunnel, "a.test"));
         // 新版本只有网段：更新时就报"不会换上"（下次启动照旧用当前版本）；启动时丢掉候选，当前版本不动
         let r = update(&config, &Fake::new(vec![("a", ok(ONLY_IP, None))]), true).await;
         assert!(r.ready && r.rejected == ["a"], "{r:?}");
@@ -1304,10 +1348,11 @@ mod tests {
             true,
         )
         .await;
-        start(&config).unwrap();
+        let tunnel = start(&config).unwrap();
         assert_eq!(current_text(&config, "a"), regexes(40, "A"));
         assert_eq!(current_text(&config, "b"), regexes(20, "b"));
-        crate::config::build::build(&config, &Dialer::default()).unwrap();
+        // 要启动的就是换上的那组
+        assert!(hits(&tunnel, "a30.test"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1332,6 +1377,7 @@ mod tests {
             tags: Some(&tags),
             all: true,
             hosted: false,
+            verify: true,
             cancel: Default::default(),
         };
         let fake = Fake::new(vec![
@@ -1352,11 +1398,12 @@ mod tests {
             false,
         )
         .await;
-        start(&config).unwrap();
+        let tunnel = start(&config).unwrap();
         assert_eq!(current_text(&config, "a"), regexes(10, "A"));
         assert_eq!(current_text(&config, "b"), regexes(1, "b"));
         assert_eq!(current_text(&config, "c"), regexes(20, "C"));
-        crate::config::build::build(&config, &Dialer::default()).unwrap();
+        // 回退时逐个试过几个组合，要启动的是最后选中的那组
+        assert!(hits(&tunnel, "a5.test") && !hits(&tunnel, "a30.test"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1382,7 +1429,7 @@ mod tests {
         assert!(!r.ready && r.check_error.is_some(), "{r:?}");
         assert!(r.missing.contains(&"a".to_string()), "{r:?}");
         assert!(manifest(&config, "a").candidate.is_none());
-        assert!(format!("{:#}", start(&config).unwrap_err()).contains("还没下载"));
+        assert!(format!("{:#}", start(&config).err().unwrap()).contains("还没下载"));
         // 上游改好了：重新下载两份，能启动
         let r = update(
             &config,
@@ -1391,8 +1438,7 @@ mod tests {
         )
         .await;
         assert!(r.ready, "{r:?}");
-        start(&config).unwrap();
-        crate::config::build::build(&config, &Dialer::default()).unwrap();
+        assert!(hits(&start(&config).unwrap(), "a.test"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

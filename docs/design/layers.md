@@ -128,12 +128,14 @@ SNI、证书校验名、ws 的 Host 仍按本节点的配置，和经不经过 d
 经关了 `udp` 的 trojan；只有部分路径不行、或者只是 UDP 接不上（socks 经关了 `udp` 的 trojan 还能转发 TCP）的记警告。
 DNS 服务器经 detour 同样检查：`udp://` 要报文，其余要流。服务器那边支不支持（比如 hysteria2 服务器拒绝 UDP）要连上才知道，不在检查范围里。
 
-| 节点 | 向下一跳要什么 | 说明 |
-|---|---|---|
-| trojan | 一条流（`Server::connect`） | `CMD=3` 和 UDP 帧都在流上。下一跳只要能 TCP |
-| socks | 控制流 + 到中继的报文通道 | 控制流经 `Stack`（TLS、ws 只包它）。中继：本机时还是受保护的 UDP socket；经 detour 时是下一跳的 `connect_packet(to=中继, first=中继)`，用同一份 `udp-buffer` 预算。发：在原来的 `Held` 前面加 socks 的 UDP 头，发往中继。收：同时等控制流断开和下一跳的 `ready`（trojan 靠它把发送队列写出去）；下一跳给的 `buf[range]` 先核对来源是中继，再在这个范围上去头（偏移加回 `range.start`）。控制流断了通道就坏了 |
-| direct、WireGuard | — | 自己的 `connect_packet` |
+经 detour 时各自怎么用下一跳：
 
+- trojan：`CMD=3` 和 UDP 帧都在一条流上（`Stack::open`）。
+- socks：控制流经 `Stack`（TLS、ws 只包它）。中继：本机时还是受保护的 UDP socket；经 detour 时是下一跳的
+  `connect_packet(to=中继, first=中继)`，用同一份 `udp-buffer` 预算。发：在原来的 `Held` 前面加 socks 的 UDP 头，发往中继。
+  收：同时等控制流断开和下一跳的 `ready`（trojan 靠它把发送队列写出去）；下一跳给的 `buf[range]` 先核对来源是中继，
+  再在这个范围上去头（偏移加回 `range.start`）。控制流断了通道就坏了。
+- hysteria2、WireGuard：外层的 UDP 包经下一跳的报文通道发出，见第 8 节。
 - 中继回的 `BND.ADDR` 是 `0.0.0.0` / `::` 时用这次连上的服务器 IP（`Server::connect` 返回的地址，不是 socket 的 `peer_addr`：
   经 detour 时那是第一跳）。
 - 下一跳不支持报文（trojan 关了 `udp`、协议不能承载 UDP）时，这个操作就失败，带上是哪个节点；不另开本地 UDP 绕过去。
@@ -159,9 +161,9 @@ DNS 服务器经 detour 同样检查：`udp://` 要报文，其余要流。服�
 
 ## 6. 测试和互通
 
-- 单元（`stack.rs` 的 `tls_switch`、`build.rs` 的 `outbound_detour_*`、`dns/pool.rs`）：`tls` 不写 / `tls: null` / `enabled` 缺失 /
+- 单元（`stack.rs` 的 `tls_switch`、`build.rs` 的 `outbound_detour_*`、`config/graph.rs`、`dns/pool.rs`）：`tls` 不写 / `tls` 不是映射 / `enabled` 缺失 /
   `enabled: false` 加别的字段（含显式的默认值）；明文 ws 的 Host；socks 的动态 ECH 算进 DNS 依赖；纯出站环、经分组的环、没被引用的节点成环、
-  经 DNS 的混合环、detour 深度、引用不存在、`detour` / `tls` 子字段 / ECH 子字段写成 null；只被 detour 引用的节点的持有和释放；
+  经 DNS 的混合环、detour 深度、引用不存在、detour 链上下层接不上（null 由整份配置的预检拒绝，见 `config` 的 `strict` 测试）；只被 detour 引用的节点的持有和释放；
   路径键不拼字符串；socks 回复码哪些算"目标失败"（`reply_codes`）；socks 中继经 detour 收包（`relay_recv`：来源不对、偏移、控制流断开）。
 - 集成（tests/chain.rs）：明文 trojan、明文 trojan over ws（TCP、UDP）；明文客户端连不上 TLS 服务端；socks over TLS / ws / wss；
   trojan 经 socks（TCP、trojan 的 UDP，停掉中间一跳后连不通，连接表的 `via`）；socks 经 trojan（控制腿 CONNECT、数据腿 UDP 帧发往中继）；

@@ -82,19 +82,11 @@ impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names: Vec<&str> = self.headers.iter().map(|(n, _)| n.as_str()).collect();
         f.debug_struct("Request")
-            .field("path", &redact_query(&self.path))
+            .field("path", &crate::config::mask_url(&self.path))
             .field("host", &self.host)
             .field("headers", &names)
             .field("early", &self.early)
             .finish()
-    }
-}
-
-/// 路径里的查询串换成 `?…`。
-pub fn redact_query(path: &str) -> String {
-    match path.split_once('?') {
-        Some((path, _)) => format!("{path}?…"),
-        None => path.to_string(),
     }
 }
 

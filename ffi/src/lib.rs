@@ -271,7 +271,7 @@ pub struct Prepared {
 
 /// # Safety
 /// `config` 指向 NUL 结尾的字符串；`resource_dir`、`cache_dir`、`selections`、`mode` 为 NULL 或指向 NUL 结尾的字符串；
-/// `err` 为 NULL 或可写。
+/// `cancel` 为 NULL 或 [`scepter_cancel_new`] 返回的、调用期间不释放的句柄；`err` 为 NULL 或可写。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scepter_prepare(
     config: *const c_char,
@@ -279,6 +279,7 @@ pub unsafe extern "C" fn scepter_prepare(
     cache_dir: *const c_char,
     selections: *const c_char,
     mode: *const c_char,
+    cancel: *const Cancel,
     err: *mut *mut c_char,
 ) -> *mut Prepared {
     let result = guard(|| {
@@ -292,7 +293,11 @@ pub unsafe extern "C" fn scepter_prepare(
         let selections = parse_selections(unsafe { opt_str(selections) }?);
         // SAFETY: 调用方保证
         let mode = parse_mode(unsafe { opt_str(mode) }?);
-        let prepared = scepter::HostedPrepared::new(config, &selections, mode)?;
+        // SAFETY: 调用方保证
+        let cancel = unsafe { cancel.as_ref() }
+            .map(|c| c.0.clone())
+            .unwrap_or_default();
+        let prepared = scepter::HostedPrepared::new(config, &selections, mode, &cancel)?;
         let settings = to_cstring(settings_json(prepared.settings()).into_bytes());
         Ok(Box::into_raw(Box::new(Prepared {
             inner: Mutex::new(Some(prepared)),
@@ -357,8 +362,8 @@ pub unsafe extern "C" fn scepter_prepared_free(prepared: *mut Prepared) {
     }
 }
 
-/// 一次更新的取消句柄（[`scepter_cancel_new`]）：宿主在开始前建好，要取消时触发。
-/// 触发在 [`scepter_update_resources`] 开始之前也算数。
+/// 取消句柄（[`scepter_cancel_new`]），给 [`scepter_update_resources`] 和 [`scepter_prepare`] 用：
+/// 宿主在开始前建好，要取消时触发。触发在开始之前也算数。
 pub struct Cancel(tokio_util::sync::CancellationToken);
 
 /// 建一个取消句柄，用 [`scepter_cancel_free`] 释放。
@@ -463,6 +468,7 @@ pub unsafe extern "C" fn scepter_update_resources(
                 tags: tags.as_deref(),
                 all: all != 0,
                 hosted: true,
+                verify: true,
                 cancel,
             }))?;
         Ok(to_cstring(serde_json::to_string(&report)?.into_bytes()).into_raw())
@@ -736,7 +742,7 @@ mod instance {
     }
 
     /// 把 selector 分组 `group` 切换到它的直接成员 `member`。成功返回 0，失败返回 -1。只写内存，不等网络。
-    /// 之后的连接用新选择，已有的不受影响。内核不保存选择，App 要自己记下来，下次传给 [`scepter_start`]。
+    /// 之后的连接用新选择，已有的不受影响。内核不保存选择，App 要自己记下来，下次传给 [`scepter_prepare`](super::scepter_prepare)。
     ///
     /// # Safety
     /// 同 [`scepter_groups`]；`group`、`member` 指向 NUL 结尾的字符串。
@@ -781,7 +787,7 @@ mod instance {
     }
 
     /// 切换出站模式（`rule`、`global`、`direct`）。成功返回 0，失败返回 -1。只写内存。
-    /// 内核不保存模式，App 要自己记下来，下次传给 [`scepter_start`]。
+    /// 内核不保存模式，App 要自己记下来，下次传给 [`scepter_prepare`](super::scepter_prepare)。
     ///
     /// # Safety
     /// 同 [`scepter_groups`]；`mode` 指向 NUL 结尾的字符串。
@@ -944,7 +950,9 @@ route: { final: direct }";
         let text = include_str!("../../apple/config-ios.yaml");
         let config = scepter::Config::parse_with(text, &ne_defaults(true)).unwrap();
         assert_eq!(config.limits.udp_mappings, 512, "iOS 上是受限环境的 limits");
-        let prepared = scepter::HostedPrepared::new(config, &Default::default(), None).unwrap();
+        let prepared =
+            scepter::HostedPrepared::new(config, &Default::default(), None, &Default::default())
+                .unwrap();
         let tun = prepared.settings();
         assert_eq!(tun.mtu, 4064);
         assert_eq!(tun.routes, vec!["0.0.0.0/0".parse().unwrap()]);
@@ -972,6 +980,7 @@ route: { final: direct }";
                 resource_dir,
                 cache_dir,
                 selections,
+                ptr::null(),
                 ptr::null(),
                 err,
             )
@@ -1119,6 +1128,23 @@ route: { final: direct }";
         };
         assert!(json.is_null());
         assert!(take(err).contains("还没下载"));
+        // 这一轮启动已经取消：拿到缓存的锁后不再读、不再改
+        let cancel = scepter_cancel_new();
+        unsafe { scepter_cancel_fire(cancel) };
+        let prepared = unsafe {
+            scepter_prepare(
+                remote.as_ptr(),
+                root.as_ptr(),
+                cache.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                cancel,
+                &mut err,
+            )
+        };
+        assert!(prepared.is_null());
+        assert!(take(err).contains("已取消"));
+        unsafe { scepter_cancel_free(cancel) };
         // 状态：一份，没有版本
         let json =
             unsafe { scepter_resources(remote.as_ptr(), root.as_ptr(), cache.as_ptr(), &mut err) };
@@ -1207,6 +1233,7 @@ route: { final: proxy }";
         let prepared = unsafe {
             scepter_prepare(
                 config.as_ptr(),
+                ptr::null(),
                 ptr::null(),
                 ptr::null(),
                 ptr::null(),

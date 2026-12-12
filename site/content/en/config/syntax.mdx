@@ -44,7 +44,7 @@ An omitted optional field takes its default. No field accepts **`null`** (includ
 detour: null   # error: 不能写成 null，不要这一项就别写 ("cannot be null; omit the field instead")
 ```
 
-The reason: if `detour: null` were treated as omitted, a connection meant to go through a proxy would silently go direct. Depending on the field, the error is the one above or `invalid type: unit value, …`.
+The reason: if `detour: null` were treated as omitted, a connection meant to go through a proxy would silently go direct. The error names the field and its line, for example `route.final: 不能写成 null，不要这一项就别写 at line 12 column 10`.
 
 ## Durations
 
@@ -85,7 +85,7 @@ Values that start with `[`, `*` or `:` have special meaning in YAML and must be 
 
 ## Secret fields
 
-The `password` of Trojan and Hysteria 2, Hysteria 2 `obfs.password`, WireGuard `private-key` and `pre-shared-key`, and the values of WebSocket `headers` accept only strings. Quote values that consist only of digits:
+The `password` of SOCKS, Trojan and Hysteria 2, Hysteria 2 `obfs.password`, WireGuard `private-key` and `pre-shared-key`, and the values of WebSocket `headers` accept only strings. Quote values that consist only of digits:
 
 ```yaml
 password: "12345678"   # unquoted 12345678 is a number and fails to load

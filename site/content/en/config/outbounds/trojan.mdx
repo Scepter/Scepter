@@ -169,4 +169,4 @@ With `tls: { enabled: false }` the node speaks plaintext Trojan. Use it only ins
 | `tls: { server-name: hk.example.com }` | `写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密` | `tls` requires `enabled`; encryption is never decided implicitly |
 | `tls: { enabled: false, server-name: hk.example.com }` | `tls.enabled 是 false，不能再写别的 TLS 设置` | With `enabled: false`, no other TLS field is allowed |
 | `transport: { type: ws }` with `tls.alpn: h2` | ``alpn 里的 `h2` 用不了：WebSocket 现在只能跑在 http/1.1 上（HTTP/2 上的 WebSocket 暂不支持）`` | WebSocket runs only over HTTP/1.1; WebSocket over HTTP/2 is not supported |
-| `tls: null` | `要写成映射（{ 字段: 值 }）` | `tls` must be a mapping |
+| `tls: null` | `不能写成 null，不要这一项就别写` | `tls` is required and must be a mapping |

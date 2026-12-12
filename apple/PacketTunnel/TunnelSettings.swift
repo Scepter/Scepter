@@ -2,18 +2,17 @@ import Darwin
 import NetworkExtension
 
 /// 准备好的内核（scepter_prepare）：检查过的配置和名单、建好的内核，和它的网卡设置。设置好网卡后交给 scepter_start，
-/// 启动的就是这里检查过的那一份。最后一个引用放掉时释放（启动过的只剩外壳）：持有它的闭包都结束了才释放，
-/// 不会和正在进行的 scepter_start 同时发生。
+/// 启动的就是这里检查过的那一份。最后一个引用放掉时释放（启动过的只剩外壳）；scepter_start 期间调用方保证它活着。
 final class PreparedKernel {
     let handle: OpaquePointer
     let settings: TunnelSettings
 
     /// 会阻塞一会儿：整份检查，配置里有远程规则集时先做本地准备（不联网，docs/design/rule-set.md 7.5），在后台队列上调用。
-    init(config: String, selections: String, mode: String?) throws {
+    init(config: String, selections: String, mode: String?, cancel: OpaquePointer?) throws {
         var error: UnsafeMutablePointer<CChar>?
         let resources = try AppGroup.directory().path
         let cache = try AppGroup.cacheDirectory().path
-        guard let handle = scepter_prepare(config, resources, cache, selections, mode, &error) else {
+        guard let handle = scepter_prepare(config, resources, cache, selections, mode, cancel, &error) else {
             throw rustFailure("准备内核", error)
         }
         do {

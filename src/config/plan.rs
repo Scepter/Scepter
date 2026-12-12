@@ -41,8 +41,14 @@ pub(crate) struct Plan<'a> {
     pub listing: Vec<usize>,
 }
 
-/// 检查所有目标（节点、端点、分组）的 tag，按 tag 索引。
-fn index(config: &Config) -> anyhow::Result<HashMap<&str, Target<'_>>> {
+/// 所有目标（节点、端点、分组）按 tag 索引，tag 检查过。分组规划和模式目标都从它查，一次启动只建一次。
+pub(crate) struct Index<'a> {
+    config: &'a Config,
+    by_tag: HashMap<&'a str, Target<'a>>,
+}
+
+/// 检查所有目标的 tag，建索引。
+pub(crate) fn index(config: &Config) -> anyhow::Result<Index<'_>> {
     let mut by_tag = HashMap::new();
     for c in config.targets() {
         let tag = c.tag();
@@ -58,21 +64,22 @@ fn index(config: &Config) -> anyhow::Result<HashMap<&str, Target<'_>>> {
             bail!("tag `{tag}` 重复（节点、端点、分组共用一个名字空间）");
         }
     }
-    Ok(by_tag)
+    Ok(Index { config, by_tag })
 }
 
-/// 检查所有目标的 tag，按依赖顺序（内层在前）规划所有分组，没被路由引用的也在。
+/// 按依赖顺序（内层在前）规划所有分组，没被路由引用的也在。
 /// 成员图成环时报错，给出整条环。`selections` 是宿主保存的选择（见 [`Selections`]）。
-pub(crate) fn plan<'a>(config: &'a Config, selections: &Selections) -> anyhow::Result<Plan<'a>> {
+pub(crate) fn plan<'a>(index: &Index<'a>, selections: &Selections) -> anyhow::Result<Plan<'a>> {
     let mut planner = Planner {
-        by_tag: index(config)?,
+        by_tag: &index.by_tag,
         planned: HashMap::new(),
         groups: Vec::new(),
         path: Vec::new(),
         selections,
         reaches_lb: HashMap::new(),
     };
-    let listing = config
+    let listing = index
+        .config
         .groups
         .iter()
         .map(|c| {
@@ -101,7 +108,7 @@ struct Planned {
 
 /// 深度优先规划分组：成员是还没规划的分组时先规划它。
 struct Planner<'a, 's> {
-    by_tag: HashMap<&'a str, Target<'a>>,
+    by_tag: &'s HashMap<&'a str, Target<'a>>,
     /// 规划好的分组，也用来判断一个分组是否已经规划好。
     planned: HashMap<&'a str, Planned>,
     /// 规划好的分组，内层在前。
@@ -358,11 +365,11 @@ impl ModeTargets<'_> {
     }
 }
 
-/// 和 [`plan`] 一样先检查所有目标的 tag：单独预览模式时也不会接受启动时通不过的配置。
-pub(crate) fn mode_targets(config: &Config) -> anyhow::Result<ModeTargets<'_>> {
+/// 从 [`index`] 查：单独预览模式时也检查所有目标的 tag，不会接受启动时通不过的配置。
+pub(crate) fn mode_targets<'a>(index: &Index<'a>) -> anyhow::Result<ModeTargets<'a>> {
+    let config = index.config;
     let route = &config.route;
-    let by_tag = index(config)?;
-    let find = |tag: &str| by_tag.get(tag).copied();
+    let find = |tag: &str| index.by_tag.get(tag).copied();
     let global = route.global.as_deref().unwrap_or(&route.final_outbound);
     if find(global).is_none() {
         bail!("route.global：`{global}` 不存在");

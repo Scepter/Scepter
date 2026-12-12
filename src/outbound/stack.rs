@@ -393,16 +393,13 @@ fn ech_source(
 fn ws_request(config: &WsConfig, server_name: &str) -> anyhow::Result<ws::Request> {
     let path = &config.path;
     if !path.starts_with('/') {
-        bail!("path `{}` 要以 / 开头", ws::redact_query(path));
+        bail!("path `{}` 要以 / 开头", path.masked());
     }
     if path
         .chars()
         .any(|c| c.is_ascii_control() || c == ' ' || c == '#')
     {
-        bail!(
-            "path `{}` 里不能有空格、控制字符和 #",
-            ws::redact_query(path)
-        );
+        bail!("path `{}` 里不能有空格、控制字符和 #", path.masked());
     }
     let host = match &config.host {
         Some(host) => {
@@ -869,11 +866,13 @@ route: { final: x }";
         };
         check(&|f| trojan(f).map(drop));
         check(&|f| socks(f).map(drop));
-        // tls: null：socks 的 tls 可以不写，写成 null 报错；trojan 的 tls 必填，null 不是映射
-        let e = format!("{:#}", socks("tls: null").map(drop).unwrap_err());
-        assert!(e.contains("null"), "{e}");
-        let e = format!("{:#}", trojan("tls: null").map(drop).unwrap_err());
-        assert!(e.contains("映射"), "{e}");
+        // tls 只能写成映射（null 在整份配置解析时就拒绝了，见 config 的 strict 测试）
+        for e in [
+            socks("tls: [true]").map(drop).unwrap_err(),
+            trojan("tls: [true]").map(drop).unwrap_err(),
+        ] {
+            assert!(format!("{e:#}").contains("映射"), "{e:#}");
+        }
         // trojan 不写 tls 报错，不当成明文
         let e = serde_yaml_ng::from_str::<TrojanOutboundConfig>(
             "{ tag: t, server: 'a.example.com:443', server-resolver: d, password: p }",
@@ -881,20 +880,6 @@ route: { final: x }";
         .unwrap_err()
         .to_string();
         assert!(e.contains("tls"), "{e}");
-        // 写成 null 不当成没写：enabled: false 时写了 null 也算写了（detour: null 见 config::build 的测试）
-        for fields in [
-            "tls: { enabled: false, ech: null }",
-            "tls: { enabled: false, server-name: null }",
-            "tls: { enabled: false, trusted-certificate: null }",
-            "tls: { enabled: true, server-name: ~ }",
-            "tls: { enabled: true, ech: { enabled: true, config: null } }",
-            "tls: { enabled: true, ech: { enabled: true, query-name: null } }",
-            "tls: { enabled: true, ech: { enabled: true, resolver: null } }",
-            "transport: { type: ws, host: null }",
-        ] {
-            assert!(trojan(fields).is_err(), "{fields}");
-            assert!(socks(fields).is_err(), "{fields}");
-        }
         // 不开 TLS 时 ws 的默认 Host 是 server 的主机名，也要合法
         let config: TrojanOutboundConfig = serde_yaml_ng::from_str(
             "{ tag: t, server: '1.2.3.4:80', password: p, tls: { enabled: false }, transport: { type: ws } }",
@@ -1010,6 +995,15 @@ route: { final: x }";
 
     #[test]
     fn ws_settings() {
+        // 路径不合法时错误里不带可能是令牌的部分（错误会进日志）
+        for path in [
+            "/ws#S-TOKEN",
+            "wss://user:S-TOKEN@a.example/ws",
+            "ws?k=S-TOKEN",
+        ] {
+            let e = format!("{:#}", ws(path, None, &[]).unwrap_err());
+            assert!(!e.contains("S-TOKEN"), "{e}");
+        }
         let r = ws("/a?ed=2048", None, &[("User-Agent", "x")]).unwrap();
         assert_eq!(r.host, "sni.example.com");
         assert_eq!(r.path, "/a?ed=2048");

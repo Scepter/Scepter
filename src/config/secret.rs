@@ -65,21 +65,26 @@ impl Url {
         &self.0
     }
 
-    /// 能放心打印的样子：`https://user:pw@host/p?k=v#f` → `https://…@host/p?…`。
+    /// 能放心打印的样子，见 [`mask_url`]。
     pub fn masked(&self) -> String {
-        let (head, tail) = match self.0.find(['?', '#']) {
-            Some(i) => (&self.0[..i], "?…"),
-            None => (self.0.as_str(), ""),
-        };
-        let head = match head.split_once("://") {
-            Some((scheme, rest)) => match rest.split_once('/') {
-                Some((authority, path)) => format!("{scheme}://{}/{path}", mask_user(authority)),
-                None => format!("{scheme}://{}", mask_user(rest)),
-            },
-            None => head.to_string(),
-        };
-        format!("{head}{tail}")
+        mask_url(&self.0)
     }
+}
+
+/// 地址（URL 或路径）能放心打印的样子：去掉用户信息、查询串和片段，`https://user:pw@host/p?k=v#f` → `https://…@host/p?…`。
+pub fn mask_url(url: &str) -> String {
+    let (head, tail) = match url.find(['?', '#']) {
+        Some(i) => (&url[..i], "?…"),
+        None => (url, ""),
+    };
+    let head = match head.split_once("://") {
+        Some((scheme, rest)) => match rest.split_once('/') {
+            Some((authority, path)) => format!("{scheme}://{}/{path}", mask_user(authority)),
+            None => format!("{scheme}://{}", mask_user(rest)),
+        },
+        None => head.to_string(),
+    };
+    format!("{head}{tail}")
 }
 
 fn mask_user(authority: &str) -> String {

@@ -88,6 +88,8 @@ At most one of the last three may be set. `insecure: true`, `alpn` (the applicat
 
 The outbound that carries this server's queries: a node, a group or a WireGuard endpoint. With a group, each query uses the group's current selection. Queries sent through `detour` bypass route rules and are not affected by the outbound mode. `null` is not accepted.
 
+A `udp://` server requires its `detour` to carry UDP; `tcp://`, `tls://` and `https://` require TCP. This is checked at load time: loading fails if no path of `detour` can carry it (for example `udp://` through a `trojan` with `udp: false`), and a warning is logged if only some paths cannot.
+
 `detour` can form a dial dependency loop with the resolution of node addresses; this is checked at load time. See [DNS rules](/en/config/dns/rules#dial-dependency-loops).
 
 ### client-subnet
