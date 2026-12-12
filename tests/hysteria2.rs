@@ -499,7 +499,7 @@ async fn reset_and_stop_close_connections() {
     closed(2).await;
 }
 
-/// 本地关了写方向：整条流关掉（同 sing-box 的客户端）。目标收到 EOF，客户端这边的连接马上结束，
+/// 本地关了写方向：整条流关掉。目标收到 EOF，客户端这边的连接马上结束，
 /// 不会因为目标等客户端先关而一直占着连接名额。
 #[tokio::test]
 async fn shutdown_closes_stream() {
