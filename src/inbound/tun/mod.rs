@@ -474,6 +474,7 @@ impl<D: TunDevice> Engine<'_, D> {
     /// 等到至少一个事件 → 这一轮里轮流处理现在就有的事件（有上限）→ 把这一轮写出的包一起交出去 → 再等。
     /// 交出去在每一轮的最后无条件做：哪个分支提前结束都不会把攒着的包留到下一个事件。小包也不为凑批等待。
     ///
+    /// 网卡取到 WouldBlock 才等可读（[`TunDevice`]）：上一轮因为额度停下、网卡还没收空时，这一轮不等，直接接着收。
     /// 让出在轮与轮之间：协作额度用完时一轮提前结束（[`Budget`]），回到 `select!` 时让出，它在额度用完时返回 Pending。
     async fn run(&mut self) -> anyhow::Result<()> {
         let device = self.device;
@@ -482,6 +483,8 @@ impl<D: TunDevice> Engine<'_, D> {
         let mut timer = pin!(tokio::time::sleep(Duration::ZERO));
         // 计时器现在定在哪（None：没定）
         let mut armed = None;
+        // 上一轮停下时网卡还没收空
+        let mut undrained = false;
         loop {
             // 收包退避结束、最早的没收齐的分片到期，取早的；都没有时不定时
             let deadline = match (self.read_resume, self.fragments.next_deadline()) {
@@ -496,7 +499,9 @@ impl<D: TunDevice> Engine<'_, D> {
             }
             let reading = self.read_resume.is_none();
             let first = tokio::select! {
-                ready = &mut readable, if reading => {
+                // 没收空：不等可读，接着收
+                () = std::future::ready(()), if undrained => Event::Readable,
+                ready = &mut readable, if reading && !undrained => {
                     readable.set(device.readable());
                     ready.context("等 TUN 网卡可读失败")?;
                     Event::Readable
@@ -509,7 +514,7 @@ impl<D: TunDevice> Engine<'_, D> {
                     Event::Timer
                 }
             };
-            self.round(first).await?;
+            undrained = self.round(first).await?;
             let failed = device.flush();
             if failed > 0 {
                 self.drops.failed += failed as u64;
@@ -519,7 +524,8 @@ impl<D: TunDevice> Engine<'_, D> {
     }
 
     /// 处理一轮：先是等到的那个事件，再轮流从各处取现在就有的，取空了的这一轮不再问，到上限为止。
-    async fn round(&mut self, first: Event) -> anyhow::Result<()> {
+    /// 返回 true：停下时还在收网卡（额度用完了，没取到 WouldBlock），网卡可能还有包。
+    async fn round(&mut self, first: Event) -> anyhow::Result<bool> {
         if self.resets.has_changed().unwrap_or(false) {
             self.resets.mark_unchanged();
             self.fragments.clear();
@@ -565,22 +571,24 @@ impl<D: TunDevice> Engine<'_, D> {
                 }
             }
         }
-        Ok(())
+        Ok(device)
     }
 
-    /// 从网卡收一个包处理掉。返回 false：现在没有包了。
+    /// 从网卡收一个包处理掉。返回 false：这一轮不再收（收空了，或者要退避）。
     async fn receive(&mut self, budget: &mut Budget) -> anyhow::Result<bool> {
         let n = match self.device.try_recv(&mut self.buf) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-            // 暂时的错误不让整个入站结束（那样 VPN 就断了）：被信号打断的下一轮再收，
-            // 内存、缓冲不够的退避一会儿，连着出错时退避翻倍
+            // 暂时的错误不让整个入站结束（那样 VPN 就断了）：被信号打断的马上再收（网卡没收空，不能去等可读；
+            // 算一个事件，一直被打断也会按额度停下），内存、缓冲不够的退避一会儿，连着出错时退避翻倍
             Err(e) if transient(&e) => {
                 self.drops.read_errors += 1;
-                if e.kind() != io::ErrorKind::Interrupted {
-                    self.read_resume = Some(Instant::now() + self.read_backoff);
-                    self.read_backoff = (self.read_backoff * 2).min(READ_BACKOFF_MAX);
+                if e.kind() == io::ErrorKind::Interrupted {
+                    budget.spend(0);
+                    return Ok(true);
                 }
+                self.read_resume = Some(Instant::now() + self.read_backoff);
+                self.read_backoff = (self.read_backoff * 2).min(READ_BACKOFF_MAX);
                 return Ok(false);
             }
             Err(e) => return Err(e).context("从 TUN 网卡收包失败"),
@@ -945,15 +953,14 @@ mod tests {
         packets: std::sync::Mutex<std::collections::VecDeque<io::Result<Vec<u8>>>>,
         ready: tokio::sync::Notify,
         writes: std::sync::Mutex<std::collections::VecDeque<io::Result<usize>>>,
+        /// 可读的通知是边沿触发的，见 [`Nic::Edge`]。
+        edge: bool,
     }
 
     impl Inbox {
-        /// 一次放进一批，只通知一次：同一时刻到的一串包。
-        fn push_all(&self, packets: Vec<Vec<u8>>) {
-            self.packets
-                .lock()
-                .unwrap()
-                .extend(packets.into_iter().map(Ok));
+        /// 一次放进一批（包或者收包时的错误），只通知一次：同一时刻到的一串包。
+        fn push_all(&self, packets: impl IntoIterator<Item = io::Result<Vec<u8>>>) {
+            self.packets.lock().unwrap().extend(packets);
             self.ready.notify_one();
         }
 
@@ -976,6 +983,11 @@ mod tests {
 
     impl TunDevice for FakeDevice {
         async fn readable(&self) -> io::Result<()> {
+            if self.inbox.edge {
+                // 等一个通知就算可读，不看队列：没有等待者时 Notify 最多存一个通知，等待把它消耗掉
+                self.inbox.ready.notified().await;
+                return Ok(());
+            }
             loop {
                 let notified = self.inbox.ready.notified();
                 if !self.inbox.packets.lock().unwrap().is_empty() {
@@ -1028,8 +1040,11 @@ mod tests {
     enum Nic {
         /// 宿主的包流（[`platform::PortDevice`]）。
         Flow,
-        /// 逐包直接写的网卡（[`FakeDevice`]，和桌面上的 tun-rs 一样）。
+        /// 逐包直接写的网卡（[`FakeDevice`]），可读是电平触发的：没收空就一直可读（和 Unix 上的 tun-rs 一样）。
         Direct,
+        /// 同上，可读是边沿触发的：一次等待消耗一个通知，不看还有没有包（和 Windows 上 wintun 的读事件一样，
+        /// 它是自动复位的）。
+        Edge,
     }
 
     /// 网卡怎么收发。
@@ -1139,7 +1154,10 @@ limits: {limits}"
                 };
                 (wire, task)
             } else {
-                let inbox = Arc::new(Inbox::default());
+                let inbox = Arc::new(Inbox {
+                    edge: matches!(nic, Nic::Edge),
+                    ..Inbox::default()
+                });
                 let device = FakeDevice {
                     inbox: inbox.clone(),
                     sent: sent_tx,
@@ -1170,7 +1188,7 @@ limits: {limits}"
                     Some(input)
                 }
                 Wire::Direct(inbox) => {
-                    inbox.push_all(packets);
+                    inbox.push_all(packets.into_iter().map(Ok));
                     None
                 }
             }
@@ -2564,6 +2582,36 @@ route:
         arrived(1).await;
         host.send_all(vec![udp(client, remote, &[7; 64]); BURST]);
         arrived(1 + BURST).await;
+    }
+
+    /// 可读的通知是边沿触发的网卡（[`Nic::Edge`]）：一次来了好几轮的包，收包循环要接着收完，不能没收空就回去等，
+    /// 否则剩下的包等不到通知，要卡到下一个新包来。收包被信号打断也一样，马上再收。
+    #[tokio::test]
+    async fn edge_triggered_burst_drains() {
+        let unused = v4([127, 0, 0, 1], 9);
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://{unused}' }}], final: d }}
+inbounds: [{{ tag: tun-in, type: tun, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ final: direct }}"
+        );
+        let mut host = Host::from_text_on(&text, Nic::Edge).await;
+        let (client, target) = (v4(CLIENT, 5001), v4([1, 2, 3, 4], 443));
+        let listener = v4(CLIENT, host.port);
+        host.send(syn(client, target, false)).await;
+        let nat = host.next().await.0.src;
+        // 系统栈的回包，三轮多一点，最前面收包时被信号打断一次
+        let burst = ROUND_EVENTS * 3 + 4;
+        let Wire::Direct(inbox) = &host.wire else {
+            unreachable!()
+        };
+        inbox.push_all(
+            std::iter::once(Err(io::ErrorKind::Interrupted.into()))
+                .chain((0..burst).map(|_| Ok(syn(listener, nat, true)))),
+        );
+        for _ in 0..burst {
+            assert_eq!(host.next().await.0.src, target);
+        }
     }
 
     /// 网卡的错误：收包时被打断、内存或缓冲暂时不够，退避一下再收，入站不结束；写回时队列满了、只写了一部分、
