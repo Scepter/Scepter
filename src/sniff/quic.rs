@@ -12,10 +12,9 @@ use boring::aead::{AeadCtx, Algorithm};
 use boring::hash::MessageDigest;
 use boring::hkdf::HkdfSuite;
 use boring::symm::{Cipher, Crypter, Mode};
-use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Found, Parsed, Protocol, Sniffed, tls};
-use crate::dial::Budget;
+use crate::dial::{Budget, Permit};
 
 const V1: u32 = 0x0000_0001;
 const V2: u32 = 0x6b33_43cf;
@@ -58,7 +57,7 @@ struct Crypto {
     pieces: Vec<Piece>,
     budget: Budget,
     /// `data` 的容量（`charged` 字节）占着的预算，丢掉时还回去。
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<Permit>,
     charged: usize,
 }
 
@@ -492,14 +491,13 @@ fn skip_close(r: &mut &[u8]) -> Option<()> {
 mod tests {
     use std::sync::Arc;
 
-    use tokio::sync::Semaphore;
-
     use super::*;
+    use crate::dial::ByteBudget;
 
-    /// `bytes` 字节的预算，和它的信号量（看还剩多少）。
-    fn budget(bytes: usize) -> (Arc<Semaphore>, Budget) {
-        let semaphore = Arc::new(Semaphore::new(bytes));
-        (semaphore.clone(), Budget::new(semaphore, || {}))
+    /// `bytes` 字节的预算，和它的计数（看还剩多少）。
+    fn budget(bytes: usize) -> (Arc<ByteBudget>, Budget) {
+        let bytes = Arc::new(ByteBudget::new(bytes));
+        (bytes.clone(), Budget::new(bytes, || {}))
     }
 
     fn quic() -> Quic {
@@ -720,7 +718,7 @@ mod tests {
     /// 预算按容量先扣再分配，丢掉时全部还回去；扣不到就放弃这次嗅探。
     #[test]
     fn crypto_memory_follows_received_bytes() {
-        let (semaphore, b) = budget(1 << 20);
+        let (bytes, b) = budget(1 << 20);
         let mut q = Quic::new(b);
         assert!(
             q.crypto
@@ -733,7 +731,7 @@ mod tests {
             "{}",
             q.crypto.data.capacity()
         );
-        let charged = (1 << 20) - semaphore.available_permits();
+        let charged = (1 << 20) - bytes.available();
         assert_eq!(charged, q.crypto.charged);
         assert!(
             charged >= q.crypto.data.capacity() && charged < 1024,
@@ -745,12 +743,12 @@ mod tests {
             assert!(q.crypto.insert(at as u64, &vec![7; len]).is_some());
         }
         assert_eq!(q.crypto.contiguous(), MAX_CRYPTO);
-        assert_eq!((1 << 20) - semaphore.available_permits(), MAX_CRYPTO);
+        assert_eq!((1 << 20) - bytes.available(), MAX_CRYPTO);
         drop(q);
-        assert_eq!(semaphore.available_permits(), 1 << 20);
+        assert_eq!(bytes.available(), 1 << 20);
 
         // 预算不够：这一段收不下，喂进来的包当作不是（不再等）
-        let (semaphore, b) = budget(100);
+        let (bytes, b) = budget(100);
         let mut q = Quic::new(b);
         assert!(q.crypto.insert(0, &[1; 64]).is_some());
         assert!(q.crypto.insert(64, &[1; 100]).is_none());
@@ -761,7 +759,7 @@ mod tests {
             Sniffed::No
         );
         drop(q);
-        assert_eq!(semaphore.available_permits(), 100);
+        assert_eq!(bytes.available(), 100);
     }
 
     /// 任意拆碎、打乱、重传（重叠）的 ClientHello 都拼得出来，和原文一样（伪随机）。
