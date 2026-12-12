@@ -731,8 +731,10 @@ pub fn configure_tcp(stream: &TcpStream) {
 /// 默认只有 9216 字节（`net.inet.udp.maxdgram`），更大的包 `sendto` 直接报 EMSGSIZE。
 const UDP_SEND_BUFFER: usize = MAX_PACKET;
 
-/// 桌面上 UDP socket 的接收缓冲至少多大：约是 2.5 Gbit/s 下 3 毫秒的包，收包的任务被调度耽搁一下也不丢。
-/// 手机上用系统默认的，不多占内核内存。
+/// 桌面上 UDP socket 的接收缓冲要调到多大：约是 2.5 Gbit/s 下 3 毫秒的包，收包的任务被调度耽搁一下也不丢。
+/// macOS（默认 768 KiB）、Windows 上设得上。Linux 上内核不报错，只把它截到 `net.core.rmem_max`（默认 208 KiB）：
+/// 内核把设的值翻倍，多出的一份留给每个包的记账开销，所以默认配置下读回来是 416 KiB，能放的数据约 208 KiB，
+/// 只有要的五分之一；要更大得调大这个 sysctl。手机上用系统默认的，不多占内核内存。
 #[cfg(desktop)]
 const UDP_RECV_BUFFER: usize = 1 << 20;
 
