@@ -251,7 +251,8 @@ impl Question {
     }
 }
 
-/// 读出客户端查询里的问题。只接受正好一个问题的查询：实际上没有服务器支持一次问多个。
+/// 读出客户端查询里的问题。只接受正好一个问题的查询：实际上没有服务器支持一次问多个
+/// （别的由 [`format_error`] 回 FORMERR）。
 pub fn decode_query(buf: &[u8]) -> io::Result<Question> {
     let mut r = Reader { buf, pos: 0 };
     let header = r.header()?;
@@ -675,6 +676,27 @@ fn options_fit(mut data: &[u8]) -> bool {
 /// `request` 要先通过 [`decode_query`]。
 pub fn local_answer(request: &[u8], rcode: Rcode, ips: &[IpAddr], ttl: u32) -> io::Result<Vec<u8>> {
     Ok(answer(request, &inspect(request)?, rcode, ips, ttl))
+}
+
+/// 头部读得出、却不是正好一个能读的问题（问题数不是 1，或者问题部分坏了）的查询的应答：FORMERR（RFC 1035 4.1.1），
+/// 只有头部（各部分的个数都是 0），ID、操作码、RD、CD 照抄。没有问题部分就没法照 [`answer`] 那样复制问题；
+/// 后面的部分也就读不准，不带 OPT。只带 COOKIE、没有问题的探测（RFC 7873 5.4）也这样回答：不支持 COOKIE 的服务器回 FORMERR。
+/// 别的报文返回 None（不回答）：不到 12 字节的、应答报文（回答它可能来回打转）、问题读得出来的（错误由 [`decode_query`] 报）。
+pub fn format_error(request: &[u8]) -> Option<Vec<u8>> {
+    let mut r = Reader {
+        buf: request,
+        pos: 0,
+    };
+    let header = r.header().ok()?;
+    if header.flags & FLAG_RESPONSE != 0 || r.question(header.questions).is_ok() {
+        return None;
+    }
+    let flags = FLAG_RESPONSE | FLAG_RECURSION_AVAILABLE | (header.flags & 0x7910) | RCODE_FORMERR;
+    let mut buf = Vec::with_capacity(12);
+    buf.extend_from_slice(&request[..2]);
+    buf.extend_from_slice(&flags.to_be_bytes());
+    buf.extend_from_slice(&[0; 8]);
+    Some(buf)
 }
 
 /// UDP 客户端收不下上游的应答时本地回的应答：只有头、问题（查询带 OPT 时还有一个空的 OPT），置上 TC，

@@ -674,7 +674,11 @@ impl Dns {
     /// `via`：查询从哪种连接来。TCP 来的问 `udp://` 上游也用 TCP；UDP 来的，应答太大或者被截断时
     /// 本地回一个只有问题的 TC 应答（docs/design/dns-transport.md 3.2）。
     pub async fn exchange(&self, request: &[u8], inbound: &str, via: Via) -> io::Result<Vec<u8>> {
-        let question = message::decode_query(request)?;
+        let question = match message::decode_query(request) {
+            Ok(question) => question,
+            // 头部读得出、问题不是正好一个的：本地回 FORMERR，不让客户端干等到超时
+            Err(e) => return message::format_error(request).ok_or(e),
+        };
         let domain = question.domain();
         let query = Query {
             domain: &domain,
@@ -1786,6 +1790,41 @@ dns:
             (https[3] & 0x0f, https[7]),
             (0, 0),
             "HTTPS：NOERROR、没有记录"
+        );
+    }
+
+    /// 头部读得出、问题部分不是正好一个能读的问题的查询：本地回 FORMERR（只有头部），不让客户端干等到超时。
+    /// 读不出头部的、应答报文不回答。
+    #[tokio::test]
+    async fn malformed_question_formerr() {
+        let dns = try_dns(FAKE).unwrap();
+        let query = message::encode_query(0x1234, "a.lan", RecordType::A).unwrap();
+        let mut none = query[..12].to_vec();
+        none[5] = 0;
+        let mut two = query.clone();
+        two[5] = 2;
+        let cut = query[..query.len() - 2].to_vec();
+        // 只带 COOKIE 的探测（RFC 7873 5.4）：没有问题，有 OPT
+        let mut cookie = none.clone();
+        cookie[11] = 1;
+        cookie.extend_from_slice(&[
+            0, 0, 41, 4, 0xd0, 0, 0, 0, 0, 0, 12, 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8,
+        ]);
+        for request in [none, two, cut, cookie] {
+            let answer = dns.exchange(&request, "tun-in", Via::Udp).await.unwrap();
+            assert_eq!(
+                answer,
+                [0x12, 0x34, 0x81, 0x81, 0, 0, 0, 0, 0, 0, 0, 0],
+                "QR RD RA，FORMERR，没有别的部分"
+            );
+        }
+        let mut response = query.clone();
+        response[2] |= 0x80;
+        assert!(dns.exchange(&response, "tun-in", Via::Udp).await.is_err());
+        assert!(
+            dns.exchange(&query[..11], "tun-in", Via::Udp)
+                .await
+                .is_err()
         );
     }
 
