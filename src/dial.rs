@@ -333,7 +333,7 @@ impl OuterSend {
     }
 }
 
-/// 外层的接收端。可以在同步的 `poll` 里用（quinn 的 socket 只给 `&self` 和 `Context`）：
+/// 外层的接收端。可以在同步的 `poll` 里用（QUIC 的驱动在自己的 `poll` 里收发，不能 `await`）：
 /// 等待时把下一跳的接收端移进一个 future（[`PacketRecv::ready`] 借用它），就绪后再交还，
 /// 等待登记一直留在同一个 future 里，不会因为每次 poll 重建而丢掉唤醒。
 pub struct OuterRecv {
@@ -412,7 +412,8 @@ impl OuterRecv {
     }
 }
 
-/// 通道坏了：一律是 `BrokenPipe`（下一跳报的种类可能是 quinn 会忽略的 `ConnectionReset`）。
+/// 通道坏了：一律是 `BrokenPipe`。下一跳报的种类可能是 `ConnectionReset` 这类：QUIC 收包时把它们当成 ICMP 报错、
+/// 只丢一个包接着收，通道断了却会被当成还能用。
 fn broken(why: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,

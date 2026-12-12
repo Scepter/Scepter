@@ -78,7 +78,10 @@ impl Prepared {
 /// App 拿着它去设置网卡，设置好了用 [`Instance::start_hosted`] 启动：检查的就是启动的，中间配置、名单文件再变也不影响。
 /// 不需要 tokio 运行时，可以在别的线程上建好再交过去。
 pub struct HostedPrepared {
+    // 托管启动（start_hosted）现在只有 Apple 有；别的平台只用它检查配置、给出网卡设置
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     tunnel: Tunnel,
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     inbounds: Vec<InboundConfig>,
     settings: HostedTun,
 }

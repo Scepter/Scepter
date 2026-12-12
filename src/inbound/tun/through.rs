@@ -470,8 +470,8 @@ mod tests {
 
     use super::*;
     use crate::config::Config;
-    use crate::outbound::ping::EchoBackend;
     use crate::outbound::Via;
+    use crate::outbound::ping::EchoBackend;
     use crate::outbound::wireguard::fake;
     use crate::session::{Address, Metadata, Network};
 
