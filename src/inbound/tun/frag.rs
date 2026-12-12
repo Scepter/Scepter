@@ -1,12 +1,16 @@
 //! IP 分片：网卡收到的分片重组成完整的包再解析，写回网卡的包超过 MTU 时分成几片。
 //!
-//! 重组表有上限（[`MAX_PENDING`] 个没收齐的包，每个最多 64 KiB），收不齐的包 [`TIMEOUT`] 后丢掉。
+//! 重组表有上限（[`MAX_PENDING`] 个没收齐的包，每个最多 64 KiB），收不齐的包 [`TIMEOUT`] 后丢掉：
+//! 收包循环按 [`Reassembler::next_deadline`] 定时调 [`Reassembler::expire`]，没有没收齐的包时不定时；
+//! 不靠下一个分片进来时顺带清理（最后一批收不齐、之后再没有分片时，那些内存会一直占着）。换网时全部丢掉。
 //! 分片重叠时整个包丢掉（IPv6 是 RFC 5722 的要求，IPv4 也这样做，重叠的分片多半是攻击）；
 //! 完全相同的重复分片只算一次，位置相同、内容不同的也整个丢掉（RFC 8200 4.5 节）。
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use super::packet::{self, FRAGMENT, fold, sum, u16_at};
 
@@ -201,10 +205,21 @@ pub enum Push {
 }
 
 impl Reassembler {
-    pub fn push(&mut self, buf: &[u8], now: Instant) -> Push {
+    /// 交给它网卡收到的一个包。是分片时才取现在的时间：每个包都取一次不划算，绝大多数包不是分片。
+    pub fn push(&mut self, buf: &[u8]) -> Push {
+        self.push_with(buf, Instant::now)
+    }
+
+    #[cfg(test)]
+    fn push_at(&mut self, buf: &[u8], now: Instant) -> Push {
+        self.push_with(buf, || now)
+    }
+
+    fn push_with(&mut self, buf: &[u8], now: impl FnOnce() -> Instant) -> Push {
         let Some(f) = fragment(buf) else {
             return Push::Whole;
         };
+        let now = now();
         // 只有一片（IPv6 的 atomic fragment）：不用等，直接拼
         if f.offset == 0 && !f.more {
             let mut single = Pending::new(now);
@@ -213,10 +228,16 @@ impl Reassembler {
                 false => Push::Pending,
             };
         }
-        self.pending.retain(|_, p| p.deadline > now);
+        // 已经过期、计时器还没来得及清掉的，当成没有
+        if self.pending.get(&f.key).is_some_and(|p| p.deadline <= now) {
+            self.pending.remove(&f.key);
+        }
         if !self.pending.contains_key(&f.key) && self.pending.len() >= MAX_PENDING {
-            tracing::debug!("没收齐的分片太多，丢掉一个分片");
-            return Push::Pending;
+            self.expire(now);
+            if self.pending.len() >= MAX_PENDING {
+                tracing::debug!("没收齐的分片太多，丢掉一个分片");
+                return Push::Pending;
+            }
         }
         let pending = self
             .pending
@@ -234,6 +255,21 @@ impl Reassembler {
             }
             None => Push::Pending,
         }
+    }
+
+    /// 最早什么时候有没收齐的包到期。没有没收齐的包时是 None，不用定时。
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.pending.values().map(|p| p.deadline).min()
+    }
+
+    /// 丢掉到期的没收齐的包。
+    pub fn expire(&mut self, now: Instant) {
+        self.pending.retain(|_, p| p.deadline > now);
+    }
+
+    /// 换网了：没收齐的包全部丢掉（它们属于已经作废的连接和映射），占的内存还回去。
+    pub fn clear(&mut self) {
+        self.pending = HashMap::new();
     }
 }
 
@@ -301,7 +337,7 @@ mod tests {
         for (n, &i) in order.iter().enumerate() {
             // 分片自己解析不出来
             assert!(packet::parse(&fragments[i]).is_none());
-            match r.push(&fragments[i], now) {
+            match r.push_at(&fragments[i], now) {
                 Push::Done(packet) => {
                     assert_eq!(n, order.len() - 1);
                     assert!(packet::checksums_ok(&packet));
@@ -352,17 +388,14 @@ mod tests {
         atomic.extend_from_slice(&[whole[6], 0, 0, 0, 0, 0, 0, 9]);
         atomic.extend_from_slice(&whole[40..]);
         let mut r = Reassembler::default();
-        assert!(matches!(r.push(&atomic, Instant::now()), Push::Done(p) if p == whole));
+        assert!(matches!(r.push(&atomic), Push::Done(p) if p == whole));
         assert!(r.pending.is_empty());
     }
 
     #[test]
     fn whole_packets_pass() {
         let packet = packet::udp(addr("1.2.3.4:53"), addr("5.6.7.8:53"), b"x").unwrap();
-        assert!(matches!(
-            Reassembler::default().push(&packet, Instant::now()),
-            Push::Whole
-        ));
+        assert!(matches!(Reassembler::default().push(&packet), Push::Whole));
     }
 
     #[test]
@@ -377,37 +410,68 @@ mod tests {
         let flags = u16_at(&overlap, 6) - 1;
         overlap[6..8].copy_from_slice(&flags.to_be_bytes());
         set_ipv4_checksum(&mut overlap[..20]);
-        assert!(matches!(r.push(&fragments[0], now), Push::Pending));
-        assert!(matches!(r.push(&overlap, now), Push::Pending));
+        assert!(matches!(r.push_at(&fragments[0], now), Push::Pending));
+        assert!(matches!(r.push_at(&overlap, now), Push::Pending));
         assert!(r.pending.is_empty());
         for f in &fragments[1..] {
-            assert!(matches!(r.push(f, now), Push::Pending));
+            assert!(matches!(r.push_at(f, now), Push::Pending));
         }
 
         // 超时：前面收到的分片过期，只剩后面的
         let mut r = Reassembler::default();
-        assert!(matches!(r.push(&fragments[0], now), Push::Pending));
+        assert!(matches!(r.push_at(&fragments[0], now), Push::Pending));
         let later = now + TIMEOUT;
         for f in &fragments[1..] {
-            assert!(matches!(r.push(f, later), Push::Pending));
+            assert!(matches!(r.push_at(f, later), Push::Pending));
         }
 
         // 没收齐的包太多时，新的包的分片丢掉，已经在收的照收
         let mut r = Reassembler::default();
         for id in 0..MAX_PENDING as u32 {
             let p = packet::udp(addr("1.2.3.4:53"), addr("5.6.7.8:53"), &payload()).unwrap();
-            r.push(&split(&p, 1500, id + 100).next().unwrap(), now);
+            r.push_at(&split(&p, 1500, id + 100).next().unwrap(), now);
         }
-        assert!(matches!(r.push(&fragments[0], now), Push::Pending));
+        assert!(matches!(r.push_at(&fragments[0], now), Push::Pending));
         assert!(!r.pending.keys().any(|k| k.id == 7));
 
         // 同一位置、内容不同的重复分片：整个包丢掉
         let mut r = Reassembler::default();
         let mut changed = fragments[1].clone();
         *changed.last_mut().unwrap() ^= 1;
-        assert!(matches!(r.push(&fragments[1], now), Push::Pending));
-        assert!(matches!(r.push(&changed, now), Push::Pending));
+        assert!(matches!(r.push_at(&fragments[1], now), Push::Pending));
+        assert!(matches!(r.push_at(&changed, now), Push::Pending));
         assert!(r.pending.is_empty());
+    }
+
+    /// 没收齐的包按定时清理：有没收齐的包才有期限，到期就丢掉（不等下一个分片进来）；换网时全部丢掉。
+    #[test]
+    fn expires_on_its_own() {
+        let now = Instant::now();
+        let packet = packet::udp(addr("1.2.3.4:53"), addr("5.6.7.8:53"), &payload()).unwrap();
+        let fragments: Vec<_> = split(&packet, 1500, 7).collect();
+        let mut r = Reassembler::default();
+        assert_eq!(r.next_deadline(), None);
+        assert!(matches!(r.push_at(&fragments[0], now), Push::Pending));
+        let later = now + Duration::from_secs(1);
+        let other = packet::udp(addr("1.2.3.4:53"), addr("5.6.7.8:53"), &payload()).unwrap();
+        assert!(matches!(
+            r.push_at(&split(&other, 1500, 8).next().unwrap(), later),
+            Push::Pending
+        ));
+        assert_eq!(r.next_deadline(), Some(now + TIMEOUT));
+        r.expire(now + TIMEOUT - Duration::from_millis(1));
+        assert_eq!(r.pending.len(), 2);
+        r.expire(now + TIMEOUT);
+        assert_eq!(r.pending.len(), 1);
+        assert_eq!(r.next_deadline(), Some(later + TIMEOUT));
+        r.clear();
+        assert_eq!(r.next_deadline(), None);
+        // 过期了、还没被清理的：后面的分片当成新的包，拼不出旧的
+        let mut r = Reassembler::default();
+        assert!(matches!(r.push_at(&fragments[0], now), Push::Pending));
+        for f in &fragments[1..] {
+            assert!(matches!(r.push_at(f, now + TIMEOUT), Push::Pending));
+        }
     }
 
     /// IPv6 的长度字段不算固定头：内容正好 65535 字节的包能重组，再多就不行。
@@ -417,7 +481,7 @@ mod tests {
         let now = Instant::now();
         let whole = packet::udp(src, dst, &vec![1; 65535 - 8]).unwrap();
         let mut r = Reassembler::default();
-        let done = split(&whole, 1500, 1).filter_map(|f| match r.push(&f, now) {
+        let done = split(&whole, 1500, 1).filter_map(|f| match r.push_at(&f, now) {
             Push::Done(p) => Some(p),
             _ => None,
         });
@@ -431,7 +495,7 @@ mod tests {
         let len = u16_at(last, 4) + 8;
         last[4..6].copy_from_slice(&len.to_be_bytes());
         for f in &fragments {
-            assert!(matches!(r.push(f, now), Push::Pending));
+            assert!(matches!(r.push_at(f, now), Push::Pending));
         }
     }
 }

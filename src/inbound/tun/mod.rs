@@ -34,12 +34,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use ipnet::IpNet;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use self::frag::{Push, Reassembler};
 use self::judge::{Handoff, Judge};
@@ -422,6 +424,7 @@ async fn forward<D: TunDevice>(
         echo,
         fragments: Reassembler::default(),
         fragment_id: 0,
+        resets: tunnel.reset_receiver(),
         buf: vec![0u8; u16::MAX.into()],
         drops: Drops::default(),
         read_resume: None,
@@ -439,7 +442,7 @@ enum Event {
     /// 判决交出来要写回网卡的包。
     Out(Vec<u8>),
     Echo(EchoEvent),
-    /// 定的时间到了（收包退避结束）。
+    /// 定的时间到了（收包退避结束、没收齐的分片到期）。
     Timer,
 }
 
@@ -454,11 +457,13 @@ struct Engine<'a, D> {
     fragments: Reassembler,
     /// 回包分片用的标识，依次加一。
     fragment_id: u32,
+    /// 换网的通知：没收齐的分片属于作废的连接和映射，丢掉。
+    resets: watch::Receiver<()>,
     /// 收包缓冲，放得下最大的 IP 包。
     buf: Vec<u8>,
     drops: Drops,
     /// 收包遇到暂时的错误后，退避到这个时候再收；这期间不收也不等网卡可读。
-    read_resume: Option<tokio::time::Instant>,
+    read_resume: Option<Instant>,
     /// 下一次退避多久。
     read_backoff: Duration,
 }
@@ -474,7 +479,11 @@ impl<D: TunDevice> Engine<'_, D> {
         // 计时器现在定在哪（None：没定）
         let mut armed = None;
         loop {
-            let deadline = self.read_resume;
+            // 收包退避结束、最早的没收齐的分片到期，取早的；都没有时不定时
+            let deadline = match (self.read_resume, self.fragments.next_deadline()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             if deadline != armed {
                 if let Some(at) = deadline {
                     timer.as_mut().reset(at);
@@ -507,6 +516,10 @@ impl<D: TunDevice> Engine<'_, D> {
 
     /// 处理一轮：先是等到的那个事件，再轮流从各处取现在就有的，取空了的这一轮不再问，到上限为止。
     async fn round(&mut self, first: Event) -> anyhow::Result<()> {
+        if self.resets.has_changed().unwrap_or(false) {
+            self.resets.mark_unchanged();
+            self.fragments.clear();
+        }
         let mut budget = Budget::default();
         match first {
             Event::Readable => {}
@@ -514,12 +527,11 @@ impl<D: TunDevice> Engine<'_, D> {
             Event::Out(packet) => self.write_out(packet, &mut budget).await,
             Event::Echo(event) => self.echo_event(event, &mut budget).await,
             Event::Timer => {
-                if self
-                    .read_resume
-                    .is_some_and(|at| at <= tokio::time::Instant::now())
-                {
+                let now = Instant::now();
+                if self.read_resume.is_some_and(|at| at <= now) {
                     self.read_resume = None;
                 }
+                self.fragments.expire(now);
             }
         }
         let mut device = self.read_resume.is_none();
@@ -562,7 +574,7 @@ impl<D: TunDevice> Engine<'_, D> {
             Err(e) if transient(&e) => {
                 self.drops.read_errors += 1;
                 if e.kind() != io::ErrorKind::Interrupted {
-                    self.read_resume = Some(tokio::time::Instant::now() + self.read_backoff);
+                    self.read_resume = Some(Instant::now() + self.read_backoff);
                     self.read_backoff = (self.read_backoff * 2).min(READ_BACKOFF_MAX);
                 }
                 return Ok(false);
@@ -579,7 +591,7 @@ impl<D: TunDevice> Engine<'_, D> {
     async fn inbound(&mut self, n: usize) {
         let mut whole;
         // 重组出来的包没有原来的首片，拒绝时没法照实引用，不回 ICMP
-        let (buf, reassembled) = match self.fragments.push(&self.buf[..n], Instant::now()) {
+        let (buf, reassembled) = match self.fragments.push(&self.buf[..n]) {
             Push::Whole => (&mut self.buf[..n], false),
             Push::Pending => return,
             Push::Done(packet) => {
@@ -2221,7 +2233,7 @@ outbounds: [{{ tag: direct, type: direct }}]
                 .unwrap()
                 .unwrap();
             assert!(f.len() <= MTU);
-            if let Push::Done(packet) = r.push(&f, Instant::now()) {
+            if let Push::Done(packet) = r.push(&f) {
                 break packet;
             }
         };
@@ -2281,7 +2293,7 @@ outbounds: [{{ tag: direct, type: direct }}]
                 .unwrap()
                 .unwrap();
             assert!(f.len() <= MTU);
-            if let Push::Done(packet) = r.push(&f, Instant::now()) {
+            if let Push::Done(packet) = r.push(&f) {
                 break packet;
             }
         };
@@ -2290,6 +2302,27 @@ outbounds: [{{ tag: direct, type: direct }}]
             (p.src, p.dst, p.payload(&packet)),
             (remote, client, &data[..])
         );
+    }
+
+    /// 换网时没收齐的分片丢掉：换网前收到的前几片，和换网后到的其余几片拼不成包；之后的包照常。
+    #[tokio::test]
+    async fn fragments_dropped_on_network_change() {
+        let echo = udp_server(|data| data.to_vec()).await;
+        let mut host = Host::start(v4([127, 0, 0, 1], 53), echo).await;
+        let (client, remote) = (v4(CLIENT, 5000), v4(REMOTE, 7));
+        let data: Vec<u8> = (0..4000u32).map(|i| i as u8).collect();
+        let whole = udp(client, remote, &data);
+        let mut fragments = frag::split(&whole, MTU, 1);
+        host.send(fragments.next().unwrap()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        host.tunnel.reset();
+        for f in fragments {
+            host.send(f).await;
+        }
+        host.quiet(Duration::from_millis(300)).await;
+        host.send(udp(client, remote, b"ping")).await;
+        let (p, packet) = host.next().await;
+        assert_eq!((p.src, p.payload(&packet)), (remote, &b"ping"[..]));
     }
 
     #[tokio::test]
