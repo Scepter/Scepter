@@ -57,7 +57,7 @@ pub struct Manifest {
 }
 
 /// 打开的缓存目录（`<缓存目录>/rule-sets`）。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Cache {
     dir: PathBuf,
 }

@@ -542,8 +542,6 @@ pub struct UpdateRequest<'a> {
     pub cancel: tokio_util::sync::CancellationToken,
 }
 
-/// 下载一份、在锁内合并进清单（更新、刷新共用）。`conditional`：有可用的最新版本时带它的 ETag。
-/// 下载前记下基准（当时最新的版本的摘要）；下完加锁重读：最新的版本变了就作废这次结果，也不记失败。
 /// 下载一份时用的：DNS、缓存、跨进程锁文件、怎么下载、正文额度、取消。
 struct FetchCtx<'a> {
     dns: &'a Dns,
@@ -554,6 +552,9 @@ struct FetchCtx<'a> {
     cancel: &'a tokio_util::sync::CancellationToken,
 }
 
+/// 下载一份、在锁内合并进清单（更新、刷新共用）。`conditional`：有可用的最新版本时带它的 ETag。
+/// 下载前记下基准（当时最新的版本的摘要）；下完加锁重读：最新的版本变了就作废这次结果，也不记失败。
+/// 读写缓存、检查原文这些同步的工作都在阻塞线程上做（[`blocking`]）。
 async fn fetch_one(set: &RemoteSet, ctx: &FetchCtx<'_>, conditional: bool) -> ItemResult {
     let FetchCtx {
         dns,
@@ -563,29 +564,28 @@ async fn fetch_one(set: &RemoteSet, ctx: &FetchCtx<'_>, conditional: bool) -> It
         budget,
         cancel,
     } = *ctx;
-    let result = |ok, changed, error: Option<String>| ItemResult {
-        tag: set.tag.clone(),
-        ok,
-        changed,
-        error,
+    let latest = {
+        let (cache, tag, raw) = (cache.clone(), set.tag.clone(), set.raw.clone());
+        blocking(move || {
+            let m = cache.manifest(&tag, &raw)?;
+            Ok(latest(&cache, &m).cloned())
+        })
+        .await
     };
-    let manifest = match cache.manifest(&set.tag, &set.raw) {
-        Ok(m) => m,
-        Err(e) => return result(false, false, Some(format!("{e:#}"))),
+    let latest = match latest {
+        Ok(v) => v,
+        Err(e) => {
+            return ItemResult {
+                tag: set.tag.clone(),
+                ok: false,
+                changed: false,
+                error: Some(format!("{e:#}")),
+            };
+        }
     };
-    let latest = manifest
-        .candidate
-        .clone()
-        .filter(|v| cache.intact(v, SOURCE_LIMIT))
-        .or_else(|| {
-            manifest
-                .current
-                .clone()
-                .filter(|v| cache.intact(v, SOURCE_LIMIT))
-        });
     let base = latest.as_ref().map(|v| v.sha256.clone());
     let etag = latest.filter(|_| conditional).and_then(|v| v.etag);
-    // 下载、解析都在锁外
+    // 下载、检查都在锁外
     // 正文从共用的额度里扣了多少：这一份用完（写进缓存或者丢掉）就还
     let mut taken = 0;
     let downloaded: anyhow::Result<Option<(String, Option<String>)>> = async {
@@ -593,7 +593,7 @@ async fn fetch_one(set: &RemoteSet, ctx: &FetchCtx<'_>, conditional: bool) -> It
             Response::NotModified => Ok(None),
             Response::Ok { body, etag } => {
                 taken = body.len();
-                Ok(Some((check_body(body)?, etag)))
+                Ok(Some((blocking(move || check_body(body)).await?, etag)))
             }
         }
     }
@@ -603,7 +603,29 @@ async fn fetch_one(set: &RemoteSet, ctx: &FetchCtx<'_>, conditional: bool) -> It
     item
 }
 
-/// 在锁内把一次下载的结果合并进清单（[`fetch_one`] 的后半）。
+/// 最新的可用版本：正文还对得上的候选，没有就是正文还对得上的当前版本。
+fn latest<'m>(cache: &Cache, m: &'m cache::Manifest) -> Option<&'m Version> {
+    m.candidate
+        .as_ref()
+        .filter(|v| cache.intact(v, SOURCE_LIMIT))
+        .or_else(|| m.current.as_ref().filter(|v| cache.intact(v, SOURCE_LIMIT)))
+}
+
+/// 在阻塞线程上跑一段同步的工作：读写缓存（整份核对正文、写正文和清单、fsync）、检查下载的原文。
+/// 不占着运行时的工作线程：iOS 的扩展只有两个，刷新一份几 MiB 的名单这些加起来几十毫秒，
+/// 在工作线程上跑的话，期间排在这个线程上的转发、DNS 应答都要等。
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(anyhow::anyhow!("后台任务没有完成: {e}")),
+    }
+}
+
+/// 在锁内把一次下载的结果合并进清单（[`fetch_one`] 的后半）。锁跟着阻塞线程上的那段工作，做完才放：
+/// 调用方这时被取消（停止实例、取消更新），已经开始的合并照样做完。
 async fn merge(
     set: &RemoteSet,
     cache: &Cache,
@@ -612,111 +634,122 @@ async fn merge(
     downloaded: anyhow::Result<Option<(String, Option<String>)>>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> ItemResult {
-    let result = |ok, changed, error: Option<String>| ItemResult {
+    let failed = |e: anyhow::Error| ItemResult {
         tag: set.tag.clone(),
+        ok: false,
+        changed: false,
+        error: Some(format!("{e:#}")),
+    };
+    let lock = match cache::Lock::acquire_async(lock, cancel).await {
+        Ok(lock) => lock,
+        Err(e) => return failed(e),
+    };
+    let (cache, tag, raw) = (cache.clone(), set.tag.clone(), set.raw.clone());
+    blocking(move || {
+        let _lock = lock;
+        merge_locked(&cache, &tag, &raw, base, downloaded)
+    })
+    .await
+    .unwrap_or_else(failed)
+}
+
+fn merge_locked(
+    cache: &Cache,
+    tag: &str,
+    raw: &str,
+    base: Option<String>,
+    downloaded: anyhow::Result<Option<(String, Option<String>)>>,
+) -> anyhow::Result<ItemResult> {
+    let result = |ok, changed, error: Option<String>| ItemResult {
+        tag: tag.to_string(),
         ok,
         changed,
         error,
     };
-    let lock = match cache::Lock::acquire_async(lock, cancel).await {
-        Ok(lock) => lock,
-        Err(e) => return result(false, false, Some(format!("{e:#}"))),
-    };
-    let merged = (|| -> anyhow::Result<ItemResult> {
-        let mut m = cache.manifest(&set.tag, &set.raw)?;
-        let now_latest = m
-            .candidate
-            .as_ref()
-            .filter(|v| cache.intact(v, SOURCE_LIMIT))
-            .or_else(|| m.current.as_ref().filter(|v| cache.intact(v, SOURCE_LIMIT)))
-            .map(|v| v.sha256.clone());
-        // 基准的正文还在不在（候选或当前版本里有一份对得上）
-        let base_present = base.as_ref().is_some_and(|b| {
-            [&m.candidate, &m.current]
-                .into_iter()
-                .flatten()
-                .any(|v| &v.sha256 == b && cache.intact(v, SOURCE_LIMIT))
-        });
-        match (&base, &now_latest) {
-            (Some(_), _) if !base_present => {
-                // 基准的正文这期间没了（被清掉了）：不是别人发布了新版本。200 照常写；304 续期不了，要重新下载
-                if matches!(downloaded, Ok(None)) {
-                    bail!("缓存的正文没了，要重新下载");
-                }
+    let mut m = cache.manifest(tag, raw)?;
+    let now_latest = latest(cache, &m).map(|v| v.sha256.clone());
+    // 基准的正文还在不在（候选或当前版本里有一份对得上）
+    let base_present = base.as_ref().is_some_and(|b| {
+        [&m.candidate, &m.current]
+            .into_iter()
+            .flatten()
+            .any(|v| &v.sha256 == b && cache.intact(v, SOURCE_LIMIT))
+    });
+    match (&base, &now_latest) {
+        (Some(_), _) if !base_present => {
+            // 基准的正文这期间没了（被清掉了）：不是别人发布了新版本。200 照常写；304 续期不了，要重新下载
+            if matches!(downloaded, Ok(None)) {
+                bail!("缓存的正文没了，要重新下载");
             }
-            _ if now_latest != base => {
-                // 别的进程这期间发布了新版本：这次的结果作废，也不记失败
-                return Ok(result(true, false, None));
-            }
-            _ => {}
         }
-        let now = cache::now();
-        m.checked_at = Some(now);
-        let item = match &downloaded {
-            Err(e) => {
-                m.error = Some(format!("{e:#}"));
-                result(false, false, m.error.clone())
-            }
-            Ok(None) => {
-                m.error = None;
-                // 304：续期最新的那一份
-                let v = match m
-                    .candidate
-                    .as_mut()
-                    .filter(|v| Some(&v.sha256) == base.as_ref())
-                {
-                    Some(v) => Some(v),
-                    None => m
-                        .current
-                        .as_mut()
-                        .filter(|v| Some(&v.sha256) == base.as_ref()),
-                };
-                if let Some(v) = v {
-                    v.validated_at = now;
-                }
-                result(true, false, None)
-            }
-            Ok(Some((text, etag))) => {
-                m.error = None;
-                // 同样的内容、正文完整时不重写，丢了就补上
-                let written = cache.write_body(&set.tag, &set.raw, text.as_bytes())?;
-                let stamp = |v: &mut Version| {
-                    v.etag = etag.clone();
-                    v.validated_at = now;
-                };
-                let changed = if m
+        _ if now_latest != base => {
+            // 别的进程这期间发布了新版本：这次的结果作废，也不记失败
+            return Ok(result(true, false, None));
+        }
+        _ => {}
+    }
+    let now = cache::now();
+    m.checked_at = Some(now);
+    let item = match &downloaded {
+        Err(e) => {
+            m.error = Some(format!("{e:#}"));
+            result(false, false, m.error.clone())
+        }
+        Ok(None) => {
+            m.error = None;
+            // 304：续期最新的那一份
+            let v = match m
+                .candidate
+                .as_mut()
+                .filter(|v| Some(&v.sha256) == base.as_ref())
+            {
+                Some(v) => Some(v),
+                None => m
                     .current
-                    .as_ref()
-                    .is_some_and(|v| v.sha256 == written.sha256)
-                {
-                    // 和当前版本一样：不要候选了
-                    m.candidate = None;
-                    stamp(m.current.as_mut().expect("刚判断过"));
-                    false
-                } else if let Some(v) = m.candidate.as_mut().filter(|v| v.sha256 == written.sha256)
-                {
-                    stamp(v);
-                    false
-                } else {
-                    let mut v = written;
-                    v.fetched_at = now;
-                    stamp(&mut v);
-                    m.candidate = Some(v);
-                    tracing::info!(
-                        "规则集 {}：已下载新版本（{} 字节），下次启动生效",
-                        set.tag,
-                        text.len()
-                    );
-                    true
-                };
-                result(true, changed, None)
+                    .as_mut()
+                    .filter(|v| Some(&v.sha256) == base.as_ref()),
+            };
+            if let Some(v) = v {
+                v.validated_at = now;
             }
-        };
-        cache.commit(&m)?;
-        Ok(item)
-    })();
-    drop(lock);
-    merged.unwrap_or_else(|e| result(false, false, Some(format!("{e:#}"))))
+            result(true, false, None)
+        }
+        Ok(Some((text, etag))) => {
+            m.error = None;
+            // 同样的内容、正文完整时不重写，丢了就补上
+            let written = cache.write_body(tag, raw, text.as_bytes())?;
+            let stamp = |v: &mut Version| {
+                v.etag = etag.clone();
+                v.validated_at = now;
+            };
+            let changed = if m
+                .current
+                .as_ref()
+                .is_some_and(|v| v.sha256 == written.sha256)
+            {
+                // 和当前版本一样：不要候选了
+                m.candidate = None;
+                stamp(m.current.as_mut().expect("刚判断过"));
+                false
+            } else if let Some(v) = m.candidate.as_mut().filter(|v| v.sha256 == written.sha256) {
+                stamp(v);
+                false
+            } else {
+                let mut v = written;
+                v.fetched_at = now;
+                stamp(&mut v);
+                m.candidate = Some(v);
+                tracing::info!(
+                    "规则集 {tag}：已下载新版本（{} 字节），下次启动生效",
+                    text.len()
+                );
+                true
+            };
+            result(true, changed, None)
+        }
+    };
+    cache.commit(&m)?;
+    Ok(item)
 }
 
 /// 取消了的更新：没有复核，`missing` 是开始下载前的那一份。
@@ -1501,6 +1534,57 @@ mod tests {
         assert!(r.items[0].ok && !r.items[0].changed, "{r:?}");
         let m = manifest(&config, "a");
         assert_eq!(m.candidate.unwrap().etag.as_deref(), Some("\"other\""));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 读写缓存、检查原文都在阻塞线程上做：单线程的运行时上，下载一份名单的同时别的任务照常跑。
+    /// 假的下载、锁都是立刻就绪的，这些工作要是在运行时的线程上做，整个 `fetch_one` 一次都不让出。
+    #[tokio::test]
+    async fn heavy_work_leaves_the_runtime_free() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (dir, config) = setup("blocking", &["a"]);
+        let mut text = String::from("rule-set-version: 1\nentries:\n  domain:\n");
+        for i in 0..20_000 {
+            text.push_str(&format!("    - +.host{i}.example.com\n"));
+        }
+        let pending = Overrides::from([("a".to_string(), Override::Pending)]);
+        let temp = build_with(
+            &config,
+            &Dialer::default(),
+            &Selections::new(),
+            false,
+            &pending,
+        )
+        .unwrap();
+        let cache = Cache::open(config.cache_dir.as_deref().unwrap()).unwrap();
+        let fake = Fake::new(vec![("a", ok(&text, None))]);
+        let (budget, lock) = (BodyBudget::new(SOURCE_LIMIT), lock_path(&config).unwrap());
+        let ctx = FetchCtx {
+            dns: temp.dns(),
+            cache: &cache,
+            lock: &lock,
+            fetcher: &fake,
+            budget: &budget,
+            cancel: &Default::default(),
+        };
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = tokio::spawn({
+            let ticks = ticks.clone();
+            async move {
+                loop {
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let item = fetch_one(&temp.remote_sets()[0], &ctx, true).await;
+        ticker.abort();
+        assert!(item.ok && item.changed, "{item:?}");
+        assert!(
+            ticks.load(Ordering::Relaxed) > 0,
+            "同一个运行时上的任务被卡住了"
+        );
+        assert!(manifest(&config, "a").candidate.is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
