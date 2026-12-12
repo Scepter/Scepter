@@ -270,7 +270,8 @@ impl<S: tokio::io::AsyncRead + Unpin> Reader<'_, S> {
             if size == 0 {
                 break;
             }
-            if body.len() + size > MAX_BODY {
+            // 用减法比（`body` 不会超过 MAX_BODY）：长度最多 8 位十六进制，32 位平台上 `body.len() + size` 会回绕成小数
+            if size > MAX_BODY - body.len() {
                 return Err(invalid("正文太长").into());
             }
             self.read_into(&mut body, size).await?;
@@ -510,6 +511,11 @@ mod tests {
         // chunk 的长度不对、正文太短、正文没收完
         let bad = format!("HTTP/1.1 200 OK\r\n{ct}Transfer-Encoding: chunked\r\n\r\nzz\r\n");
         assert!(error(read(bad.as_bytes()).await).contains("chunk"));
+        // 已经有正文时再来一个最大的 chunk 长度：太长（不能让累计长度回绕）
+        let huge = format!(
+            "HTTP/1.1 200 OK\r\n{ct}Transfer-Encoding: chunked\r\n\r\n5\r\nabcde\r\nffffffff\r\n"
+        );
+        assert!(error(read(huge.as_bytes()).await).contains("太长"));
         let short = with_body(
             &format!("HTTP/1.1 200 OK\r\n{ct}Content-Length: 3\r\n\r\n"),
             b"abc",
