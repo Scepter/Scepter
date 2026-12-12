@@ -650,6 +650,10 @@ impl Hysteria2 {
             .send_window(window)
             .datagram_receive_buffer_size(Some(DATAGRAM_QUEUE_BYTES))
             .datagram_send_buffer_size(DATAGRAM_QUEUE_BYTES)
+            // 下载时每两个包回一个 ACK，每个 ACK 都是一个单独的包、一次系统调用。服务器不支持 ACK_FREQUENCY，
+            // 所以由客户端自己少回：过了起步阶段每十个包回一次，最多等 RTT 的四分之一（1–5 ms）；
+            // 慢的流照常每两个包回一次，乱序时照样立刻回，不拖慢对方发现丢包
+            .ack_decimation(Some(quinn::AckDecimationConfig::default()))
             .congestion_controller_factory(cc.factory());
         let overhead = if self.obfs.is_some() {
             socket::OBFS_OVERHEAD
