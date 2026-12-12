@@ -43,6 +43,8 @@ action:
 
 The outbound that receives the connection: a node, a [group](/en/config/groups) or a WireGuard endpoint. A group selects the actual node when the connection is dialed. In global or direct mode the outbound is replaced by the mode's outbound; see [Outbound mode](/en/config/route/mode).
 
+When a rule can only match UDP (`network` is just `udp`, or also `icmp` but ICMP skips the rule because of a port or `override`), `outbound` must be able to carry UDP: loading fails if it never can (for example a `trojan` with `udp: false`), and a warning is logged if it is a group and only some members cannot.
+
 ### route.override
 
 **Type**: `host:port` · **Default**: none · **Required**: no

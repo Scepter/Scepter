@@ -393,13 +393,14 @@ fn ech_source(
 fn ws_request(config: &WsConfig, server_name: &str) -> anyhow::Result<ws::Request> {
     let path = &config.path;
     if !path.starts_with('/') {
-        bail!("path `{}` 要以 / 开头", path.masked());
+        // 不回显路径：里面可能有令牌
+        bail!("path 要以 / 开头");
     }
     if path
         .chars()
         .any(|c| c.is_ascii_control() || c == ' ' || c == '#')
     {
-        bail!("path `{}` 里不能有空格、控制字符和 #", path.masked());
+        bail!("path 里不能有空格、控制字符和 #");
     }
     let host = match &config.host {
         Some(host) => {

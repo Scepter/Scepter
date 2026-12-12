@@ -43,6 +43,8 @@ action:
 
 接收连接的出站，可以是节点、[分组](/zh/config/groups)或 WireGuard 端点。分组在拨号时选出实际节点。出站模式为全局或直连时，去向替换为模式的出站，见[出站模式](/zh/config/route/mode)。
 
+规则实际只会匹配 UDP 时（`network` 只有 `udp`，或者另有 `icmp` 但写了端口、`override` 而被 ICMP 跳过），`outbound` 必须能转发 UDP：一定不能（例如 `udp: false` 的 `trojan`）时加载报错；是分组、只有部分成员不能时记警告。
+
 ### route.override
 
 **类型**：`主机:端口`　**默认**：无　**必填**：否

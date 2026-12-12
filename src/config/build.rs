@@ -188,14 +188,12 @@ pub(crate) fn build_with(
     for (i, c) in config.route.rules.iter().enumerate() {
         let rule = build_rule(c, i + 1, &outbound, &check_inbound, &rule_sets)
             .with_context(|| format!("第 {} 条路由规则", i + 1))?;
-        rules.push(rule);
-        let network = &c.matcher.network;
         if let ActionConfig::Route { outbound, .. } = &c.action
-            && !network.is_empty()
-            && network.iter().all(|&n| n == Network::Udp)
+            && rule.only_udp()
         {
             carried.check_udp_target(&format!("第 {} 条路由规则", i + 1), outbound)?;
         }
+        rules.push(rule);
     }
     let final_outbound = outbound(&config.route.final_outbound).context("route.final")?;
     let targets = plan::mode_targets(&index)?;
@@ -1698,7 +1696,14 @@ outbounds: [{ tag: direct, type: direct }]
 route: { final: direct }";
         let config = Config::parse(text).unwrap();
         assert!(build(&config, &Dialer::default()).is_err());
-        assert!(super::build_hosted(&config, &Dialer::default(), &Selections::new()).is_ok());
+        let hosted = build_with(
+            &config,
+            &Dialer::default(),
+            &Selections::new(),
+            true,
+            &Overrides::new(),
+        );
+        assert!(hosted.is_ok());
     }
 
     /// 桌面模式（内核自己打开网卡）。其他系统上桌面模式的 TUN 都会被拒绝。

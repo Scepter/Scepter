@@ -417,6 +417,15 @@ impl Rule {
         self
     }
 
+    /// 这条规则实际只会命中 UDP：写的 `network` 里有 udp，其余只有它会跳过的 icmp（见 [`skips_icmp`](Self::skips_icmp)）。
+    pub fn only_udp(&self) -> bool {
+        self.network.contains(&Network::Udp)
+            && self
+                .network
+                .iter()
+                .all(|&n| n == Network::Udp || (n == Network::Icmp && self.skips_icmp()))
+    }
+
     /// 这条规则对 ICMP 没有意义：写了端口（ICMP 没有端口），或者要改写目标（`override` 是 `host:port`）、
     /// 劫持成 DNS。ICMP 遇到它整条跳过，不改写也不结束（docs/design/icmp.md 第 2 节）。
     fn skips_icmp(&self) -> bool {

@@ -392,8 +392,8 @@ fn missing(slots: &[Slot]) -> Vec<String> {
 /// 返回用换上的这一组名单建好的运行时对象：检查用的就是启动用的，只建这一次，之后名单文件再变也不影响它。
 /// 有名单还没下载就报错。整段持缓存目录的锁（`current` 只有这里会改）。
 ///
-/// `cancel` 触发后不再改缓存（拿到锁时、提交前各看一次）：等锁的过程中这一轮启动已经被停止的，不能再按它的配置
-/// 换上或丢掉候选。已经提交的不回滚。
+/// `cancel` 触发后返回错误、不再改缓存：开始时、等锁时、提交前都看。等锁的过程中这一轮启动已经被停止的，
+/// 不能再按它的配置换上或丢掉候选。提交（写一组清单）是一个整体，开始了就做完，不回滚。
 pub(crate) fn prepare_local(
     config: &Config,
     dialer: &Dialer,
@@ -401,6 +401,13 @@ pub(crate) fn prepare_local(
     hosted: bool,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<Tunnel> {
+    let live = || {
+        if cancel.is_cancelled() {
+            bail!(CANCELLED);
+        }
+        Ok(())
+    };
+    live()?;
     let build = || build_with(config, dialer, selections, hosted, &Overrides::new());
     if remotes(config).is_empty() {
         return build();
@@ -409,12 +416,7 @@ pub(crate) fn prepare_local(
         bail!("配置里有 url 规则集，但宿主没给缓存目录");
     };
     let cache = Cache::open(dir)?;
-    let _lock = cache::Lock::acquire(&lock)?;
-    let live = || match cancel.is_cancelled() {
-        true => Err(anyhow::anyhow!(CANCELLED)),
-        false => Ok(()),
-    };
-    live()?;
+    let _lock = cache::Lock::acquire(&lock, cancel)?;
     let mut slots = load_slots(config, &cache)?;
     let lacking = missing(&slots);
     if !lacking.is_empty() {
@@ -723,7 +725,7 @@ fn cancelled(items: Vec<ItemResult>, missing: Vec<String>) -> UpdateReport {
     }
 }
 
-const CANCELLED: &str = "已取消";
+pub(super) const CANCELLED: &str = "已取消";
 
 /// 更新（docs/design/rule-set.md 7.5）：不需要实例，联网下载选中的名单，只写成候选；
 /// 最后做一次只读的整份检查，告诉调用方下次启动能不能用。

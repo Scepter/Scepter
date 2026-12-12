@@ -77,10 +77,15 @@ pub fn mask_url(url: &str) -> String {
         Some(i) => (&url[..i], "?…"),
         None => (url, ""),
     };
-    let head = match head.split_once("://") {
-        Some((scheme, rest)) => match rest.split_once('/') {
-            Some((authority, path)) => format!("{scheme}://{}/{path}", mask_user(authority)),
-            None => format!("{scheme}://{}", mask_user(rest)),
+    // `scheme://authority/path`，或者不带 scheme 的 `//authority/path`
+    let split = head
+        .split_once("://")
+        .map(|(scheme, rest)| (format!("{scheme}://"), rest))
+        .or_else(|| head.strip_prefix("//").map(|rest| ("//".to_string(), rest)));
+    let head = match split {
+        Some((prefix, rest)) => match rest.split_once('/') {
+            Some((authority, path)) => format!("{prefix}{}/{path}", mask_user(authority)),
+            None => format!("{prefix}{}", mask_user(rest)),
         },
         None => head.to_string(),
     };
@@ -126,6 +131,7 @@ mod tests {
             ("/ws?token=t", "/ws?…"),
             ("udp://1.1.1.1", "udp://1.1.1.1"),
             ("https://a.example#frag", "https://a.example?…"),
+            ("//u:p@a.example/#f", "//…@a.example/?…"),
         ];
         for (raw, masked) in cases {
             assert_eq!(Url::from(raw).masked(), masked, "{raw}");

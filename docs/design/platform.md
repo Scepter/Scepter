@@ -37,7 +37,7 @@
 
 ### 托管模式（iOS / macOS 的 Network Extension）
 
-先 `HostedPrepared::new(config, selections, mode)`：按托管模式检查、换上下载好的远程规则集、建好内核要用的一切
+先 `HostedPrepared::new(config, selections, mode, cancel)`：按托管模式检查、换上下载好的远程规则集、建好内核要用的一切
 （不监听、不起任务），带着 App 要给网卡做的设置（地址、MTU、DNS、要进和不进网卡的路由）。App 按设置打开网卡、
 把路由和系统 DNS 装进系统后，`Instance::start_hosted(prepared, fd)` 启动的就是这一份，不再重新解析、读名单；
 内核只复制一份 fd（`F_DUPFD_CLOEXEC`）来收发包。准备好的实例只能启动一次。哪些流量进隧道由内核按配置决定，`auto-route`、`route-exclude` 的含义和桌面上一样，

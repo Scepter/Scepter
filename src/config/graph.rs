@@ -503,6 +503,9 @@ route: {{ rules: {rules}, final: direct }}"
         let e = check_with("", NO_UDP, "", &rule("udp")).unwrap_err();
         assert!(format!("{e:#}").contains("不能转发 UDP"), "{e:#}");
         check_with("", NO_UDP, "", &rule("[tcp, udp]")).unwrap();
+        // 写了端口的规则 ICMP 跳过：实际也只匹配 UDP
+        let e = check_with("", NO_UDP, "", &rule("[udp, icmp], port: 53")).unwrap_err();
+        assert!(format!("{e:#}").contains("不能转发 UDP"), "{e:#}");
         check_with(
             "",
             NO_UDP,

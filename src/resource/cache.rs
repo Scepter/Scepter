@@ -335,11 +335,17 @@ impl Lock {
         }
     }
 
-    /// 同步地等锁（最多 5 秒）。
-    pub fn acquire(path: &Path) -> anyhow::Result<Self> {
+    /// 同步地等锁（最多 5 秒）；`cancel` 触发后不再取。
+    pub fn acquire(
+        path: &Path,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<Self> {
         let file = Self::open(path)?;
         let deadline = std::time::Instant::now() + LOCK_WAIT;
         loop {
+            if cancel.is_cancelled() {
+                bail!(super::remote::CANCELLED);
+            }
             if Self::try_lock(&file)? {
                 return Ok(Lock { _file: file });
             }
@@ -359,7 +365,7 @@ impl Lock {
         let deadline = tokio::time::Instant::now() + LOCK_WAIT;
         loop {
             if cancel.is_cancelled() {
-                bail!("已取消");
+                bail!(super::remote::CANCELLED);
             }
             if Self::try_lock(&file)? {
                 return Ok(Lock { _file: file });
@@ -463,7 +469,7 @@ mod tests {
     fn lock_is_exclusive_across_handles() {
         let root = temp("lock");
         let path = root.join(".lock");
-        let held = Lock::acquire(&path).unwrap();
+        let held = Lock::acquire(&path, &Default::default()).unwrap();
         // flock 按打开的文件算：另一个打开（同进程也一样）拿不到
         let other = Lock::open(&path).unwrap();
         assert!(!Lock::try_lock(&other).unwrap());

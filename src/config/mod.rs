@@ -25,9 +25,9 @@ use crate::mode::{Mode, ModeInfo};
 use crate::route::RejectMethod;
 use crate::session::Network;
 
-/// 解析好的配置，没写的项已经按 [`Defaults`] 补齐。直接反序列化（不经过 [`Config::parse_with`]）时按桌面默认值补。
-#[derive(Debug, Deserialize)]
-#[serde(from = "ConfigInput")]
+/// 解析好的配置，没写的项已经按 [`Defaults`] 补齐。只能从文本解析（[`Config::parse`]、[`Config::parse_with`]）：
+/// 解析前对整份文本的检查不能绕过。
+#[derive(Debug)]
 pub struct Config {
     pub dns: DnsConfig,
     pub inbounds: Vec<InboundConfig>,
@@ -84,12 +84,6 @@ impl ConfigInput {
             resource_dir: defaults.resource_dir.clone(),
             cache_dir: defaults.cache_dir.clone(),
         }
-    }
-}
-
-impl From<ConfigInput> for Config {
-    fn from(input: ConfigInput) -> Self {
-        input.resolve(&Defaults::default())
     }
 }
 
@@ -156,6 +150,15 @@ impl<'de> serde::de::Visitor<'de> for Strict {
     fn visit_u64<E>(self, _: u64) -> Result<(), E> {
         Ok(())
     }
+    /// 超出 64 位的数字：配置里没有这么大的值；后面带 `type` 标签的项也缓存不了它，报错会带出原值（可能是口令）。
+    fn visit_i128<E: serde::de::Error>(self, _: i128) -> Result<(), E> {
+        Err(E::custom(
+            "数字太大（要当字符串用就加引号），这里不显示它的值",
+        ))
+    }
+    fn visit_u128<E: serde::de::Error>(self, _: u128) -> Result<(), E> {
+        self.visit_i128(0)
+    }
     fn visit_f64<E>(self, _: f64) -> Result<(), E> {
         Ok(())
     }
@@ -164,6 +167,12 @@ impl<'de> serde::de::Visitor<'de> for Strict {
     }
     fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
         Err(E::custom("不能写成 null，不要这一项就别写"))
+    }
+    /// 显式的 YAML 标签（`!!int`、`!foo`）：配置里用不到。错误里不带值：可能是口令。
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, _: A) -> Result<(), A::Error> {
+        Err(A::Error::custom(
+            "不支持 YAML 标签（`!` 开头的类型标注），这里不显示它的值",
+        ))
     }
     fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
         self.visit_unit()
@@ -1270,8 +1279,7 @@ impl MatchConfig {
 
 /// 资源上限，整个内核共用（不分入站）。都可以不写：桌面上的默认值是 [`Default`]，
 /// 内存受限的环境（iOS 的 Network Extension）是 [`constrained`](Self::constrained)，由宿主层选（[`Defaults`]）。
-#[derive(Debug, Clone, Deserialize)]
-#[serde(from = "LimitsInput")]
+#[derive(Debug, Clone)]
 pub struct LimitsConfig {
     /// 最多同时有多少个 UDP NAT 映射（每个来源一个），满了丢掉新来源的包。
     /// 映射每经过一个出站就有一个通道（一个 socket，见 `udp_channels`）。
@@ -1401,13 +1409,6 @@ struct LimitsInput {
     quic_window: Option<usize>,
     #[serde(default, deserialize_with = "present_size")]
     relay_buffer: Option<usize>,
-}
-
-impl From<LimitsInput> for LimitsConfig {
-    /// 直接反序列化 `LimitsConfig` 时没写的项按桌面默认值。
-    fn from(input: LimitsInput) -> Self {
-        input.resolve(&LimitsConfig::default())
-    }
 }
 
 impl LimitsInput {
@@ -1749,6 +1750,27 @@ route: { final: direct }";
         assert!(e(wg).contains("列表里不能直接套列表"));
     }
 
+    /// 预检的错误里也不能带出值（可能是口令）：超长的数字、带 YAML 标签的值。
+    #[test]
+    fn strict_errors_hide_values() {
+        for password in [
+            "123456789012345678901234567890",
+            "1234567890123456789012345678901234567890123",
+            "!!int 98765432",
+            "!custom S-TAG",
+        ] {
+            let text = format!(
+                "dns: {{ servers: [{{ tag: d, address: 'udp://1.1.1.1' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: s, type: socks, server: '1.2.3.4:1080', username: u, password: {password} }}]
+route: {{ final: s }}"
+            );
+            let e = format!("{:#}", parse_err(&text));
+            let value = password.rsplit(' ').next().unwrap();
+            assert!(!e.contains(value), "{password}: {e}");
+        }
+    }
+
     fn parse_err(text: &str) -> anyhow::Error {
         Config::parse(text).expect_err(text)
     }
@@ -1823,32 +1845,6 @@ limits: { udp-mappings: 1024, udp-timeout: 3m }";
         let config = Config::parse(&format!("{base}inbounds: [{{ tag: a, type: tun }}]")).unwrap();
         assert_eq!(config.limits.dns_inflight, 128);
         assert!(matches!(&config.inbounds[0], InboundConfig::Tun(t) if t.mtu() == 9000));
-    }
-
-    /// 不经过 parse_with、直接反序列化公开的类型时，写了的值照旧，没写的按桌面默认值。
-    #[test]
-    fn direct_deserialize_keeps_written_values() {
-        let text = "dns: { servers: [], final: x }
-route: { final: x }
-inbounds: [{ tag: a, type: tun, mtu: 1500 }, { tag: b, type: tun }]
-outbounds: []
-limits: { tcp-connections: 2 }";
-        let config: Config = serde_yaml_ng::from_str(text).unwrap();
-        assert_eq!(config.limits.tcp_connections, 2);
-        assert_eq!(config.limits.udp_mappings, 1024);
-        let mtus: Vec<u16> = config
-            .inbounds
-            .iter()
-            .map(|i| match i {
-                InboundConfig::Tun(tun) => tun.mtu(),
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(mtus, vec![1500, 9000]);
-        let limits: LimitsConfig = serde_yaml_ng::from_str("udp-buffer: 1MiB").unwrap();
-        assert_eq!((limits.udp_buffer, limits.dns_cache), (1 << 20, 4096));
-        let tun: TunConfig = serde_yaml_ng::from_str("tag: t").unwrap();
-        assert_eq!(tun.mtu(), 9000);
     }
 
     /// 受限环境的默认值本身要能通过加载检查。
