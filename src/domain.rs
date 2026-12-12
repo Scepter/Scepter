@@ -563,34 +563,18 @@ fn build_regexes(items: &[String]) -> anyhow::Result<Option<RegexSet>> {
 }
 
 /// 检查一个正则（长度、语法、编译上限），返回只有它一项的一组。规则集也用它逐行检查。
-/// 超出资源上限（太长、编译后太大）时错误是 [`RegexLimit`]，规则集据此整份报错，而不是当成写错的跳过。
 pub(crate) fn check_regex(s: &str) -> anyhow::Result<RegexSet> {
     if s.len() > REGEX_SOURCE_LIMIT {
-        return Err(RegexLimit(format!("正则太长：最多 {REGEX_SOURCE_LIMIT} 字节")).into());
+        bail!("正则太长：最多 {REGEX_SOURCE_LIMIT} 字节");
     }
     regex_set(&[s]).map_err(|e| match e {
-        regex::Error::CompiledTooBig(limit) => {
-            RegexLimit(format!("正则写法不对: 编译后超出上限 {limit} 字节")).into()
-        }
         // 嵌套超限只能从语法错误的说明里认出来（regex 没有单独的错误种类）
         regex::Error::Syntax(msg) if msg.contains("maximum number of nested") => {
-            RegexLimit(format!("正则写法不对: 嵌套超过 {REGEX_NEST_LIMIT} 层")).into()
+            anyhow::anyhow!("正则写法不对: 嵌套超过 {REGEX_NEST_LIMIT} 层")
         }
         e => regex_error(s, e),
     })
 }
-
-/// 一个正则超出资源上限。
-#[derive(Debug)]
-pub(crate) struct RegexLimit(String);
-
-impl std::fmt::Display for RegexLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for RegexLimit {}
 
 /// 语法错误的说明里带着整个模式和指向出错位置的 `^`。模式太长时只留最后的原因（`error: …` 那一行），
 /// 原文的开头已经在外层的上下文里了（[`preview`]）。
@@ -959,9 +943,9 @@ mod tests {
         error(&[], &[], &[], &[r"\p{Han}"]);
         error(&[], &[], &[], &["a(?=b)"]);
         // 原文很短、展开很大
-        assert!(error(&[], &[], &[], &["(a{100}){100}"]).contains("正则写法不对"));
+        assert!(error(&[], &[], &[], &["(a{100}){100}"]).contains("正则写法不对: 编译后超出上限"));
         assert!(error(&[], &[], &[], &[&"a".repeat(REGEX_SOURCE_LIMIT + 1)]).contains("太长"));
         let deep = format!("{}a{}", "(".repeat(100), ")".repeat(100));
-        error(&[], &[], &[], &[&deep]);
+        assert!(error(&[], &[], &[], &[&deep]).contains("正则写法不对: 嵌套超过 64 层"));
     }
 }
