@@ -36,19 +36,26 @@ use super::driver::Connection;
 /// 流的预读和发送缓冲的上限（字节）。
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// 每条流的接收队列（预读）和发送队列各自最多多少。
-    pub stream: usize,
+    /// 每条流的接收队列（预读）最多多少。
+    pub recv: usize,
+    /// 每条流的发送队列最多多少：一次写进来的整块（转发的一次读）放得下两块，驱动交给 quinn-proto 的同时
+    /// 应用可以接着写下一块。
+    pub send: usize,
     /// 所有流的接收队列合计最多多少（读的一方在等时不受它限制）。
     pub prefetch: usize,
 }
 
 impl Limits {
-    /// 按连接的接收窗口定：每条流取窗口的 1/256（16–256 KiB），合计取 1/8。
-    /// 桌面默认 16 MiB 窗口是每条 64 KiB、合计 2 MiB；iOS 4 MiB 窗口是每条 16 KiB、合计 512 KiB。
+    /// 按连接的接收窗口定：每条流的接收队列取窗口的 1/256（16–256 KiB），发送队列是它的两倍，合计的预读取 1/8。
+    /// 桌面默认 16 MiB 窗口是每条收 64 KiB、发 128 KiB、合计 2 MiB；iOS 4 MiB 窗口是 16 KiB、32 KiB、512 KiB。
     pub fn new(window: u64) -> Self {
-        let stream = (window / 256).clamp(16 << 10, 256 << 10) as usize;
-        let prefetch = ((window / 8) as usize).max(4 * stream);
-        Limits { stream, prefetch }
+        let recv = (window / 256).clamp(16 << 10, 256 << 10) as usize;
+        let prefetch = ((window / 8) as usize).max(4 * recv);
+        Limits {
+            recv,
+            send: 2 * recv,
+            prefetch,
+        }
     }
 }
 
@@ -347,8 +354,8 @@ impl Stream {
         }
     }
 
-    fn limit(&self) -> usize {
-        self.conn.limits().stream
+    fn limits(&self) -> Limits {
+        self.conn.limits()
     }
 
     /// 应用这边有事了：没在名单里就放进去、通知驱动（在流的锁外调用）。
@@ -363,7 +370,7 @@ impl Stream {
     fn consumed(&self, st: &mut State, n: usize) -> bool {
         st.rx_len -= n;
         self.conn.prefetch_release(n);
-        st.limited && st.rx_len <= self.limit() / 2 && Shared::mark(st)
+        st.limited && st.rx_len <= self.limits().recv / 2 && Shared::mark(st)
     }
 
     /// 读一块数据，最多 `max` 字节。`Ok(None)` 是读到了结尾（FIN，或者已经停止接收）。
@@ -477,7 +484,7 @@ impl Stream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let limit = self.limit();
+        let limit = self.limits().send;
         let mut st = self.shared.lock();
         if let Some(e) = &st.tx_error {
             return Poll::Ready(Err(e.clone()));
@@ -485,18 +492,22 @@ impl Stream {
         if st.fin != Fin::No || st.reset.is_some() {
             return Poll::Ready(Err(StreamError::Closed));
         }
+        // 整块接受（放不下就等驱动交出去一些）：转发每次写的是它读到的一整块，大小差不多，
+        // 切成大小不一的块会让分配器的内存碎得多。放不下的大块切成半个队列那么大的一样大的块
         let room = limit.saturating_sub(st.tx_len);
-        // 空间太小时先等：不为了几个字节切出很多小块
-        if room < buf.len().min(limit / 2) {
+        let n = if buf.len() <= room {
+            buf.len()
+        } else if room >= limit / 2 {
+            limit / 2
+        } else {
             match &mut st.write_waker {
                 Some(w) if w.will_wake(cx.waker()) => {}
                 slot => *slot = Some(cx.waker().clone()),
             }
             return Poll::Pending;
-        }
+        };
         drop(st);
         // 复制在锁外：这期间只有驱动会动 tx_len，而且只会减少，空间不会变小
-        let n = room.min(buf.len());
         let chunk = Bytes::copy_from_slice(&buf[..n]);
         let mut st = self.shared.lock();
         if let Some(e) = &st.tx_error {

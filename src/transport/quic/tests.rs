@@ -286,7 +286,8 @@ async fn serve_downloads(server: &Server, count: usize, size: usize) -> quinn::C
 async fn unread_stream_bounded_others_progress() {
     let server = server(quinn::TransportConfig::default());
     let limits = Limits {
-        stream: 16 * 1024,
+        recv: 16 * 1024,
+        send: 32 * 1024,
         prefetch: 48 * 1024,
     };
     let size = 2 << 20;
@@ -310,10 +311,10 @@ async fn unread_stream_bounded_others_progress() {
         // 不读的流各自不超过每条流的上限；合计不超过合计的上限加上读的那条
         for s in &idle {
             let queued = stream_rx_len(s);
-            assert!(queued <= limits.stream, "不读的流预读了 {queued}");
+            assert!(queued <= limits.recv, "不读的流预读了 {queued}");
         }
         assert!(
-            conn.prefetched() <= limits.prefetch + limits.stream,
+            conn.prefetched() <= limits.prefetch + limits.recv,
             "{}",
             conn.prefetched()
         );
@@ -781,7 +782,8 @@ fn reader_never_misses_a_push() {
 fn writer_never_misses_a_drain() {
     run_with_watchdog("写", || {
         let limits = Limits {
-            stream: 4096,
+            recv: 4096,
+            send: 4096,
             prefetch: 16 * 4096,
         };
         let conn = Connection::detached(limits);
@@ -811,7 +813,7 @@ fn writer_never_misses_a_drain() {
                         for c in chunks.drain(..) {
                             out.extend_from_slice(&c);
                         }
-                        s.tx_done(&mut chunks, n, false, None, limits.stream, &mut wakers);
+                        s.tx_done(&mut chunks, n, false, None, limits.send, &mut wakers);
                         for w in wakers.drain(..) {
                             w.wake();
                         }

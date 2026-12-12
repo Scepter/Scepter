@@ -753,7 +753,7 @@ impl Driver {
             0,
             true,
             Some(StreamError::Stopped(code)),
-            self.shared.limits.stream,
+            self.shared.limits.send,
             &mut self.wakers,
         );
         self.forget_if_done(id);
@@ -897,7 +897,7 @@ impl Driver {
         };
         let shared = entry.shared.clone();
         let work = shared.take_work(&mut self.chunks);
-        let limit = self.shared.limits.stream;
+        let limit = self.shared.limits.send;
 
         // 发送方向
         let mut handed = 0;
@@ -1008,7 +1008,7 @@ impl Driver {
         let allowed = if all {
             usize::MAX
         } else {
-            let Some((room, waiting)) = shared.rx_room(limits.stream) else {
+            let Some((room, waiting)) = shared.rx_room(limits.recv) else {
                 return;
             };
             if waiting {
