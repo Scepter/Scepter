@@ -3,7 +3,8 @@
 //!
 //! 每个运行中的端点一个 smoltcp 接口（只有 TCP），第一次用时才建：
 //! - 设备是两个队列：隧道交回来的内层包进收包队列，smoltcp 要发的包出发送队列、由驱动任务加密发出去。
-//! - 驱动任务在有包进来、有连接读写、到了 smoltcp 要的时间时推一次接口。隧道交回来的包一次取一批
+//! - 驱动任务在有包进来、有连接读写、到了 smoltcp 要的时间（或者在关的连接的期限）时推一次接口，
+//!   都没有就一直睡，不定时醒。隧道交回来的包一次取一批
 //!   （最多 [`BATCH`] 个）再推：推一次要把所有连接过一遍，一批只推一次，同一条连接收到的几段也只回一个确认。
 //! - 每条连接一个 smoltcp socket，收发缓冲建连时按栈里的连接数定（[`buffer_size`]）：连接少时给大的，
 //!   窗口缩放跟着生效，单条连接不被窗口卡住吞吐；连接越多新连接的越小，所有连接加起来有界。
@@ -45,8 +46,6 @@ const QUEUE: usize = 512;
 const BATCH: usize = 64;
 /// 发送队列用完后留着多大的缓冲（字节）下一轮接着用，多出来的还回去：一阵突发之后不一直占着。
 const OUTBOX_KEEP: usize = 64 << 10;
-/// 驱动最多隔多久推一次（smoltcp 没说要更早时）。
-const MAX_DELAY: Duration = Duration::from_secs(1);
 /// 发出去的数据多久没被确认就放弃这条连接（对端没了、隧道断了）。
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(120);
 /// 空闲多久发一次 TCP 保活（配合上面的超时发现对端没了）。
@@ -72,6 +71,9 @@ pub struct Stack {
     max_buffer: usize,
     /// 在关的连接最多几条（[`WireGuard::tcp_closing`]）。
     max_closing: usize,
+    /// 驱动推了几次接口（测试看空闲时醒没醒）。
+    #[cfg(test)]
+    polls: std::sync::atomic::AtomicU64,
 }
 
 struct Inner {
@@ -212,6 +214,8 @@ impl Stack {
             epoch,
             max_buffer: wg.tcp_buffer(),
             max_closing: wg.tcp_closing(),
+            #[cfg(test)]
+            polls: Default::default(),
         });
         // 守卫在任务外建好再交进去：驱动在第一次运行前就被取消时也会标成停止、还端口
         let guard = DriverGuard {
@@ -441,8 +445,15 @@ async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) 
     // 隧道交回来的一批包；推完接口后要发的包（和设备的发送队列轮换）
     let mut received = Vec::with_capacity(BATCH);
     let mut out = Outbox::default();
+    // 一直用这一个计时器，每轮改时间；不用醒的时候不等它
+    let sleep = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(sleep);
     loop {
-        let (delay, released) = {
+        #[cfg(test)]
+        stack
+            .polls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (wake_at, released) = {
             let mut inner = stack.lock();
             let now = since(stack.epoch);
             let Inner {
@@ -483,12 +494,22 @@ async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) 
             });
             // 上一轮发完清空的换进去，这一轮要发的换出来
             std::mem::swap(&mut device.tx, &mut out);
-            let delay = iface
-                .poll_delay(now, sockets)
-                .map(|d| Duration::from_micros(d.total_micros()))
-                .unwrap_or(MAX_DELAY)
-                .min(MAX_DELAY);
-            (delay, released)
+            // 下一次什么时候推：smoltcp 要的时间（重传、确认、保活……），在关的连接的期限（到了 RST，
+            // RST 一直发不出去的再等 RST_WAIT）。都没有（栈里没有要计时的 socket）就不定时醒
+            let smoltcp = iface.poll_at(now, sockets).map(|at| {
+                stack.epoch + Duration::from_micros(u64::try_from(at.total_micros()).unwrap_or(0))
+            });
+            let closing = closing
+                .values()
+                .map(|c| {
+                    if deadline < c.until {
+                        c.until
+                    } else {
+                        c.until + RST_WAIT
+                    }
+                })
+                .min();
+            (smoltcp.into_iter().chain(closing).min(), released)
         };
         let Some(wg) = wg.upgrade() else {
             return;
@@ -503,10 +524,13 @@ async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) 
         }
         out.clear();
         drop(wg);
+        if let Some(at) = wake_at {
+            sleep.as_mut().reset(at);
+        }
         tokio::select! {
             n = rx.recv_many(&mut received, BATCH) => if n == 0 { return },
             () = stack.wake.notified() => {}
-            () = tokio::time::sleep(delay) => {}
+            () = &mut sleep, if wake_at.is_some() => {}
         }
     }
 }
@@ -1041,7 +1065,9 @@ outbounds: [{{ tag: direct, type: direct }}]
             }
             let delay = iface
                 .poll_delay(since(epoch), &sockets)
-                .map_or(MAX_DELAY, |d| Duration::from_micros(d.total_micros()));
+                .map_or(Duration::from_secs(1), |d| {
+                    Duration::from_micros(d.total_micros())
+                });
             tokio::select! {
                 packet = peer.recv() => device.rx.push_back(packet),
                 () = tokio::time::sleep(delay) => {}
@@ -1065,6 +1091,31 @@ outbounds: [{{ tag: direct, type: direct }}]
         .expect("协议栈的时间没跟着走：一直没超时");
         assert!(connected.is_err());
         assert!(start.elapsed() >= SOCKET_TIMEOUT, "超时之前就放弃了");
+        driver.abort();
+    }
+
+    /// 空闲时驱动不定时醒：栈里没有要计时的 socket、也没有在关的连接时一直睡（虚拟时间过一小时也不推），
+    /// 有连接读写、关掉连接时才推。
+    #[tokio::test(start_paused = true)]
+    async fn idle_driver_sleeps() {
+        let (wg, _tunnel) = endpoint("127.0.0.1:9".parse().unwrap());
+        let (stack, driver) = Stack::start(&wg, Run::ended());
+        let polls = || stack.polls.load(std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let before = polls();
+        assert!(before >= 1, "驱动推过第一次");
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(polls(), before, "没有 socket 时醒了");
+        // 关掉一个监听的 socket：驱动被叫醒、删掉它，之后又一直睡
+        let local: IpAddr = "10.77.0.2".parse().unwrap();
+        drop(stack.listen(&wg, local, 8080).unwrap());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(polls() > before);
+        assert!(stack.lock().closing.is_empty());
+        assert_eq!(stack.lock().sockets.iter().count(), 0);
+        let before = polls();
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(polls(), before, "关完之后醒了");
         driver.abort();
     }
 
