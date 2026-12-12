@@ -1040,36 +1040,78 @@ mod tests {
         assert!(outbox.data.capacity() <= OUTBOX_KEEP, "突发长大的缩回去");
     }
 
-    /// 拥塞控制限住在途量：对端通告的窗口很大、发送缓冲是满的，对端不确认时只发初始拥塞窗口那么多，
-    /// 等到重传计时器之前不再多发；每确认一轮，下一轮最多翻倍（慢启动），不是一下子把缓冲全灌出去。
+    /// 拥塞控制限住在途量：对端通告的窗口很大、发送缓冲是满的，对端不确认时只发初始拥塞窗口（十段）那么多，
+    /// 等到重传计时器之前不再多发，不是一下子把缓冲全灌出去。
     #[test]
     fn congestion_window_bounds_flight() {
         let (mut remote, _) = Remote::connect(MIN_BUFFER);
         let data = vec![7u8; MIN_BUFFER];
         assert_eq!(remote.socket().send_slice(&data).unwrap(), MIN_BUFFER);
-        let first = segments(&remote.poll());
-        let flight: usize = first.iter().map(|s| s.1).sum();
-        assert!(flight > 0, "要发出数据");
-        assert!(
-            flight <= 4 * usize::from(MSS),
-            "对端不确认时在途 {flight} 字节，超过了初始拥塞窗口"
-        );
+        let flight: usize = segments(&remote.poll()).iter().map(|s| s.1).sum();
+        assert_eq!(flight, 10 * usize::from(MSS), "初始窗口十段（RFC 6928）");
         // 没到重传时间，也没有确认：不多发
         remote.now += smoltcp::time::Duration::from_millis(200);
         assert!(segments(&remote.poll()).is_empty(), "没有确认时不能再发");
+    }
 
-        // 确认一轮发一轮：在途量随确认增长，但每轮最多翻倍
-        let mut acked = first[0].0;
-        let mut last = flight;
-        for _ in 0..3 {
-            acked = acked.wrapping_add(u32::try_from(last).unwrap());
-            remote.ack(acked);
-            let sent: usize = segments(&remote.poll()).iter().map(|s| s.1).sum();
-            assert!(sent > 0, "确认后接着发");
-            assert!(sent <= 2 * last, "慢启动每轮最多翻倍: {last} → {sent}");
-            last = sent;
+    /// 对端合并确认（GRO 之类，一轮在途的数据只回一个确认）时上传：慢启动按确认的字节数涨，从十段的初始窗口起
+    /// 每轮翻倍。和以前每条连接固定 32 KiB 的窗口（没有拥塞控制，每轮都发满）比，上传 100 KB 以上用的轮数
+    /// 不比它多，越大快得越多；更小的最多多一轮，因为以前第一轮就把整个窗口灌出去。每个确认最多涨一段的话，
+    /// 这里每轮只多一段，1 MiB 要几十轮。
+    #[test]
+    fn coalesced_acks_double_flight() {
+        let (mut remote, _) = Remote::connect(1 << 20);
+        let data = vec![7u8; 1 << 20];
+        assert_eq!(remote.socket().send_slice(&data).unwrap(), data.len());
+        let mut flights = Vec::new();
+        let mut total = 0;
+        while total < data.len() {
+            // 一轮：拥塞窗口允许的都发出去（设备的发送队列满了，驱动会马上接着推）
+            let mut sent = Vec::new();
+            loop {
+                let more = segments(&remote.poll());
+                if more.is_empty() {
+                    break;
+                }
+                sent.extend(more);
+            }
+            let flight: usize = sent.iter().map(|s| s.1).sum();
+            assert!(flight > 0, "第 {} 轮没有发", flights.len() + 1);
+            total += flight;
+            flights.push(flight);
+            // 对端一轮只确认一次，确认到这一轮发出的全部
+            let (seq, len) = sent[sent.len() - 1];
+            remote.now += smoltcp::time::Duration::from_millis(50);
+            remote.ack(seq.wrapping_add(u32::try_from(len).unwrap()));
         }
-        assert!(last < MIN_BUFFER / 2, "几轮之后还远没把缓冲灌完");
+        assert_eq!(flights[0], 10 * usize::from(MSS), "初始窗口十段");
+        // 最后一轮发的是剩下的数据；之前每轮翻倍
+        for (i, pair) in flights[..flights.len() - 1].windows(2).enumerate() {
+            assert_eq!(pair[1], 2 * pair[0], "第 {} 轮：{flights:?}", i + 2);
+        }
+        let rounds = |size: usize| {
+            let mut sum = 0;
+            1 + flights
+                .iter()
+                .position(|f| {
+                    sum += f;
+                    sum >= size
+                })
+                .unwrap()
+        };
+        let fixed = |size: usize| size.div_ceil(MIN_BUFFER);
+        for size in [100_000, 350_000, 1 << 20] {
+            assert!(
+                rounds(size) <= fixed(size),
+                "{size} 字节要 {} 轮，固定 32 KiB 窗口 {} 轮",
+                rounds(size),
+                fixed(size)
+            );
+        }
+        for size in [16 << 10, 32 << 10, 64 << 10] {
+            assert!(rounds(size) <= fixed(size) + 1, "{size} 字节");
+        }
+        assert_eq!((rounds(1 << 20), fixed(1 << 20)), (7, 32));
     }
 
     /// 端点（假的对端在 `peer`）。
