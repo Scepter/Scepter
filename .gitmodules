@@ -1,3 +1,6 @@
 [submodule "third_party/scepter-quic"]
 	path = third_party/scepter-quic
 	url = https://github.com/quinn-rs/quinn.git
+[submodule "third_party/scepter-tcp"]
+	path = third_party/scepter-tcp
+	url = https://github.com/smoltcp-rs/smoltcp.git

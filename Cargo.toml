@@ -105,3 +105,4 @@ exclude = ["third_party"]
 quinn = { path = "third_party/scepter-quic/quinn" }
 quinn-proto = { path = "third_party/scepter-quic/quinn-proto" }
 quinn-udp = { path = "third_party/scepter-quic/quinn-udp" }
+smoltcp = { path = "third_party/scepter-tcp" }
