@@ -312,6 +312,8 @@ impl Hysteria2 {
                 Err(StreamError::ConnectionLost(e)) if !stream.submitted() => {
                     return Err(Failure::Conn(lost(&e)));
                 }
+                // 请求被流控挡着、一个字节都没发出去时服务器发了 GOAWAY：驱动放弃了这条流，换连接
+                Err(StreamError::Goaway) => return Err(Failure::Goaway),
                 Err(e) => return Err(Failure::Stream(e.into())),
             }
         };

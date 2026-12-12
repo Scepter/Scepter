@@ -70,6 +70,8 @@ pub enum StreamError {
     ConnectionLost(ConnectionError),
     /// 这个方向已经由本地关掉（结束、放弃之后又写）。
     Closed,
+    /// 对方发了 GOAWAY 时这条流上一个字节都还没交出去（被流控挡着）：放弃了，对方不可能处理过它，可以换连接重来。
+    Goaway,
 }
 
 impl fmt::Display for StreamError {
@@ -79,6 +81,9 @@ impl fmt::Display for StreamError {
             StreamError::Reset(code) => write!(f, "对方放弃了这个流（错误码 {code}）"),
             StreamError::ConnectionLost(e) => write!(f, "连接断了: {e}"),
             StreamError::Closed => f.write_str("流已经关了"),
+            StreamError::Goaway => {
+                f.write_str("服务器不再接受新的请求（GOAWAY），这条流没有发出去")
+            }
         }
     }
 }
@@ -90,6 +95,7 @@ impl From<StreamError> for io::Error {
         let kind = match e {
             StreamError::Stopped(_) | StreamError::Reset(_) => io::ErrorKind::ConnectionReset,
             StreamError::ConnectionLost(_) | StreamError::Closed => io::ErrorKind::NotConnected,
+            StreamError::Goaway => io::ErrorKind::ConnectionAborted,
         };
         io::Error::new(kind, e)
     }
@@ -305,6 +311,25 @@ impl Shared {
         st.limited = false;
         wakers.extend(st.write_waker.take());
         wakers.extend(st.read_waker.take());
+    }
+
+    /// 对方发了 GOAWAY：还一个字节都没交给 quinn-proto 的流就放弃（两个方向都报 [`StreamError::Goaway`]，
+    /// 叫醒两边），返回 true。和交数据都在驱动里做，不会出现"判断没交出去之后又交了"。
+    pub(super) fn abandon_unsent(&self, wakers: &mut Vec<Waker>) -> bool {
+        let mut st = self.lock();
+        if st.handed > 0 || st.fin == Fin::Sent || st.reset.is_some() || st.tx_error.is_some() {
+            return false;
+        }
+        st.tx.clear();
+        st.tx_len = 0;
+        st.fin = Fin::Sent;
+        st.tx_error = Some(StreamError::Goaway);
+        if st.end.is_none() {
+            st.end = Some(RecvEnd::Error(StreamError::Goaway));
+        }
+        wakers.extend(st.write_waker.take());
+        wakers.extend(st.read_waker.take());
+        true
     }
 
     /// 应用的句柄 drop 了，而且驱动没有剩下要做的事了：可以忘掉这条流。

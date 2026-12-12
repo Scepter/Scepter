@@ -768,6 +768,32 @@ async fn goaway_wins_over_new_credit() {
     assert!(conn.goaway());
 }
 
+/// 请求被流控挡着、一个字节都没交出去时对方发了 GOAWAY：驱动放弃这条流（报 GOAWAY，调用方可以换连接），
+/// 之后也不会再把它发出去。
+#[tokio::test]
+async fn goaway_abandons_unsent_request() {
+    let mut transport = quinn::TransportConfig::default();
+    transport.receive_window(quinn::VarInt::from_u32(0));
+    let server = server(transport);
+    let accept = server.accept();
+    let client = connected(&server, Limits::new(4 << 20), TransportConfig::default());
+    let (server_conn, (conn, _task, _)) = tokio::join!(accept, client);
+    let mut stream = conn
+        .open_bi(Bytes::from_static(b"request"), false)
+        .await
+        .unwrap();
+    assert!(!stream.submitted());
+    let mut control = server_conn.open_uni().await.unwrap();
+    control.write_all(b"GOAWAY").await.unwrap();
+    let error = tokio::time::timeout(WAIT, read_all(&mut stream))
+        .await
+        .expect("没有放弃")
+        .expect_err("放弃的流读到了结尾");
+    assert!(matches!(error, StreamError::Goaway), "{error:?}");
+    assert!(!stream.submitted());
+    assert!(stream.write_all(b"more").await.is_err());
+}
+
 /// 跳端口开不了新外层（每次都失败）：接着用现在的，连接照常。
 #[tokio::test]
 async fn failed_hops_keep_current_socket() {

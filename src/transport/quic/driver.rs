@@ -826,6 +826,19 @@ impl Driver {
             for open in self.opens.iter_mut().flat_map(|q| q.drain(..)) {
                 open.complete(Err(OpenError::Goaway), &mut self.wakers);
             }
+            // 开了流、但请求一个字节都还没交出去（流控挡着）的也放弃：服务器不会处理它了，调用方换连接。
+            // 两个方向都关掉（对方要是因为 STREAM_DATA_BLOCKED 知道了这条流，它也能收回名额）
+            let wakers = &mut self.wakers;
+            let abandoned: Vec<StreamId> = self
+                .streams
+                .iter()
+                .filter_map(|(id, e)| e.shared.abandon_unsent(wakers).then_some(*id))
+                .collect();
+            for id in abandoned {
+                let _ = self.conn.send_stream(id).reset(VarInt::from_u32(0));
+                let _ = self.conn.recv_stream(id).stop(VarInt::from_u32(0));
+                self.streams.remove(&id);
+            }
         }
         if let Some(code) = action.close {
             self.close(code);
