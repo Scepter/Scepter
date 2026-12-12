@@ -46,17 +46,17 @@ pub async fn bind(
     })
 }
 
-/// 托管模式：TUN 入站接过 App 交来的网卡 `tun_fd`，不改系统设置；其他入站照常监听。
+/// 托管模式：TUN 入站的包经 App 的包流（`port`）收发，不改系统设置；其他入站照常监听。
 /// 配置已由 config::build 按托管模式检查过（正好一个 TUN 入站）。
 #[cfg(target_vendor = "apple")]
 pub async fn bind_hosted(
     config: InboundConfig,
     tunnel: Arc<Tunnel>,
-    tun_fd: std::os::fd::BorrowedFd<'_>,
+    port: &Arc<crate::platform::TunPort>,
 ) -> anyhow::Result<Server> {
     match config {
         InboundConfig::Tun(config) => {
-            let (device, ifaces) = tun::adopt(&config, tun_fd).await?;
+            let (device, ifaces) = tun::adopt(&config, port.clone()).await?;
             Ok(Box::pin(async move {
                 tun::serve(&config, device, ifaces, tunnel).await
             }))

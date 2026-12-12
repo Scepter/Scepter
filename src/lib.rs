@@ -11,7 +11,7 @@
 //! - **不创建 tokio 运行时**：由调用方提供。C 接口（`ffi/`）由 FFI 层创建运行时。
 //! - **能被外部停止**：[`Instance::stop`] 要把内核起的任务全部停掉，不能留下后台任务。
 //! - **跟系统打交道的事做成可替换的**：比如 TUN 入站，桌面版自己创建网卡（`Instance::start`），
-//!   托管模式从 App 拿一个 fd（`Instance::start_hosted`，App 先用 [`HostedPrepared`] 拿到网卡设置）。
+//!   托管模式的包经 App 的包流收发（`Instance::start_hosted` 和 `TunPort`，App 先用 [`HostedPrepared`] 拿到网卡设置）。
 //! - **检查的就是启动的**：配置先准备成 [`HostedPrepared`]（桌面是 `Prepared`），检查、建好运行时对象只做一次，
 //!   启动时直接用它，不再重新解析、读名单。
 //!
@@ -50,5 +50,5 @@ pub use crate::instance::Prepared;
 pub use crate::instance::{HostedPrepared, Instance};
 pub use crate::mode::{Mode, ModeInfo};
 #[cfg(target_vendor = "apple")]
-pub use crate::platform::find_utun;
+pub use crate::platform::{Packets, TunHost, TunInput, TunPort, TunStatus};
 pub use crate::resource::{ItemResult, SetStatus, UpdateReport, UpdateRequest, VersionStatus};

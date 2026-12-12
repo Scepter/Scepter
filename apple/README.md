@@ -49,7 +49,7 @@ xcrun devicectl device copy to --device '<UDID>' \
    「连接」页里能看到同样的连接：命中的规则、出站链和字节数。
 
    ```text
-   入站 tun-in 接管 App 的 TUN 网卡 utunN，地址 [172.19.0.1/30]
+   入站 tun-in 接上 App 的包流，网卡 utunN，地址 [172.19.0.1/30]
    隧道已启动
    [tun-in] tcp ... -> direct
    [tun-in] udp ... => 172.19.0.2:53 -> hijack-dns
@@ -64,6 +64,7 @@ xcrun devicectl device copy from --device '<UDID>' \
 ```
 
 真机已验证 iOS Network Extension 的 `system` 栈可用，转发用的 TCP 监听必须通过 `IP_BOUND_IF` 绑定到 utun，否则改写后的 SYN 得不到回应。
+（这是以前直接读写 utun fd 时验证的；改成经 `NEPacketTunnelFlow` 收发之后要重新验证，见"待真机验证"。）
 
 ## 已知缺陷：只配 IPv4 时 IPv6 绕过隧道
 
@@ -80,11 +81,17 @@ App 查 AAAA 拿到真实的 IPv6 地址，系统发现 IPv6 不走 VPN，直接
 
 ## 待真机验证
 
+包改成经公开的 `NEPacketTunnelFlow` 收发（docs/design/platform.md「托管模式」）之后，要在真机上重新走一遍：
+
+- IPv4 的 TCP（改写后经 `writePackets` 回注系统协议栈，由按地址找到的 utun 序号绑定的监听接受）、UDP、system-dns、ping、WireGuard 直通。
+- 换网、停止后马上再启动；停止时还有没回来的 `readPackets`、正在执行的写回调。
+- 大流量下的暂停、恢复（日志里没有"不合法"的包）、每批包数、峰值内存；`readPackets` 和 `readPacketObjects` 的 CPU 对比。
+
 现在没有 IPv6 测试环境，IPv6 只有单元测试（解包、扩展头、分片重组、地址过滤），真机一项都没测过：
 
 - 双栈配置使用 IPv6 `/126` 时，IPv6 TCP 连接和 DNS 查询能否收到回复，转发监听的 `IPV6_BOUND_IF` 是否和 IPv4 一样生效。
 - 有 IPv6 的网络上，直连出站的 Happy Eyeballs（IPv4、IPv6 交替尝试）是否正常。
-- 内核异常退出后，「最近断开原因」能否显示退出原因，再次启动能否接管 utun 并完成同一 Safari 请求。
+- 内核异常退出后，「最近断开原因」能否显示退出原因，再次启动能否接上包流并完成同一 Safari 请求。
 
 隧道没运行时的分组（[groups.md](../docs/design/groups.md) 7.1）也还没在真机上验证过：
 

@@ -1,8 +1,9 @@
 //! 跟操作系统打交道的能力，见 docs/design/platform.md。
 //!
-//! - 打开 TUN 网卡（[`open_tun`]）。移动端（Network Extension、VpnService）由 App 打开网卡，
-//!   交给内核一个 fd，内核把它包成 [`TunDevice`]（`adopt_tun`）。Apple 系统上 NE 不直接给 fd，
-//!   要在进程的 fd 里找出 utun 的控制 socket（`find_utun`，见 `apple.rs`）。
+//! - 收发 IP 包的网卡（[`TunDevice`]）。桌面上内核自己打开 TUN 网卡（[`open_tun`]）；托管模式下（iOS / macOS 的
+//!   Network Extension）网卡由系统按 App 的设置建好，包经 App 用公开的 `NEPacketTunnelFlow` 收发，
+//!   内核拿到的是一个包流（`hosted.rs` 的 `TunPort`），不碰网卡本身。系统协议栈要用的网卡序号按配置的地址
+//!   找（`apple.rs`）。
 //!
 //! 只有桌面系统（`cfg(desktop)`，见 build.rs）有 [`open_tun`]、[`Takeover`]、[`Network`]；
 //! iOS 上路由、DNS 都由 App 设置，内核只走托管模式。
@@ -12,6 +13,9 @@
 
 #[cfg(target_vendor = "apple")]
 mod apple;
+// 测试里各个系统都用它当网卡
+#[cfg(any(target_vendor = "apple", test))]
+mod hosted;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -30,7 +34,9 @@ use std::sync::Arc;
 use ipnet::IpNet;
 
 #[cfg(target_vendor = "apple")]
-pub use self::apple::{adopt_tun, find_utun, utun_interface};
+pub use self::apple::tunnel_interface;
+#[cfg(any(target_vendor = "apple", test))]
+pub use self::hosted::{Packets, PortDevice, TunHost, TunInput, TunPort, TunStatus};
 #[cfg(target_os = "linux")]
 pub use self::linux::{Network, Takeover};
 #[cfg(target_os = "macos")]
@@ -63,6 +69,7 @@ pub trait TunDevice: Send + Sync + 'static {
     }
 }
 
+#[cfg(desktop)]
 impl TunDevice for tun_rs::AsyncDevice {
     fn readable(&self) -> impl Future<Output = io::Result<()>> + Send {
         tun_rs::AsyncDevice::readable(self)

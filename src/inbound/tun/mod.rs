@@ -9,11 +9,16 @@
 //!   回包以实际的发送方为源地址构造好写回网卡，没联系过的地址也照样写（EIF）。
 //! - 发往 `system-dns` 地址的 UDP 查询不建映射、不路由，直接交给 DNS 模块（[`UdpSession::submit_dns`]），
 //!   和 config::build 加在最前面的隐含 hijack-dns 规则效果一样；TCP 的查询照常经过那条规则。
-//! - 收到的分片先重组（[`frag`]），超过 MTU 的 UDP 回包分片写回。ICMP 不处理（ping 不通）。
-//! - 写网卡就在收包的任务里等，不单独开写任务：网卡的写几乎不会等，单独的写任务要多一层队列、
+//! - 收到的分片先重组（[`frag`]），超过 MTU 的 UDP 回包分片写回。ping（ICMP Echo）按路由规则处理
+//!   （docs/design/icmp.md），别的 ICMP 丢掉。
+//! - 写网卡就在收包的任务里写，不单独开写任务：网卡的写几乎不会等，单独的写任务要多一层队列、
 //!   每个包多复制一次。写网卡真的卡住时，收包也跟着停，系统会在网卡队列满后丢包，和网卡本身的行为一样。
+//!   收包循环按轮处理，一轮结束把写出的包一起交出去（[`TunDevice::flush`]，宿主的包流要整批交）。
 //!
-//! 托管模式（iOS / macOS 的 Network Extension）下网卡由 App 打开，见 [`adopt`]。
+//! 分两层：网卡（[`TunDevice`]）只管收发 IP 包；TCP 怎么终结是这里的事，现在是系统协议栈加上网卡地址上的监听
+//! （[`Iface`]、[`nat`]、交接表），以后换成用户态的实现不用动网卡那一层。
+//!
+//! 托管模式（iOS / macOS 的 Network Extension）下包经 App 的包流收发，见 [`adopt`]。
 //!
 //! 网卡上接管哪些 IP 由系统路由表决定。开了 `auto-route` 时内核改路由表，把默认路由指向网卡，
 //! 退出时改回来（[`platform::Takeover`]，docs/design/tun.md 第 4 节）。
@@ -104,36 +109,55 @@ pub async fn open(
     Ok((device, ifaces, takeover))
 }
 
-/// 托管模式：网卡由 App 打开（Network Extension 交来的 fd），路由、DNS 也由 App 设置，
-/// 这里只在网卡地址上监听。`config` 已由 config::build 按托管模式检查过。
+/// 托管模式：网卡由系统按 App 的设置建好（Network Extension），路由、DNS 也由 App 设置，包经 App 的包流收发
+/// （`port`）。这里找到这块网卡，在网卡地址上监听转发来的 TCP。`config` 已由 config::build 按托管模式检查过。
 #[cfg(target_vendor = "apple")]
 pub async fn adopt(
     config: &TunConfig,
-    fd: std::os::fd::BorrowedFd<'_>,
-) -> anyhow::Result<(Arc<tun_rs::AsyncDevice>, Vec<Iface>)> {
-    use std::os::fd::AsRawFd;
-    let tag = &config.tag;
-    // 先确认是 utun 再接管：接管会把 fd 设成非阻塞，副本和调用方的 fd 共用这个设置
-    let (name, bind_to) = platform::utun_interface(fd)
-        .with_context(|| format!("入站 {tag} 交来的 fd {} 不是 utun 网卡", fd.as_raw_fd()))?;
-    let device = platform::adopt_tun(fd).with_context(|| {
-        format!(
-            "入站 {tag} 接管 App 交来的 TUN 网卡（fd {}）失败",
-            fd.as_raw_fd()
-        )
-    })?;
-    let ifaces = listen_all(config, bind_to).await?;
+    port: Arc<platform::TunPort>,
+) -> anyhow::Result<(platform::PortDevice, Vec<Iface>)> {
+    let (name, index) = tunnel_interface(config).await?;
+    let ifaces = listen_all(config, index).await?;
     tracing::info!(
-        "入站 {tag} 接管 App 的 TUN 网卡 {name}，地址 {:?}",
+        "入站 {} 接上 App 的包流，网卡 {name}，地址 {:?}",
+        config.tag,
         config.address
     );
-    Ok((Arc::new(device), ifaces))
+    Ok((platform::PortDevice::new(port), ifaces))
+}
+
+/// 系统按设置建好网卡、生效地址可能比 App 收到设置完成的回调晚一点：找不到时隔一会儿再找，最多这么多次。
+#[cfg(target_vendor = "apple")]
+const INTERFACE_RETRIES: u32 = 10;
+#[cfg(target_vendor = "apple")]
+const INTERFACE_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// 托管模式下隧道的网卡（名字、序号）：地址是配置的网卡地址的那块（[`platform::tunnel_interface`]）。
+/// 找不到、不唯一时明确失败，不退回去绑所有网卡。
+#[cfg(target_vendor = "apple")]
+async fn tunnel_interface(config: &TunConfig) -> anyhow::Result<(String, u32)> {
+    let addresses: Vec<IpAddr> = config.address.iter().map(IpNet::addr).collect();
+    let mut retries = INTERFACE_RETRIES;
+    loop {
+        match platform::tunnel_interface(&addresses) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && retries > 0 => {
+                retries -= 1;
+                tokio::time::sleep(INTERFACE_RETRY_DELAY).await;
+            }
+            result => {
+                return result.with_context(|| {
+                    format!("入站 {} 找不到地址是 {addresses:?} 的网卡", config.tag)
+                });
+            }
+        }
+    }
 }
 
 /// 转发来的 TCP 连接的监听绑在哪块网卡上：Apple 系统上是 TUN 网卡的序号，其他系统不绑。
 ///
 /// Apple 系统上要绑（`IP_BOUND_IF`）：
 /// 不绑的话，iOS 的 Network Extension 里改写后写回网卡的 SYN 得不到回应（真机上只看到客户端不停重传 SYN）。
+/// 托管模式下按配置的地址找网卡（[`tunnel_interface`]），找不到就启动失败，不悄悄绑所有网卡。
 #[cfg(target_vendor = "apple")]
 type BindTo = u32;
 #[cfg(not(target_vendor = "apple"))]
@@ -776,8 +800,41 @@ mod tests {
     }
 
     /// 网卡另一头的"系统"。
+    /// 包流的宿主（托管模式的那条路）：写出的包逐个放进 `sent`，记下每批多少个、恢复的通知。
+    struct FlowHost {
+        sent: mpsc::UnboundedSender<Vec<u8>>,
+        batches: Arc<std::sync::Mutex<Vec<usize>>>,
+        resumes: Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+
+    impl platform::TunHost for FlowHost {
+        fn write(&self, packets: &platform::Packets<'_>) -> bool {
+            self.batches.lock().unwrap().push(packets.len());
+            for packet in packets.iter() {
+                let _ = self.sent.send(packet.to_vec());
+            }
+            true
+        }
+
+        fn resume(&self, pause_id: u64) {
+            self.resumes.lock().unwrap().push(pause_id);
+        }
+    }
+
+    /// 网卡怎么收发。
+    enum Wire {
+        /// 宿主的包流（[`platform::PortDevice`]）。
+        Flow {
+            port: Arc<platform::TunPort>,
+            batches: Arc<std::sync::Mutex<Vec<usize>>>,
+            resumes: Arc<std::sync::Mutex<Vec<u64>>>,
+        },
+        /// 逐包直接写的网卡（[`FakeDevice`]）。
+        Direct(Arc<Inbox>),
+    }
+
     struct Host {
-        inbox: Arc<Inbox>,
+        wire: Wire,
         sent: mpsc::UnboundedReceiver<Vec<u8>>,
         /// TCP 监听的端口。测试里监听在 127.0.0.1 上，只用来占一个端口，不会真的收到连接
         port: u16,
@@ -810,8 +867,13 @@ limits: {limits}"
             Self::from_text(&text).await
         }
 
-        /// 用完整的配置起（只能有一个 tun 入站，放在最后）。
+        /// 用完整的配置起（只能有一个 tun 入站，放在最后），网卡是宿主的包流。
         async fn from_text(text: &str) -> Self {
+            Self::from_text_on(text, true).await
+        }
+
+        /// 同 [`from_text`](Self::from_text)，`flow` 为 false 时网卡是逐包直接写的（桌面上的样子）。
+        async fn from_text_on(text: &str, flow: bool) -> Self {
             let mut config = Config::parse(text).unwrap();
             // 假网卡由测试交给入站，和托管模式一样（桌面模式在 macOS 上不支持 system-dns）
             let tunnel = Arc::new(
@@ -827,21 +889,39 @@ limits: {limits}"
             let Some(InboundConfig::Tun(config)) = config.inbounds.pop() else {
                 unreachable!()
             };
-            let inbox = Arc::new(Inbox::default());
             let (sent_tx, sent) = mpsc::unbounded_channel();
-            let device = FakeDevice {
-                inbox: inbox.clone(),
-                sent: sent_tx,
-            };
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let iface = Iface::new("172.19.0.1/30".parse().unwrap(), listener).unwrap();
             let listener6 = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let iface6 = Iface::new("fdfe::1/126".parse().unwrap(), listener6).unwrap();
+            let ifaces = vec![iface, iface6];
             let serving = tunnel.clone();
-            tokio::spawn(async move { serve(&config, device, vec![iface, iface6], serving).await });
+            let wire = if flow {
+                let (batches, resumes) = (Arc::default(), Arc::default());
+                let flow = platform::TunPort::new(FlowHost {
+                    sent: sent_tx,
+                    batches: Arc::clone(&batches),
+                    resumes: Arc::clone(&resumes),
+                });
+                let device = platform::PortDevice::new(flow.clone());
+                tokio::spawn(async move { serve(&config, device, ifaces, serving).await });
+                Wire::Flow {
+                    port: flow,
+                    batches,
+                    resumes,
+                }
+            } else {
+                let inbox = Arc::new(Inbox::default());
+                let device = FakeDevice {
+                    inbox: inbox.clone(),
+                    sent: sent_tx,
+                };
+                tokio::spawn(async move { serve(&config, device, ifaces, serving).await });
+                Wire::Direct(inbox)
+            };
             Host {
-                inbox,
+                wire,
                 sent,
                 port,
                 tunnel,
@@ -849,7 +929,24 @@ limits: {limits}"
         }
 
         async fn send(&self, packet: Vec<u8>) {
-            self.inbox.push(packet);
+            self.send_all(vec![packet]);
+        }
+
+        /// 一次交一批（包流上是一次输入），返回输入的结果。
+        fn send_all(&self, packets: Vec<Vec<u8>>) -> Option<platform::TunInput> {
+            match &self.wire {
+                Wire::Flow { port, .. } => {
+                    let input = port.input(packets.iter().map(|p| Some(&p[..])));
+                    assert_eq!(input.accepted, packets.len(), "{input:?}");
+                    Some(input)
+                }
+                Wire::Direct(inbox) => {
+                    for packet in packets {
+                        inbox.push(packet);
+                    }
+                    None
+                }
+            }
         }
 
         /// 等下一个写回网卡的包，原样返回。
@@ -2032,8 +2129,19 @@ outbounds: [{{ tag: direct, type: direct }}]
 
     #[tokio::test]
     async fn tcp_rewrite() {
+        tcp_rewrite_on(true).await;
+        tcp_rewrite_on(false).await;
+    }
+
+    async fn tcp_rewrite_on(flow: bool) {
         let unused = v4([127, 0, 0, 1], 9);
-        let mut host = Host::start(unused, unused).await;
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://{unused}' }}], final: d }}
+inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ final: direct }}"
+        );
+        let mut host = Host::from_text_on(&text, flow).await;
         let client = v4(CLIENT, 5001);
         let target = v4([1, 2, 3, 4], 443);
         let listener = v4(CLIENT, host.port);
@@ -2052,5 +2160,59 @@ outbounds: [{{ tag: direct, type: direct }}]
         host.send(syn(listener, nat, true)).await;
         let (p, _) = host.next().await;
         assert_eq!((p.src, p.dst), (target, client));
+    }
+
+    /// 包流：一次交进来的包在一轮里处理完，写出的包整批交给宿主；一轮最多 [`ROUND_EVENTS`] 个，多的下一轮。
+    #[tokio::test]
+    async fn flow_writes_a_round_at_once() {
+        let unused = v4([127, 0, 0, 1], 9);
+        let mut host = Host::start(unused, unused).await;
+        let client = v4(CLIENT, 5001);
+        let target = v4([1, 2, 3, 4], 443);
+        let listener = v4(CLIENT, host.port);
+        host.send(syn(client, target, false)).await;
+        let nat = host.next().await.0.src;
+        let Wire::Flow { batches, .. } = &host.wire else {
+            unreachable!()
+        };
+        let batches = batches.clone();
+        assert_eq!(*batches.lock().unwrap(), [1]);
+
+        // 系统栈的回包：一批 10 个，原地改写，一次交出去
+        host.send_all(vec![syn(listener, nat, true); 10]);
+        for _ in 0..10 {
+            assert_eq!(host.next().await.0.src, target);
+        }
+        assert_eq!(*batches.lock().unwrap(), [1, 10]);
+
+        // 40 个：一轮 32 个，剩下的下一轮
+        host.send_all(vec![syn(listener, nat, true); ROUND_EVENTS + 8]);
+        for _ in 0..ROUND_EVENTS + 8 {
+            host.next().await;
+        }
+        assert_eq!(*batches.lock().unwrap(), [1, 10, ROUND_EVENTS, 8]);
+    }
+
+    /// 包流：一批交进来过了高水位就暂停，收包循环排空后带着同一个 id 通知继续。
+    #[tokio::test]
+    async fn flow_pauses_and_resumes() {
+        let unused = v4([127, 0, 0, 1], 9);
+        let host = Host::start(unused, unused).await;
+        // 解析不出来的包：内核收下就丢
+        let mut junk = vec![0u8; 1000];
+        junk[0] = 0x45;
+        let input = host.send_all(vec![junk; 200]).unwrap();
+        assert_eq!(input.status, platform::TunStatus::Paused(1));
+        let Wire::Flow { resumes, .. } = &host.wire else {
+            unreachable!()
+        };
+        tokio::time::timeout(TIMEOUT, async {
+            while resumes.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("等不到恢复");
+        assert_eq!(*resumes.lock().unwrap(), [1]);
     }
 }

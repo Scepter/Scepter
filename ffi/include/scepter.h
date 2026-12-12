@@ -1,5 +1,5 @@
-// scepter 内核的 C 接口，给 iOS / macOS 的 Network Extension 用（scepter_start / scepter_stop / scepter_groups /
-// scepter_select / scepter_mode / scepter_set_mode / scepter_probe 只在 Apple 系统上有）。
+// scepter 内核的 C 接口，给 iOS / macOS 的 Network Extension 用（scepter_start / scepter_stop / scepter_tun_input /
+// scepter_groups / scepter_select / scepter_mode / scepter_set_mode / scepter_probe 只在 Apple 系统上有）。
 // App 本身只用 scepter_config_groups、scepter_config_mode 和 scepter_string_free。
 //
 // 约定：
@@ -13,6 +13,7 @@
 #define SCEPTER_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -148,22 +149,85 @@ char *scepter_config_groups(const char *config, const char *selections, char **e
 // global 是全局模式交给的节点或分组，direct 是直连模式交给的 direct 节点（配置里没有时是内核自己建的 "/direct"）。
 char *scepter_config_mode(const char *config, const char *mode, char **err);
 
-// 找出 NE 打开的 utun 控制 socket，返回它的 fd（仍归 NE，不要关）。在 setTunnelNetworkSettings 完成后调用。
-// 进程里的 utun 控制 socket 不是正好一个时失败，返回 -1，错误写进 *err。只在 Apple 系统上有。
-int32_t scepter_find_utun(char **err);
-
 typedef struct scepter_instance scepter_instance;
 
-// 启动准备好的实例（scepter_prepare），在系统按 scepter_prepared_settings 设置好网卡之后调用。
+// ---------- 包流（NEPacketTunnelFlow） ----------
+//
+// 隧道的 IP 包经扩展用公开的 NEPacketTunnelFlow 收发：扩展把 readPackets 读到的包交给内核（scepter_tun_input），
+// 内核把要写回系统的包整批交给扩展的 write 回调（扩展在回调里直接 writePackets）。设计见 docs/design/platform.md。
+
+// 一个 IP 包。`family` 是 AF_INET 或 AF_INET6（主机字节序，就是 NEPacketTunnelFlow 的协议族），要和 IP 头的版本一致。
+// 交给 scepter_tun_input 时 `data` 只需在调用期间有效；write 回调里的 `data` 只在回调期间有效，要用就复制。
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    int32_t family;
+} scepter_packet;
+
+typedef enum {
+    // 都接受了，可以接着读。
+    SCEPTER_TUN_READY = 0,
+    // 内核的输入队列到了高水位：不要再发起新的读，没接受的包留着，等 resume 回调带着 pause_id 回来再交。
+    // 没接受完时一定是这个状态。
+    SCEPTER_TUN_PAUSED = 1,
+    // 已经关闭（scepter_stop 开始了）：什么都没接受，不要再交。
+    SCEPTER_TUN_CLOSED = 2,
+    // 参数不对（port 是 NULL，或者 packets 是 NULL 而 count 不是 0）：什么都没接受。
+    SCEPTER_TUN_INVALID = 3,
+} scepter_tun_status;
+
+typedef struct {
+    // 接受了前几个包：在调用里已经复制好，调用方只留后面没接受的，以后按顺序再交。
+    size_t accepted;
+    // status 是 SCEPTER_TUN_PAUSED 时，resume 回调会带着的 id；否则是 0。
+    uint64_t pause_id;
+    scepter_tun_status status;
+} scepter_tun_result;
+
+// 把一批包写回系统（扩展在里面直接调 writePackets，NEPacketTunnelFlow 是线程安全的）。返回写成没有：
+// 返回 false 时这批内核按丢包算，不重试（不知道写成了几个）。
+// 在内核的工作线程上同步调用，同一时刻最多一个，批次的先后就是包的先后；调用期间内核不拿着别的锁。
+// 回调里只写包：不能阻塞太久（拖住内核）；不能调用 scepter_stop（它要等回调返回，会死锁），也不要调用 scepter_tun_input
+// （输入只从扩展的输入队列上交）。
+typedef bool (*scepter_tun_write_fn)(void *ctx, const scepter_packet *packets, size_t count);
+
+// scepter_tun_input 返回过 PAUSED(pause_id) 之后，内核把输入队列排空到低水位时调用，每个 pause_id 最多一次。
+// 在内核的工作线程上调用，可能早于那次 scepter_tun_input 返回：回调里只能把消息投递到扩展的输入队列（比如 dispatch_async）
+// 然后马上返回，由那个队列在处理完 PAUSED 之后再看 id 对不对。
+typedef void (*scepter_tun_resume_fn)(void *ctx, uint64_t pause_id);
+
+// 包流的回调表：write、resume 都不能是 NULL，`ctx` 原样传给两个回调。
+typedef struct {
+    scepter_tun_write_fn write;
+    scepter_tun_resume_fn resume;
+    void *ctx;
+} scepter_tun_flow;
+
+// 数据面句柄：scepter_start 给的，线程安全，和 instance 的控制接口分开（instance 的函数要串行，它不用）。
+typedef struct scepter_tun_port scepter_tun_port;
+
+// 把一批包交给内核（`count` 个，按读到的顺序）。内核在调用里复制前 `accepted` 个，调用返回后 `packets` 和包的内容
+// 都可以释放。包数和字节两个上限同时生效；最大的 IP 包（64 KiB）在空队列里一定放得下。
+// 描述不对的包（data 是 NULL、len 是 0 或超过 65535、family 和 IP 头对不上）算接受了、直接丢掉（内核计数），不会让输入卡住。
+// 约定：只从扩展的一个串行队列上调用；任何时刻最多一个 readPackets 在途；返回 PAUSED 后不再发起新的读，
+// 等 resume 带着同一个 id 回来，先把没接受的尾部交完（又暂停就再等），READY 之后才发起下一次读。
+// 不会调用回调，不阻塞（只拿一把很短的锁）。
+scepter_tun_result scepter_tun_input(scepter_tun_port *port, const scepter_packet *packets, size_t count);
+
+// 释放数据面句柄。NULL 时什么都不做。在这个 instance 的 scepter_stop 返回之后、确认没有正在执行的 scepter_tun_input 时调用。
+void scepter_tun_port_free(scepter_tun_port *port);
+
+// 启动准备好的实例（scepter_prepare），在系统按 scepter_prepared_settings 设置好网卡（setTunnelNetworkSettings 完成）之后调用。
 // 不管成没成功都取走了 `prepared` 里的内容：不能再用它启动（再调用返回 NULL），句柄仍由调用方用
 // scepter_prepared_free 释放（可以在这之后马上释放）。
-// `tun_fd` 是 NE 的 utun fd（scepter_find_utun 找到的）：内核复制一份自己用（FD_CLOEXEC），原来的 fd 仍归调用方。
-// 运行期间调用方不能再从这个 fd 收包（副本和它共用收包队列），也不要改它的非阻塞设置。
-// 返回时所有入站都已经监听好，入站任务已经开始运行（马上开始收包）。失败返回 NULL，错误写进 *err。
-// `on_exit` 可以是 NULL；`exit_ctx` 要一直有效，直到这个 instance 的 scepter_stop 返回。
+// 包经 `flow` 收发（见上面的包流）：成功时 `*port` 是数据面句柄，用它交读到的包；失败时 `*port` 是 NULL。
+// 交给系统协议栈的 TCP 要在隧道网卡上监听：内核按配置的网卡地址找到这块网卡（地址还没生效时等一会儿），
+// 找不到或者认不出唯一的一块时启动失败。
+// 返回时所有入站都已经监听好，入站任务已经开始运行，可以马上开始读包。失败返回 NULL，错误写进 *err，不会再调用任何回调。
+// `on_exit` 可以是 NULL。`flow->ctx`、`exit_ctx` 要一直有效，直到这个 instance 的 scepter_stop 返回（失败时到 scepter_start 返回）。
 // 远程规则集只用准备时换上的；运行中按 interval 在后台刷新，刷新下来的新版本下次准备时换上。
-scepter_instance *scepter_start(scepter_prepared *prepared, int32_t tun_fd, scepter_exit_fn on_exit,
-                                void *exit_ctx, char **err);
+scepter_instance *scepter_start(scepter_prepared *prepared, const scepter_tun_flow *flow, scepter_exit_fn on_exit,
+                                void *exit_ctx, scepter_tun_port **port, char **err);
 
 // 同一个 instance 上的 scepter_groups、scepter_select、scepter_mode、scepter_set_mode、scepter_probe、scepter_network_changed、scepter_stats、
 // scepter_traffic、scepter_connections、scepter_close_connection、scepter_close_all_connections、scepter_stop 必须由调用方串行
@@ -259,8 +323,14 @@ int32_t scepter_close_connection(const scepter_instance *instance, uint64_t id);
 // 请求关闭现在所有的连接，返回受理了几条；`instance` 为 NULL 返回 -1。之后新来的连接不受影响。
 int64_t scepter_close_all_connections(const scepter_instance *instance);
 
-// 停止并等它真正结束，然后释放 `instance`。会阻塞，不要在主线程调用。
+// 停止，然后释放 `instance`。会阻塞，不要在主线程、内核的回调里调用。
 // 内核已经因为出错停下（on_exit 已调用）时也要调用它来释放（在 on_exit 之外的线程上）。每个 instance 只能调用一次。
+// 停止的顺序：
+// 1. 调用之前，扩展停止发起新的读，确认没有正在执行的 scepter_tun_input（比如在输入队列上同步走一次），
+//    之后不再调用它；还没回来的 readPackets 不用等（回来时发现这一轮已经结束就丢掉）。
+// 2. 内核关掉包流：之后 scepter_tun_input 返回 CLOSED；等正在执行的 write / resume 回调返回。
+// 3. 内核停下来，最多等几秒；停不干净也返回（回调已经关掉了）。
+// 4. 返回之后不会再调用 write、resume、on_exit。这时扩展才能释放数据面句柄（scepter_tun_port_free）和回调的 ctx。
 void scepter_stop(scepter_instance *instance);
 
 void scepter_string_free(char *s);
