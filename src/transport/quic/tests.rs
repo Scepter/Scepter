@@ -833,6 +833,61 @@ async fn failed_hops_keep_current_socket() {
     assert!(conn.close_reason().is_none());
 }
 
+/// 多线程运行时上很多条流同时来回，队列和预读额度都很小（读写双方反复等驱动、驱动反复等应用）：
+/// 每条流的数据都完整，没有哪条流停住。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_streams_tight_limits() {
+    let server = server(quinn::TransportConfig::default());
+    let endpoint = server.endpoint.clone();
+    tokio::spawn(async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut recv, &mut send).await;
+                let _ = send.finish();
+            });
+        }
+    });
+    let limits = Limits {
+        recv: 16 * 1024,
+        send: 32 * 1024,
+        prefetch: 64 * 1024,
+    };
+    let (conn, _task, _) = connected(&server, limits, TransportConfig::default()).await;
+    let mut tasks = Vec::new();
+    for i in 0..24u8 {
+        let conn = conn.clone();
+        tasks.push(tokio::spawn(async move {
+            let data = pattern(200_000 + usize::from(i) * 7919, i);
+            let mut stream = conn.open_bi(Bytes::new(), false).await.unwrap();
+            let (mut r, mut w) = tokio::io::split(&mut stream);
+            let write = async {
+                // 大小不一的写
+                for chunk in data.chunks(1000 + usize::from(i) * 997) {
+                    w.write_all(chunk).await.unwrap();
+                }
+                w.shutdown().await.unwrap();
+            };
+            let read = async {
+                let mut got = Vec::new();
+                r.read_to_end(&mut got).await.unwrap();
+                got
+            };
+            let ((), got) = tokio::join!(write, read);
+            assert!(got == data, "流 {i} 的数据不对");
+        }));
+    }
+    tokio::time::timeout(WAIT * 3, async {
+        for t in tasks {
+            t.await.unwrap();
+        }
+    })
+    .await
+    .expect("有流停住了");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(conn.prefetched(), 0);
+}
+
 // ---- 不起驱动，测试自己扮演驱动 ----
 
 /// 计被叫醒几次、能唤醒停着的线程的 waker。
