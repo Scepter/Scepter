@@ -5,6 +5,8 @@
 //! 搜索用的缓存（惰性 DFA 的转移表有上限，见 [`REGEX_DFA_PER_ITEM`]；还有搜索的工作区）在第一次用到时建，
 //! 放在池里给并发的搜索借用。其余不分配内存。
 
+use std::borrow::Cow;
+
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use anyhow::{Context, bail};
 use regex::bytes::{RegexSet, RegexSetBuilder};
@@ -159,7 +161,7 @@ pub(crate) struct DomainSetBuilder {
 }
 
 impl DomainSetBuilder {
-    pub(crate) fn pattern(&mut self, pattern: DomainPattern) -> anyhow::Result<()> {
+    pub(crate) fn pattern(&mut self, pattern: DomainPattern<'_>) -> anyhow::Result<()> {
         match pattern {
             DomainPattern::Exact(name) => self.exact.push(&name),
             DomainPattern::Suffix(name) => self.suffix.push(&name),
@@ -333,10 +335,10 @@ pub(crate) fn prune_keywords(list: &mut Vec<String>) {
     });
 }
 
-fn parse_all<T>(
+fn parse_all<'a, T>(
     field: &str,
-    items: &[String],
-    parse: impl Fn(&str) -> anyhow::Result<T>,
+    items: &'a [String],
+    parse: impl Fn(&'a str) -> anyhow::Result<T>,
 ) -> anyhow::Result<Vec<T>> {
     items
         .iter()
@@ -368,15 +370,16 @@ pub(crate) fn check_text(s: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) enum DomainPattern {
+/// 规范化过的名字。原文已经是规范的（名单里几乎都是）时直接借用：大名单加载时不用每条都复制一份。
+pub(crate) enum DomainPattern<'a> {
     /// `example.com`。单独一个 `.` 是 DNS 的根（空名字），分流表里能用。
-    Exact(String),
+    Exact(Cow<'a, str>),
     /// `+.example.com`：本身和所有子域名
-    Suffix(String),
+    Suffix(Cow<'a, str>),
 }
 
-impl DomainPattern {
-    pub(crate) fn parse(s: &str) -> anyhow::Result<Self> {
+impl<'a> DomainPattern<'a> {
+    pub(crate) fn parse(s: &'a str) -> anyhow::Result<Self> {
         // 正常的域名里没有这两个字符，多半是想写通配符；真要匹配字面的 `*`（DNS 查询名可以有）用正则
         if s.contains(['*', '?']) {
             bail!(
@@ -385,7 +388,7 @@ impl DomainPattern {
             );
         }
         if s == "." {
-            return Ok(DomainPattern::Exact(String::new()));
+            return Ok(DomainPattern::Exact(Cow::Borrowed("")));
         }
         // 先认 `+.` 再去掉末尾的点：否则 `+.` 会变成 `+`
         let (suffix, rest) = match s.strip_prefix("+.") {
@@ -402,7 +405,7 @@ impl DomainPattern {
                 "不能有 {c:?}：domain 只写主机名，不带协议、端口、路径（端口写在 port 里，IP 和网段写在 ip-cidr 里）"
             );
         }
-        let name = normalize(rest);
+        let name = normalized(rest);
         if name.is_empty() {
             bail!(if suffix {
                 "+. 后面要有域名"
@@ -592,6 +595,16 @@ pub(crate) fn regex_set<S: AsRef<str>>(items: &[S]) -> Result<RegexSet, regex::E
 /// 域名不区分大小写，末尾的点（`example.com.`）也去掉。
 pub fn normalize(domain: &str) -> String {
     domain.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// 同 [`normalize`]，已经是规范的就借用原文，不复制。
+fn normalized(domain: &str) -> Cow<'_, str> {
+    let domain = domain.trim_end_matches('.');
+    if domain.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(domain.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(domain)
+    }
 }
 
 #[cfg(test)]
