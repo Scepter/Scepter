@@ -1,6 +1,6 @@
 # Endpoint（WireGuard 等三层端点）
 
-状态：B1a、B1b、B2 已实现（`outbound/wireguard.rs` 端点运行时、`inbound/tun/through.rs` TUN 的 TCP 包级直通、`outbound/wgstack.rs` 非 TUN 来源 TCP 的用户态栈（smoltcp）、`outbound/wgaccept.rs` 对端主动访问）。已和一个独立实现的 WireGuard 端点互通：出站 UDP、出站 TCP（1 MB 往返校验）、对端主动访问的 TCP / UDP。B2 这一版只接受发给端点自己内层地址的 flow（再用 `override` 转到本机、局域网服务）；拿端点当出口转发到别的地址还没做。内层 UDP 不分片（超过 MTU 丢）。隧道里回来的路径 MTU 错误（Fragmentation Needed、Packet Too Big）按引用的原包找到 TUN 直通的 TCP 连接，换回客户端的样子写回网卡；用户态栈（smoltcp）不做路径 MTU 发现，UDP 通道也不回传 ICMP 错误。
+状态：B1a、B1b、B2 已实现（`outbound/wireguard.rs` 端点运行时、`inbound/tun/through.rs` TUN 的 TCP 包级直通、`outbound/wgstack.rs` 非 TUN 来源 TCP 的用户态栈（smoltcp）、`outbound/wgaccept.rs` 对端主动访问）。已和一个独立实现的 WireGuard 端点互通：出站 UDP、出站 TCP（1 MB 往返校验）、对端主动访问的 TCP / UDP。B2 这一版只接受发给端点自己内层地址的 flow（再用 `override` 转到本机、局域网服务）；拿端点当出口转发到别的地址还没做。包级直通现在只有 TUN 的 TCP：TUN 的 UDP 和别的入站一样经 UDP 映射进端点的 UDP 通道，Echo 经端点的 ping 后端（第 5 节的表）。内层 UDP 不分片（超过 MTU 丢）。隧道里回来的路径 MTU 错误（Fragmentation Needed、Packet Too Big）按引用的原包找到 TUN 直通的 TCP 连接，换回客户端的样子写回网卡；用户态栈（smoltcp）不做路径 MTU 发现，UDP 通道也不回传 ICMP 错误。
 
 实现上和 boringtun device 一致的两点：所有握手包先过一个整个运行共用的限速器（每秒 100 个后要求 cookie），对端主动的握手按公钥认出对端（不挨个对端试）；发出的明文补零到 16 字节的倍数（不超过 MTU）。
 
@@ -86,11 +86,10 @@ route:
 
 | 来源 | 走法 | 需要用户态 TCP 栈吗 |
 |---|---|---|
-| **TUN 的 TCP、UDP、Echo**（iOS 上被 TUN 接管、适合包级转发的流量） | **包级直通**：首包判给它后，内层源地址（和源端口 / Echo ID）改写成 endpoint 的地址，直接加密发出；回包反向改写写回 TUN（[icmp.md](icmp.md) 第 6 节的首包判决） | 不需要 |
-| socks、direct 入站的 TCP，必须先读字节流的 TUN TCP | 用户态栈建内层 TCP 连接，返回现有的 `Stream` | 需要 |
-| socks、direct 入站的 UDP | 用户态栈的 UDP socket 适配成现有的报文通道（`PacketSend` / `PacketRecv`），载荷仍是 UDP 载荷 | 需要（UDP 部分） |
-| DNS detour | 按上游的传输用用户态栈的 UDP 或 TCP | 需要 |
-| 健康检查 | 现在经过节点拨 TCP，用用户态栈的 TCP | 需要 |
+| **TUN 的 TCP**（SYN 直接判给它的，iOS 上被 TUN 接管的主要流量） | **包级直通**：首包判给它后，内层源地址和源端口改写成 endpoint 的地址和它分的端口，直接加密发出；回包反向改写写回 TUN（[icmp.md](icmp.md) 第 6 节的首包判决） | 不需要 |
+| TUN 的 UDP，socks、direct 入站的 UDP，经它的 UDP DNS | 和别的出站一样经 UDP 映射；端点给每个通道分一个本地端口，自己组内层 IP/UDP 包，回包按端口交回通道（下面「UDP 通道」），对外是现有的报文通道（`PacketSend` / `PacketRecv`）。TUN 的 UDP 设计上也该走包级直通，还没做 | 不需要 |
+| TUN 的 Echo、经它的 ping | 端点自己分 Echo ID、组 Echo 包，回包按 ID 交回（[icmp.md](icmp.md)） | 不需要 |
+| socks、direct 入站的 TCP，必须先读字节流的 TUN TCP，经它的 TCP DNS，健康检查 | 用户态栈建内层 TCP 连接，返回现有的 `Stream` | 需要 |
 
 **为什么包级直通是主路径。** 走用户态栈的话，TUN 的一条 TCP 被拆成两段：客户端到本机系统栈 accept 的一段，WireGuard 内用户态栈到目标的一段，scepter 中转字节，多一份窗口、缓冲和任务。直通时客户端和远端还是同一条 TCP，scepter 只维护转发状态。量级：现在每条 TCP 的转发基线约 20 KiB（apple/bench）；用户态栈每条连接至少还有收发各 32 KiB 的缓冲（下面「缓冲和窗口」），iOS 受限档 192 条连接就是 12 MiB 起，而项目给 iOS 受限档定的内存预算约 50 MB。具体省多少要真机测（footprint、CPU、吞吐、直通命中率），不在设计里承诺"翻倍"。
 
@@ -100,7 +99,7 @@ route:
 - **转换表**：多个来源可能同源端口，两个假 IP / override 目标可能落到同一真实地址；保留源端口、Echo ID，冲突时重新分配，正反向索引一起装。直通和用户态栈共用同一个 WireGuard 地址时，共用或划分本地端口 / ID 空间。对端发来的包按这个顺序分派：先查精确的反向 flow；再查允许 EIF 的 UDP 映射（已认证对端从没联系过的地址、端口发往已有映射的包，照现有的 EIF 语义交给原客户端）；最后剩下的才是真正的新流，交给 `accept`。没匹配上的 TCP ACK / RST、Echo Reply、ICMP 错误都不建新流。UDP 保持现有的 EIM / EIF 和 fake-ip、override 独占映射的语义。
 - **MTU**：TUN 的 MTU（桌面默认 9000，Apple NE 默认 4064）可能远大于 WireGuard 内层能承载的（示例里的 1420）。要处理 IPv4 DF / 需要分片、IPv6 Packet Too Big。远端或路径上发回的 ICMP 错误（Fragmentation Needed、Packet Too Big 等）先按它**引用的原包**查 flow，匹配上就把引用里的地址、端口 / Echo ID 换回客户端看到的样子、更新校验和再写回 TUN，否则客户端收到了 PTB 也归属不到连接，大包照样卡住。只测小 ping 和短请求会得到"能连上、大响应卡死"的实现。
 - **运行**：直通的连接、用户态栈、UDP 通道都绑在建立时核对过路径的那次运行上：运行结束（换网、停止、外层断了被作废）以后它们的包发不出去，不会悄悄发进之后新启动的运行（新运行的 detour 路径可能不一样，连接表、回环检查都没按它判断过）。直通的连接在下一次清理（每秒一次）时给客户端发 RST、连接表记成出错，客户端重连时按新的运行重新判；UDP 通道随运行一起关掉，映射下一个包重新建。
-- **连接表和统计**：一个 flow 一条。TCP 看到 SYN 不算建立，确认握手后才 `active`。FIN 按方向记：一方半关闭后另一方向还要继续转发，双向都关了（或关闭超时）才释放映射；RST、过期、宿主关闭立即终止。释放后旧元组还要防迟到包命中新的一代。裸包上的 TCP 重传会重复带载荷，转发字节的口径要单独写清（含重传的单列）。包级 flow 也受 `tcp-connections` 等上限约束，半开的另设上限，不能绕开 listener 就绕开了 `limits`。
+- **连接表和统计**：一个 flow 一条。TCP 看到 SYN 不算建立，确认握手后才 `active`。FIN 按方向记：一方半关闭后另一方向还要继续转发，双向都关了（或关闭超时）才释放映射；RST、过期、宿主关闭立即终止。释放后旧元组还要防迟到包命中新的一代。裸包上的 TCP 重传会重复带载荷，转发字节的口径要单独写清（含重传的单列）；现在直通按每个包的载荷记，重传的也算在里面，没有单列。包级 flow 也受 `tcp-connections` 等上限约束，半开的另设上限，不能绕开 listener 就绕开了 `limits`。
 
 **用户态 TCP 栈（`wgstack.rs`）：**
 
@@ -146,7 +145,7 @@ route:
 
 | 阶段 | 范围 | 依赖 | 主要风险 / 验收 |
 |---|---|---|---|
-| **B1a：TUN → WireGuard 直通**（iOS 主路径） | 顶层 `endpoints:`、单运行时、受保护的外层 UDP；TUN 的 TCP SYN、UDP 首包、Echo 判给它时走包级直通，含有界的 DNS 等待、双向转换、MTU、连接表；已有 flow 的回包可用，对端主动的新 flow 默认不收 | A1 的首包判决骨架（[icmp.md](icmp.md)）；WireGuard 设备本身可以并行开发。**不依赖用户态 TCP 栈** | 真机对比 footprint、CPU、吞吐、直通命中率，用现有的 fake-ip 范本；重传、半关闭（客户端发 FIN 后仍能收到完整响应）、端口冲突、PMTU（大响应、ICMP 错误归属）、关闭后迟到的包、`allowed-ips` 重叠时的源地址校验。**发布前必须有 fake-ip 的异步目标解析和 MTU 处理**。示例里 DNS 的 `detour: office-wg` 要到 B1b 才能用 |
+| **B1a：TUN → WireGuard 直通**（iOS 主路径） | 顶层 `endpoints:`、单运行时、受保护的外层 UDP；TUN 的 TCP SYN 判给它时走包级直通，含有界的 DNS 等待、双向转换、MTU、连接表（UDP、Echo 现在经 UDP 通道和 ping 后端，包级直通还没做）；已有 flow 的回包可用，对端主动的新 flow 默认不收 | A1 的首包判决骨架（[icmp.md](icmp.md)）；WireGuard 设备本身可以并行开发。**不依赖用户态 TCP 栈** | 真机对比 footprint、CPU、吞吐、直通命中率，用现有的 fake-ip 范本；重传、半关闭（客户端发 FIN 后仍能收到完整响应）、端口冲突、PMTU（大响应、ICMP 错误归属）、关闭后迟到的包、`allowed-ips` 重叠时的源地址校验。**发布前必须有 fake-ip 的异步目标解析和 MTU 处理**。示例里 DNS 的 `detour: office-wg` 要到 B1b 才能用 |
 | **B1b：用户态栈** | 按需启动、小缓冲的用户态栈：socks / direct 入站、必须先读字节流的 TUN TCP、DNS detour、健康检查；和 B1a 共用设备、身份、端口分配 | B1a 的运行时 | 总缓冲有上限；DNS 引导不成环；包 / socket 回包分派正确。**对外宣称"WireGuard 可以当通用出站"要等 B1b**；只有 B1a 时，字节流来源选到它明确报错 |
 | **B2：受控双向** | `listen-port`、`accept`（路由前、不受模式影响）、以 tag / 对端身份进入路由、用户态 accept、回包原路返回 | B1a 的反向分派、B1b | 回包和主动新建分清；切模式不扩大准入；同 endpoint 回环；同地址不同对端不串；对端撤销、换网、停止都收干净 |
 | 以后 | 带控制面的覆盖网络（ACL、子网发布 / exit node）、系统网卡模式、provider 热替换 | | 各自的生命周期和权限 |
