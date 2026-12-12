@@ -40,17 +40,36 @@ pub use self::monitor::Network;
 #[cfg(windows)]
 pub use self::windows::Takeover;
 
-/// 收发 IP 包的网卡。TUN 入站只认这个，不关心网卡是内核自己建的，还是 App 交来的 fd。
+/// 收发 IP 包的网卡。TUN 入站只认这个，不关心网卡是内核自己建的，还是宿主给的包流。
+///
+/// 网卡只管收发 IP 包；TCP 怎么终结（现在是改写后交给系统协议栈，由本机的监听接受）是 TUN 入站在它上面的事，
+/// 以后换成用户态的实现也不用动网卡这一层。
+///
+/// 收包分两步：[`readable`](Self::readable) 等到可能有包，[`try_recv`](Self::try_recv) 不等待地一个个取，
+/// 取到 WouldBlock 再等。收包循环一轮能连着处理好几个包，等待用的 future 也不用每个包重建一次。
+/// 发包逐个 [`send`](Self::send)，一轮处理完调一次 [`flush`](Self::flush)：逐包直接写的网卡（tun-rs）
+/// 什么都不用做，攒成一批交给宿主的网卡这时整批交出去。
 pub trait TunDevice: Send + Sync + 'static {
-    /// 收一个 IP 包，返回长度。要能放在 `select!` 里取消，取消时不能丢包。
-    fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
-    /// 发一个 IP 包。
+    /// 等到可能有包可收（可能误报，之后的 `try_recv` 还是 WouldBlock）。可以放在 `select!` 里取消，
+    /// 但取消可能有代价（Windows 上要等后台的等待线程退出），收包循环一直挂着它，不中途丢掉。
+    fn readable(&self) -> impl Future<Output = io::Result<()>> + Send;
+    /// 不等待地收一个包，返回长度；现在没有包时返回 WouldBlock。`buf` 要放得下最大的 IP 包（64 KiB）。
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize>;
+    /// 写一个包，返回写了多少字节：和包长不一样的是短写，调用方按出错算，不能把剩下的当成新包再写。
     fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    /// 一轮处理完了，把攒着的包交出去，返回交付失败（按丢包算）的包数。逐包直接写的网卡不用实现。
+    fn flush(&self) -> usize {
+        0
+    }
 }
 
 impl TunDevice for tun_rs::AsyncDevice {
-    fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
-        tun_rs::AsyncDevice::recv(self, buf)
+    fn readable(&self) -> impl Future<Output = io::Result<()>> + Send {
+        tun_rs::AsyncDevice::readable(self)
+    }
+
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        tun_rs::AsyncDevice::try_recv(self, buf)
     }
 
     fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send {
@@ -60,12 +79,20 @@ impl TunDevice for tun_rs::AsyncDevice {
 
 /// [`Takeover`] 撤销设置时还要用到网卡（比如 Windows 上清掉网卡的 DNS），所以网卡要能共享。
 impl<T: TunDevice> TunDevice for Arc<T> {
-    fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
-        (**self).recv(buf)
+    fn readable(&self) -> impl Future<Output = io::Result<()>> + Send {
+        (**self).readable()
+    }
+
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        (**self).try_recv(buf)
     }
 
     fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send {
         (**self).send(packet)
+    }
+
+    fn flush(&self) -> usize {
+        (**self).flush()
     }
 }
 
