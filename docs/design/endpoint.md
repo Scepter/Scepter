@@ -100,6 +100,10 @@ route:
 - **MTU**：TUN 的 MTU（桌面默认 9000，Apple NE 默认 4064）可能远大于 WireGuard 内层能承载的（示例里的 1420）。要处理 IPv4 DF / 需要分片、IPv6 Packet Too Big。远端或路径上发回的 ICMP 错误（Fragmentation Needed、Packet Too Big 等）先按它**引用的原包**查 flow，匹配上就把引用里的地址、端口 / Echo ID 换回客户端看到的样子、更新校验和再写回 TUN，否则客户端收到了 PTB 也归属不到连接，大包照样卡住。只测小 ping 和短请求会得到"能连上、大响应卡死"的实现。
 - **连接表和统计**：一个 flow 一条。TCP 看到 SYN 不算建立，确认握手后才 `active`。FIN 按方向记：一方半关闭后另一方向还要继续转发，双向都关了（或关闭超时）才释放映射；RST、过期、宿主关闭立即终止。释放后旧元组还要防迟到包命中新的一代。裸包上的 TCP 重传会重复带载荷，转发字节的口径要单独写清（含重传的单列）。包级 flow 也受 `tcp-connections` 等上限约束，半开的另设上限，不能绕开 listener 就绕开了 `limits`。
 
+**用户态 TCP 栈（`wgstack.rs`）：**
+
+- **拥塞控制**：smoltcp 0.14，每个 socket 用 CUBIC。外层 UDP 不管拥塞，在途量只能由内层 TCP 自己限住，否则窗口多大就一次灌多少进隧道。smoltcp 0.13 的 CUBIC 只算窗口，发送判定和组段都不扣在途量，开了等于没开，所以要 0.14。丢包恢复只有快速重传（一次一段）和超时重传，没有按 SACK 重传；最小 RTO 是 smoltcp 写死的 1 秒。
+
 ## 6. 对端主动访问（双向）
 
 ```yaml

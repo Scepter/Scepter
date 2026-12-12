@@ -270,11 +270,13 @@ impl Stack {
 }
 
 /// 一个 TCP socket：收发缓冲各 [`BUFFER`]，不攒小包（代理的流要的是延迟），有超时和保活。
+/// 拥塞控制用 CUBIC：外层 UDP 不管拥塞，不限住在途量的话，窗口多大就一次灌多少进隧道。
 fn new_socket() -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; BUFFER]),
         tcp::SocketBuffer::new(vec![0; BUFFER]),
     );
+    socket.set_congestion_control(tcp::CongestionControl::Cubic);
     socket.set_nagle_enabled(false);
     socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(1)));
     socket.set_timeout(Some(smoltcp::time::Duration::from_secs(
@@ -606,4 +608,155 @@ fn aborted() -> io::Error {
         io::ErrorKind::ConnectionAborted,
         "WireGuard 停了（换网或者停止）",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use etherparse::{PacketBuilder, TcpOptionElement};
+
+    use super::*;
+    use crate::inbound::tun::packet;
+
+    const LOCAL: [u8; 4] = [10, 0, 0, 2];
+    const REMOTE: [u8; 4] = [10, 0, 0, 1];
+    const MSS: u16 = 1380;
+
+    /// 一个接口上一条连出去的连接，测试自己当远端：不经过隧道，直接读写设备的两个队列。
+    struct Remote {
+        iface: Interface,
+        sockets: SocketSet<'static>,
+        device: Queues,
+        handle: SocketHandle,
+        now: smoltcp::time::Instant,
+        /// 本端的端口。
+        port: u16,
+        /// 远端的下一个序号。
+        seq: u32,
+    }
+
+    impl Remote {
+        /// 连上：远端回 SYN-ACK，通告 65535 << 8（约 16 MiB）的窗口，远大于本端的发送缓冲。
+        fn connect() -> Remote {
+            let mut device = Queues {
+                rx: VecDeque::new(),
+                tx: Vec::new(),
+                mtu: 1420,
+            };
+            let now = smoltcp::time::Instant::from_millis(0);
+            let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, now);
+            iface.update_ip_addrs(|addrs| {
+                let _ = addrs.push(IpCidr::new(IpAddress::from(Ipv4Addr::from(LOCAL)), 32));
+            });
+            let mut sockets = SocketSet::new(Vec::new());
+            let mut socket = new_socket();
+            socket
+                .connect(
+                    iface.context(),
+                    IpEndpoint::new(IpAddress::from(Ipv4Addr::from(REMOTE)), 80),
+                    IpListenEndpoint {
+                        addr: Some(IpAddress::from(Ipv4Addr::from(LOCAL))),
+                        port: 40000,
+                    },
+                )
+                .unwrap();
+            let handle = sockets.add(socket);
+            let mut remote = Remote {
+                iface,
+                sockets,
+                device,
+                handle,
+                now,
+                port: 40000,
+                seq: 7000,
+            };
+            let syn = remote.poll().pop().expect("SYN");
+            let p = packet::parse(&syn).unwrap();
+            assert!(p.is_pure_syn(&syn));
+            let mut syn_ack = Vec::new();
+            PacketBuilder::ipv4(REMOTE, LOCAL, 64)
+                .tcp(80, remote.port, remote.seq, 65535)
+                .syn()
+                .ack(p.tcp_next_seq(&syn))
+                .options(&[
+                    TcpOptionElement::MaximumSegmentSize(MSS),
+                    TcpOptionElement::WindowScale(8),
+                ])
+                .unwrap()
+                .write(&mut syn_ack, &[])
+                .unwrap();
+            remote.seq += 1;
+            remote.device.rx.push_back(syn_ack);
+            remote.poll();
+            assert_eq!(remote.socket().state(), tcp::State::Established);
+            remote
+        }
+
+        fn socket(&mut self) -> &mut tcp::Socket<'static> {
+            self.sockets.get_mut::<tcp::Socket>(self.handle)
+        }
+
+        /// 推一次接口，返回本端发出的包。
+        fn poll(&mut self) -> Vec<Vec<u8>> {
+            self.iface
+                .poll(self.now, &mut self.device, &mut self.sockets);
+            std::mem::take(&mut self.device.tx)
+        }
+
+        /// 远端确认到 `ack`。
+        fn ack(&mut self, ack: u32) {
+            let mut packet = Vec::new();
+            PacketBuilder::ipv4(REMOTE, LOCAL, 64)
+                .tcp(80, self.port, self.seq, 65535)
+                .ack(ack)
+                .write(&mut packet, &[])
+                .unwrap();
+            self.device.rx.push_back(packet);
+        }
+    }
+
+    /// 发出的数据段：（起始序号，载荷长度）。
+    fn segments(packets: &[Vec<u8>]) -> Vec<(u32, usize)> {
+        packets
+            .iter()
+            .filter_map(|packet| {
+                let p = packet::parse(packet)?;
+                let len = p.tcp_payload_len(packet);
+                (len > 0).then(|| (p.tcp_seq(packet), len))
+            })
+            .collect()
+    }
+
+    /// 拥塞控制限住在途量：对端通告的窗口很大、发送缓冲是满的，对端不确认时只发初始拥塞窗口那么多，
+    /// 等到重传计时器之前不再多发；每确认一轮，下一轮最多翻倍（慢启动），不是一下子把缓冲全灌出去。
+    #[test]
+    fn congestion_window_bounds_flight() {
+        let mut remote = Remote::connect();
+        let data = vec![7u8; BUFFER];
+        assert_eq!(remote.socket().send_slice(&data).unwrap(), BUFFER);
+        let first = segments(&remote.poll());
+        let flight: usize = first.iter().map(|s| s.1).sum();
+        assert!(flight > 0, "要发出数据");
+        assert!(
+            flight <= 4 * usize::from(MSS),
+            "对端不确认时在途 {flight} 字节，超过了初始拥塞窗口"
+        );
+        // 没到重传时间，也没有确认：不多发
+        remote.now += smoltcp::time::Duration::from_millis(200);
+        assert!(segments(&remote.poll()).is_empty(), "没有确认时不能再发");
+
+        // 确认一轮发一轮：在途量随确认增长，但每轮最多翻倍
+        let mut acked = first[0].0;
+        let mut last = flight;
+        for _ in 0..3 {
+            acked = acked.wrapping_add(u32::try_from(last).unwrap());
+            remote.ack(acked);
+            let sent: usize = segments(&remote.poll()).iter().map(|s| s.1).sum();
+            assert!(sent > 0, "确认后接着发");
+            assert!(sent <= 2 * last, "慢启动每轮最多翻倍: {last} → {sent}");
+            last = sent;
+        }
+        assert!(last < BUFFER / 2, "几轮之后还远没把缓冲灌完");
+    }
 }
