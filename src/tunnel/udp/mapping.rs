@@ -821,10 +821,17 @@ impl Mapping {
                         let (meta, paused, deadline) = *paused;
                         let wait = (Instant::now() + paused.timeout()).min(deadline);
                         let slot = self.sniffing.get_or_insert_with(Arc::default).clone();
+                        // 嗅探器收下的 CRYPTO 数据也从 udp-buffer 里扣（docs/design/sniff.md 第 5 节）
+                        let budget = {
+                            let rejects = self.tunnel.clone();
+                            Budget::new(self.tunnel.udp_buffer.clone(), move || {
+                                rejects.reject(Reject::UdpBuffer)
+                            })
+                        };
                         flow.state = FlowState::Sniffing(Box::new(Sniffing {
                             meta,
                             paused,
-                            quic: Quic::default(),
+                            quic: Quic::new(budget),
                             wait,
                             deadline,
                             _slot: slot,

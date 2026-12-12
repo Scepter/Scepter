@@ -5,7 +5,9 @@
 //! - 清单：`<键>.meta`（YAML），`current`（启动用的版本）和 `candidate`（刷新下来、下次准备时检查的版本）。
 //!   整个文件原子替换：同目录下独占创建的临时文件，fsync 后 rename，再 fsync 目录。
 //!
-//! 同一个缓存目录同时只有一个实例在写（iOS 上扩展只有一个，CLI 由用户保证），不加文件锁。
+//! App 和扩展会同时用同一个缓存目录：写正文、写清单、清理旧正文都在跨进程的锁里做（[`Lock`]，锁文件上的 `flock`，
+//! docs/design/rule-set.md 7.5）。读不加锁：清单整个原子替换、正文写好后不再改，读到的总是完整的一份
+//! （正文可能刚被清理掉，读的一方按"没有这一版"处理）。
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -57,7 +59,7 @@ pub struct Manifest {
 }
 
 /// 打开的缓存目录（`<缓存目录>/rule-sets`）。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Cache {
     dir: PathBuf,
 }
@@ -195,9 +197,19 @@ impl Cache {
             .map(|m| m.len())
     }
 
-    /// 正文还在、而且和清单对得上（不读进来，只为决定能不能发 `If-None-Match`）。
+    /// 正文还在、而且和清单对得上（决定能不能发 `If-None-Match`、显示状态、写正文前看有没有）。
+    /// 边读边算 SHA-256，不把正文留在内存里：一次刷新要核对好几回，正文最多 8 MiB。
     pub fn intact(&self, version: &Version, limit: usize) -> bool {
-        matches!(self.read(version, limit), Ok(Some(_)))
+        matches!(self.verify(version, limit), Ok(true))
+    }
+
+    /// 同 [`intact`](Self::intact)，读盘出错（没权限之类）时报错，不当作"对不上"。
+    pub fn verify(&self, version: &Version, limit: usize) -> anyhow::Result<bool> {
+        if !plain_file_name(&version.file) {
+            return Ok(false);
+        }
+        let sha256 = hash_regular(&self.dir.join(&version.file), limit)?;
+        Ok(sha256.is_some_and(|sha256| sha256 == version.sha256))
     }
 
     /// 写一份新正文，返回它的版本（`etag`、时间由调用方填）。同样的内容已经有了就直接用。
@@ -232,7 +244,10 @@ impl Cache {
         self.replace(&self.dir.join(format!("{key}.meta")), text.as_bytes())
     }
 
-    /// 删掉这份名单不再被清单引用的正文。
+    /// 删掉这份名单不再被清单引用的正文，和被打断的写入留下的临时文件（[`replace`](Self::replace)
+    /// 写好临时文件、还没 rename 时进程被杀掉，比如 iOS 刷新到一半扩展被系统终止，最多留下一份 8 MiB 的）。
+    /// 调用方持有缓存目录的锁（docs/design/rule-set.md 7.5）：写缓存都在锁内，这时的临时文件没有人在写，
+    /// 不管是哪份名单的都可以删。
     pub fn collect(&self, manifest: &Manifest) {
         let key = key(&manifest.tag, &manifest.url);
         let keep: Vec<&str> = [&manifest.current, &manifest.candidate]
@@ -245,17 +260,19 @@ impl Cache {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
-                if name.starts_with(&prefix) && name.ends_with(".yaml") && !keep.contains(&name) {
+                let stale =
+                    name.starts_with(&prefix) && name.ends_with(".yaml") && !keep.contains(&name);
+                if stale || temp_name(name) {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
         }
     }
 
-    /// 写同目录下独占创建、不跟随链接的临时文件，fsync，rename 到 `path`，再 fsync 目录。
+    /// 写同目录下独占创建、不跟随链接的临时文件（名字见 [`temp_name`]），fsync，rename 到 `path`，再 fsync 目录。
     fn replace(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("x");
-        let mut suffix = [0u8; 8];
+        let mut suffix = [0u8; TEMP_SUFFIX];
         getrandom::fill(&mut suffix).context("随机数")?;
         let tmp = self.dir.join(format!(".{name}.{}.tmp", hex(&suffix)));
         let write = || -> std::io::Result<()> {
@@ -282,6 +299,21 @@ impl Cache {
             anyhow::Error::from(e).context(format!("写缓存 {}", path.display()))
         })
     }
+}
+
+/// 临时文件名里随机后缀的字节数（写成两倍长的十六进制）。
+const TEMP_SUFFIX: usize = 8;
+
+/// [`Cache::replace`] 起的临时文件名：`.<目标文件名>.<随机后缀>.tmp`。
+fn temp_name(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|n| n.strip_suffix(".tmp"))
+        .and_then(|n| n.rsplit_once('.'))
+        .is_some_and(|(target, suffix)| {
+            !target.is_empty()
+                && suffix.len() == TEMP_SUFFIX * 2
+                && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        })
 }
 
 /// 缓存目录的跨进程锁（docs/design/rule-set.md 7.5）：锁文件上的 `flock` 排他锁，drop 时释放。
@@ -378,8 +410,8 @@ impl Lock {
     }
 }
 
-/// 读一个普通文件（不跟随符号链接），最多 `limit` 字节。不存在、不是普通文件、超过 `limit` 时返回 None。
-fn read_regular(path: &Path, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
+/// 打开一个普通文件来读（不跟随符号链接）。不存在、不是普通文件时返回 None。
+fn open_regular(path: &Path) -> anyhow::Result<Option<File>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -395,15 +427,46 @@ fn read_regular(path: &Path, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("读缓存 {}", path.display())),
     };
-    if !file.metadata()?.is_file() {
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+/// 读一个普通文件（不跟随符号链接），最多 `limit` 字节。不存在、不是普通文件、超过 `limit` 时返回 None。
+fn read_regular(path: &Path, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
+    let Some(file) = open_regular(path)? else {
         return Ok(None);
-    }
+    };
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Ok(None);
     }
     Ok(Some(bytes))
+}
+
+/// 边读边算一个普通文件（不跟随符号链接）的 SHA-256（十六进制小写），最多 `limit` 字节，内存只占一块读缓冲。
+/// 不存在、不是普通文件、超过 `limit` 时返回 None。
+fn hash_regular(path: &Path, limit: usize) -> anyhow::Result<Option<String>> {
+    let Some(file) = open_regular(path)? else {
+        return Ok(None);
+    };
+    let mut reader = file.take(limit as u64 + 1);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).with_context(|| format!("读缓存 {}", path.display())),
+        };
+        total += n;
+        if total > limit {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some(hex(&hasher.finalize())))
 }
 
 #[cfg(test)]
@@ -462,6 +525,65 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 写到一半被打断（临时文件还没 rename）留下的临时文件在下一次提交时清掉，哪份名单的都一样；
+    /// 不是我们起的名字不动。
+    #[test]
+    fn commit_removes_interrupted_writes() {
+        let root = temp("interrupted");
+        let cache = Cache::open(&root).unwrap();
+        let (tag, url) = ("cn", "https://a.example/cn.yaml");
+        let dir = root.join(SUBDIR);
+        let other = key("other", "https://b.example/x.yaml");
+        let leftovers = [
+            format!(
+                ".{}-0123456789abcdef.yaml.00112233aabbccdd.tmp",
+                key(tag, url)
+            ),
+            format!(".{other}.meta.ffeeddccbbaa9988.tmp"),
+        ];
+        let foreign = [
+            ".DS_Store",
+            ".a.b.tmp",
+            "notes.tmp",
+            ".x.0011223344556677.tmp.bak",
+        ];
+        for name in leftovers.iter().map(String::as_str).chain(foreign) {
+            std::fs::write(dir.join(name), b"partial").unwrap();
+        }
+        let mut m = cache.manifest(tag, url).unwrap();
+        m.current = Some(cache.write_body(tag, url, b"one").unwrap());
+        cache.commit(&m).unwrap();
+        for name in &leftovers {
+            assert!(!dir.join(name).exists(), "{name}");
+        }
+        for name in foreign {
+            assert!(dir.join(name).exists(), "{name}");
+        }
+        assert!(temp_name(".a.yaml.0123456789abcdef.tmp"));
+        assert!(!temp_name("..0123456789abcdef.tmp") && !temp_name(".a.0123456789abcdeg.tmp"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 核对正文是边读边算的：比读缓冲大得多的正文照样核对，最后一个字节改了也看得出；上限按实际读到的算。
+    #[test]
+    fn intact_hashes_while_reading() {
+        let root = temp("large");
+        let cache = Cache::open(&root).unwrap();
+        let (tag, url) = ("big", "https://a.example/big.yaml");
+        let body: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let v = cache.write_body(tag, url, &body).unwrap();
+        assert!(cache.intact(&v, body.len()));
+        assert!(!cache.intact(&v, body.len() - 1), "超过上限");
+        let mut tampered = body.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        std::fs::write(root.join(SUBDIR).join(&v.file), &tampered).unwrap();
+        assert!(!cache.intact(&v, body.len()));
+        // 同样的内容再写一次：看出正文坏了，重写
+        assert_eq!(cache.write_body(tag, url, &body).unwrap(), v);
+        assert!(cache.intact(&v, body.len()));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -204,6 +204,7 @@ async fn socks_udp_quic() {
 }
 
 /// QUIC 的 ClientHello 只到了一部分，之后没有包：定时器到时按没嗅出接着路由，攒着的包照常发出。
+/// 嗅探期间攒着的包和嗅探器收下的 CRYPTO 数据（这个包里 970 字节）都算在 udp-buffer 里，嗅完都还回去。
 #[tokio::test]
 async fn partial_quic_times_out() {
     let echo_tcp = tcp_echo().await;
@@ -215,7 +216,21 @@ async fn partial_quic_times_out() {
     let first = &CHROME_QUIC[..1250];
     let start = std::time::Instant::now();
     client.send(&ip_addr(quic), first).await;
-    let (from, data) = client.recv().await;
+    let reply = client.recv();
+    tokio::pin!(reply);
+    let mut charged = 0;
+    let (from, data) = loop {
+        tokio::select! {
+            reply = &mut reply => break reply,
+            _ = tokio::time::sleep(Duration::from_millis(2)) => {
+                charged = charged.max(instance.control().stats().udp_buffer);
+            }
+        }
+    };
+    assert!(
+        charged >= first.len() + 970,
+        "嗅探期间占的 udp-buffer：{charged}"
+    );
     assert!(start.elapsed() >= SNIFF_WAIT, "等到时限才路由");
     assert!(
         client.try_recv(Duration::from_millis(200)).await.is_none(),
@@ -223,6 +238,14 @@ async fn partial_quic_times_out() {
     );
     assert_eq!((from, data), (ip_addr(quic), first.to_vec()));
     assert_eq!(instance.control().stats().route_rejects, 0);
+    let released = async {
+        while instance.control().stats().udp_buffer != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), released)
+        .await
+        .expect("udp-buffer 没有还回去");
 }
 
 /// 客户端发完请求就关了写方向（半关闭）：读到 EOF 不算出错，读走的请求照样转发，回应照样收到。

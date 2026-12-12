@@ -1543,13 +1543,13 @@ route:
         assert!(asked.lock().unwrap().is_empty());
     }
 
-    /// AAAA 里的 IPv4 映射地址不算：不能拿它命中 IPv4 网段（也不会拿它去连）。
+    /// AAAA 里的 IPv4 映射地址不算：不能拿它命中 IPv4 网段，也不能命中包含它的 IPv6 网段（也不会拿它去连）。
     #[tokio::test]
     async fn mapped_aaaa_is_ignored() {
         let (dns, _) = recording_dns(None, Some("::ffff:10.1.2.3".parse().unwrap())).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { ip-cidr: ['::ffff:0:0/96', 10.0.0.0/8] }, action: { type: route, outbound: a } }]",
+            "[{ match: { ip-cidr: ['::/0', 10.0.0.0/8] }, action: { type: route, outbound: a } }]",
         );
         let (outbound, meta) = route_to(&tunnel, "z.test").await;
         assert_eq!(outbound, "c");

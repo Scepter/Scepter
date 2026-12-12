@@ -5,6 +5,8 @@
 //! 搜索用的缓存（惰性 DFA 的转移表有上限，见 [`REGEX_DFA_PER_ITEM`]；还有搜索的工作区）在第一次用到时建，
 //! 放在池里给并发的搜索借用。其余不分配内存。
 
+use std::borrow::Cow;
+
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use anyhow::{Context, bail};
 use regex::bytes::{RegexSet, RegexSetBuilder};
@@ -159,7 +161,7 @@ pub(crate) struct DomainSetBuilder {
 }
 
 impl DomainSetBuilder {
-    pub(crate) fn pattern(&mut self, pattern: DomainPattern) -> anyhow::Result<()> {
+    pub(crate) fn pattern(&mut self, pattern: DomainPattern<'_>) -> anyhow::Result<()> {
         match pattern {
             DomainPattern::Exact(name) => self.exact.push(&name),
             DomainPattern::Suffix(name) => self.suffix.push(&name),
@@ -333,10 +335,10 @@ pub(crate) fn prune_keywords(list: &mut Vec<String>) {
     });
 }
 
-fn parse_all<T>(
+fn parse_all<'a, T>(
     field: &str,
-    items: &[String],
-    parse: impl Fn(&str) -> anyhow::Result<T>,
+    items: &'a [String],
+    parse: impl Fn(&'a str) -> anyhow::Result<T>,
 ) -> anyhow::Result<Vec<T>> {
     items
         .iter()
@@ -368,15 +370,16 @@ pub(crate) fn check_text(s: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) enum DomainPattern {
+/// 规范化过的名字。原文已经是规范的（名单里几乎都是）时直接借用：大名单加载时不用每条都复制一份。
+pub(crate) enum DomainPattern<'a> {
     /// `example.com`。单独一个 `.` 是 DNS 的根（空名字），分流表里能用。
-    Exact(String),
+    Exact(Cow<'a, str>),
     /// `+.example.com`：本身和所有子域名
-    Suffix(String),
+    Suffix(Cow<'a, str>),
 }
 
-impl DomainPattern {
-    pub(crate) fn parse(s: &str) -> anyhow::Result<Self> {
+impl<'a> DomainPattern<'a> {
+    pub(crate) fn parse(s: &'a str) -> anyhow::Result<Self> {
         // 正常的域名里没有这两个字符，多半是想写通配符；真要匹配字面的 `*`（DNS 查询名可以有）用正则
         if s.contains(['*', '?']) {
             bail!(
@@ -385,13 +388,24 @@ impl DomainPattern {
             );
         }
         if s == "." {
-            return Ok(DomainPattern::Exact(String::new()));
+            return Ok(DomainPattern::Exact(Cow::Borrowed("")));
         }
         // 先认 `+.` 再去掉末尾的点：否则 `+.` 会变成 `+`
-        let (suffix, name) = match s.strip_prefix("+.") {
-            Some(rest) => (true, normalize(rest)),
-            None => (false, normalize(s)),
+        let (suffix, rest) = match s.strip_prefix("+.") {
+            Some(rest) => (true, rest),
+            None => (false, s),
         };
+        // 主机名里只有这几种 ASCII 字符。别的多半是把 URL、`host:port` 抄了进来：路由、DNS 看到的都是
+        // 规范化的主机名，这样的规则永远不会命中。非 ASCII 的不拦：socks 客户端可以直接发 UTF-8 主机名
+        if let Some(c) = rest
+            .chars()
+            .find(|&c| c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        {
+            bail!(
+                "不能有 {c:?}：domain 只写主机名，不带协议、端口、路径（端口写在 port 里，IP 和网段写在 ip-cidr 里）"
+            );
+        }
+        let name = normalized(rest);
         if name.is_empty() {
             bail!(if suffix {
                 "+. 后面要有域名"
@@ -401,6 +415,10 @@ impl DomainPattern {
         }
         if name.starts_with('.') || name.contains("..") {
             bail!("有空的标签（开头的点或连续的点）");
+        }
+        // 目标是 IP 的连接按 IP 路由（写成域名的 IP 也换成了 IP），不会拿它当域名来比
+        if name.parse::<std::net::IpAddr>().is_ok() {
+            bail!("这是 IP 地址：写在 ip-cidr 里（单个地址写 /32）");
         }
         Ok(if suffix {
             DomainPattern::Suffix(name)
@@ -577,6 +595,16 @@ pub(crate) fn regex_set<S: AsRef<str>>(items: &[S]) -> Result<RegexSet, regex::E
 /// 域名不区分大小写，末尾的点（`example.com.`）也去掉。
 pub fn normalize(domain: &str) -> String {
     domain.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// 同 [`normalize`]，已经是规范的就借用原文，不复制。
+fn normalized(domain: &str) -> Cow<'_, str> {
+    let domain = domain.trim_end_matches('.');
+    if domain.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(domain.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(domain)
+    }
 }
 
 #[cfg(test)]
@@ -840,6 +868,37 @@ mod tests {
         assert!(error(&[".."], &[], &[], &[]).contains("没有域名"));
         assert!(error(&["+..a.com"], &[], &[], &[]).contains("空的标签"));
         assert!(error(&["a..com"], &[], &[], &[]).contains("空的标签"));
+        // 抄进来的 URL、host:port、IP：主机名不会是这样，永远不会命中
+        for (bad, why) in [
+            ("example.com:443", "':'"),
+            ("https://a.com", "':'"),
+            ("+.a.com/", "'/'"),
+            ("user@a.com", "'@'"),
+            ("[::1]", "'['"),
+            ("a+b.com", "'+'"),
+            ("1.2.3.4", "IP 地址"),
+            ("+.10.0.0.1.", "IP 地址"),
+        ] {
+            let e = error(&["ok.com", bad], &[], &[], &[]);
+            assert!(
+                e.contains("match.domain 第 2 项") && e.contains(why),
+                "{bad}: {e}"
+            );
+        }
+        // 这些是主机名：下划线、Punycode、socks 发来的 UTF-8 主机名、数字标签
+        let m = matcher(
+            &[
+                "_sip._tcp.example",
+                "xn--fiqs8s.cn",
+                "中文.example",
+                "+.1.2.3",
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        assert!(m.matches("_sip._tcp.example") && m.matches("中文.example"));
+        assert!(m.matches("a.1.2.3") && !m.matches("1.2.3.4"));
         // 太长的原文只显示开头
         let e = error(&[], &[], &[], &[&format!("({}", "a".repeat(1000))]);
         assert!(e.contains("…（共 1001 字节）") && e.len() < 400, "{e}");

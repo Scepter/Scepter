@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use ipnet::IpNet;
+use regex::bytes::RegexSet;
 
 use crate::config::{RuleSetConfig, RuleSetEntries};
 use crate::domain::{self, DomainPattern, DomainSet, DomainSetBuilder, Wildcard};
@@ -61,10 +62,11 @@ impl Budget {
     }
 }
 
-/// 准备阶段（docs/design/rule-set.md 7.4）对远程名单的替换：用候选版本的原文，或者当作"待下载"。
+/// 准备阶段（docs/design/rule-set.md 7.4）对远程名单的替换：用候选版本，或者当作"待下载"。
 pub enum Override {
-    /// 原文共享（准备时几次检查用同一份，不复制几 MiB 的字符串）。
-    Text(Arc<str>),
+    /// 用缓存里的这个候选版本，不用当前版本。正文和当前版本一样，加载到这份名单时才读、按 SHA-256 核对，
+    /// 解析完就放掉：准备时几份候选、几次检查都不在内存里留着原文（合计可以到 16 MiB）。
+    Candidate(resource::Version),
     Pending,
 }
 
@@ -128,12 +130,18 @@ fn source_limit(budget: &Budget) -> (usize, String) {
 
 /// 计入原文额度后解析。
 fn parse_text(tag: &str, text: &str, budget: &mut Budget) -> anyhow::Result<RuleSet> {
+    charge_source(text, budget)?;
+    RuleSet::parse(tag, text, budget)
+}
+
+/// 原文计入额度，超出时报错。
+fn charge_source(text: &str, budget: &mut Budget) -> anyhow::Result<()> {
     let (limit, note) = source_limit(budget);
     if text.len() > limit {
         bail!("太大：{note}（这次最多还能有 {limit} 字节）");
     }
     budget.source += text.len();
-    RuleSet::parse(tag, text, budget)
+    Ok(())
 }
 
 fn load_one(
@@ -175,7 +183,7 @@ fn load_one(
     Ok(set)
 }
 
-/// `url` 的名单：准备阶段的替换，或者缓存里的当前版本。
+/// `url` 的名单：准备阶段的替换（候选版本、待下载），或者缓存里的当前版本。
 fn load_remote(
     c: &RuleSetConfig,
     url: &str,
@@ -184,42 +192,42 @@ fn load_remote(
 ) -> anyhow::Result<RuleSet> {
     let remote = resource::RemoteUrl::parse(url).context("url")?;
     resource::check_interval(c.interval).context("interval")?;
-    match sources.overrides.and_then(|o| o.get(&c.tag)) {
+    let candidate = match sources.overrides.and_then(|o| o.get(&c.tag)) {
         Some(Override::Pending) => return Ok(RuleSet::pending(&c.tag)),
-        Some(Override::Text(text)) => {
-            return parse_text(&c.tag, text, budget)
-                .with_context(|| format!("{} 的候选版本", remote.display()));
-        }
-        None => {}
-    }
+        Some(Override::Candidate(version)) => Some(version),
+        None => None,
+    };
     let Some(dir) = sources.cache_dir else {
         bail!("没有缓存目录（宿主没给），不能用 url");
     };
     let cache = resource::Cache::open(dir)?;
-    let manifest = cache.manifest(&c.tag, url)?;
-    let (limit, note) = source_limit(budget);
-    let Some(version) = manifest.current.as_ref() else {
-        bail!(
-            "{} 还没下载（先更新：App 在「规则集」里，CLI 重新启动时会补下，见 rule-set.md 7.5）",
-            remote.display()
-        );
+    let manifest;
+    let (version, origin) = match candidate {
+        Some(version) => (version, format!("{} 的候选版本", remote.display())),
+        None => {
+            manifest = cache.manifest(&c.tag, url)?;
+            let Some(version) = manifest.current.as_ref() else {
+                bail!(
+                    "{} 还没下载（先更新：App 在「规则集」里，CLI 重新启动时会补下，见 rule-set.md 7.5）",
+                    remote.display()
+                );
+            };
+            (version, remote.display())
+        }
     };
+    let (limit, note) = source_limit(budget);
     let text = match cache.read(version, limit)? {
         Some(text) => text,
         // 读不到：是比剩下的额度大，还是没了、坏了
         None if limit < SOURCE_LIMIT && cache.intact(version, SOURCE_LIMIT) => {
-            bail!(
-                "{}：太大：{note}（这次最多还能有 {limit} 字节）",
-                remote.display()
-            )
+            bail!("{origin}：太大：{note}（这次最多还能有 {limit} 字节）")
         }
         None => bail!(
-            "{} 的缓存没了或坏了（重新更新：App 在「规则集」里，CLI 重新启动时会补下，见 rule-set.md 7.5）",
-            remote.display()
+            "{origin}：缓存的正文没了或坏了（重新更新：App 在「规则集」里，CLI 重新启动时会补下，见 rule-set.md 7.5）"
         ),
     };
     let text = String::from_utf8(text).context("缓存的原文不是 UTF-8")?;
-    parse_text(&c.tag, &text, budget).with_context(|| remote.display())
+    parse_text(&c.tag, &text, budget).with_context(|| origin)
 }
 
 /// tag 不能是空的，不能有空白、控制字符和 `/`（`/` 留给以后的 id，同 providers.md 5.2）。
@@ -260,28 +268,23 @@ impl RuleSet {
         }
     }
 
-    /// 只检查格式（下载下来的原文），单独计上限。
-    pub(crate) fn check(tag: &str, text: &str) -> anyhow::Result<()> {
-        parse_text(tag, text, &mut Budget::default()).map(drop)
+    /// 只检查格式（下载下来的原文），单独计上限：报的错和加载时一样，但不建索引。
+    /// 检查完就丢掉的索引不值得建：大名单的有几 MiB，运行中刷新时会叠在正在用的那份和正文上。
+    pub(crate) fn check(text: &str) -> anyhow::Result<()> {
+        let mut budget = Budget::default();
+        charge_source(text, &mut budget)?;
+        let mut builder = Builder {
+            check_only: true,
+            ..Default::default()
+        };
+        read(text, &mut builder, &mut budget)?;
+        builder.check()
     }
 
     /// 解析一个文件的原文。出错时说明是第几行。
     fn parse(tag: &str, text: &str, budget: &mut Budget) -> anyhow::Result<Self> {
-        let mut reader = Reader::default();
         let mut builder = Builder::default();
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        // lines() 认 `\n` 和 `\r\n`，行尾不算进行长
-        for (i, raw) in text.lines().enumerate() {
-            let line = i + 1;
-            reader.line(line, raw, &mut builder, budget).map_err(|e| {
-                if e.is::<EmptyField>() {
-                    e
-                } else {
-                    e.context(format!("第 {line} 行"))
-                }
-            })?;
-        }
-        reader.finish()?;
+        read(text, &mut builder, budget)?;
         builder.finish(tag)
     }
 
@@ -346,6 +349,24 @@ impl RuleSet {
     }
 }
 
+/// 逐行读文件的原文，每个值交给 `builder`。出错时说明是第几行。
+fn read(text: &str, builder: &mut Builder, budget: &mut Budget) -> anyhow::Result<()> {
+    let mut reader = Reader::default();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // lines() 认 `\n` 和 `\r\n`，行尾不算进行长
+    for (i, raw) in text.lines().enumerate() {
+        let line = i + 1;
+        reader.line(line, raw, builder, budget).map_err(|e| {
+            if e.is::<EmptyField>() {
+                e
+            } else {
+                e.context(format!("第 {line} 行"))
+            }
+        })?;
+    }
+    reader.finish()
+}
+
 fn in_ranges<T: Copy + Ord>(ranges: &[(T, T)], x: T) -> bool {
     let i = ranges.partition_point(|&(start, _)| start <= x);
     i > 0 && ranges[i - 1].1 >= x
@@ -406,6 +427,9 @@ impl Field {
 /// 检查、收集条目，最后建索引。文件和 `inline` 共用。
 #[derive(Default)]
 struct Builder {
+    /// 只检查（[`RuleSet::check`]）：每个值照样检查、计上限，但名字、网段、关键字、通配都不留，
+    /// 只留合成一组时还要检查的正则（个数有上限）。
+    check_only: bool,
     domains: DomainSetBuilder,
     regexes: Vec<String>,
     v4: Vec<(u32, u32)>,
@@ -418,8 +442,14 @@ impl Builder {
     fn value(&mut self, field: Field, value: &str, budget: &mut Budget) -> anyhow::Result<()> {
         Budget::charge(&mut budget.entries, ENTRY_LIMIT, 1, "条目数")?;
         domain::check_text(value)?;
+        let keep = !self.check_only;
         match field {
-            Field::Domain => self.domains.pattern(DomainPattern::parse(value)?)?,
+            Field::Domain => {
+                let pattern = DomainPattern::parse(value)?;
+                if keep {
+                    self.domains.pattern(pattern)?;
+                }
+            }
             Field::Keyword => {
                 Budget::charge(&mut budget.keywords, KEYWORD_LIMIT, 1, "关键字个数")?;
                 let keyword = domain::parse_keyword(value)?;
@@ -429,11 +459,16 @@ impl Builder {
                     keyword.len(),
                     "关键字字节数",
                 )?;
-                self.domains.keyword(keyword);
+                if keep {
+                    self.domains.keyword(keyword);
+                }
             }
             Field::Wildcard => {
                 Budget::charge(&mut budget.wildcards, WILDCARD_LIMIT, 1, "通配个数")?;
-                self.domains.wildcard(Wildcard::parse(value)?);
+                let wildcard = Wildcard::parse(value)?;
+                if keep {
+                    self.domains.wildcard(wildcard);
+                }
             }
             Field::Regex => {
                 Budget::charge(&mut budget.regexes, REGEX_LIMIT, 1, "正则个数")?;
@@ -442,12 +477,13 @@ impl Builder {
                 self.regexes.push(value.to_string());
             }
             Field::Cidr => match cidr(value)? {
-                IpNet::V4(net) => self
+                IpNet::V4(net) if keep => self
                     .v4
                     .push((u32::from(net.network()), u32::from(net.broadcast()))),
-                IpNet::V6(net) => self
+                IpNet::V6(net) if keep => self
                     .v6
                     .push((u128::from(net.network()), u128::from(net.broadcast()))),
+                _ => {}
             },
         }
         self.entries += 1;
@@ -455,20 +491,9 @@ impl Builder {
     }
 
     fn finish(mut self, tag: &str) -> anyhow::Result<RuleSet> {
-        if self.entries == 0 {
-            bail!("一个条目都没有");
-        }
+        let regexes = self.regex_set()?;
         merge(&mut self.v4, |x: u32| x.checked_add(1));
         merge(&mut self.v6, |x: u128| x.checked_add(1));
-        self.regexes.sort_unstable();
-        self.regexes.dedup();
-        let regexes = match self.regexes.len() {
-            0 => None,
-            n => Some(
-                domain::regex_set(&self.regexes)
-                    .with_context(|| format!("domain-regex 的 {n} 项合成一组时超出编译上限"))?,
-            ),
-        };
         Ok(RuleSet {
             tag: tag.to_string(),
             domains: self.domains.finish(regexes)?,
@@ -477,10 +502,31 @@ impl Builder {
             pending: false,
         })
     }
+
+    /// 只检查时的收尾：报的错和 [`finish`](Self::finish) 一样。不建的那几样在上限之内建不出错
+    /// （名字索引只是排序、去重；关键字自动机在 [`KEYWORD_BYTES_LIMIT`] 之内远到不了它的状态数上限）。
+    fn check(mut self) -> anyhow::Result<()> {
+        self.regex_set().map(drop)
+    }
+
+    /// 收尾的公共部分：空名单报错；正则去重后合成一组（超出编译上限报错）。
+    fn regex_set(&mut self) -> anyhow::Result<Option<RegexSet>> {
+        if self.entries == 0 {
+            bail!("一个条目都没有");
+        }
+        self.regexes.sort_unstable();
+        self.regexes.dedup();
+        match self.regexes.len() {
+            0 => Ok(None),
+            n => domain::regex_set(&self.regexes)
+                .map(Some)
+                .with_context(|| format!("domain-regex 的 {n} 项合成一组时超出编译上限")),
+        }
+    }
 }
 
 /// `地址/前缀长度`，写法要严格：地址用标准库解析（IPv4 不能有前导 0，IPv6 的 `::` 至少省略一段），
-/// 前缀长度是不带前导 0 的十进制。主机位按掩码规整。
+/// 前缀长度是不带前导 0 的十进制。主机位按掩码规整。不能整个是 IPv4 映射地址（[`check_net`]）。
 fn cidr(value: &str) -> anyhow::Result<IpNet> {
     let Some((addr, prefix)) = value.split_once('/') else {
         bail!("要写成 网段/前缀长度（单个地址写 /32、/128）");
@@ -494,7 +540,26 @@ fn cidr(value: &str) -> anyhow::Result<IpNet> {
     let Some(len) = len else {
         bail!("前缀长度要是 0–{max}（不能有前导 0）");
     };
-    Ok(IpNet::new(addr, len).expect("前缀长度检查过").trunc())
+    let net = IpNet::new(addr, len).expect("前缀长度检查过").trunc();
+    check_net(&net)?;
+    Ok(net)
+}
+
+/// 网段不能整个落在 IPv4 映射的 IPv6 地址（`::ffff:0:0/96`）里。连接目标的 IP 一构造就换成了 IPv4
+/// （`Address::from_ip`），DNS 也不要 AAAA 里的映射地址，这样的网段永远不会命中，还让规则为了它
+/// 给每个新域名多查一次 AAAA。写错就报错（不悄悄当成 IPv4：`::ffff:0:0/96` 换过去就是所有 IPv4 地址），
+/// 提示对应的 IPv4 网段。只是一部分落在里面的（比如 `::/0`）照常用。路由规则的 `ip-cidr` 也用它检查。
+pub(crate) fn check_net(net: &IpNet) -> anyhow::Result<()> {
+    if let IpNet::V6(v6) = net
+        && v6.prefix_len() >= 96
+        && let Some(v4) = v6.network().to_ipv4_mapped()
+    {
+        let v4 = ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96).expect("不超过 32");
+        bail!(
+            "这是 IPv4 映射的 IPv6 网段，永远不会命中（连接和解析结果里的这种地址都已经换成 IPv4）：要匹配 IPv4 就写成 {v4}"
+        );
+    }
+    Ok(())
 }
 
 /// 文件读到哪了。
@@ -1074,7 +1139,20 @@ mod tests {
             let e = error(&doc(&[&format!("ip-cidr {bad}")]));
             assert!(e.contains("第 4 行") && e.contains("ip-cidr"), "{bad}: {e}");
         }
-        assert!(set(&["ip-cidr ::ffff:1.2.3.0/120"]).families() == (false, true));
+        // IPv4 映射的 IPv6 网段永远不会命中：报错，提示 IPv4 的写法；只是一部分落在里面的照常用
+        for (mapped, v4) in [
+            ("::ffff:1.2.3.0/120", "1.2.3.0/24"),
+            ("::ffff:0:0/96", "0.0.0.0/0"),
+            ("::ffff:10.0.0.1/128", "10.0.0.1/32"),
+        ] {
+            let e = error(&doc(&[&format!("ip-cidr {mapped}")]));
+            assert!(
+                e.contains("第 4 行") && e.contains("IPv4 映射") && e.contains(v4),
+                "{e}"
+            );
+        }
+        assert_eq!(set(&["ip-cidr ::/0"]).families(), (false, true));
+        assert_eq!(set(&["ip-cidr ::ffff:0:0/95"]).families(), (false, true));
         assert!(set(&["ip-cidr 0.0.0.0/0"]).contains_ip("1.1.1.1".parse().unwrap()));
     }
 
@@ -1181,6 +1259,65 @@ mod tests {
         // 注释也算行长
         let comment = format!("{HEAD}  domain: a.test\n#{}", "a".repeat(LINE_LIMIT));
         assert!(error(&comment).contains("第 4 行"));
+    }
+
+    /// 只检查（下载下来的原文，不建索引）和整份解析的结果一样：写对的都通过，写错的报一样的错。
+    #[test]
+    fn check_reports_like_parse() {
+        let numbered = |field: &str, n: usize| -> String {
+            let items: Vec<String> = (0..n).map(|i| format!("{field} x{i}y")).collect();
+            doc(&items.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let mut texts = vec![
+            String::new(),
+            "# 只有注释\n".into(),
+            HEAD.into(),
+            "rule-set-version: 1\n".into(),
+            "rule-set-version: 2\nentries:\n  domain: a".into(),
+            "spectra-rule-set 1\ndomain a.test".into(),
+            "payload:\n  - DOMAIN,a.test".into(),
+            doc(&[
+                "domain a.test",
+                "domain +.b.test",
+                "domain .",
+                "domain-keyword cdn",
+                "domain-wildcard *.w.test",
+                "domain-regex ^r\\d$",
+                "domain-regex ^r\\d$",
+                "ip-cidr 10.0.0.0/8",
+                "ip-cidr 2001:db8::/32",
+            ]),
+            doc(&["domain ok.test", "domain *.a.test"]),
+            doc(&["domain a..test"]),
+            doc(&["domain-wildcard [ab].com"]),
+            doc(&["domain-regex ("]),
+            doc(&[&format!(
+                "domain-regex {}",
+                "a".repeat(domain::REGEX_SOURCE_LIMIT + 1)
+            )]),
+            doc(&["ip-cidr 1.2.3.4/33"]),
+            doc(&["ip-cidr 010.0.0.0/8"]),
+            format!("{HEAD}  domain:\n  ip-cidr: 10.0.0.0/8"),
+            format!("{HEAD}  domain: {}", "a".repeat(LINE_LIMIT)),
+            format!("{HEAD}  domain: [a.test, b.test"),
+            format!("{HEAD}  domain-keyword: 123"),
+            format!("{HEAD}  port: 443"),
+            numbered("domain-regex", REGEX_LIMIT + 1),
+            numbered("domain-wildcard", WILDCARD_LIMIT + 1),
+            numbered("domain-keyword", KEYWORD_LIMIT + 1),
+            "#".repeat(SOURCE_LIMIT + 1),
+        ];
+        texts.push(numbered("domain", 3000));
+        for text in &texts {
+            let parsed = parse_text("t", text, &mut Budget::default()).map(drop);
+            let checked = RuleSet::check(text);
+            assert_eq!(
+                checked.map_err(|e| format!("{e:#}")),
+                parsed.map_err(|e| format!("{e:#}")),
+                "{}",
+                domain::preview(text)
+            );
+        }
     }
 
     #[test]
@@ -1552,7 +1689,7 @@ mod tests {
             }])
             .contains("只能和 url 一起写")
         );
-        // 准备阶段：待下载的名单永远不匹配；候选原文照常解析
+        // 准备阶段：待下载的名单永远不匹配；候选版本从缓存读，和当前版本一样核对
         let mut overrides = Overrides::new();
         overrides.insert("r".into(), Override::Pending);
         let sources = Sources {
@@ -1562,16 +1699,30 @@ mod tests {
         let sets = RuleSets::load(&[remote("https://a.test/x.yaml")], sources).unwrap();
         let r = &sets.get(&["r".into()]).unwrap()[0];
         assert!(r.has_domain() && !r.matches_domain("a.test") && r.families() == (false, false));
-        overrides.insert(
-            "r".into(),
-            Override::Text("rule-set-version: 1\nentries:\n  domain: a.test\n".into()),
-        );
+        let dir = std::env::temp_dir().join(format!("scepter-catalog-{}", std::process::id()));
+        let cache = resource::Cache::open(&dir).unwrap();
+        let body = "rule-set-version: 1\nentries:\n  domain: a.test\n";
+        let candidate = cache
+            .write_body("r", "https://a.test/x.yaml", body.as_bytes())
+            .unwrap();
+        overrides.insert("r".into(), Override::Candidate(candidate.clone()));
         let sources = Sources {
+            cache_dir: Some(&dir),
             overrides: Some(&overrides),
             ..Default::default()
         };
         let sets = RuleSets::load(&[remote("https://a.test/x.yaml")], sources).unwrap();
         assert!(sets.get(&["r".into()]).unwrap()[0].matches_domain("a.test"));
+        // 候选的正文被改过：报错，不悄悄用
+        std::fs::write(dir.join("rule-sets").join(&candidate.file), b"tampered").unwrap();
+        let e = RuleSets::load(&[remote("https://a.test/x.yaml")], sources)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{e:#}").contains("的候选版本：缓存的正文没了或坏了"),
+            "{e:#}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
         assert!(err(&[config("a", None, Some("x.yaml"))]).contains("只能用 inline"));
         let e = err(&[config("b", Some("{ domain-regex: '(' }"), None)]);
         assert!(
@@ -1598,6 +1749,9 @@ mod tests {
                 std::net::Ipv4Addr::from(i.wrapping_mul(2_654_435_761) & 0xffff_ff00)
             ));
         }
+        let start = Instant::now();
+        RuleSet::check(&text).unwrap();
+        let check = start.elapsed();
         let start = Instant::now();
         let set = RuleSet::parse("large", &text, &mut Budget::default()).unwrap();
         let parse = start.elapsed();
@@ -1626,7 +1780,7 @@ mod tests {
         }
         let per_ip = start.elapsed() / 1_000_000;
         println!(
-            "原文 {} KiB，解析+建索引 {parse:?}，名字索引 {} KiB，IPv4 区间 {}；域名一次 {per_domain:?}，IP 一次 {per_ip:?}（{hits}）",
+            "原文 {} KiB，只检查 {check:?}，解析+建索引 {parse:?}，名字索引 {} KiB，IPv4 区间 {}；域名一次 {per_domain:?}，IP 一次 {per_ip:?}（{hits}）",
             text.len() / 1024,
             bytes / 1024,
             set.v4.len(),

@@ -1370,7 +1370,7 @@ pub struct LimitsConfig {
     /// RFC 4787 要求不少于 2 分钟（REQ-5），只要求发出的包续命（REQ-6），建议 5 分钟（REQ-5c）。
     pub udp_timeout: Duration,
     /// 排队中的 UDP 包（还没发出去的、还没交给入站的）最多占多少字节，超出就丢包。
-    /// 各处的队列只限包数，包最大 64 KiB，靠这个保证最坏情况的内存。
+    /// 各处的队列只限包数，包最大 64 KiB，靠这个保证最坏情况的内存。QUIC 嗅探重组 ClientHello 收下的数据也算在里面。
     pub udp_buffer: usize,
     /// DNS 缓存最多多少条。一条是（服务器, 域名, 记录类型）。
     pub dns_cache: usize,
