@@ -17,7 +17,7 @@ mod cache;
 mod http;
 mod remote;
 
-pub use cache::Cache;
+pub use cache::{Cache, Version};
 pub(crate) use remote::prepare_local;
 pub use remote::{
     ItemResult, RemoteSet, RemoteUrl, Remotes, SetStatus, UpdateReport, UpdateRequest,

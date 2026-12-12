@@ -200,11 +200,16 @@ impl Cache {
     /// 正文还在、而且和清单对得上（决定能不能发 `If-None-Match`、显示状态、写正文前看有没有）。
     /// 边读边算 SHA-256，不把正文留在内存里：一次刷新要核对好几回，正文最多 8 MiB。
     pub fn intact(&self, version: &Version, limit: usize) -> bool {
-        plain_file_name(&version.file)
-            && matches!(
-                hash_regular(&self.dir.join(&version.file), limit),
-                Ok(Some(sha256)) if sha256 == version.sha256
-            )
+        matches!(self.verify(version, limit), Ok(true))
+    }
+
+    /// 同 [`intact`](Self::intact)，读盘出错（没权限之类）时报错，不当作"对不上"。
+    pub fn verify(&self, version: &Version, limit: usize) -> anyhow::Result<bool> {
+        if !plain_file_name(&version.file) {
+            return Ok(false);
+        }
+        let sha256 = hash_regular(&self.dir.join(&version.file), limit)?;
+        Ok(sha256.is_some_and(|sha256| sha256 == version.sha256))
     }
 
     /// 写一份新正文，返回它的版本（`etag`、时间由调用方填）。同样的内容已经有了就直接用。

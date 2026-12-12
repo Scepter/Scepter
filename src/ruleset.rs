@@ -62,10 +62,11 @@ impl Budget {
     }
 }
 
-/// 准备阶段（docs/design/rule-set.md 7.4）对远程名单的替换：用候选版本的原文，或者当作"待下载"。
+/// 准备阶段（docs/design/rule-set.md 7.4）对远程名单的替换：用候选版本，或者当作"待下载"。
 pub enum Override {
-    /// 原文共享（准备时几次检查用同一份，不复制几 MiB 的字符串）。
-    Text(Arc<str>),
+    /// 用缓存里的这个候选版本，不用当前版本。正文和当前版本一样，加载到这份名单时才读、按 SHA-256 核对，
+    /// 解析完就放掉：准备时几份候选、几次检查都不在内存里留着原文（合计可以到 16 MiB）。
+    Candidate(resource::Version),
     Pending,
 }
 
@@ -182,7 +183,7 @@ fn load_one(
     Ok(set)
 }
 
-/// `url` 的名单：准备阶段的替换，或者缓存里的当前版本。
+/// `url` 的名单：准备阶段的替换（候选版本、待下载），或者缓存里的当前版本。
 fn load_remote(
     c: &RuleSetConfig,
     url: &str,
@@ -191,42 +192,42 @@ fn load_remote(
 ) -> anyhow::Result<RuleSet> {
     let remote = resource::RemoteUrl::parse(url).context("url")?;
     resource::check_interval(c.interval).context("interval")?;
-    match sources.overrides.and_then(|o| o.get(&c.tag)) {
+    let candidate = match sources.overrides.and_then(|o| o.get(&c.tag)) {
         Some(Override::Pending) => return Ok(RuleSet::pending(&c.tag)),
-        Some(Override::Text(text)) => {
-            return parse_text(&c.tag, text, budget)
-                .with_context(|| format!("{} 的候选版本", remote.display()));
-        }
-        None => {}
-    }
+        Some(Override::Candidate(version)) => Some(version),
+        None => None,
+    };
     let Some(dir) = sources.cache_dir else {
         bail!("没有缓存目录（宿主没给），不能用 url");
     };
     let cache = resource::Cache::open(dir)?;
-    let manifest = cache.manifest(&c.tag, url)?;
-    let (limit, note) = source_limit(budget);
-    let Some(version) = manifest.current.as_ref() else {
-        bail!(
-            "{} 还没下载（先更新：App 在「规则集」里，CLI 重新启动时会补下，见 rule-set.md 7.5）",
-            remote.display()
-        );
+    let manifest;
+    let (version, origin) = match candidate {
+        Some(version) => (version, format!("{} 的候选版本", remote.display())),
+        None => {
+            manifest = cache.manifest(&c.tag, url)?;
+            let Some(version) = manifest.current.as_ref() else {
+                bail!(
+                    "{} 还没下载（先更新：App 在「规则集」里，CLI 重新启动时会补下，见 rule-set.md 7.5）",
+                    remote.display()
+                );
+            };
+            (version, remote.display())
+        }
     };
+    let (limit, note) = source_limit(budget);
     let text = match cache.read(version, limit)? {
         Some(text) => text,
         // 读不到：是比剩下的额度大，还是没了、坏了
         None if limit < SOURCE_LIMIT && cache.intact(version, SOURCE_LIMIT) => {
-            bail!(
-                "{}：太大：{note}（这次最多还能有 {limit} 字节）",
-                remote.display()
-            )
+            bail!("{origin}：太大：{note}（这次最多还能有 {limit} 字节）")
         }
         None => bail!(
-            "{} 的缓存没了或坏了（重新更新：App 在「规则集」里，CLI 重新启动时会补下，见 rule-set.md 7.5）",
-            remote.display()
+            "{origin}：缓存的正文没了或坏了（重新更新：App 在「规则集」里，CLI 重新启动时会补下，见 rule-set.md 7.5）"
         ),
     };
     let text = String::from_utf8(text).context("缓存的原文不是 UTF-8")?;
-    parse_text(&c.tag, &text, budget).with_context(|| remote.display())
+    parse_text(&c.tag, &text, budget).with_context(|| origin)
 }
 
 /// tag 不能是空的，不能有空白、控制字符和 `/`（`/` 留给以后的 id，同 providers.md 5.2）。
@@ -1688,7 +1689,7 @@ mod tests {
             }])
             .contains("只能和 url 一起写")
         );
-        // 准备阶段：待下载的名单永远不匹配；候选原文照常解析
+        // 准备阶段：待下载的名单永远不匹配；候选版本从缓存读，和当前版本一样核对
         let mut overrides = Overrides::new();
         overrides.insert("r".into(), Override::Pending);
         let sources = Sources {
@@ -1698,16 +1699,30 @@ mod tests {
         let sets = RuleSets::load(&[remote("https://a.test/x.yaml")], sources).unwrap();
         let r = &sets.get(&["r".into()]).unwrap()[0];
         assert!(r.has_domain() && !r.matches_domain("a.test") && r.families() == (false, false));
-        overrides.insert(
-            "r".into(),
-            Override::Text("rule-set-version: 1\nentries:\n  domain: a.test\n".into()),
-        );
+        let dir = std::env::temp_dir().join(format!("scepter-catalog-{}", std::process::id()));
+        let cache = resource::Cache::open(&dir).unwrap();
+        let body = "rule-set-version: 1\nentries:\n  domain: a.test\n";
+        let candidate = cache
+            .write_body("r", "https://a.test/x.yaml", body.as_bytes())
+            .unwrap();
+        overrides.insert("r".into(), Override::Candidate(candidate.clone()));
         let sources = Sources {
+            cache_dir: Some(&dir),
             overrides: Some(&overrides),
             ..Default::default()
         };
         let sets = RuleSets::load(&[remote("https://a.test/x.yaml")], sources).unwrap();
         assert!(sets.get(&["r".into()]).unwrap()[0].matches_domain("a.test"));
+        // 候选的正文被改过：报错，不悄悄用
+        std::fs::write(dir.join("rule-sets").join(&candidate.file), b"tampered").unwrap();
+        let e = RuleSets::load(&[remote("https://a.test/x.yaml")], sources)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{e:#}").contains("的候选版本：缓存的正文没了或坏了"),
+            "{e:#}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
         assert!(err(&[config("a", None, Some("x.yaml"))]).contains("只能用 inline"));
         let e = err(&[config("b", Some("{ domain-regex: '(' }"), None)]);
         assert!(

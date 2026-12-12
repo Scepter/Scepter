@@ -259,13 +259,14 @@ struct Slot {
     manifest: cache::Manifest,
     /// 当前版本的正文在磁盘上、和清单对得上。
     current: bool,
-    /// 候选版本的原文（读出来、对得上才有）。
-    candidate: Option<Arc<str>>,
+    /// 候选版本（正文在磁盘上、和清单对得上才有）。只记版本，不把正文读进来：检查时由 build 读、解析完就放掉，
+    /// 几份候选不同时占着内存（合计可以到 16 MiB），原文合计的上限也由 build 照常计。
+    candidate: Option<Version>,
 }
 
-/// 读所有远程名单的状态。读进内存的候选合计不超过名单原文的合计上限：先读必需的（没有当前版本的）。
+/// 读所有远程名单的状态（正文边读边核对，不留在内存里）。
 fn load_slots(config: &Config, cache: &Cache) -> anyhow::Result<Vec<Slot>> {
-    let mut slots = remotes(config)
+    remotes(config)
         .into_iter()
         .map(|(c, url)| {
             let manifest = cache.manifest(&c.tag, url)?;
@@ -273,38 +274,27 @@ fn load_slots(config: &Config, cache: &Cache) -> anyhow::Result<Vec<Slot>> {
                 .current
                 .as_ref()
                 .is_some_and(|v| cache.intact(v, SOURCE_LIMIT));
+            // 读候选出错（没权限之类）只告警：不该让能用的当前版本也启动不了
+            let candidate = match manifest
+                .candidate
+                .as_ref()
+                .map(|v| cache.verify(v, SOURCE_LIMIT))
+            {
+                Some(Ok(true)) => manifest.candidate.clone(),
+                Some(Err(e)) => {
+                    tracing::warn!("规则集 {}：读候选版本失败: {e:#}", c.tag);
+                    None
+                }
+                _ => None,
+            };
             Ok(Slot {
                 tag: c.tag.clone(),
                 manifest,
                 current,
-                candidate: None,
+                candidate,
             })
         })
-        .collect::<anyhow::Result<Vec<Slot>>>()?;
-    let mut loaded = 0usize;
-    let order: Vec<usize> = (0..slots.len())
-        .filter(|&i| !slots[i].current)
-        .chain((0..slots.len()).filter(|&i| slots[i].current))
-        .collect();
-    for i in order {
-        let Some(v) = slots[i].manifest.candidate.clone() else {
-            continue;
-        };
-        let remaining = TOTAL_SOURCE_LIMIT.saturating_sub(loaded);
-        // 读候选出错（没权限之类）只告警：不该让能用的当前版本也启动不了
-        let text = match cache.read(&v, SOURCE_LIMIT.min(remaining)) {
-            Ok(body) => body
-                .and_then(|b| String::from_utf8(b).ok())
-                .map(Arc::<str>::from),
-            Err(e) => {
-                tracing::warn!("规则集 {}：读候选版本失败: {e:#}", slots[i].tag);
-                None
-            }
-        };
-        loaded += text.as_ref().map_or(0, |t| t.len());
-        slots[i].candidate = text;
-    }
-    Ok(slots)
+        .collect()
 }
 
 /// 检查用的上下文：检查就是建出启动要用的运行时对象，通过的那一份直接拿去启动。
@@ -320,8 +310,8 @@ impl Checker<'_> {
         let overrides: Overrides = chosen
             .iter()
             .map(|&i| {
-                let text = slots[i].candidate.clone().expect("只选有候选的");
-                (slots[i].tag.clone(), Override::Text(text))
+                let version = slots[i].candidate.clone().expect("只选有候选的");
+                (slots[i].tag.clone(), Override::Candidate(version))
             })
             .collect();
         crate::config::build::build_with(
@@ -834,8 +824,7 @@ async fn update_with(
         let temp = build(&pending(false))
             .or_else(|_| build(&pending(true)))
             .context("准备下载远程规则集")?;
-        // 同时在内存里的正文合计不超过名单原文的合计上限（读进来的候选这时已经放掉）
-        drop(slots);
+        // 同时在内存里的正文合计不超过名单原文的合计上限
         let budget = BodyBudget::new(TOTAL_SOURCE_LIMIT);
         let (temp, cancel) = (&temp, &req.cancel);
         let ctx = FetchCtx {
