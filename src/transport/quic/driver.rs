@@ -820,14 +820,23 @@ impl Driver {
     /// 有空间时它在 `poll` 里把它们全报成可写——前提是报的过程中没有人写（写了空间就又没了，剩下的不再报）。
     /// 所以事件处理完再交，按上次交出数据的先后排：每次腾出的一点空间轮流给各条流。
     /// quinn-proto 的名单是后进先出，在事件里直接交的话空间总是给最后被挡住的那条，别的几乎不动。
+    ///
+    /// 报成可写的流这时都还有自己的额度，所以一条流有数据却一个字节都没交出去，就是连接的额度用完了：
+    /// 剩下的不用再取出它们的数据、放回去，交一个空的给 quinn-proto，它照样记下这条流在等，有空间时再报
+    /// （空的交得进去说明其实还有空间，就照常交）。
     fn service_writable(&mut self) {
         let mut ids = std::mem::take(&mut self.writable);
         ids.sort_unstable_by_key(|id| (self.streams.get(id).map_or(0, |e| e.served), *id));
+        let mut exhausted = false;
         for id in ids.drain(..) {
-            if let Some(entry) = self.streams.get_mut(&id) {
-                entry.writable = false;
-                self.service(id);
+            let Some(entry) = self.streams.get_mut(&id) else {
+                continue;
+            };
+            entry.writable = false;
+            if exhausted && self.conn.send_stream(id).write_chunks(&mut []).is_err() {
+                continue;
             }
+            exhausted = self.service(id);
         }
         self.writable = ids;
     }
@@ -1010,9 +1019,10 @@ impl Driver {
     }
 
     /// 处理一条流上应用要做的事（写的数据、结束、放弃、停止接收、drop），quinn-proto 那边可写了也走这里。
-    fn service(&mut self, id: StreamId) {
+    /// 返回 true 是这条流有数据，却一个字节都没交出去就被 quinn-proto 挡住了。
+    fn service(&mut self, id: StreamId) -> bool {
         let Some(entry) = self.streams.get(&id) else {
-            return;
+            return false;
         };
         let shared = entry.shared.clone();
         let work = shared.take_work(&mut self.chunks);
@@ -1020,6 +1030,7 @@ impl Driver {
 
         // 发送方向
         let mut handed = 0;
+        let mut blocked = false;
         let mut fin_sent = false;
         let mut error = None;
         if let Some(code) = work.reset {
@@ -1028,7 +1039,7 @@ impl Driver {
             self.chunks.clear();
             error = Some(StreamError::Closed);
         } else if self.error.is_none() {
-            (handed, error) = self.write(id);
+            (handed, blocked, error) = self.write(id);
             if handed > 0 {
                 self.handed_seq += 1;
                 if let Some(entry) = self.streams.get_mut(&id) {
@@ -1071,14 +1082,17 @@ impl Driver {
         if work.dropped {
             self.forget_if_done(id);
         }
+        blocked && handed == 0
     }
 
     /// 把 `self.chunks` 交给 quinn-proto，交出去的从里面去掉（交了一部分的块留下没交的部分）。
-    /// 返回交了多少字节，和之后写都要报的错（对方 STOP_SENDING 时已经按 RFC 9000 3.5 回了 RESET_STREAM）。
-    fn write(&mut self, id: StreamId) -> (usize, Option<StreamError>) {
+    /// 返回交了多少字节、是不是被挡住了（quinn-proto 记下了这条流在等），和之后写都要报的错
+    /// （对方 STOP_SENDING 时已经按 RFC 9000 3.5 回了 RESET_STREAM）。
+    fn write(&mut self, id: StreamId) -> (usize, bool, Option<StreamError>) {
         let mut handed = 0;
         let mut done = 0;
         let mut send = self.conn.send_stream(id);
+        let mut blocked = false;
         let mut error = None;
         while done < self.chunks.len() {
             match send.write_chunks(&mut self.chunks[done..]) {
@@ -1090,7 +1104,10 @@ impl Driver {
                     }
                 }
                 // quinn-proto 记下了这条流在等，有空间时给 Writable
-                Err(WriteError::Blocked) => break,
+                Err(WriteError::Blocked) => {
+                    blocked = true;
+                    break;
+                }
                 Err(WriteError::Stopped(code)) => {
                     let _ = send.reset(code);
                     error = Some(StreamError::Stopped(code));
@@ -1103,7 +1120,7 @@ impl Driver {
             }
         }
         self.chunks.drain(..done);
-        (handed, error)
+        (handed, blocked, error)
     }
 
     /// 这一轮收到了数据的流：搬进接收队列。
