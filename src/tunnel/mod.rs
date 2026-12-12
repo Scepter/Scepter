@@ -901,10 +901,12 @@ impl Tunnel {
             // socket 绑的可能是旧网卡，一开始转发就结束
             Peer::Remote(mut remote) => tokio::select! {
                 copied = relay::copy_bidirectional(&mut client, &mut remote, self.relay_buffer) => match copied {
-                    // 半关闭以后太久没有数据（relay.rs 的 HALF_CLOSE_IDLE）：空闲结束，不算出错
-                    Err(e) if relay::HalfClosedIdle::is(&e) => {
+                    // 半关闭以后太久没有数据（relay.rs 的 HALF_CLOSE_IDLE）：空闲结束，记成 idle，不算出错。
+                    // 发给客户端的都交完了就正常关；客户端还在等数据时把错误交给入站，让它用 RST 关（needs_reset），
+                    // 免得客户端读到 EOF、把截断的回复当成完整的
+                    Err(e) if let Some(to_client_done) = relay::HalfClosedIdle::of(&e).map(|idle| idle.to_a_done) => {
                         conn.end(Reason::Idle);
-                        return Ok(());
+                        return if to_client_done { Ok(()) } else { Err(e) };
                     }
                     copied => copied.map(drop),
                 },
@@ -980,8 +982,16 @@ impl Tunnel {
     }
 }
 
+/// [`Tunnel::serve`] 返回的这个错误要入站用 RST 结束客户端（零 linger 关闭），不能正常关：
+/// - 嗅探后才被规则拒绝（`default`，[`RejectedAfterSniff`]）：已经回复过客户端，RST 才表示拒绝；
+/// - 半关闭以后空闲被切断时客户端还在等数据（relay.rs 的 `HalfClosedIdle`）：正常关的话客户端读到 EOF，
+///   会把截断的回复当成完整的。
+pub fn needs_reset(e: &io::Error) -> bool {
+    RejectedAfterSniff::is(e) || relay::HalfClosedIdle::of(e).is_some_and(|idle| !idle.to_a_done)
+}
+
 /// 嗅探后才被拒绝（`default`）时 [`Tunnel::serve`] 返回的错误（包在 `ConnectionRefused` 里）：这时已经回复过客户端
-/// （socks5 的成功、TUN 的握手），入站零 linger 关闭，客户端看到 RST（[`RejectedAfterSniff::is`]）。
+/// （socks5 的成功、TUN 的握手），入站零 linger 关闭，客户端看到 RST（[`needs_reset`]）。
 #[derive(Debug)]
 pub struct RejectedAfterSniff;
 
@@ -1256,6 +1266,39 @@ route: { final: direct }";
         let mut got = Vec::new();
         user.read_to_end(&mut got).await.unwrap();
         serving.await.unwrap().unwrap();
+        let page = tunnel.connections.read(0, 16, false);
+        let info = page.connections.last().unwrap();
+        assert_eq!(
+            (info.reason, info.error.as_deref()),
+            (Some(Reason::Idle), None)
+        );
+    }
+
+    /// 反过来：客户端发完请求关了写方向、远端一直不回。到点同样记成 idle，但客户端还在等回复：serve 返回
+    /// 要入站发 RST 的错误（needs_reset），客户端不会把空的回复当成完整的。
+    #[tokio::test(start_paused = true)]
+    async fn half_closed_cut_resets_waiting_client() {
+        let (dns, _) = recording_dns(None, None).await;
+        let tunnel = tunnel_with(dns, "[]");
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut meta = Metadata::new("in".into(), Network::Tcp, addr, Address::Ip(addr));
+        let (mut client, mut user) = tokio::io::duplex(64);
+        let (remote, mut far) = tokio::io::duplex(64);
+        let connected = Connected {
+            peer: Peer::Remote(Box::new(remote)),
+            conn: tunnel.open_record(&meta),
+        };
+        let serving = {
+            let tunnel = tunnel.clone();
+            tokio::spawn(async move { tunnel.serve(&mut meta, connected, &mut client).await })
+        };
+        user.write_all(b"req").await.unwrap();
+        user.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        far.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"req");
+        let e = serving.await.unwrap().unwrap_err();
+        assert!(needs_reset(&e), "{e}");
         let page = tunnel.connections.read(0, 16, false);
         let info = page.connections.last().unwrap();
         assert_eq!(

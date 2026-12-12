@@ -246,7 +246,7 @@ ping 走路由规则已经实现（[design/icmp.md](design/icmp.md)，`tunnel/ec
 | ws、hysteria2 不传半关闭：本地关了写方向就关掉整个连接（[design/trojan.md](design/trojan.md) 3.1、[design/hysteria2.md](design/hysteria2.md) 第 3 节），关了写方向之后才回复的服务收不到回复。只关写方向、等下行的话，要等客户端先关的服务会让连接一直占着名额 | 真遇到需要半关闭的服务再看 |
 | trojan 的请求头在连接时就单独发出（不等第一段数据合成一个 TLS 记录），多一个小记录；开了 ws early data 时已经和第一段数据一起发（[design/tls.md](design/tls.md) 第 4 节） | 需要时等第一次写、再用计时器兜底 |
 | TLS 只信任内置的 Mozilla 根证书（或者配置的 `trusted-certificate`、指纹），不跟随系统的信任设置（企业 CA） | 需要时接各平台的系统验证（Apple 的 SecTrust、Android 要宿主配合），见 [design/tls.md](design/tls.md) 1.1 |
-| `udp-buffer` 只管排队中的包和 QUIC 嗅探收下的数据。收包缓冲每个线程一块（`dial::with_scratch`）：报文通道先 `PacketRecv::ready` 等到可读，再 `try_recv` 收进这块缓冲、马上复制进排队的包，等待时不占缓冲。所以通道、socks5 关联、在途的 DNS 查询都不再各带一块 64 KiB（一个映射加一个 direct 独占通道约 8 KB；socks 通道还多一条控制连接）。trojan 通道读了一半的大帧（超过 2 KiB）先申请 `udp-buffer` 额度；TLS（rustls 的收发缓冲）、ws 的写缓冲（最多四个 16 KiB 的帧，flush 发完后还掉）算连接本身的成本，不进预算：排队的包写进 TLS 层就还了额度，底层发不出去时积压在 TLS 库里 | trojan 通道的实际内存要在真机上测，必要时调小 `udp-channels` |
+| `udp-buffer` 只管排队中的包和 QUIC 嗅探收下的数据。收包缓冲每个线程一块（`dial::with_scratch`）：报文通道先 `PacketRecv::ready` 等到可读，再 `try_recv` 收进这块缓冲、马上复制进排队的包，等待时不占缓冲。所以通道、socks5 关联、在途的 DNS 查询都不再各带一块 64 KiB（一个映射加一个 direct 独占通道约 8 KB；socks 通道还多一条控制连接）。trojan 通道读了一半的大帧（超过 2 KiB）先申请 `udp-buffer` 额度；TLS（BoringSSL 的收发缓冲，写合并层最多四条记录，flush 发完后还掉）、ws 的写缓冲（最多四个 16 KiB 的帧，flush 发完后还掉）算连接本身的成本，不进预算：排队的包写进 TLS 层就还了额度，底层发不出去时积压在 TLS 库里 | trojan 通道的实际内存要在真机上测，必要时调小 `udp-channels` |
 | 内核自己的解析（路由、拨号）里相同的并发查询已经合并（`dns/flight.rs`），要上游回答的客户端查询（`Dns::exchange`）还是每个都原样转发，各占一个 `dns-inflight` 名额（fake-ip 在本地回答，不占） | 需要时按问题合并客户端查询（应答的 ID 要换回各自的） |
 | TUN 的 TCP 转换记录在连接结束后还要隔离一段时间（防止旧连接迟到的包被当成新连接的）：看到完整收尾（两边的 FIN 都被确认，或者 RST）的隔离本机 TIME_WAIT 那么久（Apple 30 秒、Linux 60 秒、Windows 120 秒），没看到的 5 分钟。个数只受端口空间（约 5.5 万）限制，不受 `tcp-connections` 限制；用完时新连接的 SYN 回 RST | 内存紧时再加上限 |
 | 上游 socks5 回复的 UDP 中继地址是域名时不支持 | 用 `server-resolver` 解析 |
@@ -259,4 +259,4 @@ ping 走路由规则已经实现（[design/icmp.md](design/icmp.md)，`tunnel/ec
 | fake-ip 的 UDP flow 独占通道（回包要换回假 IP），失去跨目标的 EIM，经过 socks5 时每个 flow 多一次 UDP ASSOCIATE；回包的发送方一律是"假 IP:原端口"，对方换端口回复的协议（TFTP）不通 | 需要时按 flow 记下对方实际端口 |
 | fake-ip 对 HTTPS / SVCB 回答空结果，丢掉了 ECH 和 HTTP/3 提示 | 需要时改成去掉地址提示、保留其余参数 |
 | real-ip 反查同一个 IP 后写覆盖，CDN 共用 IP 时提示可能是别的域名 | 只是提示；需要时再加歧义标记 |
-| TCP 连接没有空闲超时，只开了 keepalive（5 分钟后开始探测，间隔 75 秒）：两个方向都开着、对方还在只是不说话的连接一直占着名额。半关闭以后（一个方向读完了，比如远端已经关了、本地客户端却不关也不写）两个方向连续 60 秒没有一个字节就结束（`tunnel/relay.rs` 的 `HALF_CLOSE_IDLE`，从最后一次进展算 60 到 120 秒），记成 `idle` | 需要时按入站加空闲超时 |
+| TCP 连接没有空闲超时，只开了 keepalive（5 分钟后开始探测，间隔 75 秒）：两个方向都开着、对方还在只是不说话的连接一直占着名额。半关闭以后（一个方向读完了，比如远端已经关了、本地客户端却不关也不写）两个方向连续 60 秒没有一个字节就结束（`tunnel/relay.rs` 的 `HALF_CLOSE_IDLE`，从最后一次进展算 60 到 120 秒），记成 `idle`。60 秒照的是 Linux 连接跟踪对半关闭（CLOSE_WAIT）的默认时限，经过它做的 NAT 时沉默更久本来就可能断；RFC 5382 把半关闭算作建立着的连接、要 NAT 空闲两小时以上才丢，这里为了早点还名额取短的。代价是半关闭以后一分钟以上不说话的用法会被切断，比如发完请求就关写方向、服务端很久才回（`nc -N` 接慢服务）。切断时客户端还在等数据（发给它的方向没完成），入站用 RST 关，客户端看到连接被重置，不会把截断的回复当成完整的；远端已经结束、客户端收到过 FIN 的照常关闭，客户端之后再写会收到 RST | 需要时按入站加空闲超时 |

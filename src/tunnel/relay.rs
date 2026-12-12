@@ -1,5 +1,6 @@
 //! TCP 连接的双向转发，语义同 `tokio::io::copy_bidirectional`：一个方向读到 EOF 时 shutdown 另一端的写方向，
-//! 另一个方向接着转发，两个方向都结束才返回；任一方向出错马上返回。和 tokio 不同的是半关闭以后不无限等：
+//! 另一个方向接着转发，两个方向都结束才返回；任一方向出错就返回。和 tokio 不同的有两点：读出错时先把这个方向
+//! 写过的 flush 出去再报错（写端可能还攒着没发，见 [`Direction::poll_copy`]）；半关闭以后不无限等：
 //! 一个方向读完了，两个方向连续 [`HALF_CLOSE_IDLE`] 都没有进展就结束（[`HalfClosedIdle`]）。
 //!
 //! 和 tokio 的不同在缓冲大小：tokio 每个方向固定 8 KiB，连接活多久占多久。这里每个方向一开始没有缓冲，
@@ -35,14 +36,22 @@ const IDLE_SHRINK: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_FILL_BACKOFF: u32 = 6;
 /// 一个方向读完了（对端关了写方向）以后，连续多久两个方向都没有一个字节的进展就结束整个连接。
 /// 半关闭本身是正常的（发完请求关写方向、等回复），可对端已经走了、本地客户端又不关也不写时，
-/// 这条连接会一直占着名额（keepalive 只能发现对端不在了，发现不了不说话）。正常的半关闭很少整整一分钟
-/// 没有一个字节；Linux 给已经关闭的一端留的 FIN_WAIT_2 时限（`tcp_fin_timeout`）默认也是 60 秒。
+/// 这条连接会一直占着名额（keepalive 只能发现对端不在了，发现不了不说话）。
+///
+/// 60 秒照的是 Linux 连接跟踪（很多路由器的 NAT 就是它）对同一种状态的默认时限：一端的 FIN 被确认以后
+/// 是 CLOSE_WAIT，`nf_conntrack_tcp_timeout_close_wait` 默认 60 秒，每过一个包重新计时。经过这样的 NAT，
+/// 半关闭以后沉默更久的连接本来就可能断。RFC 5382 把半关闭仍算作建立着的连接，要 NAT 空闲两小时以上才能丢；
+/// 这里照常见 NAT 的实际做法取短的：名额有限（iOS 默认 192 条），占着不用的要早点还回来。
+/// 代价是半关闭以后一分钟以上一个字节都没有的用法会被切断，比如发完请求就关写方向、服务端很久才回
+/// （`nc -N` 接慢服务），stdin 结束就关写方向、再等输出的远程命令。切断时客户端还在等数据的话，入站用 RST 关
+/// （[`HalfClosedIdle::to_a_done`]，tunnel 的 `needs_reset`），客户端看到连接被重置，不会把截断的回复当成完整的。
+///
 /// 按周期检查，不在每次读写时取时间：从最后一次进展算，实际在 60 到 120 秒之间结束。不做成配置项：
 /// 目前没有要单独调它的场景。
 const HALF_CLOSE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 双向转发 `a` 和 `b`，每个方向的缓冲最大 `max` 字节（不小于 [`START`]）。返回两个方向各转发了多少字节。
-/// 半关闭以后空闲太久时返回 `TimedOut`，里面是 [`HalfClosedIdle`]。
+/// 半关闭以后空闲太久时返回 `TimedOut`，里面是 [`HalfClosedIdle`]（说了发给 `a` 的方向完成了没有）。
 pub async fn copy_bidirectional<A, B>(a: &mut A, b: &mut B, max: usize) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -95,7 +104,10 @@ impl Both {
         }
         if self.a_to_b.read_done || self.b_to_a.read_done {
             ready!(self.poll_half_closed(cx));
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, HalfClosedIdle)));
+            let idle = HalfClosedIdle {
+                to_a_done: self.b_to_a.state == State::Done,
+            };
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, idle)));
         }
         Poll::Pending
     }
@@ -125,14 +137,18 @@ impl Both {
 }
 
 /// 半关闭以后两个方向都太久没有进展，转发结束（见 [`HALF_CLOSE_IDLE`]）。
-/// [`copy_bidirectional`] 返回的 `TimedOut` 错误里带着它，[`HalfClosedIdle::is`] 认。
+/// [`copy_bidirectional`] 返回的 `TimedOut` 错误里带着它，[`HalfClosedIdle::of`] 取出来。
 #[derive(Debug)]
-pub struct HalfClosedIdle;
+pub struct HalfClosedIdle {
+    /// b 到 a 的方向完成了：b 的数据都写给了 a，a 的写方向也关了。没完成时 a 还在等数据
+    /// （或者还有没交给它的），结束时得让它知道是被切断的，不是对方正常结束。
+    pub to_a_done: bool,
+}
 
 impl HalfClosedIdle {
-    pub fn is(e: &io::Error) -> bool {
-        e.get_ref()
-            .is_some_and(|inner| inner.is::<HalfClosedIdle>())
+    /// `e` 是半关闭空闲结束的话取出来。
+    pub fn of(e: &io::Error) -> Option<&HalfClosedIdle> {
+        e.get_ref()?.downcast_ref()
     }
 }
 
@@ -163,7 +179,7 @@ struct Direction {
     /// 有缓冲、读到要等时挂上的计时器（见 [`IDLE_SHRINK`]），和挂上时的 `reads`。
     idle_timer: Option<Pin<Box<tokio::time::Sleep>>>,
     reads_at_arm: u64,
-    /// 接着读（[`fill_more`](Self::fill_more)）时出的错：已经读到的先写出去，下次读时再报。
+    /// 读出的错：已经读到的先写出去、flush 掉，再报（见 [`poll_copy`](Self::poll_copy)）。
     deferred: Option<io::Error>,
     /// 上一次读满了缓冲：这次的数据写完后换成大一倍的。
     grow: bool,
@@ -305,13 +321,17 @@ impl Direction {
         }
     }
 
-    /// 读进缓冲。读到 EOF 记下来；读到数据交给 [`after_read`](Self::after_read)。
+    /// 读进缓冲。读到 EOF 记下来；读到数据交给 [`after_read`](Self::after_read)；出错留到
+    /// [`deferred`](Self::deferred)。
     fn poll_read_buf<R>(&mut self, cx: &mut Context<'_>, r: &mut R) -> Poll<io::Result<()>>
     where
         R: AsyncRead + Unpin + ?Sized,
     {
         let mut buf = ReadBuf::new(&mut self.buf);
-        ready!(Pin::new(&mut *r).poll_read(cx, &mut buf))?;
+        if let Err(e) = ready!(Pin::new(&mut *r).poll_read(cx, &mut buf)) {
+            self.deferred = Some(e);
+            return Poll::Ready(Ok(()));
+        }
         let n = buf.filled().len();
         if n == 0 {
             self.read_done = true;
@@ -325,6 +345,7 @@ impl Direction {
 
     /// 没有缓冲时的读：读进栈上的小缓冲（见 [`SMALL`]）。没读满就直接写出去，写完了这个方向还是不占缓冲；
     /// 读满了（多半还有）或者写端要等，才分配缓冲，把还没写出去的搬进去，之后照常转发（读满的接着读）。
+    /// 读出错留到 [`deferred`](Self::deferred)；返回的错误是写出的错。
     fn poll_read_small<R, W>(
         &mut self,
         cx: &mut Context<'_>,
@@ -337,7 +358,10 @@ impl Direction {
     {
         let mut small = [MaybeUninit::uninit(); SMALL];
         let mut buf = ReadBuf::uninit(&mut small);
-        ready!(Pin::new(&mut *r).poll_read(cx, &mut buf))?;
+        if let Err(e) = ready!(Pin::new(&mut *r).poll_read(cx, &mut buf)) {
+            self.deferred = Some(e);
+            return Poll::Ready(Ok(()));
+        }
         let data = buf.filled();
         if data.is_empty() {
             self.read_done = true;
@@ -390,6 +414,10 @@ impl Direction {
     }
 
     /// 转发到读端 EOF、写端 flush 完。
+    ///
+    /// 读出错（比如客户端发完最后一段马上 RST）时，读到的写完、写端 flush 了才报错：写端可能还攒着没发
+    /// （ws 没封口的帧），报错以后写端被 drop，不 flush 的话最后一段就丢了。flush 要等就等，错误留着；
+    /// flush 自己出错不管，报读的错。
     fn poll_copy<R, W>(
         &mut self,
         cx: &mut Context<'_>,
@@ -403,6 +431,13 @@ impl Direction {
         loop {
             if self.pos == self.cap && !self.read_done {
                 if let Some(e) = self.deferred.take() {
+                    if self.need_flush {
+                        if Pin::new(&mut *w).poll_flush(cx).is_pending() {
+                            self.deferred = Some(e);
+                            return Poll::Pending;
+                        }
+                        self.need_flush = false;
+                    }
                     return Poll::Ready(Err(e));
                 }
                 self.pos = 0;
@@ -527,9 +562,29 @@ mod tests {
         client.write_all(b"x").await.unwrap();
         remote.read_exact(&mut [0u8; 1]).await.unwrap();
         let e = relay.await.unwrap().unwrap_err();
-        assert!(HalfClosedIdle::is(&e), "{e}");
+        let idle = HalfClosedIdle::of(&e).expect("半关闭空闲结束");
+        assert!(idle.to_a_done, "远端的数据和 EOF 都交给了客户端");
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
         assert_eq!(start.elapsed(), HALF_CLOSE_IDLE * 2);
+    }
+
+    /// 反过来：客户端发完关了写方向、在等回复，远端一直不说话。到点结束时说明发给客户端的方向没完成
+    /// （调用方据此让客户端知道连接是被切断的）。
+    #[tokio::test(start_paused = true)]
+    async fn half_closed_idle_while_client_waits() {
+        let (mut client, mut client_end) = tokio::io::duplex(64);
+        let (mut remote_end, mut remote) = tokio::io::duplex(64);
+        let relay = tokio::spawn(async move {
+            copy_bidirectional(&mut client_end, &mut remote_end, START).await
+        });
+        client.write_all(b"req").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        remote.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"req");
+        let e = relay.await.unwrap().unwrap_err();
+        let idle = HalfClosedIdle::of(&e).expect("半关闭空闲结束");
+        assert!(!idle.to_a_done, "客户端还在等回复");
     }
 
     /// 按顺序读满给的缓冲 `full` 次，之后一直返回 Pending（没数据可读）。
@@ -785,6 +840,178 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
         assert_eq!(writes.0, vec![FILL_MIN]);
+    }
+
+    /// 按顺序：`Some(段)` 交出这一段，`None` 这次要等（Pending）；都交完了读出错（连接被重置）。
+    /// 写都收下（丢掉）。
+    struct ThenReset(std::collections::VecDeque<Option<Vec<u8>>>);
+
+    impl AsyncRead for ThenReset {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.0.pop_front() {
+                Some(Some(chunk)) => {
+                    buf.put_slice(&chunk);
+                    Poll::Ready(Ok(()))
+                }
+                Some(None) => Poll::Pending,
+                None => Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
+            }
+        }
+    }
+
+    impl AsyncWrite for ThenReset {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 写进来的先攒着，flush 时才算发出去（像 ws 没封口的帧）。
+    #[derive(Default)]
+    struct Held {
+        held: Vec<u8>,
+        sent: Vec<u8>,
+    }
+
+    impl AsyncWrite for Held {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.held.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = &mut *self;
+            this.sent.append(&mut this.held);
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    /// 客户端发完最后一段马上 RST：读到的写出去、写端 flush 了才报读的错，攒在写端里的最后一段不丢。
+    /// 三条路：栈上小缓冲读到的直接写出后读错；读满了接着读（fill_more）时出错；有缓冲以后的下一次读出错。
+    #[tokio::test]
+    async fn read_error_flushes_what_was_written() {
+        for script in [
+            vec![Some(vec![1; 100])],
+            vec![Some(vec![2; SMALL]), Some(vec![3; 904])],
+            vec![Some(vec![4; SMALL]), None],
+        ] {
+            let read: Vec<u8> = script.iter().flatten().flatten().copied().collect();
+            let mut reader = ThenReset(script.into());
+            let mut held = Held::default();
+            let mut dir = Direction::new(START);
+            let e = std::future::poll_fn(|cx| dir.poll(cx, &mut reader, &mut held))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+            assert!(
+                held.sent == read,
+                "读到 {} 字节，发出去 {}",
+                read.len(),
+                held.sent.len()
+            );
+        }
+    }
+
+    /// 同上，远端是真的 ws（不满一帧的尾巴 flush 才封口发出），对面是独立实现的服务端：转发报错、ws 被 drop 以后，
+    /// 服务端照样收全客户端 RST 前发的数据。
+    #[tokio::test]
+    async fn read_error_does_not_lose_ws_tail() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        for script in [
+            vec![Some(vec![1; 100])],
+            vec![Some(vec![2; SMALL]), Some(vec![3; 904])],
+        ] {
+            let read: Vec<u8> = script.iter().flatten().flatten().copied().collect();
+            let (near, far) = tokio::io::duplex(1 << 20);
+            let server = tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(far).await.unwrap();
+                let mut got = Vec::new();
+                // 客户端不发 close 就断开：读到错误为止
+                while let Some(Ok(message)) = ws.next().await {
+                    if let Message::Binary(data) = message {
+                        got.extend_from_slice(&data);
+                    }
+                }
+                got
+            });
+            let request = crate::transport::ws::Request {
+                path: "/".into(),
+                host: "example.com".into(),
+                headers: Vec::new(),
+                early: None,
+            };
+            let mut ws = crate::transport::ws::connect(near, &request).await.unwrap();
+            let mut client = ThenReset(script.into());
+            let e = copy_bidirectional(&mut client, &mut ws, START)
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+            drop(ws);
+            let got = server.await.unwrap();
+            assert!(
+                got == read,
+                "读到 {} 字节，服务端收到 {}",
+                read.len(),
+                got.len()
+            );
+        }
+    }
+
+    /// 读出错时写端的 flush 要等：错误留着，flush 完了才报。
+    #[tokio::test]
+    async fn read_error_waits_for_flush() {
+        /// 第一次 flush 要等，之后照常。
+        #[derive(Default)]
+        struct SlowFlush(Held, bool);
+        impl AsyncWrite for SlowFlush {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                if !std::mem::replace(&mut self.1, true) {
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.poll_flush(cx)
+            }
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut reader = ThenReset([Some(b"last".to_vec())].into());
+        let mut writer = SlowFlush::default();
+        let mut dir = Direction::new(START);
+        assert!(dir.poll(&mut cx, &mut reader, &mut writer).is_pending());
+        assert!(writer.0.sent.is_empty());
+        let Poll::Ready(Err(e)) = dir.poll(&mut cx, &mut reader, &mut writer) else {
+            panic!("flush 完了要报读的错");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(writer.0.sent, b"last");
     }
 
     /// 两端一直有数据：两个方向轮流先 poll，都能推进（不会一个方向把协作式预算用光、另一个一直轮不到）。
