@@ -54,6 +54,7 @@ impl Prepared {
         } else {
             (None, Dialer::default())
         };
+        let dialer = dialer.listening(listens(&config.inbounds));
         let tunnel = crate::resource::prepare_local(
             &config,
             &dialer,
@@ -95,8 +96,8 @@ impl HostedPrepared {
         mode: Option<Mode>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Self> {
-        let tunnel =
-            crate::resource::prepare_local(&config, &Dialer::default(), selections, true, cancel)?;
+        let dialer = Dialer::default().listening(listens(&config.inbounds));
+        let tunnel = crate::resource::prepare_local(&config, &dialer, selections, true, cancel)?;
         // 入站开始接流量之前就是保存的模式
         if let Some(mode) = mode {
             tunnel.router().set_mode(mode);
@@ -229,6 +230,14 @@ impl Drop for Instance {
     fn drop(&mut self) {
         self.tunnel.close_runtimes();
     }
+}
+
+/// 监听端口的入站（socks、direct）在配置里写的地址：direct 出站不连它们，见 [`Dialer::own_listener`]。
+fn listens(inbounds: &[InboundConfig]) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
+    inbounds.iter().filter_map(|inbound| match inbound {
+        InboundConfig::Socks { listen, .. } | InboundConfig::Direct { listen, .. } => Some(*listen),
+        InboundConfig::Tun(_) => None,
+    })
 }
 
 /// 入站都监听好之后才开始健康检查和远程规则集的刷新：`build` 不起任务（预检也会 build）。

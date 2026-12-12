@@ -41,15 +41,46 @@ impl Direct {
     }
 
     /// `tag` 是这个出站自己的 tag，DNS 分流表用它判断"哪个出站在问"。
+    /// 不连这个实例自己入站监听的地址（会连回自己，见 [`Dialer::own_listener`]）。
     pub async fn connect(&self, tag: &str, dial: Dial<'_>, dns: &Dns) -> io::Result<TcpStream> {
         match dial.dst {
-            Address::Ip(addr) => self.dialer.tcp(*addr).await,
+            Address::Ip(addr) => {
+                self.not_own(*addr)?;
+                self.dialer.tcp(*addr).await
+            }
             Address::Domain(domain, port) => {
-                let (ips, late) = self.resolve(tag, dial, dns, domain).await?;
+                let (mut ips, late) = self.resolve(tag, dial, dns, domain).await?;
+                let port = *port;
+                self.drop_own(&mut ips, port);
+                // 晚到的那种也一样去掉
+                let late = late.map(|late| {
+                    let dialer = self.dialer.clone();
+                    Box::pin(async move {
+                        let mut ips = late.await;
+                        ips.retain(|ip| !dialer.own_listener(SocketAddr::new(*ip, port)));
+                        ips
+                    }) as Late
+                });
+                if ips.is_empty() && late.is_none() {
+                    return Err(loops_back(&format!("{domain}:{port} 解析到的地址")));
+                }
                 // 所有 IP 一起竞速，不只连命中规则的那个：规则判断的是这个域名该走哪个出站
-                self.dialer.tcp_any(&ips, late, *port).await
+                self.dialer.tcp_any(&ips, late, port).await
             }
         }
+    }
+
+    /// `to` 是这个实例自己入站监听的地址时报错，见 [`Dialer::own_listener`]。
+    fn not_own(&self, to: SocketAddr) -> io::Result<()> {
+        match self.dialer.own_listener(to) {
+            true => Err(loops_back(&to.to_string())),
+            false => Ok(()),
+        }
+    }
+
+    /// 去掉解析结果里这个实例自己入站监听的地址。
+    fn drop_own(&self, ips: &mut Vec<IpAddr>, port: u16) {
+        ips.retain(|ip| !self.dialer.own_listener(SocketAddr::new(*ip, port)));
     }
 
     /// 建一个 UDP 报文通道。一个通道可以发往很多目标，所以这里不解析，解析在 [`packet_targets`](Self::packet_targets)。
@@ -80,6 +111,7 @@ impl Direct {
     /// UDP flow 可以发往哪些地址。目标是域名时解析一次，按解析结果的顺序（IPv4 在前）。
     /// flow 只用第一个：UDP 没法像 TCP 那样试连，发出去也不知道对方收没收到。
     /// 只有本机明确发不出去时（比如没有 IPv4 网络）才换另一种协议的 IP，见 tunnel/udp/mapping.rs。
+    /// 和 TCP 一样不发往这个实例自己入站监听的地址：flow 建不起来，路由失败的原因里写着为什么。
     pub async fn packet_targets(
         &self,
         tag: &str,
@@ -87,7 +119,10 @@ impl Direct {
         dns: &Dns,
     ) -> io::Result<Vec<Address>> {
         match dial.dst {
-            Address::Ip(_) => Ok(vec![dial.dst.clone()]),
+            Address::Ip(addr) => {
+                self.not_own(*addr)?;
+                Ok(vec![dial.dst.clone()])
+            }
             Address::Domain(domain, port) => {
                 let (mut ips, late) = self.resolve(tag, dial, dns, domain).await?;
                 // 另一种协议的 IP 只在发不出去时才换（见 tunnel/udp/mapping.rs），但要先有它才能换：
@@ -98,6 +133,10 @@ impl Direct {
                     ips.extend(more);
                     // 和解析结果一样 IPv4 在前（补查的可能是 A）
                     ips.sort_by_key(|ip| ip.is_ipv6());
+                }
+                self.drop_own(&mut ips, *port);
+                if ips.is_empty() {
+                    return Err(loops_back(&format!("{domain}:{port} 解析到的地址")));
                 }
                 Ok(ips
                     .into_iter()
@@ -193,6 +232,16 @@ impl Direct {
         let (resolved, late) = dns.lookup(server, domain).await?;
         Ok((resolved.ips, late))
     }
+}
+
+/// 目标是这个实例自己入站监听的地址：直连过去就是连回自己（direct 入站的目标就是它自己的监听地址），不连。
+fn loops_back(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        format!(
+            "{what} 是内核自己入站的监听地址，直连会连回自己，不连（direct 入站的流量要靠规则劫持或者 override 改写目标）"
+        ),
+    )
 }
 
 /// 直连报文通道的发送端。两端共用一个 UDP socket：共用的通道不 connect，能发往任何地址，

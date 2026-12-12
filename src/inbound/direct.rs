@@ -11,7 +11,8 @@
 //!       action: { type: hijack-dns }
 //! ```
 //!
-//! 没有规则接住时，流量会按目标（也就是自己）直连出去，又连回这个端口，形成环路。
+//! 没有规则接住、最后交给直连时，目标就是它自己：direct 出站不连这样的地址（见 `Dialer::own_listener`），
+//! 连接失败，不会连回这个端口形成环路。一条路由规则都没有、final 又是直连的配置检查时就报错。
 
 use std::net::SocketAddr;
 use std::sync::Arc;

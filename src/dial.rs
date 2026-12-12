@@ -501,12 +501,15 @@ pub trait Protect: Send + Sync {
 #[derive(Clone, Default)]
 pub struct Dialer {
     protect: Option<Arc<dyn Protect>>,
+    /// 这个实例的入站监听的地址，见 [`own_listener`](Self::own_listener)。
+    listens: Arc<Vec<SocketAddr>>,
 }
 
 impl std::fmt::Debug for Dialer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Dialer")
             .field("protected", &self.protect.is_some())
+            .field("listens", &self.listens)
             .finish()
     }
 }
@@ -516,7 +519,35 @@ impl Dialer {
     pub fn new(protect: Arc<dyn Protect>) -> Self {
         Dialer {
             protect: Some(protect),
+            listens: Arc::default(),
         }
+    }
+
+    /// 记下这个实例的入站监听在哪些地址上（配置里写的；端口写 0 的事先不知道实际端口，不算）。
+    /// 要在建出站之前记下：出站拿着的是它的克隆。
+    pub fn listening(mut self, listens: impl IntoIterator<Item = SocketAddr>) -> Self {
+        self.listens = Arc::new(listens.into_iter().filter(|a| a.port() != 0).collect());
+        self
+    }
+
+    /// 连 `dst` 会不会连到这个实例自己的入站：端口相同，IP 相同；入站监听的是通配地址时，
+    /// IP 是本机的就算（环回、未指定、本机网卡上的地址）。IPv4 映射的 IPv6 地址按 IPv4 比。
+    ///
+    /// direct 出站不连这样的地址：direct 入站的目标就是它自己的监听地址，路由最后走直连时会连回自己，
+    /// 一圈一圈地占满连接、映射的名额（docs/design/mode.md 第 7 节）。
+    pub fn own_listener(&self, dst: SocketAddr) -> bool {
+        let ip = dst.ip().to_canonical();
+        let mut wildcard = false;
+        for listen in self.listens.iter().filter(|l| l.port() == dst.port()) {
+            let at = listen.ip().to_canonical();
+            if at == ip || ip.is_unspecified() {
+                return true;
+            }
+            // 监听 IPv6 的通配地址时 IPv4 也收（双栈），反过来不行
+            wildcard |= at.is_unspecified() && (at.is_ipv6() || ip.is_ipv4());
+        }
+        // 绑得上就是本机的地址。只在端口对上通配地址的监听时才试，平时不多花系统调用
+        wildcard && (ip.is_loopback() || std::net::UdpSocket::bind((ip, 0)).is_ok())
     }
 
     /// 发往 `dst` 的 socket 会被保护到哪块网卡，见 [`Protect::interface_for`]。
@@ -846,6 +877,67 @@ mod tests {
                 assert!(buf[..n] == data[..], "收到 {n} 字节");
             }
         }
+    }
+
+    /// 认得出连过去就是连回自己入站的地址：具体 IP 要相同（IPv4 映射的 IPv6 也算），
+    /// 通配地址的监听认本机的地址；端口不同、别人的地址、端口写 0 的监听都不算。
+    #[test]
+    fn own_listeners() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let dialer = Dialer::default().listening([
+            a("127.0.0.1:1053"),
+            a("0.0.0.0:2053"),
+            a("[::]:3053"),
+            a("0.0.0.0:0"),
+        ]);
+        assert!(dialer.own_listener(a("127.0.0.1:1053")));
+        assert!(
+            dialer.own_listener(a("[::ffff:127.0.0.1]:1053")),
+            "IPv4 映射的地址"
+        );
+        assert!(
+            dialer.own_listener(a("0.0.0.0:1053")),
+            "未指定的地址就是本机"
+        );
+        assert!(
+            !dialer.own_listener(a("127.0.0.2:1053")),
+            "监听的是具体的 IP"
+        );
+        assert!(!dialer.own_listener(a("127.0.0.1:1054")), "端口不同");
+        assert!(
+            dialer.own_listener(a("127.0.0.1:2053")),
+            "通配地址的监听，环回"
+        );
+        assert!(
+            !dialer.own_listener(a("[::1]:2053")),
+            "IPv4 的通配地址不收 IPv6"
+        );
+        assert!(!dialer.own_listener(a("192.0.2.1:2053")), "别人的地址");
+        assert!(dialer.own_listener(a("[::1]:3053")));
+        assert!(
+            dialer.own_listener(a("127.0.0.1:3053")),
+            "IPv6 的通配地址双栈，也收 IPv4"
+        );
+        assert!(
+            !dialer.own_listener(a("127.0.0.1:0")),
+            "端口写 0 的监听不知道实际端口"
+        );
+        // 本机网卡上的地址（有默认路由时才找得到）
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        if probe.connect("192.0.2.1:9").is_ok()
+            && let Ok(local) = probe.local_addr()
+            && !local.ip().is_unspecified()
+        {
+            assert!(
+                dialer.own_listener(SocketAddr::new(local.ip(), 2053)),
+                "{local}"
+            );
+            assert!(
+                !dialer.own_listener(SocketAddr::new(local.ip(), 1053)),
+                "{local}"
+            );
+        }
+        assert!(!Dialer::default().own_listener(a("127.0.0.1:1053")));
     }
 
     /// 拿多少还多少：不够时拿不到也不扣；分出去、并回来的额度各自还对数；空的额度也能拿。

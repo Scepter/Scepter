@@ -172,8 +172,8 @@ route:
   # TUN 收到的 ping（ICMP Echo）也走规则（docs/design/icmp.md）：交给 direct 真的 ping 出去，
   # 交给不能 ping 的代理节点回"主机不可达"；写了 port 的规则和 override、hijack-dns 动作对 ping 跳过
   rules:
-    # direct 入站没有规则接住时会按目标直连回自己，形成环路。交给代理的也一样：切到直连模式
-    # （或者全局选中了直连）就会连回自己，所以端口转发要用 override 改写到实际的服务地址
+    # direct 入站没有规则接住时目标就是它自己：交给直连会连回自己，内核拒绝这样的连接（docs/design/mode.md 第 7 节）。
+    # 交给代理的也一样：切到直连模式（或者全局选中了直连）就连不通，所以端口转发要用 override 改写到实际的服务地址
     - match: { inbound: dns-in }
       action: { type: hijack-dns }
     # 发往 53 端口的连接当作 DNS 查询，由 DNS 模块按分流表回答（purpose=client）。TCP 和 UDP 都算
