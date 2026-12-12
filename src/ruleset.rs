@@ -2,17 +2,20 @@
 //! 格式（写法同配置的 YAML，文件按子集逐行读）、语义、索引见 docs/design/rule-set.md。
 //!
 //! 加载时整份解析、检查、建好索引，之后只读；路由和 DNS 的所有引用共用一份（`Arc`）。
-//! 写错就整份报错（文件说第几行，`inline` 说哪个字段的第几项）。
+//! 写错就整份报错（文件说第几行，`inline` 说哪个字段的第几项）。写法没错、但永远不会命中的条目
+//! （`domain` 写成了 URL、`host:port`、IP，`ip-cidr` 整个是 IPv4 映射地址）只有文件里的跳过、计数，
+//! `inline` 里的照样报错：见 [`Builder::unmatchable`]。
 //! 匹配时只有正则会分配（搜索缓存，同 [`crate::domain`]）。
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use regex::bytes::RegexSet;
 
 use crate::config::{RuleSetConfig, RuleSetEntries};
@@ -40,6 +43,8 @@ const LINE_LIMIT: usize = 4096;
 const KEYWORD_LIMIT: usize = 4096;
 /// 所有名单的关键字合计字节数。
 const KEYWORD_BYTES_LIMIT: usize = 256 * 1024;
+/// 文件里跳过的条目是哪几种（[`Builder::unmatchable`]），日志、报错里说明用。
+const UNMATCHABLE: &str = "domain 写成了 URL、host:port 或 IP，ip-cidr 整个落在 ::ffff:0:0/96 里";
 
 /// 一次加载里所有名单共用的上限计数。
 #[derive(Default)]
@@ -175,11 +180,19 @@ fn load_one(
     };
     let (names, keywords, wildcards, regexes) = set.domains.counts();
     tracing::debug!(
-        "规则集 {}: 域名 {names}，关键字 {keywords}，通配 {wildcards}，正则 {regexes}，IPv4 区间 {}，IPv6 区间 {}",
+        "规则集 {}: 域名 {names}，关键字 {keywords}，通配 {wildcards}，正则 {regexes}，IPv4 区间 {}，IPv6 区间 {}，跳过 {}",
         c.tag,
         set.v4.len(),
         set.v6.len(),
+        set.skipped,
     );
+    if set.skipped > 0 {
+        tracing::warn!(
+            "规则集 {}：跳过 {} 个永远不会命中的条目（{UNMATCHABLE}）",
+            c.tag,
+            set.skipped,
+        );
+    }
     Ok(set)
 }
 
@@ -254,6 +267,8 @@ pub struct RuleSet {
     v6: Vec<(u128, u128)>,
     /// 准备阶段临时构建里还没下载的远程名单：永远不匹配（docs/design/rule-set.md 7.4）。
     pending: bool,
+    /// 加载时跳过的永远不会命中的条目数（[`Builder::unmatchable`]），记日志用。
+    skipped: usize,
 }
 
 impl RuleSet {
@@ -265,17 +280,18 @@ impl RuleSet {
             v4: Vec::new(),
             v6: Vec::new(),
             pending: true,
+            skipped: 0,
         }
     }
 
-    /// 只检查格式（下载下来的原文），单独计上限：报的错和加载时一样，但不建索引。
+    /// 只检查格式（下载下来的原文），单独计上限：报的错、跳过的条目和加载时一样，但不建索引。返回跳过了几个条目。
     /// 检查完就丢掉的索引不值得建：大名单的有几 MiB，运行中刷新时会叠在正在用的那份和正文上。
-    pub(crate) fn check(text: &str) -> anyhow::Result<()> {
+    pub(crate) fn check(text: &str) -> anyhow::Result<usize> {
         let mut budget = Budget::default();
         charge_source(text, &mut budget)?;
         let mut builder = Builder {
             check_only: true,
-            ..Default::default()
+            ..Builder::file()
         };
         read(text, &mut builder, &mut budget)?;
         builder.check()
@@ -283,7 +299,7 @@ impl RuleSet {
 
     /// 解析一个文件的原文。出错时说明是第几行。
     fn parse(tag: &str, text: &str, budget: &mut Budget) -> anyhow::Result<Self> {
-        let mut builder = Builder::default();
+        let mut builder = Builder::file();
         read(text, &mut builder, budget)?;
         builder.finish(tag)
     }
@@ -430,14 +446,26 @@ struct Builder {
     /// 只检查（[`RuleSet::check`]）：每个值照样检查、计上限，但名字、网段、关键字、通配都不留，
     /// 只留合成一组时还要检查的正则（个数有上限）。
     check_only: bool,
+    /// 永远不会命中的条目跳过而不报错（[`unmatchable`](Self::unmatchable)）：读文件时是（[`file`](Self::file)），`inline` 不是。
+    skip_unmatchable: bool,
     domains: DomainSetBuilder,
     regexes: Vec<String>,
     v4: Vec<(u32, u32)>,
     v6: Vec<(u128, u128)>,
+    /// 收下的条目数（跳过的不算）。
     entries: usize,
+    skipped: usize,
 }
 
 impl Builder {
+    /// 读文件（`path`、`url` 的原文）用的：永远不会命中的条目跳过。
+    fn file() -> Self {
+        Builder {
+            skip_unmatchable: true,
+            ..Default::default()
+        }
+    }
+
     /// 一个值：先计上限，再按字段检查（同手写规则的 `match`）。
     fn value(&mut self, field: Field, value: &str, budget: &mut Budget) -> anyhow::Result<()> {
         Budget::charge(&mut budget.entries, ENTRY_LIMIT, 1, "条目数")?;
@@ -446,6 +474,9 @@ impl Builder {
         match field {
             Field::Domain => {
                 let pattern = DomainPattern::parse(value)?;
+                if let Some(why) = pattern.unmatchable() {
+                    return self.unmatchable(why);
+                }
                 if keep {
                     self.domains.pattern(pattern)?;
                 }
@@ -476,17 +507,35 @@ impl Builder {
                 domain::check_regex(value)?;
                 self.regexes.push(value.to_string());
             }
-            Field::Cidr => match cidr(value)? {
-                IpNet::V4(net) if keep => self
-                    .v4
-                    .push((u32::from(net.network()), u32::from(net.broadcast()))),
-                IpNet::V6(net) if keep => self
-                    .v6
-                    .push((u128::from(net.network()), u128::from(net.broadcast()))),
-                _ => {}
-            },
+            Field::Cidr => {
+                let net = cidr(value)?;
+                if let Some(why) = Mapped::of(&net) {
+                    return self.unmatchable(why);
+                }
+                match net {
+                    IpNet::V4(net) if keep => self
+                        .v4
+                        .push((u32::from(net.network()), u32::from(net.broadcast()))),
+                    IpNet::V6(net) if keep => self
+                        .v6
+                        .push((u128::from(net.network()), u128::from(net.broadcast()))),
+                    _ => {}
+                }
+            }
         }
         self.entries += 1;
+        Ok(())
+    }
+
+    /// 写法没错、但永远不会命中的条目（`why` 说明为什么）。文件里的跳过、计数：名单多半是第三方的数据
+    /// （转换出来的、下载的），内核管不了它干不干净，这些条目本来就比不上，跳过后命中的结果不变，名单照样能用
+    /// （包括升级前就缓存下来的），网段还省掉为它多查的 AAAA。`inline` 是配置的一部分，用户自己写的：报错，
+    /// 和 `match` 里的一样（写错了要明确报出来）。
+    fn unmatchable(&mut self, why: impl fmt::Display) -> anyhow::Result<()> {
+        if !self.skip_unmatchable {
+            bail!("{why}");
+        }
+        self.skipped += 1;
         Ok(())
     }
 
@@ -500,17 +549,25 @@ impl Builder {
             v4: self.v4,
             v6: self.v6,
             pending: false,
+            skipped: self.skipped,
         })
     }
 
-    /// 只检查时的收尾：报的错和 [`finish`](Self::finish) 一样。不建的那几样在上限之内建不出错
+    /// 只检查时的收尾：报的错和 [`finish`](Self::finish) 一样，返回跳过的条目数。不建的那几样在上限之内建不出错
     /// （名字索引只是排序、去重；关键字自动机在 [`KEYWORD_BYTES_LIMIT`] 之内远到不了它的状态数上限）。
-    fn check(mut self) -> anyhow::Result<()> {
-        self.regex_set().map(drop)
+    fn check(mut self) -> anyhow::Result<usize> {
+        self.regex_set()?;
+        Ok(self.skipped)
     }
 
-    /// 收尾的公共部分：空名单报错；正则去重后合成一组（超出编译上限报错）。
+    /// 收尾的公共部分：空名单报错（条目全都跳过了也算空：一条能用的都没有）；正则去重后合成一组（超出编译上限报错）。
     fn regex_set(&mut self) -> anyhow::Result<Option<RegexSet>> {
+        if self.entries == 0 && self.skipped > 0 {
+            bail!(
+                "一个能用的条目都没有：{} 个都永远不会命中，跳过了（{UNMATCHABLE}）",
+                self.skipped
+            );
+        }
         if self.entries == 0 {
             bail!("一个条目都没有");
         }
@@ -526,7 +583,7 @@ impl Builder {
 }
 
 /// `地址/前缀长度`，写法要严格：地址用标准库解析（IPv4 不能有前导 0，IPv6 的 `::` 至少省略一段），
-/// 前缀长度是不带前导 0 的十进制。主机位按掩码规整。不能整个是 IPv4 映射地址（[`check_net`]）。
+/// 前缀长度是不带前导 0 的十进制。主机位按掩码规整。整个是 IPv4 映射地址的（[`Mapped`]）由调用方处理。
 fn cidr(value: &str) -> anyhow::Result<IpNet> {
     let Some((addr, prefix)) = value.split_once('/') else {
         bail!("要写成 网段/前缀长度（单个地址写 /32、/128）");
@@ -540,26 +597,44 @@ fn cidr(value: &str) -> anyhow::Result<IpNet> {
     let Some(len) = len else {
         bail!("前缀长度要是 0–{max}（不能有前导 0）");
     };
-    let net = IpNet::new(addr, len).expect("前缀长度检查过").trunc();
-    check_net(&net)?;
-    Ok(net)
+    Ok(IpNet::new(addr, len).expect("前缀长度检查过").trunc())
 }
 
-/// 网段不能整个落在 IPv4 映射的 IPv6 地址（`::ffff:0:0/96`）里。连接目标的 IP 一构造就换成了 IPv4
-/// （`Address::from_ip`），DNS 也不要 AAAA 里的映射地址，这样的网段永远不会命中，还让规则为了它
-/// 给每个新域名多查一次 AAAA。写错就报错（不悄悄当成 IPv4：`::ffff:0:0/96` 换过去就是所有 IPv4 地址），
-/// 提示对应的 IPv4 网段。只是一部分落在里面的（比如 `::/0`）照常用。路由规则的 `ip-cidr` 也用它检查。
-pub(crate) fn check_net(net: &IpNet) -> anyhow::Result<()> {
-    if let IpNet::V6(v6) = net
-        && v6.prefix_len() >= 96
-        && let Some(v4) = v6.network().to_ipv4_mapped()
-    {
-        let v4 = ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96).expect("不超过 32");
-        bail!(
-            "这是 IPv4 映射的 IPv6 网段，永远不会命中（连接和解析结果里的这种地址都已经换成 IPv4）：要匹配 IPv4 就写成 {v4}"
-        );
+/// 整个落在 IPv4 映射的 IPv6 地址（`::ffff:0:0/96`）里的网段，永远不会命中：连接目标的 IP 一构造就换成了 IPv4
+/// （`Address::from_ip`），DNS 也不要 AAAA 里的映射地址；还让规则为了它给每个新域名多查一次 AAAA。
+/// 只是一部分落在里面的（比如 `::/0`）照常用。里面是对应的 IPv4 网段，显示出来是报错时的说明。
+struct Mapped(Ipv4Net);
+
+impl Mapped {
+    fn of(net: &IpNet) -> Option<Self> {
+        match net {
+            IpNet::V6(v6) if v6.prefix_len() >= 96 => {
+                let v4 = v6.network().to_ipv4_mapped()?;
+                let len = v6.prefix_len() - 96;
+                Some(Mapped(Ipv4Net::new(v4, len).expect("不超过 32")))
+            }
+            _ => None,
+        }
     }
-    Ok(())
+}
+
+impl fmt::Display for Mapped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "这是 IPv4 映射的 IPv6 网段，永远不会命中（连接和解析结果里的这种地址都已经换成 IPv4）：要匹配 IPv4 就写成 {}",
+            self.0
+        )
+    }
+}
+
+/// 配置里手写的网段（路由规则的 `match.ip-cidr`）：整个是 IPv4 映射地址的报错，提示对应的 IPv4 网段。
+/// 不悄悄当成 IPv4：`::ffff:0:0/96` 换过去就是所有 IPv4 地址。
+pub(crate) fn check_net(net: &IpNet) -> anyhow::Result<()> {
+    match Mapped::of(net) {
+        Some(mapped) => bail!("{mapped}"),
+        None => Ok(()),
+    }
 }
 
 /// 文件读到哪了。
@@ -1139,21 +1214,158 @@ mod tests {
             let e = error(&doc(&[&format!("ip-cidr {bad}")]));
             assert!(e.contains("第 4 行") && e.contains("ip-cidr"), "{bad}: {e}");
         }
-        // IPv4 映射的 IPv6 网段永远不会命中：报错，提示 IPv4 的写法；只是一部分落在里面的照常用
+        // IPv4 映射的 IPv6 网段永远不会命中：inline 里报错，提示 IPv4 的写法；文件里跳过（unmatchable_entries）。
+        // 只是一部分落在里面的照常用
         for (mapped, v4) in [
             ("::ffff:1.2.3.0/120", "1.2.3.0/24"),
             ("::ffff:0:0/96", "0.0.0.0/0"),
             ("::ffff:10.0.0.1/128", "10.0.0.1/32"),
         ] {
-            let e = error(&doc(&[&format!("ip-cidr {mapped}")]));
+            let inline = entries(&format!("{{ ip-cidr: '{mapped}' }}"));
+            let e = RuleSet::from_entries("t", &inline, &mut Budget::default())
+                .err()
+                .expect("应该报错");
+            let e = format!("{e:#}");
             assert!(
-                e.contains("第 4 行") && e.contains("IPv4 映射") && e.contains(v4),
+                e.contains("ip-cidr 第 1 项") && e.contains("IPv4 映射") && e.contains(v4),
                 "{e}"
             );
+            let s = set(&[&format!("ip-cidr {mapped}"), "ip-cidr 10.0.0.0/8"]);
+            assert_eq!((s.skipped, s.families()), (1, (true, false)), "{mapped}");
         }
         assert_eq!(set(&["ip-cidr ::/0"]).families(), (false, true));
         assert_eq!(set(&["ip-cidr ::ffff:0:0/95"]).families(), (false, true));
         assert!(set(&["ip-cidr 0.0.0.0/0"]).contains_ip("1.1.1.1".parse().unwrap()));
+    }
+
+    /// 写法没错、但永远不会命中的条目：文件里的跳过、计数，命中的结果和没写它们一样，映射的网段也不让名单多查 AAAA；
+    /// `inline` 是配置的一部分，照样报错。本来就算写错的（`*`、空标签……）在文件里也照样整份报错。
+    #[test]
+    fn unmatchable_entries() {
+        let junk = [
+            "domain example.com:443",
+            "domain https://a.test/x",
+            "domain +.a.test/",
+            "domain user@a.test",
+            "domain [::1]",
+            "domain 1.1.1.1",
+            "domain +.10.0.0.1.",
+            "ip-cidr ::ffff:1.2.3.0/120",
+            "ip-cidr ::ffff:0:0/96",
+        ];
+        let good = ["domain b.test", "domain +.c.test", "ip-cidr 192.0.2.0/24"];
+        let all: Vec<&str> = good.iter().chain(&junk).copied().collect();
+        let s = set(&all);
+        let clean = set(&good);
+        assert_eq!(s.skipped, junk.len());
+        assert_eq!(
+            s.families(),
+            (true, false),
+            "映射的网段跳过了：只有 IPv4，不为它查 AAAA"
+        );
+        for name in [
+            "b.test",
+            "x.c.test",
+            "a.test",
+            "example.com",
+            "1.1.1.1",
+            "10.0.0.1",
+            "d.test",
+        ] {
+            assert_eq!(s.matches_domain(name), clean.matches_domain(name), "{name}");
+        }
+        for ip in ["192.0.2.7", "1.2.3.4", "::ffff:1.2.3.4", "8.8.8.8"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(s.contains_ip(ip), clean.contains_ip(ip), "{ip}");
+        }
+        // 下载下来只检查时，跳过的一样多
+        assert_eq!(RuleSet::check(&doc(&all)).unwrap(), junk.len());
+
+        // inline 里的报错：哪个字段的第几项、为什么
+        let err = |yaml: &str| {
+            let e = RuleSet::from_entries("t", &entries(yaml), &mut Budget::default());
+            format!("{:#}", e.err().expect("应该报错"))
+        };
+        let e = err("{ domain: [b.test, 'example.com:443'] }");
+        assert!(
+            e.starts_with("domain 第 2 项 \"example.com:443\": 不能有 ':'"),
+            "{e}"
+        );
+        assert!(err("{ domain: '+.10.0.0.1' }").contains("IP 地址"));
+        let e = err("{ ip-cidr: ['10.0.0.0/8', '::ffff:1.2.3.0/120'] }");
+        assert!(
+            e.contains("ip-cidr 第 2 项") && e.contains("1.2.3.0/24"),
+            "{e}"
+        );
+
+        // 本来就算写错的照样整份报错，带着行号；同时有两种毛病的也是
+        for bad in [
+            "domain *.a.test",
+            "domain ?.a.test:443",
+            "domain a..b.test",
+            "domain a..b:443",
+            "domain +.",
+        ] {
+            let e = error(&doc(&["domain ok.test", bad]));
+            assert!(e.contains("第 5 行"), "{bad}: {e}");
+        }
+        // 只有 domain 写成 URL 才跳过：别的字段里的照样是写错
+        assert!(error(&doc(&["domain-wildcard a.test:443"])).contains("第 4 行"));
+
+        // 全都跳过了：一个能用的都没有，和空名单一样整份报错
+        let e = error(&doc(&junk));
+        assert!(
+            e.contains("一个能用的条目都没有") && e.contains(&format!("{} 个", junk.len())),
+            "{e}"
+        );
+    }
+
+    /// 加载结果里带着跳过的条目数：有跳过的打一条告警。
+    #[test]
+    fn skipped_entries_are_reported() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        use crate::logs::LogLevel;
+
+        let dir = std::env::temp_dir().join(format!("scepter-skipped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = doc(&[
+            "domain a.test",
+            "domain a.test:443",
+            "ip-cidr ::ffff:0:0/96",
+        ]);
+        std::fs::write(dir.join("a.yaml"), text).unwrap();
+        let config = RuleSetConfig {
+            tag: "a".into(),
+            inline: None,
+            path: Some("a.yaml".into()),
+            url: None,
+            interval: None,
+            detour: None,
+        };
+        let sources = Sources {
+            resource_dir: Some(&dir),
+            ..Default::default()
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hook = {
+            let seen = seen.clone();
+            move |level, line: &str| seen.lock().unwrap().push((level, line.to_string()))
+        };
+        let subscriber = tracing_subscriber::registry().with(crate::logs::layer(None, hook));
+        let set = tracing::subscriber::with_default(subscriber, || {
+            load_one(&config, sources, &mut Budget::default())
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(set.skipped, 2);
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|(level, line)| *level == LogLevel::Warn
+                && line.starts_with("规则集 a：跳过 2 个永远不会命中的条目")),
+            "{seen:?}"
+        );
     }
 
     /// YAML 里有别的意思的写法要加引号；不支持的写法报错。行号对。
@@ -1261,7 +1473,8 @@ mod tests {
         assert!(error(&comment).contains("第 4 行"));
     }
 
-    /// 只检查（下载下来的原文，不建索引）和整份解析的结果一样：写对的都通过，写错的报一样的错。
+    /// 只检查（下载下来的原文，不建索引）和整份解析的结果一样：写对的都通过，写错的报一样的错，
+    /// 永远不会命中的跳过一样多。
     #[test]
     fn check_reports_like_parse() {
         let numbered = |field: &str, n: usize| -> String {
@@ -1297,6 +1510,15 @@ mod tests {
             )]),
             doc(&["ip-cidr 1.2.3.4/33"]),
             doc(&["ip-cidr 010.0.0.0/8"]),
+            doc(&[
+                "domain a.test",
+                "domain example.com:443",
+                "domain +.1.2.3.4",
+                "ip-cidr ::ffff:10.0.0.0/104",
+                "ip-cidr 10.0.0.0/8",
+            ]),
+            doc(&["domain 1.1.1.1", "ip-cidr ::ffff:0:0/96"]),
+            doc(&["domain a..b:443"]),
             format!("{HEAD}  domain:\n  ip-cidr: 10.0.0.0/8"),
             format!("{HEAD}  domain: {}", "a".repeat(LINE_LIMIT)),
             format!("{HEAD}  domain: [a.test, b.test"),
@@ -1309,7 +1531,7 @@ mod tests {
         ];
         texts.push(numbered("domain", 3000));
         for text in &texts {
-            let parsed = parse_text("t", text, &mut Budget::default()).map(drop);
+            let parsed = parse_text("t", text, &mut Budget::default()).map(|s| s.skipped);
             let checked = RuleSet::check(text);
             assert_eq!(
                 checked.map_err(|e| format!("{e:#}")),
