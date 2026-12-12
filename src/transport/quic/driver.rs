@@ -1140,7 +1140,7 @@ impl Driver {
             let left = limits.prefetch.saturating_sub(used);
             // 读的一方在等：合计的额度用完了也保底搬一小块，别的流的预读不会让它饿死
             room.min(if waiting {
-                left.max(stream::WAITING_GRANT)
+                left.max(limits.grant())
             } else {
                 left
             })

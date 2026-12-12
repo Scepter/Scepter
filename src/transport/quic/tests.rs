@@ -360,7 +360,7 @@ async fn prefetch_cap_holds_with_probe_reads() {
             }
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let bound = limits.prefetch + STREAMS * stream::WAITING_GRANT;
+        let bound = limits.prefetch + STREAMS * limits.grant();
         assert!(
             conn.prefetched() <= bound,
             "预读了 {}，上限 {bound}",
