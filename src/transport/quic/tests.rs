@@ -309,7 +309,7 @@ async fn unread_stream_bounded_others_progress() {
         assert!(got == pattern(size, 4), "读的流数据不对");
         // 不读的流各自不超过每条流的上限；合计不超过合计的上限加上读的那条
         for s in &idle {
-            let queued = stream_rx_len(s);
+            let queued = stream_rx_cost(s);
             assert!(queued <= limits.recv, "不读的流预读了 {queued}");
         }
         assert!(
@@ -372,8 +372,108 @@ async fn prefetch_cap_holds_with_probe_reads() {
         .expect("超时");
 }
 
-fn stream_rx_len(stream: &Stream) -> usize {
-    stream::test_shared(stream).rx_len()
+/// 不读的流的接收队列实际占多少内存：每块背后的缓冲（看不出来的按整块收包缓冲算）加上它在队列里的位置。
+fn queued_memory(stream: &Stream) -> (usize, usize, usize) {
+    let chunks = stream::test_shared(stream).take_rx_buffers();
+    let bytes = chunks.iter().map(|(len, _)| len).sum();
+    let memory = chunks
+        .iter()
+        .map(|(_, cap)| cap.unwrap_or(super::socket::RECV_BUFFER) + size_of::<Bytes>())
+        .sum();
+    (chunks.len(), bytes, memory)
+}
+
+/// 对方一个字节一个包地发、应用不读：接收队列实际占的内存不超过每条流的上限的两倍。
+/// 以前每块只记字节数（每块 1 字节），每块却拿着整块收包缓冲：16 KiB 的上限能钉住 24 MiB。
+#[tokio::test]
+async fn trickled_bytes_stay_within_budget() {
+    let server = server(quinn::TransportConfig::default());
+    let limits = Limits {
+        recv: 4096,
+        send: 8192,
+        prefetch: 16384,
+    };
+    let accept = async {
+        let conn = server.accept().await;
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut first = [0u8; 1];
+        recv.read_exact(&mut first).await.unwrap();
+        for i in 0..2 * limits.recv {
+            send.write_all(&[i as u8]).await.unwrap();
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+        }
+        // 等都到了客户端
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (conn, send)
+    };
+    let run = async {
+        let (conn, _task, _) = connected(&server, limits, TransportConfig::default()).await;
+        let stream = conn.open_bi(Bytes::from_static(b"x"), false).await.unwrap();
+        (conn, stream)
+    };
+    let (_s, (_c, stream)) = tokio::time::timeout(WAIT * 3, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+    let (chunks, bytes, memory) = queued_memory(&stream);
+    assert!(bytes > 0);
+    assert!(
+        memory <= 2 * limits.recv,
+        "{chunks} 块、{bytes} 字节，实际占了约 {memory} 字节"
+    );
+}
+
+/// 不读的流的数据和别的流的数据挤在同一个包里到（对方的流一起发）：读的那条读走了自己的，
+/// 不读的那条每块只有一个字节，也不能拿着整个包的缓冲。
+#[tokio::test]
+async fn short_chunks_do_not_pin_packets() {
+    let server = server(quinn::TransportConfig::default());
+    let limits = Limits {
+        recv: 4096,
+        send: 8192,
+        prefetch: 1 << 20,
+    };
+    let accept = async {
+        let conn = server.accept().await;
+        let mut streams = Vec::new();
+        for _ in 0..2 {
+            let (send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut which = [0u8; 1];
+            recv.read_exact(&mut which).await.unwrap();
+            streams.push((which[0], send));
+        }
+        streams.sort_by_key(|(which, _)| *which);
+        let [(_, mut idle), (_, mut busy)] = <[_; 2]>::try_from(streams).ok().unwrap();
+        for i in 0..2 * limits.recv {
+            idle.write_all(&[i as u8]).await.unwrap();
+            busy.write_all(&[0; 1300]).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        busy.finish().unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (conn, idle, busy)
+    };
+    let run = async {
+        let (conn, _task, _) = connected(&server, limits, TransportConfig::default()).await;
+        let idle = conn.open_bi(Bytes::from_static(&[0]), false).await.unwrap();
+        let mut busy = conn.open_bi(Bytes::from_static(&[1]), false).await.unwrap();
+        let got = read_all(&mut busy).await.unwrap();
+        assert_eq!(got.len(), 2 * limits.recv * 1300);
+        (conn, idle)
+    };
+    let (_s, (_c, idle)) = tokio::time::timeout(WAIT * 3, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+    let (chunks, bytes, memory) = queued_memory(&idle);
+    assert!(bytes > 0);
+    assert!(
+        memory <= 2 * limits.recv,
+        "{chunks} 块、{bytes} 字节，实际占了约 {memory} 字节"
+    );
+}
+
+fn stream_rx_cost(stream: &Stream) -> usize {
+    stream::test_shared(stream).rx_cost()
 }
 
 /// 流名额用完时开流要等；等的时候取消了就不会开；名额还回来以后等着的能开。
@@ -1110,9 +1210,9 @@ fn reader_never_misses_a_push() {
                 let mut chunks = Vec::new();
                 for i in 0..N {
                     chunks.push(Bytes::from(vec![(i % 251) as u8]));
-                    conn.prefetch_add(1);
+                    conn.prefetch_add(1 + stream::CHUNK_COST);
                     let end = (i == N - 1).then_some(RecvEnd::Fin);
-                    shared.rx_push(&mut chunks, 1, false, end, &mut wakers);
+                    shared.rx_push(&mut chunks, 1 + stream::CHUNK_COST, false, end, &mut wakers);
                     for w in wakers.drain(..) {
                         w.wake();
                     }
@@ -1247,10 +1347,11 @@ fn reader_registering_during_limited_move() {
     let conn = Connection::detached(limits);
     let (shared, mut stream) = detached_stream(&conn, 0);
     let mut wakers = Vec::new();
-    conn.prefetch_add(100);
+    let cost = 100 + stream::CHUNK_COST;
+    conn.prefetch_add(cost);
     shared.rx_push(
         &mut vec![Bytes::from(vec![1; 100])],
-        100,
+        cost,
         false,
         None,
         &mut wakers,
@@ -1330,14 +1431,18 @@ fn limited_moves_never_strand_the_reader() {
                     // 在 quinn-proto 里取数据的时间：拉长"决定搬多少"和"记下结果"之间的窗口
                     std::thread::yield_now();
                     let allowed = if waiting || random(2) == 0 { room } else { 0 };
-                    let n = allowed.min(arrived - moved);
+                    let n = allowed
+                        .saturating_sub(stream::CHUNK_COST)
+                        .min(arrived - moved);
+                    let mut cost = 0;
                     if n > 0 {
-                        conn.prefetch_add(n);
+                        cost = n + stream::CHUNK_COST;
+                        conn.prefetch_add(cost);
                         chunks.push(Bytes::copy_from_slice(&data[moved..moved + n]));
                         moved += n;
                     }
                     let end = (moved == TOTAL).then_some(RecvEnd::Fin);
-                    shared.rx_push(&mut chunks, n, arrived > moved, end, &mut wakers);
+                    shared.rx_push(&mut chunks, cost, arrived > moved, end, &mut wakers);
                     for w in wakers.drain(..) {
                         w.wake();
                     }

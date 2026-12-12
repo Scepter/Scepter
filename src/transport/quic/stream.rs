@@ -2,7 +2,7 @@
 //!
 //! 每条流两个方向各一个有界队列，元素是 `Bytes` 块：
 //! - 发送：应用写进来（在锁外复制一份），驱动取出交给 quinn-proto（`write_chunks`，不再复制）；
-//! - 接收：驱动从 quinn-proto 取出（不复制）放进来，应用读走（在锁外复制）。
+//! - 接收：驱动从 quinn-proto 取出放进来（长的块不复制；短的复制一份，不拿着整块收包缓冲），应用读走（在锁外复制）。
 //!
 //! 队列、两个方向的终止状态和 waker 都在这条流自己的锁里，没有整条连接共享的锁：
 //! 检查队列和登记 waker 在同一个临界区里，放进数据和取走 waker 也在同一个临界区里，
@@ -21,7 +21,8 @@
 //! 每条流最多 [`Limits::recv`]，所有流合计最多 [`Limits::prefetch`]。合计的额度用完时，读的一方在等（队列空了）的流
 //! 每次也搬 [`WAITING_GRANT`]：别的流不读、下游慢，都不会让它饿死。保底只有一小块，不是整条流的上限：
 //! 转发读完一块会再试着读一次（登记了等待）再去写下游，下游慢时它很久不再读，看起来却一直在等。
-//! 所以合计最多是 `prefetch` 加上每条在等的流一块保底。
+//! 所以合计最多是 `prefetch` 加上每条在等的流一块保底。额度按实际占的内存记：每块的字节数加上 [`CHUNK_COST`]，
+//! 对方一个字节一个包地发时，队列也不会攒下成千上万块。
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -39,7 +40,7 @@ use super::driver::Connection;
 /// 流的预读和发送缓冲的上限（字节）。
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// 每条流的接收队列（预读）最多多少。
+    /// 每条流的接收队列（预读）最多占多少（每块另算 [`CHUNK_COST`]）。
     pub recv: usize,
     /// 每条流的发送队列最多多少：一次写进来的整块（转发的一次读）放得下两块，驱动交给 quinn-proto 的同时
     /// 应用可以接着写下一块。
@@ -50,6 +51,11 @@ pub struct Limits {
 
 /// 合计的预读额度用完时，读的一方在等的流每次保底搬多少。
 pub const WAITING_GRANT: usize = 4 * 1024;
+
+/// 接收队列里每一块除了字节数另外记多少额度：它在队列里的位置（`Bytes` 本身）和分配的零头。
+/// 短的块是复制出来的（不拿着整块收包缓冲，见 socket 模块的 `COPY_BELOW`），长的块拿着的缓冲不超过它的两倍，
+/// 所以队列实际占的内存不超过记下的额度的两倍。
+pub const CHUNK_COST: usize = 64;
 
 impl Limits {
     /// 按连接的接收窗口定：每条流的接收队列取窗口的 1/256（16–256 KiB），发送队列是它的两倍，合计的预读取 1/8。
@@ -152,7 +158,8 @@ struct State {
 
     // ---- 接收 ----
     rx: VecDeque<Bytes>,
-    rx_len: usize,
+    /// 接收队列占的额度：每块的字节数加 [`CHUNK_COST`]。
+    rx_cost: usize,
     /// 队列里的数据之后是 FIN 还是错误。
     end: Option<RecvEnd>,
     /// quinn-proto 里可能还有这条流收到的数据没搬过来：预读额度用完了，或者驱动正在搬（见 `Shared::rx_begin`）。
@@ -186,7 +193,7 @@ impl Shared {
                 tx_error: None,
                 write_waker: None,
                 rx: VecDeque::new(),
-                rx_len: 0,
+                rx_cost: 0,
                 end: (!recv).then_some(RecvEnd::Fin),
                 limited: false,
                 stop: None,
@@ -268,16 +275,17 @@ impl Shared {
             return None;
         }
         st.limited = true;
-        let waiting = st.rx_len == 0 && st.read_waker.is_some();
-        Some((limit.saturating_sub(st.rx_len), waiting))
+        let waiting = st.rx_cost == 0 && st.read_waker.is_some();
+        Some((limit.saturating_sub(st.rx_cost), waiting))
     }
 
-    /// 驱动搬来了数据（`len` 字节，可以没有）：`limited` 是 quinn-proto 里还有没搬完的，`end` 是数据之后流结束了。
-    /// 已经停止接收的话数据直接丢掉，返回丢了多少字节（预读额度要还回去）。
+    /// 驱动搬来了数据（几块，合起来占 `cost` 的额度，见 [`CHUNK_COST`]；可以没有）：
+    /// `limited` 是 quinn-proto 里还有没搬完的，`end` 是数据之后流结束了。
+    /// 已经停止接收的话数据直接丢掉，返回丢掉的占了多少额度（要还回去）。
     pub(super) fn rx_push(
         &self,
         chunks: &mut Vec<Bytes>,
-        len: usize,
+        cost: usize,
         limited: bool,
         end: Option<RecvEnd>,
         wakers: &mut Vec<Waker>,
@@ -286,17 +294,17 @@ impl Shared {
         if st.stopped || st.stop.is_some() {
             st.limited = false;
             chunks.clear();
-            return len;
+            return cost;
         }
         // 之前说还有没搬的（包括 `rx_begin` 记下的"正在搬"）、现在没有了，也要叫醒读的一方：
         // 它可能在等"已经到了的读完"（见 `has_unread`）
         let drained = std::mem::replace(&mut st.limited, limited) && !limited;
         st.rx.extend(chunks.drain(..));
-        st.rx_len += len;
+        st.rx_cost += cost;
         if st.end.is_none() {
             st.end = end;
         }
-        if (len > 0 || st.end.is_some() || drained)
+        if (cost > 0 || st.end.is_some() || drained)
             && let Some(waker) = st.read_waker.take()
         {
             wakers.push(waker);
@@ -304,13 +312,13 @@ impl Shared {
         0
     }
 
-    /// 停止接收已经交给了 quinn-proto（`stop` 执行了）：返回队列里丢掉的字节（预读额度要还回去）。
+    /// 停止接收已经交给了 quinn-proto（`stop` 执行了）：返回队列里丢掉的占了多少额度（要还回去）。
     pub(super) fn rx_stopped(&self) -> usize {
         let mut st = self.lock();
         st.stopped = true;
         st.limited = false;
         st.rx.clear();
-        std::mem::take(&mut st.rx_len)
+        std::mem::take(&mut st.rx_cost)
     }
 
     /// 两个方向都出错（连接断了）：发送方向不再发，接收方向在已经到了的数据之后报错。叫醒两边。
@@ -406,12 +414,13 @@ impl Stream {
         }
     }
 
-    /// 读走了 `n` 字节：还预读额度；之前因为额度停搬了、队列又降到一半以下，就让驱动接着搬。
-    /// 在锁里调用，返回要不要通知驱动。
-    fn consumed(&self, st: &mut State, n: usize) -> bool {
-        st.rx_len -= n;
-        self.conn.prefetch_release(n);
-        st.limited && st.rx_len <= self.limits().recv / 2 && Shared::mark(st)
+    /// 读走了 `bytes` 字节，其中 `chunks` 块整块取走了：还它们占的额度；之前因为额度停搬了、
+    /// 队列又降到一半以下，就让驱动接着搬。在锁里调用，返回要不要通知驱动。
+    fn consumed(&self, st: &mut State, bytes: usize, chunks: usize) -> bool {
+        let cost = bytes + chunks * CHUNK_COST;
+        st.rx_cost -= cost;
+        self.conn.prefetch_release(cost);
+        st.limited && st.rx_cost <= self.limits().recv / 2 && Shared::mark(st)
     }
 
     /// 读一块数据，最多 `max` 字节。`Ok(None)` 是读到了结尾（FIN，或者已经停止接收）。
@@ -422,12 +431,12 @@ impl Stream {
     ) -> Poll<Result<Option<Bytes>, StreamError>> {
         let mut st = self.shared.lock();
         if let Some(front) = st.rx.front_mut() {
-            let chunk = if front.len() > max {
-                front.split_to(max)
+            let (chunk, whole) = if front.len() > max {
+                (front.split_to(max), 0)
             } else {
-                st.rx.pop_front().expect("队列不空")
+                (st.rx.pop_front().expect("队列不空"), 1)
             };
-            let notify = self.consumed(&mut st, chunk.len());
+            let notify = self.consumed(&mut st, chunk.len(), whole);
             drop(st);
             self.notify(notify);
             return Poll::Ready(Ok(Some(chunk)));
@@ -456,20 +465,21 @@ impl Stream {
         }
         // 在锁里只取块（引用计数），复制在锁外做
         let mut room = out.remaining();
-        let mut taken = 0;
+        let (mut taken, mut whole) = (0, 0);
         while room > 0
             && let Some(front) = st.rx.front_mut()
         {
             let chunk = if front.len() > room {
                 front.split_to(room)
             } else {
+                whole += 1;
                 st.rx.pop_front().expect("队列不空")
             };
             room -= chunk.len();
             taken += chunk.len();
             self.taken.push(chunk);
         }
-        let notify = self.consumed(&mut st, taken);
+        let notify = self.consumed(&mut st, taken, whole);
         drop(st);
         self.notify(notify);
         for chunk in self.taken.drain(..) {
@@ -610,7 +620,7 @@ impl Stream {
             return;
         }
         st.stop = Some(code);
-        let dropped = std::mem::take(&mut st.rx_len);
+        let dropped = std::mem::take(&mut st.rx_cost);
         st.rx.clear();
         st.read_waker = None;
         let notify = Shared::mark(&mut st);
@@ -652,7 +662,7 @@ impl Drop for Stream {
         if !st.stopped && st.stop.is_none() && st.end.is_none() {
             st.stop = Some(VarInt::from_u32(0));
         }
-        let dropped = std::mem::take(&mut st.rx_len);
+        let dropped = std::mem::take(&mut st.rx_cost);
         st.rx.clear();
         let notify = Shared::mark(&mut st);
         drop(st);
@@ -704,8 +714,18 @@ pub(super) fn test_shared(stream: &Stream) -> &Arc<Shared> {
 
 #[cfg(test)]
 impl Shared {
-    /// 测试用：接收队列里有多少字节。
-    pub(super) fn rx_len(&self) -> usize {
-        self.lock().rx_len
+    /// 测试用：接收队列占的额度。
+    pub(super) fn rx_cost(&self) -> usize {
+        self.lock().rx_cost
+    }
+
+    /// 测试用：取走接收队列里的块（占的额度不动，流放掉时照样还），返回每块的长度、
+    /// 和它背后的缓冲从这块开头算起有多大（只有这块独占那块缓冲时看得出来，否则是 None）。
+    pub(super) fn take_rx_buffers(&self) -> Vec<(usize, Option<usize>)> {
+        let mut st = self.lock();
+        st.rx
+            .drain(..)
+            .map(|chunk| (chunk.len(), chunk.try_into_mut().ok().map(|b| b.capacity())))
+            .collect()
     }
 }

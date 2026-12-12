@@ -42,7 +42,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Sleep;
 
 use super::crypto::HandshakeData;
-use super::socket::{Outer, Sockets};
+use super::socket::{self, Outer, Sockets};
 use super::stream::{self, Limits, RecvEnd, Stream, StreamError};
 
 /// 一轮最多收多少个包、发多少个包，之后让出（别的任务、别的连接也有机会跑），马上再来。
@@ -166,7 +166,7 @@ fn now() -> Instant {
 pub(crate) struct Shared {
     inbox: Mutex<Inbox>,
     status: watch::Sender<Status>,
-    /// 所有流接收队列里的字节（预读额度，见 [`Limits::prefetch`]）。
+    /// 所有流的接收队列合起来占的额度（字节数加每块的开销，见 [`Limits::prefetch`]）。
     prefetched: AtomicUsize,
     /// 现在能发的 datagram 最大多少（0 是不能发）。路径 MTU 变了驱动会更新。
     max_datagram: AtomicUsize,
@@ -442,7 +442,7 @@ impl Connection {
         });
     }
 
-    /// 应用读走（或丢掉）了 `n` 字节预读的数据。
+    /// 应用读走（或丢掉）了占 `n` 额度的预读的数据。
     pub(super) fn prefetch_release(&self, n: usize) {
         if n > 0 {
             self.shared.prefetched.fetch_sub(n, Ordering::Relaxed);
@@ -1101,23 +1101,31 @@ impl Driver {
                 left
             })
         };
-        let mut moved = 0;
+        // 搬来的占了多少额度：每块的字节数加 CHUNK_COST（见 stream 模块）
+        let mut cost = 0;
         let mut end = None;
         let mut limited = false;
-        if allowed == 0 {
+        if allowed <= stream::CHUNK_COST {
             limited = true;
         } else {
             match self.conn.recv_stream(id).read(true) {
                 Ok(mut chunks) => {
                     loop {
-                        if moved >= allowed {
+                        // 下一块连同它的开销要放得下
+                        let max = allowed.saturating_sub(cost + stream::CHUNK_COST);
+                        if max == 0 {
                             limited = true;
                             break;
                         }
-                        match chunks.next(allowed - moved) {
+                        match chunks.next(max) {
                             Ok(Some(chunk)) => {
-                                moved += chunk.bytes.len();
-                                self.chunks.push(chunk.bytes);
+                                cost += chunk.bytes.len() + stream::CHUNK_COST;
+                                // 短的块复制出来：包里别的帧早就交出去了，不为它拿着整块收包缓冲
+                                self.chunks.push(if chunk.bytes.len() < socket::COPY_BELOW {
+                                    Bytes::copy_from_slice(&chunk.bytes)
+                                } else {
+                                    chunk.bytes
+                                });
                             }
                             Ok(None) => {
                                 end = Some(RecvEnd::Fin);
@@ -1140,8 +1148,8 @@ impl Driver {
         if end.is_some() {
             entry.rx_done = true;
         }
-        self.shared.prefetched.fetch_add(moved, Ordering::Relaxed);
-        let dropped = shared.rx_push(&mut self.chunks, moved, limited, end, &mut self.wakers);
+        self.shared.prefetched.fetch_add(cost, Ordering::Relaxed);
+        let dropped = shared.rx_push(&mut self.chunks, cost, limited, end, &mut self.wakers);
         self.prefetch_release(dropped);
     }
 
@@ -1415,7 +1423,7 @@ impl Connection {
         std::mem::take(&mut self.shared.inbox().streams)
     }
 
-    /// 测试用：所有流接收队列里一共有多少字节。
+    /// 测试用：所有流的接收队列合起来占的额度。
     pub(super) fn prefetched(&self) -> usize {
         self.shared.prefetched.load(Ordering::Relaxed)
     }
