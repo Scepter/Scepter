@@ -44,7 +44,7 @@ const RECORD_OVERHEAD: usize = 256;
 /// 一次合并写多少字节，超过就先等发出去：四条满的 TLS 记录。
 const COALESCE_LIMIT: usize = 4 * (RECORD_PLAINTEXT + RECORD_OVERHEAD);
 /// flush 时合并缓冲最多留多少容量（交互式的小写入不用每次分配）。大量传输期间缓冲留着反复用，
-/// 转发方读不到新数据、flush 时（空闲）才还掉；下一批按 [`Coalesce::reserve_batch`] 一次分配到位，不随记录翻倍。
+/// 转发方读不到新数据、flush 时（空闲）才还掉；下一批按 [`Coalesce::expect_batch`] 一次分配到位，不随记录翻倍。
 const KEEP_COALESCE_CAPACITY: usize = 4 * 1024;
 
 /// TLS 下面的写合并层：BIO 的写都先追加进缓冲，[`TlsStream`] 在每次 `poll_write`、`poll_read`、flush、
@@ -54,13 +54,19 @@ const KEEP_COALESCE_CAPACITY: usize = 4 * 1024;
 /// 留下的数据在下一次写、读、flush 时接着发；读的时候也发，所以"写完请求就只读回复"的调用方
 /// 也会在 socket 可写时被唤醒、把请求发出去，不会卡住。握手时 BoringSSL 每轮消息后都会 flush。
 ///
-/// 待发的字节不超过 [`COALESCE_LIMIT`] 加一次 BIO 写（BoringSSL 一次最多交一条记录左右）。只发出去一部分时
-/// （socket 写满）前缀先留着，放不下了才腾掉：不在每条记录追加时都把待发的整块前移，缓冲也不会随累计流量变长。
+/// 缓冲一次装一批：空着时按这次 SSL_write 封出的记录一次分配（[`expect_batch`](Coalesce::expect_batch)），
+/// 记录追加在后面。只发出去一部分时（socket 写满），没发的原地留着：后面放不下下一条记录（超出容量或者
+/// [`COALESCE_LIMIT`]）就先等它发完，不往前挪，也不扩容搬家。写满的 socket 每次可写只收一两 KiB，
+/// 要是每次都把几十 KiB 没发的往前挪，搬的字节是发出去的几倍到几十倍；不挪的代价是上一批的尾巴
+/// 单独多写一次。待发的从不超过 [`COALESCE_LIMIT`]（一次 BIO 写比它还大时是那一次写）。
 pub struct Coalesce<S> {
     inner: S,
     buf: Vec<u8>,
-    /// `buf[pos..]` 还没发出去。
+    /// `buf[pos..]` 还没发出去；发完就清空。
     pos: usize,
+    /// 这次 SSL_write 封出的记录一共最多多少字节，缓冲空着、要分配时按它留够。只管这一次写：
+    /// 握手、关闭（close_notify）时的写没有它，按那一次写的大小分配。
+    batch: usize,
     /// 发的时候出过错：之后的读没有进展时报告它（不然只读的调用方可能一直等），写都直接报它。
     error: Option<(io::ErrorKind, String)>,
 }
@@ -77,6 +83,7 @@ impl<S: AsyncWrite + Unpin> Coalesce<S> {
             inner,
             buf: Vec::new(),
             pos: 0,
+            batch: 0,
             error: None,
         }
     }
@@ -112,21 +119,17 @@ impl<S: AsyncWrite + Unpin> Coalesce<S> {
         Poll::Ready(Ok(()))
     }
 
-    /// 接下来一次 SSL_write 要写 `plaintext` 字节明文：给这一批封出的记录一次留够地方（最多 [`COALESCE_LIMIT`]），
-    /// 不随记录一条条翻倍、搬家。
-    fn reserve_batch(&mut self, plaintext: usize) {
+    /// 接下来一次 SSL_write 要写 `plaintext` 字节明文（写完了调一次 0）：记下封出的记录一共最多多大
+    /// （最多 [`COALESCE_LIMIT`]），缓冲空着时按它一次分配，不随记录一条条翻倍。只记大小，不动缓冲：
+    /// 这次写可能只是 socket 写满时的重试，什么都追加不进来。
+    fn expect_batch(&mut self, plaintext: usize) {
         let records = plaintext.div_ceil(RECORD_PLAINTEXT);
-        self.make_room((plaintext + records * RECORD_OVERHEAD).min(COALESCE_LIMIT));
+        self.batch = (plaintext + records * RECORD_OVERHEAD).min(COALESCE_LIMIT);
     }
 
-    /// 保证还能追加 `additional` 字节。发出去的前缀放不下（超出容量，或者整个缓冲要超过上限）时才腾掉。
-    fn make_room(&mut self, additional: usize) {
-        let end = self.buf.len() + additional;
-        if self.pos > 0 && (end > self.buf.capacity() || end > COALESCE_LIMIT) {
-            self.buf.drain(..self.pos);
-            self.pos = 0;
-        }
-        self.buf.reserve(additional);
+    /// 没发的后面还放得下 `n` 字节：不用扩容，待发的也不超过上限。
+    fn fits(&self, n: usize) -> bool {
+        self.buf.len() + n <= self.buf.capacity() && self.buf.len() - self.pos + n <= COALESCE_LIMIT
     }
 
     /// 发完以后还掉大的缓冲（空闲时调）。
@@ -158,11 +161,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Coalesce<S> {
         if let Some(e) = this.error() {
             return Poll::Ready(Err(e));
         }
-        // 攒满了先发：发不出去就 Pending（BoringSSL 会拿同样的内容重试）
-        if this.buf.len() - this.pos + data.len() > COALESCE_LIMIT {
+        // 没发的后面放不下：先发完再追加，没发的不挪。发不完就 Pending（BoringSSL 会拿同样的内容重试）
+        if this.pos < this.buf.len() && !this.fits(data.len()) {
             ready!(this.poll_drain(cx))?;
         }
-        this.make_room(data.len());
+        if this.buf.is_empty() {
+            // 新的一批：这次 SSL_write 的记录一次留够，追加时不再扩
+            let want = this.batch.max(data.len());
+            if this.buf.capacity() < want {
+                this.buf = Vec::with_capacity(want);
+            }
+        }
         this.buf.extend_from_slice(data);
         Poll::Ready(Ok(data.len()))
     }
@@ -231,9 +240,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        // 这次封出的记录在合并层里一次留够地方
-        self.0.get_mut().reserve_batch(buf.len());
-        let n = ready!(Pin::new(&mut self.0).poll_write(cx, buf))?;
+        // 这次封出的记录一共多大：合并层空着时按它一次留够地方
+        self.0.get_mut().expect_batch(buf.len());
+        let written = Pin::new(&mut self.0).poll_write(cx, buf);
+        self.0.get_mut().expect_batch(0);
+        let n = ready!(written)?;
         // 这次封出的记录攒在合并层里，一起发。发不完留着；出错的话数据已经接受了，错误记在合并层里，
         // 下一次读写报告
         self.try_drain(cx);
@@ -942,8 +953,8 @@ fn context(
     quic: bool,
 ) -> anyhow::Result<SslContext> {
     let mut builder = SslContextBuilder::new(SslMethod::tls()).context("TLS 设置")?;
-    // 写到一半 WANT_WRITE 时，BoringSSL 默认要求拿同一个地址的缓冲重试。下层是写合并层（Coalesce）、
-    // 上层也是 TLS（经 TLS 的 detour）时，上层的合并缓冲追加、整理时会换地址，内容前缀不变：允许它
+    // 写到一半 WANT_WRITE 时，BoringSSL 默认要求拿同一个地址的缓冲重试（内容不变）。转发做不到：读进栈上
+    // 小缓冲的数据写到一半要等时，搬进堆上的缓冲再重试（tunnel/relay.rs）。允许换地址
     builder.set_mode(boring::ssl::SslMode::ACCEPT_MOVING_WRITE_BUFFER);
     let min = if quic {
         SslVersion::TLS1_3
@@ -1378,7 +1389,8 @@ mod tests {
         ));
     }
 
-    /// 几次写（BoringSSL 一条记录一次）攒在一起，drain 时一次写给底层；底层写不动、又攒满了时 Pending。
+    /// 一次 SSL_write 的几次写（BoringSSL 一条记录一次）攒在一起，drain 时一次写给底层；
+    /// 底层写不动、又攒满了时 Pending。
     #[test]
     fn coalesce_merges_writes() {
         let mut cx = TaskContext::from_waker(std::task::Waker::noop());
@@ -1386,6 +1398,7 @@ mod tests {
             open: true,
             ..Default::default()
         });
+        c.expect_batch(5);
         for part in [&b"ab"[..], b"cd", b"e"] {
             assert!(matches!(
                 Pin::new(&mut c).poll_write(&mut cx, part),
@@ -1421,31 +1434,29 @@ mod tests {
         );
     }
 
-    /// 一批记录在第一次就留够地方（TLS 1.3 的四条满记录）：追加时不再扩、不搬家。
+    /// 一批记录（TLS 1.3 的四条满记录）在追加第一条时就一次分配够：之后追加不再扩、不搬家。
     #[test]
-    fn coalesce_reserves_batch_once() {
+    fn coalesce_allocates_batch_once() {
         let mut cx = TaskContext::from_waker(std::task::Waker::noop());
         let mut c = Coalesce::new(Recorder::default());
-        c.reserve_batch(4 * RECORD_PLAINTEXT);
-        let (cap, ptr) = (c.buf.capacity(), c.buf.as_ptr());
+        c.expect_batch(4 * RECORD_PLAINTEXT);
         let record = vec![1u8; RECORD_PLAINTEXT + 22];
+        let mut seen = Vec::new();
         for _ in 0..4 {
             assert!(matches!(
                 Pin::new(&mut c).poll_write(&mut cx, &record),
                 Poll::Ready(Ok(_))
             ));
+            seen.push((c.buf.capacity(), c.buf.as_ptr()));
         }
-        assert_eq!(
-            (c.buf.capacity(), c.buf.as_ptr()),
-            (cap, ptr),
-            "追加时扩了缓冲"
-        );
+        assert!(seen.iter().all(|&x| x == seen[0]), "追加时扩了缓冲");
+        assert_eq!(seen[0].0, COALESCE_LIMIT);
     }
 
-    /// socket 只收了一部分：发出去的前缀先留着，接着追加时不前移待发的数据；整个缓冲要超过上限时才腾掉。
+    /// socket 只收了一部分：没发的原地留着，后面放得下就接着追加；放不下就等它发完（Pending），不往前挪。
     /// 底层收到的字节按顺序、不丢不重。
     #[test]
-    fn coalesce_keeps_prefix_until_needed() {
+    fn coalesce_waits_instead_of_moving() {
         /// 每次 `budget` 允许多少就收多少，没有了就写不动。
         #[derive(Default)]
         struct Budgeted {
@@ -1479,28 +1490,157 @@ mod tests {
         let mut cx = TaskContext::from_waker(std::task::Waker::noop());
         let mut c = Coalesce::new(Budgeted::default());
         let mut sent = Vec::new();
+        // 接受了就记下，返回接受了没有
         let mut write = |c: &mut Coalesce<Budgeted>, byte: u8, len: usize| {
             let data = vec![byte; len];
             let mut cx = TaskContext::from_waker(std::task::Waker::noop());
-            assert!(matches!(
+            let accepted = matches!(
                 Pin::new(&mut *c).poll_write(&mut cx, &data),
-                Poll::Ready(Ok(_))
-            ));
-            sent.extend(data);
+                Poll::Ready(Ok(n)) if n == len
+            );
+            if accepted {
+                sent.extend(data);
+            }
+            accepted
         };
-        c.reserve_batch(4 * RECORD_PLAINTEXT);
-        write(&mut c, 1, 3000);
+        // 没发的第一个字节在哪、还有多少
+        let pending =
+            |c: &Coalesce<Budgeted>| (c.buf.as_ptr() as usize + c.pos, c.buf.len() - c.pos);
+        c.expect_batch(4 * RECORD_PLAINTEXT);
+        assert!(write(&mut c, 1, 3000));
         c.inner.budget = 1000;
         assert!(c.poll_drain(&mut cx).is_pending());
-        write(&mut c, 2, 3000);
-        assert_eq!(c.pos, 1000, "还放得下就不腾前缀");
-        // 待发的还没超过上限，但连同前缀整个缓冲要超过了：这时才腾
-        write(&mut c, 3, COALESCE_LIMIT - 5000);
-        assert_eq!(c.pos, 0);
-        assert!(c.buf.len() <= COALESCE_LIMIT);
+        let (at, _) = pending(&c);
+        assert!(write(&mut c, 2, 3000));
+        assert_eq!(pending(&c), (at, 5000), "放得下就接着追加，没发的不动");
+        // 待发的没超过上限，可后面放不下了：等没发的发完，不前移
+        assert!(!write(&mut c, 3, COALESCE_LIMIT - 5000));
+        assert_eq!(pending(&c), (at, 5000));
         c.inner.budget = usize::MAX;
+        assert!(write(&mut c, 3, COALESCE_LIMIT - 5000));
+        assert_eq!(c.pos, 0, "发完了，新的一批从头放");
         assert!(c.poll_drain(&mut cx).is_ready());
         assert!(c.inner.got == sent, "发出去的字节乱了");
+    }
+
+    /// 像写满的 socket：每次"可写"时 `budget` 加一点，写到用完就 Pending。数一数写出去多少。
+    struct Throttle<S> {
+        inner: S,
+        budget: usize,
+        sent: usize,
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for Throttle<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for Throttle<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let n = data.len().min(self.budget);
+            if n == 0 {
+                return Poll::Pending;
+            }
+            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &data[..n]))?;
+            self.budget -= n;
+            self.sent += n;
+            Poll::Ready(Ok(n))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// socket 写满时的上传，照转发的用法驱动真的 TLS 连接：每次可写时 socket 只收 `step` 字节，转发一次写一块
+    /// （桌面 64 KiB、移动端 16 KiB），写到 Pending 为止。每次写（包括只会 Pending 的重试）都不前移、不搬动还没
+    /// 发出去的数据；合并缓冲不超过上限；对方收到的字节不丢不重。
+    #[tokio::test]
+    async fn coalesce_congested_upload_moves_nothing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const TOTAL: usize = 2 << 20;
+        let data: Vec<u8> = (0..TOTAL).map(|i| (i * 7 + i / 251) as u8).collect();
+        for chunk in [64 * 1024, 16 * 1024] {
+            for step in [1460, 4096, 16 * 1024, 64 * 1024] {
+                let (ca, server) = issue(&["a.test"], "a.test");
+                let (client, srv) = tokio::io::duplex(TOTAL + (1 << 20));
+                let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server));
+                let reader = tokio::spawn(async move {
+                    let mut s = acceptor.accept(srv).await.unwrap();
+                    let mut got = Vec::new();
+                    s.read_to_end(&mut got).await.unwrap();
+                    got
+                });
+                let connector =
+                    Connector::new(Trust::Pem(ca), "a.test", &[], false, Fingerprint::Default)
+                        .unwrap();
+                let throttle = Throttle {
+                    inner: client,
+                    budget: usize::MAX,
+                    sent: 0,
+                };
+                let mut tls = connector.connect(throttle).await.unwrap();
+                tls.0.get_mut().inner.budget = 0;
+                // 没发的第一个字节在哪、还有多少，底层一共收了多少
+                let pending = |tls: &TlsStream<Throttle<tokio::io::DuplexStream>>| {
+                    let c = tls.0.get_ref();
+                    (
+                        c.buf.as_ptr() as usize + c.pos,
+                        c.buf.len() - c.pos,
+                        c.inner.sent,
+                    )
+                };
+                let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+                let (mut off, mut moved, mut peak) = (0, 0, 0);
+                while off < TOTAL {
+                    // 回到调度器：复原协作式预算（duplex 用光预算就 Pending），也让对方读走
+                    tokio::task::yield_now().await;
+                    tls.0.get_mut().inner.budget += step;
+                    while off < TOTAL {
+                        let (at, left, sent) = pending(&tls);
+                        let end = (off + chunk).min(TOTAL);
+                        let wrote = Pin::new(&mut tls).poll_write(&mut cx, &data[off..end]);
+                        // 这次写之前没发的，发出去 `out` 字节后剩下的应该原地不动
+                        let (now, _, sent_now) = pending(&tls);
+                        let out = sent_now - sent;
+                        if left > out && now != at + out {
+                            moved += left - out;
+                        }
+                        peak = peak.max(tls.0.get_ref().buf.capacity());
+                        match wrote {
+                            Poll::Ready(Ok(n)) => off += n,
+                            Poll::Ready(Err(e)) => panic!("{e}"),
+                            Poll::Pending => break,
+                        }
+                    }
+                }
+                assert_eq!(
+                    moved, 0,
+                    "块 {chunk}、每次 {step}：没发的被挪了 {moved} 字节"
+                );
+                assert!(
+                    peak <= COALESCE_LIMIT,
+                    "块 {chunk}、每次 {step}：缓冲长到了 {peak}"
+                );
+                tls.0.get_mut().inner.budget = usize::MAX;
+                tls.shutdown().await.unwrap();
+                assert!(reader.await.unwrap() == data, "对方收到的字节乱了");
+            }
+        }
     }
 
     /// 排除的根正好是 webpki-roots 里带 name_constraints 的那些。
