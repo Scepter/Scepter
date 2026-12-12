@@ -6,12 +6,16 @@
 //! 一个 flow 的包一个个喂进来（[`Quic::feed`]）：ClientHello 大了（带 ML-KEM 的 Chrome）会分在几个 Initial 包里，
 //! Chrome 还会把 CRYPTO 帧打乱顺序、拆碎，所以要按偏移重组。一个数据报里可能粘着几个 QUIC 包，都看。
 
+use std::borrow::Cow;
+
 use boring::aead::{AeadCtx, Algorithm};
 use boring::hash::MessageDigest;
 use boring::hkdf::HkdfSuite;
 use boring::symm::{Cipher, Crypter, Mode};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Found, Parsed, Protocol, Sniffed, tls};
+use crate::dial::Budget;
 
 const V1: u32 = 0x0000_0001;
 const V2: u32 = 0x6b33_43cf;
@@ -24,25 +28,62 @@ const SALT_V2: [u8; 20] = [
     0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
     0xf9, 0xbd, 0x2e, 0xd9,
 ];
-/// ClientHello 最多拼这么长。现在的浏览器带上 ML-KEM 也就两三 KiB，和 TCP 的读取上限差不多。
+/// ClientHello 最多拼这么长（CRYPTO 帧的结尾不能超过它）。现在的浏览器带上 ML-KEM 也就两三 KiB，和 TCP 的读取上限差不多。
 const MAX_CRYPTO: usize = 16 * 1024;
-/// 收到的 CRYPTO 数据最多分成几段（还没连起来的空洞）。
-const MAX_RANGES: usize = 32;
+/// 收到的 CRYPTO 数据最多存成几段（[`Crypto`]）。按顺序到的数据接在上一段后面，不多占段；
+/// Chrome 把每个包里的 CRYPTO 拆成十来个帧、打乱顺序发，两三个包下来十来段（`chrome_initials` 的样本是 10 段）。
+const MAX_PIECES: usize = 64;
+/// 第一次收下 CRYPTO 数据时至少留这么大，之后按需翻倍：小帧一个个来时不用每次都重新分配。
+const MIN_CRYPTO_CAPACITY: usize = 64;
 const TAG: usize = 16;
 const SAMPLE: usize = 16;
 
 /// 一个 flow 的 QUIC 嗅探状态。
-#[derive(Default)]
 pub struct Quic {
     /// 第一个解开的 Initial 的密钥（版本、目标连接 ID）：之后只收这个握手的包。
     /// 同一对地址上可能有别的 QUIC 连接，它们的 CRYPTO 不能拼进来。
     keys: Option<Keys>,
     /// 解开过包没有：没有时 `keys` 只是试过的，换个目标连接 ID 可以再试。
     locked: bool,
-    /// 按偏移放的 CRYPTO 数据，长度是收到的最大结尾。
-    crypto: Vec<u8>,
-    /// `crypto` 里收到了的区间（开始，结尾），按开始排好、互不相连。
-    ranges: Vec<(usize, usize)>,
+    crypto: Crypto,
+}
+
+/// 收到的 CRYPTO 数据（客户端的 ClientHello）。只存收到的字节：按到达的顺序接在 `data` 后面，另记每段在流里的位置。
+/// 内存和实际收到的字节数成正比，一个偏移很大的小帧不会让 flow 按偏移占满上限；重传、重叠的部分只核对、不重复存。
+/// `data` 的容量从 `limits.udp-buffer` 里扣（先扣再分配），和攒着的包一样受全局预算约束：嗅探中的 flow 可以很多
+/// （每个映射 16 个，映射有上千个），解得开的 Initial 又谁都能造（密钥只由客户端选的目标连接 ID 推出）。
+struct Crypto {
+    data: Vec<u8>,
+    /// 按流里的开始排好、互不重叠，最多 [`MAX_PIECES`] 段。
+    pieces: Vec<Piece>,
+    budget: Budget,
+    /// `data` 的容量（`charged` 字节）占着的预算，丢掉时还回去。
+    permit: Option<OwnedSemaphorePermit>,
+    charged: usize,
+}
+
+/// 收到的一段：流里的 `[start, end)` 存在 `data` 的 `at` 起。偏移都不超过 [`MAX_CRYPTO`]，用 `u16` 存。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Piece {
+    start: u16,
+    end: u16,
+    at: u16,
+}
+
+const _: () = assert!(MAX_CRYPTO <= u16::MAX as usize);
+
+impl Piece {
+    fn start(self) -> usize {
+        usize::from(self.start)
+    }
+
+    fn end(self) -> usize {
+        usize::from(self.end)
+    }
+
+    fn at(self) -> usize {
+        usize::from(self.at)
+    }
 }
 
 /// 一个目标连接 ID 的客户端 Initial 密钥。客户端在收到服务器回应之前，所有 Initial 都用同一个目标连接 ID。
@@ -55,6 +96,21 @@ struct Keys {
 }
 
 impl Quic {
+    /// 收下的 CRYPTO 数据从 `budget`（`limits.udp-buffer`）里扣，扣不到就不嗅了（[`Sniffed::No`]）。
+    pub fn new(budget: Budget) -> Self {
+        Quic {
+            keys: None,
+            locked: false,
+            crypto: Crypto {
+                data: Vec::new(),
+                pieces: Vec::new(),
+                budget,
+                permit: None,
+                charged: 0,
+            },
+        }
+    }
+
     /// 喂一个客户端发出的数据报。嗅出了、或者确定不是 QUIC（或者拼不出 ClientHello），之后就不用再喂了。
     pub fn feed(&mut self, datagram: &[u8]) -> Sniffed {
         let mut at = 0;
@@ -75,12 +131,12 @@ impl Quic {
         if !self.locked {
             return Sniffed::No;
         }
-        let prefix = self
-            .ranges
-            .first()
-            .map_or(0, |&(start, end)| if start == 0 { end } else { 0 });
-        let Some(&[kind, a, b, c]) = self.crypto.get(..4).filter(|_| prefix >= 4) else {
+        let prefix = self.crypto.contiguous();
+        if prefix < 4 {
             return Sniffed::More;
+        }
+        let &[kind, a, b, c] = &self.crypto.prefix(4)[..] else {
+            unreachable!("取了 4 字节")
         };
         let total = 4 + (usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c));
         if kind != 1 || total > MAX_CRYPTO {
@@ -89,7 +145,7 @@ impl Quic {
         if prefix < total {
             return Sniffed::More;
         }
-        match tls::client_hello(&self.crypto[..total]) {
+        match tls::client_hello(&self.crypto.prefix(total)) {
             Parsed::Host(domain) => Sniffed::Found(Found {
                 protocol: Protocol::Quic,
                 domain,
@@ -159,7 +215,7 @@ impl Quic {
                 0x02 | 0x03 => skip_ack(&mut plain, kind == 0x03)?,
                 0x06 => {
                     let (offset, data) = crypto_frame(&mut plain)?;
-                    self.insert(offset, data)?;
+                    self.crypto.insert(offset, data)?;
                 }
                 0x1c => skip_close(&mut plain)?,
                 _ => return None,
@@ -167,37 +223,113 @@ impl Quic {
         }
         Some(())
     }
+}
 
-    /// 收下一段 CRYPTO 数据。重传、重叠的部分要和收过的一样；超出上限、空洞太多返回 None。
+impl Crypto {
+    /// 收下一段 CRYPTO 数据：和收过的重叠的部分要一样，只存没收过的部分。超出上限、段数太多、预算不够返回 None。
+    /// 中途返回 None 时可能已经收下了一部分：整个嗅探就此放弃，不要紧。
     fn insert(&mut self, offset: u64, data: &[u8]) -> Option<()> {
         let start = usize::try_from(offset).ok()?;
         let end = start.checked_add(data.len()).filter(|&e| e <= MAX_CRYPTO)?;
-        if data.is_empty() {
+        // 从第一段结尾在 `start` 之后的起，按流里的顺序走一遍：收过的核对，没收过的空当存下来
+        let mut i = self.pieces.partition_point(|p| p.end() <= start);
+        let mut cursor = start;
+        while cursor < end {
+            match self.pieces.get(i).copied() {
+                Some(p) if p.start() <= cursor => {
+                    let to = p.end().min(end);
+                    let stored =
+                        &self.data[p.at() + (cursor - p.start())..p.at() + (to - p.start())];
+                    if stored != &data[cursor - start..to - start] {
+                        return None;
+                    }
+                    cursor = to;
+                    i += 1;
+                }
+                next => {
+                    let to = next.map_or(end, |p| p.start().min(end));
+                    i = self.add(i, cursor, &data[cursor - start..to - start])?;
+                    cursor = to;
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// 存一段没收过的数据（流里从 `start` 起，插在第 `i` 段的位置），返回它后面那一段的下标。
+    fn add(&mut self, i: usize, start: usize, bytes: &[u8]) -> Option<usize> {
+        self.reserve(bytes.len())?;
+        let at = self.data.len();
+        self.data.extend_from_slice(bytes);
+        let end = start + bytes.len();
+        // 接着上一段存的（按顺序到的数据）：并进它，不多占一段
+        if let Some(prev) = i.checked_sub(1).and_then(|j| self.pieces.get_mut(j))
+            && prev.end() == start
+            && prev.at() + (prev.end() - prev.start()) == at
+        {
+            prev.end = end as u16;
+            return Some(i);
+        }
+        if self.pieces.len() >= MAX_PIECES {
+            return None;
+        }
+        // 偏移不超过 MAX_CRYPTO（调用方查过结尾）；`data` 里不重复存，也不超过它
+        let piece = Piece {
+            start: start as u16,
+            end: end as u16,
+            at: at as u16,
+        };
+        self.pieces.insert(i, piece);
+        Some(i + 1)
+    }
+
+    /// 让 `data` 再放得下 `more` 字节：先从预算里扣出新增的容量再分配。翻倍增长（均摊不重复拷贝，最多多占一倍），
+    /// 不超过 [`MAX_CRYPTO`]（不重复存，收到的字节放不满它）。
+    fn reserve(&mut self, more: usize) -> Option<()> {
+        let need = self.data.len() + more;
+        if need <= self.charged {
             return Some(());
         }
-        // 和收过的重叠的部分要一样
-        for &(s, e) in &self.ranges {
-            let (from, to) = (s.max(start), e.min(end));
-            if from < to && self.crypto[from..to] != data[from - start..to - start] {
-                return None;
+        let capacity = need
+            .max(self.charged * 2)
+            .clamp(MIN_CRYPTO_CAPACITY, MAX_CRYPTO);
+        let permit = self.budget.try_acquire(capacity - self.charged)?;
+        match &mut self.permit {
+            Some(held) => held.merge(permit),
+            None => self.permit = Some(permit),
+        }
+        self.charged = capacity;
+        self.data.reserve_exact(capacity - self.data.len());
+        Some(())
+    }
+
+    /// 从 0 起连续收到了多少字节。
+    fn contiguous(&self) -> usize {
+        let mut end = 0;
+        for p in &self.pieces {
+            if p.start() != end {
+                break;
+            }
+            end = p.end();
+        }
+        end
+    }
+
+    /// 流里从 0 起的 `len` 字节，`len` 不超过 [`contiguous`](Self::contiguous)。第一段就够长时直接借用，否则按顺序拼一份。
+    fn prefix(&self, len: usize) -> Cow<'_, [u8]> {
+        let first = self.pieces[0];
+        if first.end() >= len {
+            return Cow::Borrowed(&self.data[first.at()..first.at() + len]);
+        }
+        let mut out = Vec::with_capacity(len);
+        for p in &self.pieces {
+            let take = (p.end() - p.start()).min(len - out.len());
+            out.extend_from_slice(&self.data[p.at()..p.at() + take]);
+            if out.len() == len {
+                break;
             }
         }
-        if self.crypto.len() < end {
-            self.crypto.resize(end, 0);
-        }
-        self.crypto[start..end].copy_from_slice(data);
-        // 并进区间表：和它重叠、相接的合成一段
-        let mut merged = (start, end);
-        self.ranges.retain(|&(s, e)| {
-            let touches = s <= merged.1 && merged.0 <= e;
-            if touches {
-                merged = (merged.0.min(s), merged.1.max(e));
-            }
-            !touches
-        });
-        let at = self.ranges.partition_point(|&(s, _)| s < merged.0);
-        self.ranges.insert(at, merged);
-        (self.ranges.len() <= MAX_RANGES).then_some(())
+        Cow::Owned(out)
     }
 }
 
@@ -358,7 +490,21 @@ fn skip_close(r: &mut &[u8]) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::Semaphore;
+
     use super::*;
+
+    /// `bytes` 字节的预算，和它的信号量（看还剩多少）。
+    fn budget(bytes: usize) -> (Arc<Semaphore>, Budget) {
+        let semaphore = Arc::new(Semaphore::new(bytes));
+        (semaphore.clone(), Budget::new(semaphore, || {}))
+    }
+
+    fn quic() -> Quic {
+        Quic::new(budget(1 << 20).1)
+    }
 
     fn unhex(s: &str) -> Vec<u8> {
         let s: String = s.split_whitespace().collect();
@@ -403,13 +549,13 @@ mod tests {
     #[test]
     fn rfc9001_client_initial() {
         let packet = rfc9001();
-        assert_eq!(Quic::default().feed(&packet), found("example.com"));
+        assert_eq!(quic().feed(&packet), found("example.com"));
         // 改一个字节就解不开了
         let mut bad = packet.clone();
         bad[100] ^= 1;
-        assert_eq!(Quic::default().feed(&bad), Sniffed::No);
+        assert_eq!(quic().feed(&bad), Sniffed::No);
         // 截断的包
-        assert_eq!(Quic::default().feed(&packet[..600]), Sniffed::No);
+        assert_eq!(quic().feed(&packet[..600]), Sniffed::No);
     }
 
     /// 真实的 Chrome（158）发的头三个数据报（每个 1250 字节，客户端连 probe.test）：ClientHello 带 ML-KEM，
@@ -417,7 +563,7 @@ mod tests {
     #[test]
     fn chrome_initials() {
         let data = include_bytes!("testdata/chrome158-quic-initials.bin");
-        let mut q = Quic::default();
+        let mut q = quic();
         let mut results = Vec::new();
         for datagram in data.chunks(1250) {
             let r = q.feed(datagram);
@@ -434,7 +580,7 @@ mod tests {
     #[test]
     fn not_quic() {
         for data in [&b""[..], b"\x00\x01", &[0x40; 64], &[0xc0, 0, 0, 0, 2, 0]] {
-            assert_eq!(Quic::default().feed(data), Sniffed::No);
+            assert_eq!(quic().feed(data), Sniffed::No);
         }
     }
 
@@ -497,7 +643,7 @@ mod tests {
         first.extend([0x02, 0, 0, 0, 0]);
         first.extend(crypto(400, &a[400..]));
         first.extend(crypto(0, &a[..500]));
-        let mut q = Quic::default();
+        let mut q = quic();
         assert_eq!(q.feed(&seal(&dcid, V1, 0, &first)), Sniffed::More);
         // 第二个包：剩下的，和已经收过的一段重叠
         let second = crypto(1200, &hello[1200..]);
@@ -511,7 +657,7 @@ mod tests {
     fn version_2() {
         let hello = tls::tests::hello(&tls::tests::sni_extension("v2.quic.test"));
         let packet = seal(&[1, 2, 3, 4], V2, 0, &crypto(0, &hello));
-        assert_eq!(Quic::default().feed(&packet), found("v2.quic.test"));
+        assert_eq!(quic().feed(&packet), found("v2.quic.test"));
     }
 
     /// 一个数据报里粘着两个 Initial：都看。
@@ -522,36 +668,138 @@ mod tests {
         let (a, b) = hello.split_at(20);
         let mut datagram = seal(&dcid, V1, 0, &crypto(0, a));
         datagram.extend(seal(&dcid, V1, 1, &crypto(20, b)));
-        assert_eq!(Quic::default().feed(&datagram), found("both.quic.test"));
+        assert_eq!(quic().feed(&datagram), found("both.quic.test"));
+    }
+
+    fn piece(start: u16, end: u16, at: u16) -> Piece {
+        Piece { start, end, at }
     }
 
     #[test]
     fn crypto_limits() {
-        let mut q = Quic::default();
-        assert!(q.insert(MAX_CRYPTO as u64, b"x").is_none(), "超出上限");
-        // 重复、重叠的片段不占新的区间
+        let mut q = quic();
+        let c = &mut q.crypto;
+        assert!(c.insert(MAX_CRYPTO as u64, b"x").is_none(), "超出上限");
+        assert!(c.insert(MAX_CRYPTO as u64 - 1, b"").is_some());
+        // 重复、重叠的片段只核对，不重复存
         for _ in 0..100 {
-            assert!(q.insert(10, b"abc").is_some());
+            assert!(c.insert(10, b"abc").is_some());
         }
-        assert!(q.insert(11, b"bcd").is_some());
-        assert_eq!(q.ranges, [(10, 14)]);
-        // 重叠的部分对不上
-        assert!(q.insert(12, b"x").is_none());
-        // 空洞太多
-        let mut q = Quic::default();
-        for i in 0..MAX_RANGES {
-            assert!(q.insert(2 * i as u64, b"x").is_some());
-        }
-        assert!(q.insert(1000, b"x").is_none());
-        // 填上空洞就合成一段
-        let mut q = Quic::default();
-        assert!(q.insert(4, b"ef").is_some());
-        assert!(q.insert(0, b"ab").is_some());
-        assert!(q.insert(2, b"cd").is_some());
+        assert!(c.insert(11, b"bcd").is_some());
         assert_eq!(
-            (q.ranges.as_slice(), &q.crypto[..]),
-            (&[(0, 6)][..], &b"abcdef"[..])
+            (&c.pieces[..], &c.data[..]),
+            (&[piece(10, 14, 0)][..], &b"abcd"[..])
         );
+        // 重叠的部分对不上
+        assert!(c.insert(12, b"x").is_none());
+        // 段数太多
+        let mut q = quic();
+        for i in 0..MAX_PIECES {
+            assert!(q.crypto.insert(2 * i as u64, b"x").is_some());
+        }
+        assert!(q.crypto.insert(1000, b"x").is_none());
+        // 乱序、拆碎、跨过几段的重叠：只存空当，按顺序拼出来
+        let mut q = quic();
+        let c = &mut q.crypto;
+        assert!(c.insert(4, b"ef").is_some());
+        assert!(c.insert(0, b"ab").is_some());
+        assert!(c.insert(1, b"bcdefg").is_some());
+        assert_eq!(c.data, b"efabcdg");
+        assert_eq!(c.contiguous(), 7);
+        assert_eq!(&c.prefix(7)[..], b"abcdefg");
+        assert!(matches!(c.prefix(2), Cow::Borrowed(b"ab")));
+        // 按顺序到的接在上一段后面，不多占段
+        let mut q = quic();
+        for i in 0..1000u64 {
+            assert!(q.crypto.insert(i, &[i as u8]).is_some());
+        }
+        assert_eq!(q.crypto.pieces, [piece(0, 1000, 0)]);
+    }
+
+    /// 内存（和占的预算）跟着实际收到的字节数走，不按偏移：结尾贴着上限的一个小帧不会让 flow 占满上限。
+    /// 预算按容量先扣再分配，丢掉时全部还回去；扣不到就放弃这次嗅探。
+    #[test]
+    fn crypto_memory_follows_received_bytes() {
+        let (semaphore, b) = budget(1 << 20);
+        let mut q = Quic::new(b);
+        assert!(
+            q.crypto
+                .insert(MAX_CRYPTO as u64 - 300, &[7; 300])
+                .is_some()
+        );
+        assert_eq!(q.crypto.data.len(), 300);
+        assert!(
+            q.crypto.data.capacity() < 1024,
+            "{}",
+            q.crypto.data.capacity()
+        );
+        let charged = (1 << 20) - semaphore.available_permits();
+        assert_eq!(charged, q.crypto.charged);
+        assert!(
+            charged >= q.crypto.data.capacity() && charged < 1024,
+            "{charged}"
+        );
+        // 收满上限也只占上限这么多
+        for at in (0..MAX_CRYPTO - 300).step_by(1000) {
+            let len = 1000.min(MAX_CRYPTO - 300 - at);
+            assert!(q.crypto.insert(at as u64, &vec![7; len]).is_some());
+        }
+        assert_eq!(q.crypto.contiguous(), MAX_CRYPTO);
+        assert_eq!((1 << 20) - semaphore.available_permits(), MAX_CRYPTO);
+        drop(q);
+        assert_eq!(semaphore.available_permits(), 1 << 20);
+
+        // 预算不够：这一段收不下，喂进来的包当作不是（不再等）
+        let (semaphore, b) = budget(100);
+        let mut q = Quic::new(b);
+        assert!(q.crypto.insert(0, &[1; 64]).is_some());
+        assert!(q.crypto.insert(64, &[1; 100]).is_none());
+        let hello = tls::tests::hello(&tls::tests::sni_extension("poor.quic.test"));
+        let (_, b) = budget(64);
+        assert_eq!(
+            Quic::new(b).feed(&seal(&[3; 8], V1, 0, &crypto(0, &hello))),
+            Sniffed::No
+        );
+        drop(q);
+        assert_eq!(semaphore.available_permits(), 100);
+    }
+
+    /// 任意拆碎、打乱、重传（重叠）的 ClientHello 都拼得出来，和原文一样（伪随机）。
+    #[test]
+    fn reassembles_any_fragmentation() {
+        let mut ext = tls::tests::sni_extension("frag.quic.test");
+        ext.extend([0x00, 0x15, 0x0b, 0xb8]);
+        ext.extend([0x5au8; 3000]);
+        let hello = tls::tests::hello(&ext);
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for _ in 0..200 {
+            // 切成 1–40 段，再随机挑一些重传（起点、长度都随机，和原来的切法无关）
+            let mut cuts: Vec<usize> = (0..next(40)).map(|_| next(hello.len())).collect();
+            cuts.extend([0, hello.len()]);
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut frags: Vec<(usize, usize)> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+            for _ in 0..next(10) {
+                let start = next(hello.len());
+                frags.push((start, start + 1 + next(hello.len() - start)));
+            }
+            for i in (1..frags.len()).rev() {
+                frags.swap(i, next(i + 1));
+            }
+            let mut q = quic();
+            for &(start, end) in &frags {
+                assert!(q.crypto.insert(start as u64, &hello[start..end]).is_some());
+            }
+            assert_eq!(q.crypto.contiguous(), hello.len());
+            assert_eq!(q.crypto.data.len(), hello.len(), "不重复存");
+            assert_eq!(&q.crypto.prefix(hello.len())[..], &hello[..]);
+        }
     }
 
     /// 解开第一个包之后只收这个握手（目标连接 ID）的包：同一对地址上别的 QUIC 连接的 CRYPTO 不拼进来。
@@ -559,7 +807,7 @@ mod tests {
     fn locks_to_first_connection() {
         let hello = tls::tests::hello(&tls::tests::sni_extension("one.quic.test"));
         let other = tls::tests::hello(&tls::tests::sni_extension("two.quic.test"));
-        let mut q = Quic::default();
+        let mut q = quic();
         assert_eq!(
             q.feed(&seal(&[1; 8], V1, 0, &crypto(0, &hello[..30]))),
             Sniffed::More
