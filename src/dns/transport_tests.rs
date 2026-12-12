@@ -768,6 +768,34 @@ async fn waiter_leaves_mid_answer() {
     assert_eq!(connections.load(Ordering::SeqCst), 1, "连接还回了池里");
 }
 
+/// 客户端的查询（不起推动任务）在收到半个应答时被取消：连接随之关掉，名额还回去，下一个查询另开连接照常回答。
+#[tokio::test]
+async fn client_cancel_mid_answer() {
+    let (addr, connections) = scripted(|n, q| {
+        let a = framed(&answer(q, false));
+        // 第一条连接只发一半，然后挂着
+        Some(if n == 0 { a[..a.len() / 2].to_vec() } else { a })
+    })
+    .await;
+    let dns = dns(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'tcp://{addr}' }}], final: d }}\nlimits: {{ dns-inflight: 1 }}"
+    ));
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(200),
+        dns.exchange(&client_query(1, "a.test"), "in", Via::Tcp),
+    )
+    .await;
+    assert!(cancelled.is_err());
+    let started = std::time::Instant::now();
+    let response = dns
+        .exchange(&client_query(2, "b.test"), "in", Via::Tcp)
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1), "名额还回去了");
+    assert_eq!(&response[response.len() - 4..], &[1, 2, 3, 4]);
+    assert_eq!(connections.load(Ordering::SeqCst), 2, "半截的连接没有再用");
+}
+
 /// UDP 假上游：每个查询用 `respond(查询)` 回答，None 是不回答。
 async fn scripted_udp(respond: fn(&[u8]) -> Option<Vec<u8>>) -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
