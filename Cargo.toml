@@ -97,3 +97,11 @@ windows-sys = { version = "0.61", features = [
 
 [workspace]
 members = ["ffi"]
+# third_party/ 下是 fork 的依赖（git 子模块），各自是独立的 workspace，不并进来
+exclude = ["third_party"]
+
+# fork 的依赖：保留原来的包名，整棵依赖树（包括 dev-dependencies）都换成本地的
+[patch.crates-io]
+quinn = { path = "third_party/scepter-quic/quinn" }
+quinn-proto = { path = "third_party/scepter-quic/quinn-proto" }
+quinn-udp = { path = "third_party/scepter-quic/quinn-udp" }
