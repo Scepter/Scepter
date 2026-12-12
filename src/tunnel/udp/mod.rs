@@ -172,7 +172,7 @@ impl UdpSession {
         if self.dns.len() >= self.tunnel.system_dns_concurrency {
             // 答完了、还没被 recv 回收的不算
             while let Some(done) = self.dns.try_join_next() {
-                done.expect("DNS 查询任务不会 panic");
+                dns_done(done);
             }
             if self.dns.len() >= self.tunnel.system_dns_concurrency {
                 self.tunnel.reject(Reject::SystemDns);
@@ -218,15 +218,31 @@ impl UdpSession {
             tokio::select! {
                 Some(reply) = self.reply_rx.recv() => return reply,
                 // 回收结束的映射。同一个来源可能已经建了新映射，那个的队列还开着，不删
-                Some(source) = self.tasks.join_next() => {
-                    let source = source.expect("UDP 映射任务不会 panic");
-                    if self.mappings.get(&source).is_some_and(|q| q.is_closed()) {
-                        self.mappings.remove(&source);
+                Some(joined) = self.tasks.join_next() => match joined {
+                    Ok(source) => {
+                        if self.mappings.get(&source).is_some_and(|q| q.is_closed()) {
+                            self.mappings.remove(&source);
+                        }
                     }
-                }
-                Some(done) = self.dns.join_next() => done.expect("DNS 查询任务不会 panic"),
+                    // 映射自己的代码 panic 了：只丢掉这个映射，会话和入站照常（TUN 的同一个任务还管着 TCP）。
+                    // 不知道是哪个来源的，任务已经结束的映射队列都关了，一起删掉
+                    Err(e) => {
+                        tracing::error!("UDP 映射的任务出错退出了: {e}");
+                        self.mappings.retain(|_, queue| !queue.is_closed());
+                    }
+                },
+                Some(done) = self.dns.join_next() => dns_done(done),
             }
         }
+    }
+}
+
+/// 回收一个回答 system-dns 查询的任务。它 panic 了只丢这一个查询（客户端会重试），不影响会话。
+fn dns_done(done: Result<(), tokio::task::JoinError>) {
+    if let Err(e) = done
+        && e.is_panic()
+    {
+        tracing::error!("回答 DNS 查询的任务出错退出了: {e}");
     }
 }
 

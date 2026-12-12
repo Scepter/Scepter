@@ -408,11 +408,11 @@ impl Mapping {
         let reset = self.tunnel.reset_signal();
         let wake = self.wake.clone();
         tokio::pin!(idle, reset);
-        let reason = loop {
+        let ended = loop {
             tokio::select! {
                 packet = rx.recv() => {
                     // 会话关闭了
-                    let Some(first) = packet else { break Reason::Done };
+                    let Some(first) = packet else { break Ok(Reason::Done) };
                     // 一次唤醒把已经排着的包一起处理（最多 BATCH 个），之后再看计时器和子任务的事件
                     let mut left = BATCH - 1;
                     active = self.send_batch(first, &mut || {
@@ -424,17 +424,30 @@ impl Mapping {
                     Ok(event) => self.handle(event),
                     // 删掉的通道的收包任务
                     Err(e) if e.is_cancelled() => {}
-                    Err(e) => std::panic::resume_unwind(e.into_panic()),
+                    // 子任务 panic 了（某个出站的实现有 bug）：只结束这个映射。不往上传：
+                    // 入站的任务（TUN 的同一个任务还管着 TCP）不能因为一个 flow 跟着停掉
+                    Err(e) => break Err(e),
                 },
                 () = wake.notified() => self.close_requested(),
-                () = &mut idle => break Reason::Idle,
-                () = &mut reset => break Reason::NetworkChanged,
+                () = &mut idle => break Ok(Reason::Idle),
+                () = &mut reset => break Ok(Reason::NetworkChanged),
             }
             // 空闲多久结束取决于有没有通道，处理完包和事件都可能变
             idle.as_mut().reset(active + self.idle_timeout());
         };
-        for flow in self.flows.values_mut() {
-            flow.conn.end(reason);
+        match ended {
+            Ok(reason) => {
+                for flow in self.flows.values_mut() {
+                    flow.conn.end(reason);
+                }
+            }
+            Err(panicked) => {
+                let why = format!("UDP 映射的子任务出错退出了（{panicked}）");
+                tracing::error!("{} {why}，关掉这个映射", self.source);
+                for flow in self.flows.values_mut() {
+                    flow.conn.fail(&why);
+                }
+            }
         }
     }
 
@@ -1728,6 +1741,62 @@ route: { final: direct }";
         assert!(mapping.channels.get(new).is_some(), "还在用的通道不动");
         assert!(mapping.flows.contains_key(&dst(2)));
         assert_eq!(permits.available_permits(), 1, "名额还回来了");
+    }
+
+    /// 一等就 panic 的接收端（出站实现里的 bug）。
+    struct Panics;
+
+    impl PacketRecv for Panics {
+        fn ready(&mut self) -> PacketFuture<'_, ()> {
+            Box::pin(async { panic!("出站的实现出错了") })
+        }
+
+        fn try_recv(&mut self, _: &mut [u8]) -> io::Result<Option<(Range<usize>, Address)>> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    /// 子任务（这里是收包任务）panic 了：映射结束，flow 记下原因，panic 不往上传给会话和入站。
+    #[tokio::test]
+    async fn subtask_panic_ends_only_the_mapping() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }";
+        let config = crate::config::Config::parse(text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let (replies, _replies) = mpsc::channel(1);
+        let mut mapping = Mapping::new(tunnel.clone(), "in".into(), addr(), Replies::new(replies));
+        let dst = Address::Ip(SocketAddr::from(([192, 0, 2, 1], 9)));
+        mapping.send_batch(
+            (dst.clone(), Held::new(&tunnel.udp_buffer, b"x").unwrap()),
+            &mut || None,
+        );
+        let channel = connecting(&mut mapping);
+        let flow = mapping.flows.get_mut(&dst).unwrap();
+        flow.state = FlowState::Forward {
+            channel,
+            targets: vec![dst.clone()],
+        };
+        mapping.handle(Event::Connected {
+            channel,
+            result: Ok((
+                Box::new(Nop) as Box<dyn PacketSend>,
+                Box::new(Panics) as Box<dyn PacketRecv>,
+            )),
+            permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        });
+
+        let (_queue, rx) = mpsc::channel(1);
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let run = tokio::spawn(mapping.run(rx, permit));
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("映射结束了")
+            .expect("panic 没有传出来");
+        let page = tunnel.connections().read(0, 10, true);
+        let error = page.connections[0].error.as_deref().unwrap_or_default();
+        assert!(error.contains("出错退出"), "{error}");
     }
 
     /// 全局 flow 名额满了：只清掉自己超时的 flow 腾名额，还在用的不动；删掉 flow 时名额还回去。
