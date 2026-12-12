@@ -45,7 +45,7 @@ use tokio::time::Instant;
 
 use self::frag::{Push, Reassembler};
 use self::judge::{Handoff, Judge};
-use self::nat::{Flow, Nat};
+use self::nat::{Flow, Nat, Segment};
 use self::packet::Proto;
 use crate::config::{TunConfig, tun_peer};
 use crate::platform::{self, TunDevice};
@@ -313,7 +313,7 @@ impl Stack {
         })
     }
 
-    /// 原地改写 TCP 包，返回 true 表示要写回网卡，false 表示丢掉。
+    /// 原地改写 TCP 包，返回 true 表示要写回网卡，false 表示丢掉。顺带让转换表记下收尾（FIN、RST）的进度。
     fn tcp(&self, buf: &mut [u8], p: &packet::Packet) -> bool {
         let Some(side) = self
             .sides
@@ -323,9 +323,10 @@ impl Stack {
             return false;
         };
         let listener = SocketAddr::new(side.net.addr(), side.port);
+        let segment = Segment::of(p, buf);
         // 系统协议栈回给客户端的包：改回原来的目标 → 客户端
         if p.src == listener && p.dst.ip() == side.peer {
-            let Some(flow) = side.nat.back(p.dst.port()) else {
+            let Some(flow) = side.nat.back(p.dst.port(), segment) else {
                 return false;
             };
             p.rewrite_tcp(buf, flow.dst, flow.client);
@@ -339,7 +340,7 @@ impl Stack {
             dst: p.dst,
         };
         // 只查已有的转换：新建只在判决通过的 SYN 上（judge.rs），带 RST 的 SYN 之类的包建不了
-        let Some(port) = side.nat.forward(flow) else {
+        let Some(port) = side.nat.forward(flow, segment) else {
             return false;
         };
         p.rewrite_tcp(buf, SocketAddr::new(side.peer, port), listener);
@@ -1047,6 +1048,15 @@ limits: {limits}"
 
         /// 同 [`from_text`](Self::from_text)，`flow` 为 false 时网卡是逐包直接写的（桌面上的样子）。
         async fn from_text_on(text: &str, flow: bool) -> Self {
+            Self::from_text_with(text, flow, None).await
+        }
+
+        /// 同 [`from_text_on`](Self::from_text_on)，IPv4 的转换只用 `ports` 里的端口。
+        async fn from_text_with(
+            text: &str,
+            flow: bool,
+            ports: Option<std::ops::RangeInclusive<u16>>,
+        ) -> Self {
             let mut config = Config::parse(text).unwrap();
             // 假网卡由测试交给入站，和托管模式一样（桌面模式在 macOS 上不支持 system-dns）
             let tunnel = Arc::new(
@@ -1065,7 +1075,10 @@ limits: {limits}"
             let (sent_tx, sent) = mpsc::unbounded_channel();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let iface = Iface::new("172.19.0.1/30".parse().unwrap(), listener).unwrap();
+            let mut iface = Iface::new("172.19.0.1/30".parse().unwrap(), listener).unwrap();
+            if let Some(ports) = ports {
+                iface.side.nat = Arc::new(Nat::with_ports(ports));
+            }
             let listener6 = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let iface6 = Iface::new("fdfe::1/126".parse().unwrap(), listener6).unwrap();
             let ifaces = vec![iface, iface6];
@@ -2358,6 +2371,34 @@ route: {{ final: direct }}"
         host.send(syn(listener, nat, true)).await;
         let (p, _) = host.next().await;
         assert_eq!((p.src, p.dst), (target, client));
+    }
+
+    /// 转换端口用完时新连接的 SYN 回 RST，客户端马上失败（不是悄悄丢掉、让它一遍遍重传）。
+    #[tokio::test]
+    async fn rst_when_ports_run_out() {
+        let unused = v4([127, 0, 0, 1], 9);
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://{unused}' }}], final: d }}
+inbounds: [{{ tag: tun-in, type: tun, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ final: direct }}"
+        );
+        let mut host = Host::from_text_with(&text, true, Some(1..=1)).await;
+        let target = v4([1, 2, 3, 4], 443);
+        host.send(syn(v4(CLIENT, 6000), target, false)).await;
+        assert_eq!(host.next().await.0.src, v4(PEER, 1));
+        host.send(syn(v4(CLIENT, 6001), target, false)).await;
+        let (src, dst, _, ack, flags) = tcp_fields(&host.next_raw().await);
+        assert_eq!(
+            (src, dst, ack, flags),
+            (target, v4(CLIENT, 6001), 1001, 0x14)
+        );
+        let page = host.tunnel.connections().read(0, 16, false);
+        assert!(
+            page.connections
+                .iter()
+                .any(|c| c.error.as_deref() == Some("转换端口用完了"))
+        );
     }
 
     /// 只有判决过的 SYN 能分转换端口：带 RST 的 SYN 找不到转换就丢掉，不会建一个占着端口；

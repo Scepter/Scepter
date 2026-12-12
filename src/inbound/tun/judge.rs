@@ -12,7 +12,8 @@
 //! 期间客户端重传的 SYN 换掉暂存的，不重新路由。future 本身就是续判的状态，不会重复 pick、不会重读模式。
 //!
 //! **哪些 SYN 要判**：纯 SYN（没有 ACK、RST），而且这个连接的转换没被监听接受着、也不在交接表里。
-//! 转换在连接结束后还留 5 分钟，同一个四元组重连时 SYN 落在旧转换上，也要判。
+//! 转换在连接结束后还要隔离一段时间（[`nat`](super::nat)），同一个四元组重连时 SYN 落在旧转换上，也要判。
+//! 只有判决通过的 SYN 能分转换端口；端口用完时回 RST。
 //!
 //! 连接表的记录归这里持有（暂存期间、交接期间），任务被取消、换网、过期时按实际情况关账。
 
@@ -58,6 +59,8 @@ const DROP_TTL: Duration = Duration::from_secs(75);
 const RST_INTERVAL: Duration = Duration::from_secs(1);
 /// 有待清理的东西时多久扫一次（过期的交接、拒绝结果）。
 const SWEEP: Duration = Duration::from_secs(1);
+/// 转换端口用完的告警至少隔多久一次。
+const EXHAUSTED_WARN: Duration = Duration::from_secs(10);
 
 /// 路由已经做完、等 accept 的连接：转换端口 → 路由结果。TUN 的收包循环放进去，监听接受连接时取走。
 #[derive(Default)]
@@ -153,6 +156,8 @@ pub struct Judge {
     through: Through,
     /// 要写回网卡、还没交出去的包（关闭直通连接时的 RST）。
     out: VecDeque<Vec<u8>>,
+    /// 转换端口用完的告警：上次告警的时间，之后又有几次。
+    exhausted: Option<(Instant, u64)>,
     resets: watch::Receiver<()>,
     sweep: Pin<Box<Sleep>>,
 }
@@ -172,6 +177,7 @@ impl Judge {
             handoff,
             through: Through::new(),
             out: VecDeque::new(),
+            exhausted: None,
             sweep: Box::pin(tokio::time::sleep(SWEEP)),
         }
     }
@@ -481,11 +487,12 @@ impl Judge {
                     conn.fail(&"TCP 连接满了");
                     return Out::Drop;
                 }
-                // 分转换端口、改写 SYN 交给系统栈
+                // 分转换端口、改写 SYN 交给系统栈。端口用完时回 RST：客户端马上失败，不用一遍遍重传 SYN 等超时
                 let Some(port) = side.nat.allocate(flow) else {
                     drop(handoff);
+                    self.ports_exhausted(Instant::now());
                     conn.fail(&"转换端口用完了");
-                    return Out::Drop;
+                    return rst(stack, syn, &p);
                 };
                 let listener = std::net::SocketAddr::new(side.net.addr(), side.port);
                 p.rewrite_tcp(syn, std::net::SocketAddr::new(side.peer, port), listener);
@@ -507,6 +514,26 @@ impl Judge {
             Err(e) => {
                 conn.fail(&e);
                 rst(stack, syn, &p)
+            }
+        }
+    }
+
+    /// 转换端口用完了（在用的和刚结束、还在隔离期里的连接太多）：第一次马上告警，之后至少隔 [`EXHAUSTED_WARN`]
+    /// 再报这段时间又有几次，不逐个记。
+    fn ports_exhausted(&mut self, now: Instant) {
+        match &mut self.exhausted {
+            Some((at, more)) if now.duration_since(*at) < EXHAUSTED_WARN => *more += 1,
+            last => {
+                let more = last.map_or(0, |(_, more)| more);
+                tracing::warn!(
+                    "入站 {} 的 TCP 转换端口用完了（在用的和刚结束、还在隔离期里的连接太多），新连接回 RST{}",
+                    self.inbound,
+                    match more {
+                        0 => String::new(),
+                        n => format!("，上次告警后又有 {n} 次"),
+                    }
+                );
+                *last = Some((now, 0));
             }
         }
     }
