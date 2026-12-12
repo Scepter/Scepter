@@ -780,11 +780,9 @@ impl Dns {
         if self.fake.is_none() && self.reverse.is_none() {
             return true;
         }
-        let Some(rtype) = question.record_type() else {
-            return true;
-        };
-        // 错误码、截断的应答不记，原样交给客户端
-        let Ok(answer) = message::decode_response(response, domain, rtype) else {
+        // 问的不是 A、AAAA 的，错误码、截断的应答，不记，原样交给客户端。按查询里线格式的名字比对：
+        // 文本的 `domain` 把不可见的字节写成了 `\DDD`，拿它去比，这类名字永远对不上，假 IP 的检查就被跳过了
+        let Ok(answer) = message::decode_answer(response, question) else {
             return true;
         };
         if let Some(fake) = &self.fake
@@ -1789,6 +1787,34 @@ dns:
             (0, 0),
             "HTTPS：NOERROR、没有记录"
         );
+    }
+
+    /// 上游给客户端的应答里有落在 fake-ip 地址池里的地址：回答 SERVFAIL，不交出去。名字里有要写成 `\DDD` 的字节
+    /// （这里是空格）时也一样：按查询里线格式的名字比对应答，不经过文本。
+    #[tokio::test]
+    async fn upstream_answer_in_fake_pool() {
+        // UDP 上游：什么都回答一条 A 198.18.0.5
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+                let mut answer = buf[..n].to_vec();
+                answer[2] |= 0x80;
+                answer[7] = 1;
+                answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 18, 0, 5]);
+                socket.send_to(&answer, from).await.unwrap();
+            }
+        });
+        let dns =
+            try_dns(&FAKE.replace("udp://127.0.0.1:9", &format!("udp://{upstream}"))).unwrap();
+        for name in ["a.lan", "a b.lan", "\\.lan"] {
+            let query = message::encode_query(0x4242, name, RecordType::A).unwrap();
+            let answer = dns.exchange(&query, "tun-in", Via::Udp).await.unwrap();
+            assert_eq!(answer[3] & 0x0f, Rcode::ServFail as u8, "{name}");
+            assert_eq!(answer[7], 0, "{name}：没有回答记录");
+        }
     }
 
     /// 一种先查到 IP 时，另一种最多再等 LATE_FAMILY_WAIT；先回来的是空结果时照常等。

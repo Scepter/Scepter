@@ -763,6 +763,21 @@ pub struct Answer {
 /// 回答部分从问的域名出发沿着 CNAME 链走，只收链末端的名字的记录，防止应答顺带塞进别的域名的地址。
 /// 记录的先后顺序不要求；链绕成环的应答不对，返回 [`io::ErrorKind::InvalidData`]。
 pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Result<Answer> {
+    let question = Question {
+        name: Name::encode(domain)?,
+        qtype: rtype.code(),
+        qclass: CLASS_IN,
+    };
+    decode_answer(buf, &question)
+}
+
+/// 同 [`decode_response`]，问题是客户端查询里读出来的（[`decode_query`]）：直接用线格式的名字比对应答，
+/// 不经过文本（[`Question::domain`] 把不可见的字节写成 `\DDD`，再编码就是另一个名字了）。
+/// 问的不是 IN 类的 A、AAAA 时报错。
+pub fn decode_answer(buf: &[u8], question: &Question) -> io::Result<Answer> {
+    let rtype = question
+        .record_type()
+        .ok_or_else(|| invalid("问的不是 A 或 AAAA 记录"))?;
     let mut r = Reader { buf, pos: 0 };
     let header = r.header()?;
     let flags = header.flags;
@@ -772,13 +787,8 @@ pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Resul
         return Err(invalid("不是应答报文"));
     }
     // 问题部分：必须正好是我们问的那一个
-    let expected = Question {
-        name: Name::encode(domain)?,
-        qtype: rtype.code(),
-        qclass: CLASS_IN,
-    };
-    if r.question(header.questions)? != expected {
-        return Err(invalid(format!("应答对应的问题不是 {domain}")));
+    if r.question(header.questions)? != *question {
+        return Err(invalid(format!("应答对应的问题不是 {}", question.domain())));
     }
     if flags & FLAG_TRUNCATED != 0 {
         // UDP 上游的截断在传输层就换 TCP 重查了，到这里的是 TCP、DoT、DoH 也放不下的，报错，不缓存
@@ -816,19 +826,19 @@ pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Resul
     }
     // TTL 取链上所有记录（包括 CNAME）里最小的：别名过期了，结果也就不能再用。
     // 有 CNAME 的名字不该再有别的记录（RFC 1034 3.6.2），有也不认
-    let mut name = expected.name;
+    let mut name = &question.name;
     let mut min_ttl = u32::MAX;
     let mut hops = 0;
-    while let Some((target, record)) = cnames.iter().find(|(_, c)| c.owner == name) {
+    while let Some((target, record)) = cnames.iter().find(|(_, c)| c.owner == *name) {
         hops += 1;
         if hops > cnames.len() {
             return Err(invalid("CNAME 链绕成了环"));
         }
         min_ttl = min_ttl.min(record.ttl);
-        name = target.clone();
+        name = target;
     }
     let mut ips = Vec::new();
-    for record in records.iter().filter(|r| r.owner == name) {
+    for record in records.iter().filter(|r| r.owner == *name) {
         let ip = match (rtype, record.data.len()) {
             (RecordType::A, 4) => IpAddr::from(<[u8; 4]>::try_from(record.data).unwrap()),
             (RecordType::Aaaa, 16) => IpAddr::from(<[u8; 16]>::try_from(record.data).unwrap()),
