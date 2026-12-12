@@ -682,6 +682,157 @@ async fn submitted_only_when_handed() {
     assert!(stream.submitted());
 }
 
+/// 下载中对方几次更新密钥：数据照样完整。
+#[tokio::test]
+async fn key_update_mid_transfer() {
+    let server = server(quinn::TransportConfig::default());
+    let size = 4 << 20;
+    let accept = async {
+        let conn = server.accept().await;
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut first = [0u8; 1];
+        recv.read_exact(&mut first).await.unwrap();
+        let data = pattern(size, 5);
+        for (i, chunk) in data.chunks(256 * 1024).enumerate() {
+            if i % 4 == 1 {
+                conn.force_key_update();
+            }
+            send.write_all(chunk).await.unwrap();
+        }
+        send.finish().unwrap();
+        conn
+    };
+    let run = async {
+        let (conn, _task, _) =
+            connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+        let mut stream = conn.open_bi(Bytes::from_static(b"x"), true).await.unwrap();
+        let got = read_all(&mut stream).await.unwrap();
+        (conn, got)
+    };
+    let (_s, (_c, got)) = tokio::time::timeout(WAIT, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+    assert!(got == pattern(size, 5), "更新密钥后数据不对");
+}
+
+/// GOAWAY 和新的流名额一起到：GOAWAY 优先，等着的开流失败（请求没发），不在这条连接上开。
+#[tokio::test]
+async fn goaway_wins_over_new_credit() {
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
+    let server = server(transport);
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let (conn, _task, _) = {
+        let accept = server.accept();
+        let client = connected(&server, Limits::new(4 << 20), TransportConfig::default());
+        let (server_conn, client) = tokio::join!(accept, client);
+        let first = client
+            .0
+            .open_bi(Bytes::from_static(b"one"), false)
+            .await
+            .unwrap();
+        tokio::spawn({
+            let server_conn = server_conn.clone();
+            let accepted = accepted.clone();
+            async move {
+                // 拿着流不放：放掉就是结束，名额会还回来
+                let mut held = Vec::new();
+                while let Ok(stream) = server_conn.accept_bi().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    held.push(stream);
+                }
+            }
+        });
+        let waiting = tokio::spawn({
+            let conn = client.0.clone();
+            async move {
+                conn.open_bi(Bytes::from_static(b"two"), false)
+                    .await
+                    .map(drop)
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        // 先写 GOAWAY 再给名额：两个一起发出去
+        let mut control = server_conn.open_uni().await.unwrap();
+        control.write_all(b"GOAWAY").await.unwrap();
+        server_conn.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(4));
+        let result = tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+        assert!(matches!(result, Err(OpenError::Goaway)), "{result:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "GOAWAY 以后还开了流");
+        drop(first);
+        std::mem::forget(server_conn);
+        client
+    };
+    assert!(conn.goaway());
+}
+
+/// 跳端口开不了新外层（每次都失败）：接着用现在的，连接照常。
+#[tokio::test]
+async fn failed_hops_keep_current_socket() {
+    let server = server(quinn::TransportConfig::default());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let accept = async {
+        let conn = server.accept().await;
+        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            tokio::spawn(async move {
+                let got = recv.read_to_end(1 << 20).await.unwrap();
+                send.write_all(&got).await.unwrap();
+                send.finish().unwrap();
+            });
+        }
+    };
+    let run = async {
+        let connector = Connector::quic(Trust::Pem(server.cert.clone()), NAME, &["h3"]).unwrap();
+        let mut client =
+            ClientConfig::new(Arc::new(crypto::ClientConfig::new(Arc::new(connector))));
+        let mut transport = TransportConfig::default();
+        transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
+        client.transport_config(Arc::new(transport));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(server.addr).await.unwrap();
+        let counter = attempts.clone();
+        let config = Config {
+            endpoint: EndpointConfig::new(Arc::new(crypto::HmacKey::random())),
+            client,
+            server_name: NAME.to_owned(),
+            sockets: Sockets::new(Outer::Udp(socket), server.addr, None),
+            cc: cc::Handle::default(),
+            limits: Limits::new(4 << 20),
+            hop: Some(super::driver::Hop {
+                ports: vec![server.addr.port(), 1],
+                interval: Duration::from_millis(50),
+                ip: server.addr.ip(),
+                open: Box::new(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Err(std::io::Error::other("开不了")) })
+                }),
+            }),
+        };
+        let (conn, _task) = Connection::connect(config, Box::new(Recorder::default())).unwrap();
+        conn.handshake().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut stream = conn
+            .open_bi(Bytes::from_static(b"still here"), true)
+            .await
+            .unwrap();
+        let got = read_all(&mut stream).await.unwrap();
+        assert_eq!(got, b"still here");
+        conn
+    };
+    let conn = tokio::time::timeout(WAIT, async {
+        tokio::select! {
+            conn = run => conn,
+            _ = accept => unreachable!(),
+        }
+    })
+    .await
+    .expect("超时");
+    assert!(attempts.load(Ordering::SeqCst) >= 2, "没有试着跳端口");
+    assert!(conn.close_reason().is_none());
+}
+
 // ---- 不起驱动，测试自己扮演驱动 ----
 
 /// 计被叫醒几次、能唤醒停着的线程的 waker。

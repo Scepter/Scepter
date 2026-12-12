@@ -1641,4 +1641,63 @@ mod tests {
             3
         );
     }
+
+    fn datagram(session: u32, packet: u16, frag: u8, frags: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        UdpHead {
+            session,
+            packet,
+            frag,
+            frags,
+            addr: b"1.1.1.1:53",
+        }
+        .write(&mut out);
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn session(budget: &Budget) -> (SessionTx, mpsc::Receiver<Received>) {
+        let (tx, rx) = mpsc::channel(CHANNEL_QUEUE);
+        (
+            SessionTx {
+                queue: tx,
+                budget: budget.clone(),
+                defrag: Reassembly::default(),
+            },
+            rx,
+        )
+    }
+
+    /// 分片乱序、重复到达都能拼对；不认识的会话、已经关了的会话的包丢掉（关了的会话从表里摘掉），
+    /// 关了的会话迟到的包不会交给后来的会话（会话 ID 不重用）。
+    #[test]
+    fn dispatch_datagrams() {
+        let budget = Budget::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), || {});
+        let mut sessions = HashMap::new();
+        let (tx1, mut rx1) = session(&budget);
+        sessions.insert(1, tx1);
+        // 三片，乱序、有一片重复
+        assert!(dispatch(&mut sessions, &datagram(1, 9, 2, 3, b"ghi")));
+        assert!(dispatch(&mut sessions, &datagram(1, 9, 0, 3, b"abc")));
+        assert!(dispatch(&mut sessions, &datagram(1, 9, 0, 3, b"abc")));
+        assert!(!dispatch(&mut sessions, &datagram(1, 9, 1, 3, b"def")));
+        let got = rx1.try_recv().unwrap();
+        assert_eq!(&got.data[..], b"abcdefghi");
+        assert_eq!(got.from, Address::parse("1.1.1.1:53").unwrap());
+        assert!(rx1.try_recv().is_err());
+        // 不分片的
+        assert!(!dispatch(&mut sessions, &datagram(1, 0, 0, 1, b"x")));
+        assert_eq!(&rx1.try_recv().unwrap().data[..], b"x");
+        // 不认识的会话
+        assert!(!dispatch(&mut sessions, &datagram(7, 0, 0, 1, b"x")));
+        // 会话 1 关了（接收端放掉）：它的包丢掉，会话从表里摘掉；新的会话用新的 ID，迟到的包不会给它
+        drop(rx1);
+        let (tx2, mut rx2) = session(&budget);
+        sessions.insert(2, tx2);
+        assert!(!dispatch(&mut sessions, &datagram(1, 0, 0, 1, b"late")));
+        assert!(!sessions.contains_key(&1));
+        assert!(rx2.try_recv().is_err());
+        // 坏包
+        assert!(!dispatch(&mut sessions, b"\x00\x00"));
+    }
 }
