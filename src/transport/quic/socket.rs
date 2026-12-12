@@ -3,26 +3,23 @@
 //!   或者经 detour 时下一跳的报文通道（[`dial::outer`]，docs/design/layers.md 第 8 节）；
 //! - 端口跳跃：[`Socket::hop`] 换一个新的本地 socket、连到新的端口，旧的留着收一会儿在途的包。
 //!   quinn 只看到一个不变的对端地址，换端口对它是透明的；
-//! - Salamander 混淆：发出前混淆、收到后解开；
-//! - Brutal 的 pacing：按 [`cc::Handle::pace`] 的速率放行（quinn 自己的 pacer 按窗口放行，Brutal 下会快一倍）。
-//!   很小的包（纯 ACK 一类）不受限：上行限得很低、下行很快时，ACK 被卡住会拖慢下行。
+//! - Salamander 混淆：发出前混淆、收到后解开。
+//!
+//! 限速（Brutal）不在这里：拥塞控制器把速率交给 quinn-proto 的 pacer（transport/quic/cc.rs），
+//! 纯 ACK 包不受它限制。
 
 use std::fmt;
-use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::io::{Interest, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::time::{Instant, Sleep};
 
-use super::cc;
 use crate::dial::{self, OuterRecv, OuterSend};
 use crate::protocol::hysteria2::{SALT_LEN, Salamander};
 
@@ -73,14 +70,6 @@ impl Lower {
     }
 }
 
-/// pacing 一次最多放行多少：速率 × 2ms，至少 10 个包（和 quinn 的 pacer 一样的量级）。
-const BURST_INTERVAL: Duration = Duration::from_millis(2);
-const MIN_BURST_PACKETS: u64 = 10;
-const BURST_PACKET: u64 = 1500;
-/// 不超过这么大的包不受 pacing 限制（也不扣额度）：纯 ACK、PING 这类控制包。
-/// 加密后的包分不出内容，按大小近似（数据包一般都大得多）。
-const SMALL_PACKET: usize = 128;
-
 pub struct Socket {
     /// quinn 看到的对端地址（第一次连上的那个），收到的包都说是它发来的。
     peer: SocketAddr,
@@ -88,7 +77,6 @@ pub struct Socket {
     /// 设上了"不分片"（DF）：quinn 只在这时探测路径 MTU，否则一直用 1200 字节的包。
     dont_fragment: bool,
     obfs: Option<Salamander>,
-    cc: cc::Handle,
     state: Mutex<State>,
 }
 
@@ -99,9 +87,6 @@ struct State {
     previous: Option<Lower>,
     /// 收包的任务等在旧的 socket 上时，跳跃后要叫醒它去等新的。
     recv_waker: Option<Waker>,
-    bucket: Bucket,
-    /// 上一个包因为 pacing 没发出去时它要多少额度，quinn 等可写时按它算要等多久。
-    blocked: Option<u64>,
 }
 
 impl fmt::Debug for Socket {
@@ -116,12 +101,7 @@ impl fmt::Debug for Socket {
 impl Socket {
     /// `peer` 是 quinn 看到的服务器地址（第一次连上的那个）。本机 socket 已经 connect 到它。
     /// 经 detour 时不设"不分片"：中间还有别的协议的包头，quinn 不探测路径 MTU，一直用 1200 字节的包。
-    pub fn new(
-        outer: Outer,
-        peer: SocketAddr,
-        obfs: Option<Salamander>,
-        cc: cc::Handle,
-    ) -> io::Result<Self> {
+    pub fn new(outer: Outer, peer: SocketAddr, obfs: Option<Salamander>) -> io::Result<Self> {
         let (local, dont_fragment) = match &outer {
             Outer::Udp(socket) => (
                 socket.local_addr()?,
@@ -142,13 +122,10 @@ impl Socket {
             local,
             dont_fragment,
             obfs,
-            cc,
             state: Mutex::new(State {
                 current: outer.into(),
                 previous: None,
                 recv_waker: None,
-                bucket: Bucket::default(),
-                blocked: None,
             }),
         })
     }
@@ -274,27 +251,11 @@ fn open(obfs: &Salamander, packet: &mut [u8], dst: &mut [u8]) -> Option<usize> {
 
 impl AsyncUdpSocket for Socket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Poller {
-            socket: self,
-            sleep: None,
-        })
+        Box::pin(Poller { socket: self })
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let len = transmit.contents.len();
-        let socket = {
-            let mut state = self.lock();
-            if len > SMALL_PACKET
-                && !state
-                    .bucket
-                    .take(self.cc.pace(), len as u64, Instant::now())
-            {
-                state.blocked = Some(len as u64);
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            state.blocked = None;
-            state.current.clone()
-        };
+        let socket = self.lock().current.clone();
         let socket = match socket {
             Lower::Udp(socket) => socket,
             Lower::Channel(channel) => {
@@ -328,13 +289,7 @@ impl AsyncUdpSocket for Socket {
         };
         match sent {
             Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                // 没发出去：额度还回去
-                if len > SMALL_PACKET {
-                    self.lock().bucket.refund(len as u64);
-                }
-                Err(e)
-            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
             // 别的错误（网络不可达、对方拒绝）当作发出去了丢在路上：QUIC 自己会重传、超时
             Err(e) => {
                 tracing::trace!("QUIC 的 UDP 包发不出去: {e}");
@@ -478,7 +433,6 @@ pub const OBFS_OVERHEAD: u16 = SALT_LEN as u16;
 /// quinn 等 socket 可写时用的。
 struct Poller {
     socket: Arc<Socket>,
-    sleep: Option<Pin<Box<Sleep>>>,
 }
 
 impl fmt::Debug for Poller {
@@ -488,32 +442,8 @@ impl fmt::Debug for Poller {
 }
 
 impl UdpPoller for Poller {
-    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        // 上一个包被 pacing 挡住了：先等额度够它
-        let (wait, current) = {
-            let mut state = this.socket.lock();
-            let wait = match state.blocked {
-                Some(need) => {
-                    let now = Instant::now();
-                    state
-                        .bucket
-                        .wait(this.socket.cc.pace(), need, now)
-                        .map(|d| now + d)
-                }
-                None => None,
-            };
-            (wait, state.current.clone())
-        };
-        if let Some(at) = wait {
-            let sleep = this
-                .sleep
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
-            sleep.as_mut().reset(at);
-            if sleep.as_mut().poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-        }
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        let current = self.socket.lock().current.clone();
         match current {
             Lower::Udp(socket) => socket.poll_send_ready(cx),
             // 报文通道不等待（满了就丢），没有可写的通知
@@ -522,104 +452,9 @@ impl UdpPoller for Poller {
     }
 }
 
-/// pacing 的令牌桶（字节，留着小数：频繁地取不会把零头丢掉）。速率是 0 时不限。
-#[derive(Default)]
-struct Bucket {
-    tokens: f64,
-    last: Option<Instant>,
-}
-
-impl Bucket {
-    fn capacity(rate: u64) -> f64 {
-        let burst = rate as f64 * BURST_INTERVAL.as_secs_f64();
-        burst.max((MIN_BURST_PACKETS * BURST_PACKET) as f64)
-    }
-
-    fn refill(&mut self, rate: u64, now: Instant) {
-        let cap = Self::capacity(rate);
-        self.tokens = match self.last {
-            None => cap,
-            Some(last) => {
-                let elapsed = now.saturating_duration_since(last).as_secs_f64();
-                (self.tokens + rate as f64 * elapsed).min(cap)
-            }
-        };
-        self.last = Some(now);
-    }
-
-    /// 有 `len` 字节的额度就扣掉，返回 true。
-    fn take(&mut self, rate: u64, len: u64, now: Instant) -> bool {
-        if rate == 0 {
-            return true;
-        }
-        self.refill(rate, now);
-        if self.tokens < len as f64 {
-            return false;
-        }
-        self.tokens -= len as f64;
-        true
-    }
-
-    fn refund(&mut self, len: u64) {
-        self.tokens += len as f64;
-    }
-
-    /// 还要等多久才够 `need` 字节，不用等是 None。
-    fn wait(&mut self, rate: u64, need: u64, now: Instant) -> Option<Duration> {
-        if rate == 0 {
-            return None;
-        }
-        self.refill(rate, now);
-        let missing = need as f64 - self.tokens;
-        (missing > 0.0).then(|| Duration::from_secs_f64(missing / rate as f64))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bucket_paces() {
-        let mut b = Bucket::default();
-        let t = Instant::now();
-        // 不限速
-        assert!(b.take(0, 1 << 30, t));
-        assert_eq!(b.wait(0, 1500, t), None);
-        // 1 MB/s：开始有一个突发（10 个包）的额度
-        let rate = 1_000_000;
-        let cap = Bucket::capacity(rate);
-        assert_eq!(cap, 15000.0);
-        let mut sent = 0;
-        while b.take(rate, 1500, t) {
-            sent += 1500;
-        }
-        assert_eq!(sent as f64, cap);
-        let close =
-            |d: Duration, us: u64| d.abs_diff(Duration::from_micros(us)) < Duration::from_micros(2);
-        assert!(close(b.wait(rate, 1500, t).unwrap(), 1500));
-        // 小的包要等得短
-        assert!(close(b.wait(rate, 100, t).unwrap(), 100));
-        // 过 1.5ms 刚好够一个包
-        let later = t + Duration::from_micros(1500);
-        assert!(b.take(rate, 1500, later));
-        assert!(!b.take(rate, 1500, later));
-        // 零头不丢：每 1µs 取一次，1501µs 后照样够一个包
-        let mut now = later;
-        for _ in 0..1000 {
-            now += Duration::from_micros(1);
-            assert!(!b.take(rate, 1500, now));
-        }
-        assert!(b.take(rate, 1500, later + Duration::from_micros(1501)));
-        // 额度不超过突发上限
-        let much_later = t + Duration::from_secs(10);
-        assert_eq!(b.wait(rate, 1500, much_later), None);
-        let mut sent = 0;
-        while b.take(rate, 1500, much_later) {
-            sent += 1500;
-        }
-        assert_eq!(sent as f64, cap);
-    }
 
     #[tokio::test]
     async fn hop_and_obfs() {
@@ -629,15 +464,8 @@ mod tests {
         let b = server_b.local_addr().unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.connect(a).await.unwrap();
-        let socket = Arc::new(
-            Socket::new(
-                Outer::Udp(client),
-                a,
-                Some(Salamander::new(b"pass")),
-                cc::Handle::default(),
-            )
-            .unwrap(),
-        );
+        let socket =
+            Arc::new(Socket::new(Outer::Udp(client), a, Some(Salamander::new(b"pass"))).unwrap());
         // 同 quinn：先等可写再发（刚建的 socket 在 tokio 里还没有可写状态）
         let mut poller = socket.clone().create_io_poller();
         let mut send = async |data: &[u8]| {

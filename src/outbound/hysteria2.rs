@@ -543,7 +543,7 @@ impl Hysteria2 {
         };
         let cc = cc::Handle::default();
         let obfs = self.obfs.as_deref().map(Salamander::new);
-        let socket = Arc::new(socket::Socket::new(outer, peer, obfs, cc.clone())?);
+        let socket = Arc::new(socket::Socket::new(outer, peer, obfs)?);
         let endpoint = Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::new(Arc::new(crypto::HmacKey::random())),
             None,
@@ -611,7 +611,7 @@ impl Hysteria2 {
                 None => String::new(),
             },
             conn.udp,
-            match cc.pace() {
+            match cc.target() {
                 0 => "自动探测带宽".to_owned(),
                 bps => format!("固定 {} Mbps", bps * 8 / 1_000_000),
             }

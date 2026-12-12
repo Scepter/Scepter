@@ -7,8 +7,8 @@
 //! - 速率：`bps / 确认率`，确认率是最近 5 秒里被确认的包占（确认 + 丢失）的比例，最低按 0.8 算
 //!   （丢得多就多发一些补上，但最多多发 25%）；
 //! - 窗口：`速率 × RTT × 2`，只是在途数据的上限，不是限速手段；
-//! - 限速靠 pacing：quinn 自己的 pacer 按"窗口 / RTT"放行，会比目标快一倍，所以真正的节拍由发包的 socket 按
-//!   [`Handle::pace`] 给的速率卡（transport/quic/socket.rs）。
+//! - 限速靠 pacing：控制器通过 `pacing_rate_bytes_per_second` 把速率交给 quinn-proto 的 pacer，
+//!   pacer 按它放行（不按"窗口 / RTT"），纯 ACK 包不受它限制。
 
 use std::any::Any;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use quinn_proto::RttEstimator;
-use quinn_proto::congestion::{Bbr, BbrConfig, Controller, ControllerFactory};
+use quinn_proto::congestion::{Bbr, BbrConfig, Controller, ControllerFactory, ControllerMetrics};
 
 /// 确认率按几秒统计、样本少于多少不算（都当 1）、最低算多少。
 const SLOTS: usize = 5;
@@ -31,13 +31,11 @@ const INITIAL_WINDOW: u64 = 10240;
 /// 窗口只是在途数据的上限，速率由 pacing 卡，放宽它不会多发。
 const ACK_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// 一条连接的拥塞控制状态里，连接外面要读写的部分：认证后设的目标速率、给 socket 的 pacing 速率。
+/// 一条连接的拥塞控制状态里，连接外面要写的部分：认证后设的目标速率。
 #[derive(Default)]
 pub struct Shared {
     /// Brutal 的目标速率（字节/秒），0 是还没切换（用 BBR）。
     target: AtomicU64,
-    /// 现在要 socket 按多快发（字节/秒，已经除过确认率），0 是不限（socket 不 pacing）。
-    pace: AtomicU64,
 }
 
 /// 连接外面拿着的那一端。
@@ -48,12 +46,11 @@ impl Handle {
     /// 认证后切到 Brutal，按 `bps`（字节/秒）发。只能切一次，之后不会再换回 BBR。
     pub fn use_brutal(&self, bps: u64) {
         self.0.target.store(bps, Ordering::Relaxed);
-        self.0.pace.store(bps, Ordering::Relaxed);
     }
 
-    /// socket 的 pacing 速率（字节/秒），0 是不限。
-    pub fn pace(&self) -> u64 {
-        self.0.pace.load(Ordering::Relaxed)
+    /// Brutal 的目标速率（字节/秒），0 是自己探测（BBR）。
+    pub fn target(&self) -> u64 {
+        self.0.target.load(Ordering::Relaxed)
     }
 
     /// 给 quinn 的 `TransportConfig::congestion_controller_factory`。
@@ -88,7 +85,7 @@ impl Switch {
         if self.brutal.is_none() {
             let bps = self.shared.target.load(Ordering::Relaxed);
             if bps > 0 {
-                self.brutal = Some(Brutal::new(bps, self.mtu, self.shared.clone()));
+                self.brutal = Some(Brutal::new(bps, self.mtu));
             }
         }
         match &mut self.brutal {
@@ -156,6 +153,14 @@ impl Controller for Switch {
         self.current().window()
     }
 
+    fn pacing_rate_bytes_per_second(&self) -> Option<u64> {
+        self.current().pacing_rate_bytes_per_second()
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        self.current().metrics()
+    }
+
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(Switch {
             shared: self.shared.clone(),
@@ -191,11 +196,10 @@ struct Brutal {
     slots: [Slot; SLOTS],
     /// 统计按秒分桶的起点。
     epoch: Instant,
-    shared: Arc<Shared>,
 }
 
 impl Brutal {
-    fn new(bps: u64, mtu: u16, shared: Arc<Shared>) -> Self {
+    fn new(bps: u64, mtu: u16) -> Self {
         Brutal {
             bps,
             mtu,
@@ -203,7 +207,6 @@ impl Brutal {
             ack_rate: 1.0,
             slots: [Slot::default(); SLOTS],
             epoch: Instant::now(),
-            shared,
         }
     }
 
@@ -220,7 +223,7 @@ impl Brutal {
         slot
     }
 
-    /// 重算确认率和 socket 的 pacing 速率。
+    /// 重算确认率（速率跟着变，pacer 每次放行前都来问）。
     fn update(&mut self, now: Instant) {
         let second = now.saturating_duration_since(self.epoch).as_secs();
         let (mut acked, mut lost) = (0, 0);
@@ -237,9 +240,6 @@ impl Brutal {
         } else {
             (acked as f64 / (acked + lost) as f64).max(MIN_ACK_RATE)
         };
-        self.shared
-            .pace
-            .store(self.rate() as u64, Ordering::Relaxed);
     }
 
     fn rate(&self) -> f64 {
@@ -285,6 +285,10 @@ impl Controller for Brutal {
         self.mtu = new_mtu;
     }
 
+    fn pacing_rate_bytes_per_second(&self) -> Option<u64> {
+        Some(self.rate() as u64)
+    }
+
     fn window(&self) -> u64 {
         let Some(rtt) = self.rtt else {
             return INITIAL_WINDOW;
@@ -313,39 +317,38 @@ mod tests {
 
     use super::*;
 
-    fn brutal() -> (Brutal, Handle) {
-        let handle = Handle::default();
-        handle.use_brutal(1_000_000);
-        (Brutal::new(1_000_000, 1200, handle.0.clone()), handle)
+    fn brutal() -> Brutal {
+        Brutal::new(1_000_000, 1200)
     }
 
     #[test]
     fn ack_rate() {
-        let (mut b, handle) = brutal();
+        let mut b = brutal();
         let start = b.epoch;
+        let rate = |b: &Brutal| b.pacing_rate_bytes_per_second();
         assert_eq!(b.window(), INITIAL_WINDOW);
         // 样本不够：确认率按 1
         b.slot(start).acked += 1200 * 10;
         b.slot(start).lost += 1200 * 10;
         b.update(start);
-        assert_eq!(handle.pace(), 1_000_000);
+        assert_eq!(rate(&b), Some(1_000_000));
         // 10% 丢包：速率提高到 1/0.9
         b.slot(start).acked = 1200 * 90;
         b.slot(start).lost = 1200 * 10;
         b.update(start);
-        assert_eq!(handle.pace(), 1_111_111);
+        assert_eq!(rate(&b), Some(1_111_111));
         // 丢得再多也最多按 0.8 算
         b.slot(start).lost = 1200 * 900;
         b.update(start);
-        assert_eq!(handle.pace(), 1_250_000);
+        assert_eq!(rate(&b), Some(1_250_000));
         // 5 秒以前的不算
         b.update(start + Duration::from_secs(6));
-        assert_eq!(handle.pace(), 1_000_000);
+        assert_eq!(rate(&b), Some(1_000_000));
     }
 
     #[test]
     fn window_follows_rtt() {
-        let (mut b, _) = brutal();
+        let mut b = brutal();
         b.rtt = Some(Duration::from_millis(75));
         // 1 MB/s × (0.075 + 0.025) s × 2
         assert_eq!(b.window(), 200_000);
@@ -359,11 +362,13 @@ mod tests {
         let handle = Handle::default();
         let mut c = handle.factory().build(Instant::now(), 1200);
         let bbr_window = c.window();
-        assert_eq!(handle.pace(), 0);
+        // BBR 按窗口 pacing，不指定速率
+        assert_eq!(c.pacing_rate_bytes_per_second(), None);
         handle.use_brutal(500_000);
         c.on_sent(Instant::now(), 1200, 1);
         assert_eq!(c.window(), INITIAL_WINDOW);
         assert_ne!(bbr_window, 0);
-        assert_eq!(handle.pace(), 500_000);
+        assert_eq!(c.pacing_rate_bytes_per_second(), Some(500_000));
+        assert_eq!(handle.target(), 500_000);
     }
 }
