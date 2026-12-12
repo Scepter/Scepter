@@ -34,7 +34,6 @@ mod udp;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -731,15 +730,19 @@ impl Dns {
             _ => message::client_subnet_of(request),
         };
         // 签过名的（SIG(0) 连头部一起签）不换 ID
-        let signed = message::signed(request);
+        let id = if message::signed(request) {
+            None
+        } else {
+            Some(random_id()?)
+        };
         let build = || {
             let mut forwarded = match (ecs, added) {
                 (Some(ecs), Some(_)) => message::with_client_subnet(request, ecs, limit)
                     .expect("同一个查询，结果和上面一样"),
                 _ => request.to_vec(),
             };
-            if !signed {
-                message::set_id(&mut forwarded, random_id());
+            if let Some(id) = id {
+                message::set_id(&mut forwarded, id);
             }
             forwarded
         };
@@ -988,7 +991,7 @@ impl Upstream {
         let ecs = server.ecs.as_ref();
         // 先编码（几十字节）：名字编码不了时还没碰连接就失败，不会把借来的连接关掉
         let wire = message::encode_question(
-            random_id(),
+            random_id()?,
             domain,
             rtype.code(),
             server.edns(Edns::None),
@@ -1033,7 +1036,7 @@ impl Upstream {
         }
         let ecs = server.ecs.as_ref();
         // 同 ask：先编码，名字不对时不碰连接
-        let wire = message::encode_https_query(random_id(), name, server.edns(Edns::Plain), ecs)?;
+        let wire = message::encode_https_query(random_id()?, name, server.edns(Edns::Plain), ecs)?;
         let request = move || wire;
         let answer = self
             .send(server, request, Via::Udp, false, |response| {
@@ -1524,14 +1527,10 @@ fn warn_hints(rules: &[Rule]) {
     }
 }
 
-/// 查询 ID 要难猜，否则别人容易伪造应答。
-fn random_id() -> u16 {
-    random_u64() as u16
-}
-
-/// RandomState 每次创建都会换一组种子，够用了，省得为此引入 rand。
-fn random_u64() -> u64 {
-    RandomState::new().hash_one(())
+/// 查询 ID 要难猜，否则别人容易伪造应答：用系统的随机数。
+fn random_id() -> io::Result<u16> {
+    let n = getrandom::u32().map_err(|e| io::Error::other(format!("系统随机数不可用: {e}")))?;
+    Ok(n as u16)
 }
 
 #[cfg(test)]
