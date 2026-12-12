@@ -655,6 +655,44 @@ pub fn configure_tcp(stream: &TcpStream) {
     }
 }
 
+/// UDP socket 的发送缓冲至少多大：放得下最大的包（[`MAX_PACKET`]）。Apple 平台上发送缓冲同时是单个包的上限，
+/// 默认只有 9216 字节（`net.inet.udp.maxdgram`），更大的包 `sendto` 直接报 EMSGSIZE。
+const UDP_SEND_BUFFER: usize = MAX_PACKET;
+
+/// 桌面上 UDP socket 的接收缓冲至少多大：约是 2.5 Gbit/s 下 3 毫秒的包，收包的任务被调度耽搁一下也不丢。
+/// 手机上用系统默认的，不多占内核内存。
+#[cfg(desktop)]
+const UDP_RECV_BUFFER: usize = 1 << 20;
+
+/// 内核里每个 UDP socket（连出去的、入站监听的）建好后都这样设置：发送缓冲放得下最大的包，
+/// 桌面上接收缓冲接得住一阵突发。只调大不调小（有的系统默认值本来就更大）。设置失败不影响使用，只记一条日志。
+pub fn configure_udp(socket: &UdpSocket) {
+    let socket = SockRef::from(socket);
+    if let Err(e) = raise(socket.send_buffer_size(), UDP_SEND_BUFFER, |n| {
+        socket.set_send_buffer_size(n)
+    }) {
+        tracing::debug!("调大 UDP 发送缓冲失败: {e}");
+    }
+    #[cfg(desktop)]
+    if let Err(e) = raise(socket.recv_buffer_size(), UDP_RECV_BUFFER, |n| {
+        socket.set_recv_buffer_size(n)
+    }) {
+        tracing::debug!("调大 UDP 接收缓冲失败: {e}");
+    }
+}
+
+/// 缓冲现在的大小（`now`）不到 `at_least` 时才调成 `at_least`。
+fn raise(
+    now: io::Result<usize>,
+    at_least: usize,
+    set: impl FnOnce(usize) -> io::Result<()>,
+) -> io::Result<()> {
+    if now? < at_least {
+        set(at_least)?;
+    }
+    Ok(())
+}
+
 /// UDP socket 收包时报的这个错可以忽略，socket 还能用：Windows 上，之前发出的包收到
 /// "端口不可达"后，下一次收包会报 ConnectionReset。
 pub fn udp_reset(e: &io::Error) -> bool {
@@ -666,7 +704,9 @@ fn udp_dual_stack() -> io::Result<UdpSocket> {
     socket.set_only_v6(false)?;
     socket.set_nonblocking(true)?;
     socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
-    UdpSocket::from_std(socket.into())
+    let socket = UdpSocket::from_std(socket.into())?;
+    configure_udp(&socket);
+    Ok(socket)
 }
 
 async fn udp_bind(ipv6: bool) -> io::Result<UdpSocket> {
@@ -675,7 +715,9 @@ async fn udp_bind(ipv6: bool) -> io::Result<UdpSocket> {
     } else {
         (Ipv4Addr::UNSPECIFIED, 0).into()
     };
-    UdpSocket::bind(local).await
+    let socket = UdpSocket::bind(local).await?;
+    configure_udp(&socket);
+    Ok(socket)
 }
 
 /// 立刻发一个 UDP 包，不等 socket 可写：系统的发送缓冲满了就返回 `WouldBlock`，这个包就丢了。
@@ -778,6 +820,32 @@ mod tests {
             drain_udp(&socket, READ_BATCH, |_, _| unreachable!()).unwrap(),
             0
         );
+    }
+
+    /// 内核建的 UDP socket（双栈的、连接的）都能发最大的包：Apple 上默认的发送缓冲只有 9216 字节，
+    /// 更大的包 sendto 直接报 EMSGSIZE。
+    #[tokio::test]
+    async fn udp_sockets_send_large_packets() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = peer.local_addr().unwrap();
+        let dialer = Dialer::default();
+        let (unconnected, dual_stack) = dialer.udp_unconnected(None).await.unwrap();
+        let to = match dual_stack {
+            true => SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), addr.port()),
+            false => addr,
+        };
+        let connected = dialer.udp(addr).await.unwrap();
+        let mut buf = vec![0u8; MAX_PACKET];
+        // IPv4 的 UDP 载荷最多 65507 字节
+        for len in [20_000, 65_507] {
+            let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            udp_send_now(&unconnected, &data, Some(to)).unwrap();
+            udp_send_now(&connected, &data, None).unwrap();
+            for _ in 0..2 {
+                let (n, _) = peer.recv_from(&mut buf).await.unwrap();
+                assert!(buf[..n] == data[..], "收到 {n} 字节");
+            }
+        }
     }
 
     /// 拿多少还多少：不够时拿不到也不扣；分出去、并回来的额度各自还对数；空的额度也能拿。

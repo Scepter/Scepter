@@ -36,6 +36,7 @@ pub async fn bind(tag: &str, listen: SocketAddr) -> anyhow::Result<Listener> {
     let udp = UdpSocket::bind(listen)
         .await
         .with_context(|| format!("入站 {tag} 监听 UDP {listen} 失败"))?;
+    dial::configure_udp(&udp);
     tracing::info!("入站 {tag} 监听 {listen}（TCP 和 UDP）");
     Ok(Listener { tcp, udp })
 }

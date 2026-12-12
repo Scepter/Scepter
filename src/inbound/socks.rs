@@ -102,6 +102,7 @@ async fn associate(
             return Err(e).context("开 UDP 端口失败");
         }
     };
+    dial::configure_udp(&socket);
     let bound = socket.local_addr()?;
     reply(
         &mut control,
