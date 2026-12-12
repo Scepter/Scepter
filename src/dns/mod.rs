@@ -50,7 +50,7 @@ use self::cache::Cache;
 use self::endpoint::{Endpoint, Scheme};
 use self::fakeip::FakeIp;
 pub use self::fakeip::Lease;
-use self::flight::Flights;
+use self::flight::{Drivers, Flights};
 pub use self::message::RecordType;
 use self::message::{ClientSubnet, Edns, Question, Rcode};
 use self::pool::Slot;
@@ -73,6 +73,9 @@ pub const LATE_FAMILY_WAIT: Duration = Duration::from_millis(50);
 /// 一个查询从排队到收到应答最多多久。名额满了排队的时间也算在里面，
 /// 否则上游一直不回时，排在后面的查询会一直挂着。
 const QUERY_TIMEOUT: Duration = udp::MAX_TIME.saturating_add(Duration::from_secs(1));
+/// 推动在途查询的任务（[`flight::Drivers`]）最多是 `dns-inflight` 的几倍：在问的最多 `dns-inflight` 个，
+/// 排队等名额的也要有任务推动，突发时（打开一个网页）在途的查询比它多。
+const DRIVERS_PER_INFLIGHT: usize = 4;
 /// 交给 UDP 客户端的应答最长多少字节：IPv4 的 UDP 最多 65507 字节，SOCKS 的 UDP 头还要占地方
 /// （docs/design/dns-transport.md 3.2）。
 const MAX_UDP_ANSWER: usize = 65000;
@@ -437,6 +440,8 @@ struct Upstream {
     inflight_limit: usize,
     /// ECH 配置（HTTPS 记录）的缓存和在途合并，见 [`Dns::lookup_ech`]。
     ech: ech::EchCache,
+    /// 推动在途查询的任务，A/AAAA 和 ECH 共用：等待者全走了也把查询查完、写进缓存（见 [`flight`]）。
+    drivers: Drivers,
     /// DNS 自己（[`Dns::bind`] 时设上）：经过 detour 的节点拨号要 `&Dns`，而发查询的 future 要能放进合并查询（`'static`）。
     this: OnceLock<Weak<Dns>>,
     /// 经过 detour 的报文通道发包用的 `limits.udp-buffer` 预算（[`Dns::bind_budget`]）。
@@ -501,6 +506,12 @@ impl Dns {
                 inflight: Semaphore::new(limits.dns_inflight),
                 inflight_limit: limits.dns_inflight,
                 ech: ech::EchCache::default(),
+                drivers: Drivers::new(
+                    limits
+                        .dns_inflight
+                        .saturating_mul(DRIVERS_PER_INFLIGHT)
+                        .min(Semaphore::MAX_PERMITS),
+                ),
                 this: OnceLock::new(),
                 budget: OnceLock::new(),
             }),
@@ -579,8 +590,10 @@ impl Dns {
         let _ = self.upstream.budget.set(budget);
     }
 
-    /// 实例停止：关掉上游的连接（[`Tunnel`](crate::tunnel::Tunnel) 可能还被 `Control` 拿着，不能等它被 drop）。
+    /// 实例停止：关掉上游的连接，取消推动查询的任务（[`Tunnel`](crate::tunnel::Tunnel) 可能还被 `Control` 拿着，
+    /// 不能等它被 drop）。
     pub fn close(&self) {
+        self.upstream.drivers.close();
         for server in self.servers.values() {
             server.close();
         }
@@ -858,8 +871,8 @@ impl Dns {
 
     /// 直接问指定的服务器，不查分流表。给拨号用：A 和 AAAA 同时查，
     /// 一种先查到 IP 时，另一种最多再等 [`LATE_FAMILY_WAIT`]，不让不响应的那种拖住连接。
-    /// 没等到的那种交回给调用方（[`Late`]），拨号时接着等，查到了就加进正在进行的竞速。
-    /// `domain` 已经 normalize。
+    /// 没等到的那种交回给调用方（[`Late`]），拨号时接着等，查到了就加进正在进行的竞速；用不到就丢掉，
+    /// 查询照样查完、写进缓存。`domain` 已经 normalize。
     pub async fn lookup(
         &self,
         server: &Arc<Server>,
@@ -898,8 +911,8 @@ impl Dns {
         }
         let (owner, server, query) = (upstream.clone(), server.clone(), key.clone());
         let quiet = is_quiet();
-        let shared = upstream.ech.flights.join(key, move || {
-            // 合并的查询由哪个等待者轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
+        let shared = upstream.ech.flights.join(key, &upstream.drivers, move || {
+            // 合并的查询由哪个等待者、或者推动它的任务轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
             Box::pin(QUIET.scope(quiet, async move {
                 owner
                     .ask_ech(&server, query)
@@ -915,6 +928,13 @@ impl Dns {
     /// 查一种记录。不借用 self：没等到的要交给调用方带走。
     fn query(&self, server: &Arc<Server>, domain: &Arc<str>, rtype: RecordType) -> Pending {
         Upstream::query(&self.upstream, server, domain, rtype)
+    }
+}
+
+impl Drop for Dns {
+    /// 没有经过 [`close`](Self::close) 就丢掉了（实例直接被 drop）：推动查询的任务也不再留着。
+    fn drop(&mut self) {
+        self.upstream.drivers.close();
     }
 }
 
@@ -937,8 +957,8 @@ impl Upstream {
         let key = (server.tag.as_str().into(), domain.clone(), rtype);
         let (upstream, server, name) = (self.clone(), server.clone(), domain.clone());
         let quiet = is_quiet();
-        let shared = self.flights.join(key, move || {
-            // 合并的查询由哪个等待者轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
+        let shared = self.flights.join(key, &self.drivers, move || {
+            // 合并的查询由哪个等待者、或者推动它的任务轮询都可能：按发起者的定"算不算用到分组"（见 quietly）
             Box::pin(QUIET.scope(quiet, async move {
                 upstream
                     .ask(&server, &name, rtype)
@@ -1249,7 +1269,8 @@ impl Upstream {
 type IpResult = io::Result<Vec<IpAddr>>;
 
 /// 拨号时没等到的那种记录，还在查。查到的 IP 已经去掉了和先到的重复的；查询失败时是空的。
-/// 有总时限（[`QUERY_TIMEOUT`]），不会一直等下去。
+/// 有总时限（[`QUERY_TIMEOUT`]），不会一直等下去。丢掉它不会取消查询：查询由任务推动着查完，
+/// 结果照样进缓存、借来的连接照样还回池里（任务满了时例外，见 [`flight`]）。
 pub type Late = Pin<Box<dyn Future<Output = Vec<IpAddr>> + Send>>;
 
 /// 合起 A、AAAA 的结果：有一种成功就行，都失败时返回 A 的错误。
