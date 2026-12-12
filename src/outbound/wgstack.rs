@@ -1010,6 +1010,25 @@ outbounds: [{{ tag: direct, type: direct }}]
         }
     }
 
+    /// 协议栈的时间跟着单调时钟走（这里是 tokio 的虚拟时间），不读系统墙上时间：隧道没在运行，SYN 都发不出去，
+    /// 虚拟时间过了 [`SOCKET_TIMEOUT`] 连接按超时放弃。按墙上时间计时的话虚拟时间怎么推进都等不到超时。
+    /// 全程不碰网络，虚拟时间只由计时器推进。
+    #[tokio::test(start_paused = true)]
+    async fn stack_clock_is_monotonic() {
+        let (wg, _tunnel) = endpoint("127.0.0.1:9".parse().unwrap());
+        let (stack, driver) = Stack::start(&wg);
+        let start = Instant::now();
+        let connected = tokio::time::timeout(
+            SOCKET_TIMEOUT * 2,
+            stack.connect(&wg, "10.77.0.9:80".parse().unwrap()),
+        )
+        .await
+        .expect("协议栈的时间没跟着走：一直没超时");
+        assert!(connected.is_err());
+        assert!(start.elapsed() >= SOCKET_TIMEOUT, "超时之前就放弃了");
+        driver.abort();
+    }
+
     /// 经隧道往返 1 MiB：用户态栈的收发、窗口、拥塞控制、驱动整条路径都要对，数据一个字节不差。
     #[tokio::test]
     async fn bulk_echo_through_tunnel() {

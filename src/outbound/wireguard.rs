@@ -1916,44 +1916,6 @@ outbounds: [{{ tag: direct, type: direct }}]
         }
     }
 
-    /// 用户态栈的时间跟着单调时钟走（这里是 tokio 的虚拟时间），不读系统墙上时间：对端不回 SYN-ACK，
-    /// 过了 RTO（1 秒）SYN 重传。虚拟时间推进时墙上时间几乎不动，按墙上时间计时就等不到重传。
-    #[tokio::test(start_paused = true)]
-    async fn stack_clock_is_monotonic() {
-        let mut peer = fake::Peer::new().await;
-        let (wg, tunnel) = endpoint(peer.addr()).await;
-        let wg2 = wg.clone();
-        let dns = tunnel.dns_arc().clone();
-        // SYN 在这之后才发出（连接的任务还没开始跑），重传不会早于它一个 RTO
-        let start = Instant::now();
-        let connecting = tokio::spawn(async move {
-            let dst = Address::parse("10.77.0.9:80").unwrap();
-            let dial = Dial {
-                dst: &dst,
-                inbound: None,
-                resolved: None,
-            };
-            wg2.connect_tcp(Via::Local, dial, &dns).await.map(drop)
-        });
-        let seq = |packet: &[u8]| {
-            let p = crate::inbound::tun::packet::parse(packet).unwrap();
-            assert!(p.is_pure_syn(packet));
-            p.tcp_seq(packet)
-        };
-        let first = tokio::time::timeout(Duration::from_secs(5), peer.recv())
-            .await
-            .unwrap();
-        let again = tokio::time::timeout(Duration::from_secs(5), peer.recv())
-            .await
-            .expect("过了 RTO 要重传 SYN");
-        assert_eq!(seq(&first), seq(&again), "重传的是同一个 SYN");
-        assert!(start.elapsed() >= Duration::from_secs(1), "RTO 到了才重传");
-        connecting.abort();
-        for task in wg.shutdown() {
-            let _ = task.await;
-        }
-    }
-
     /// 外层经 detour（docs/design/layers.md 第 8 节）：密文经 socks5 的 UDP 中继发给对端、收回来；
     /// 路径按运行定下；socks 停了，外层断开，整次运行作废（UDP 通道报错、表清空），下一次用时重新选路。
     #[tokio::test]
