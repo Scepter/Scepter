@@ -3,7 +3,8 @@
 //!
 //! 每个运行中的端点一个 smoltcp 接口（只有 TCP），第一次用时才建：
 //! - 设备是两个队列：隧道交回来的内层包进收包队列，smoltcp 要发的包出发送队列、由驱动任务加密发出去。
-//! - 驱动任务在有包进来、有连接读写、到了 smoltcp 要的时间时推一次接口。
+//! - 驱动任务在有包进来、有连接读写、到了 smoltcp 要的时间时推一次接口。隧道交回来的包一次取一批
+//!   （最多 [`BATCH`] 个）再推：推一次要把所有连接过一遍，一批只推一次，同一条连接收到的几段也只回一个确认。
 //! - 每条连接一个 smoltcp socket，收发缓冲各 [`BUFFER`]（受限环境下的连接数由 `tcp-connections` 管）。
 //!   对外是 [`WgStream`]（`AsyncRead` + `AsyncWrite`），读写时唤醒驱动。
 //! - 连接 drop 时正常关闭（FIN），[`CLOSE_WAIT`] 内没关完就 RST，关完了删掉 socket、还回端口。
@@ -36,6 +37,10 @@ const BUFFER: usize = 32 * 1024;
 const CLOSE_WAIT: Duration = Duration::from_secs(30);
 /// 收发队列最多几个包（满了丢，TCP 会重传）。
 const QUEUE: usize = 512;
+/// 驱动一次最多取几个隧道交回来的包，再推一次接口。
+const BATCH: usize = 64;
+/// 发送队列用完后留着多大的缓冲（字节）下一轮接着用，多出来的还回去：一阵突发之后不一直占着。
+const OUTBOX_KEEP: usize = 64 << 10;
 /// 驱动最多隔多久推一次（smoltcp 没说要更早时）。
 const MAX_DELAY: Duration = Duration::from_secs(1);
 /// 发出去的数据多久没被确认就放弃这条连接（对端没了、隧道断了）。
@@ -76,8 +81,46 @@ struct Inner {
 /// smoltcp 的设备：两个队列。
 struct Queues {
     rx: VecDeque<Vec<u8>>,
-    tx: Vec<Vec<u8>>,
+    tx: Outbox,
     mtu: usize,
+}
+
+/// smoltcp 要发的包：一个接一个放在同一块缓冲里，不每个包分配一次。驱动推完接口拿走它、换一个空的进去，
+/// 发完清空了下一轮再换回来，缓冲一直复用。
+#[derive(Default)]
+struct Outbox {
+    data: Vec<u8>,
+    /// 每个包在 `data` 里结束的位置。
+    ends: Vec<usize>,
+}
+
+impl Outbox {
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// 放进一个 `len` 字节的包，`fill` 写它的内容。
+    fn push<R>(&mut self, len: usize, fill: impl FnOnce(&mut [u8]) -> R) -> R {
+        let start = self.data.len();
+        self.data.resize(start + len, 0);
+        let result = fill(&mut self.data[start..]);
+        self.ends.push(self.data.len());
+        result
+    }
+
+    fn packets(&self) -> impl Iterator<Item = &[u8]> {
+        let starts = std::iter::once(0).chain(self.ends.iter().copied());
+        starts
+            .zip(&self.ends)
+            .map(|(start, &end)| &self.data[start..end])
+    }
+
+    /// 清空（发完了）。突发时长大的缓冲缩回 [`OUTBOX_KEEP`]。
+    fn clear(&mut self) {
+        self.data.clear();
+        self.ends.clear();
+        self.data.shrink_to(OUTBOX_KEEP);
+    }
 }
 
 impl Stack {
@@ -85,7 +128,7 @@ impl Stack {
     pub fn start(wg: &Arc<WireGuard>) -> (Arc<Stack>, JoinHandle<()>) {
         let mut device = Queues {
             rx: VecDeque::new(),
-            tx: Vec::new(),
+            tx: Outbox::default(),
             mtu: wg.mtu(),
         };
         let mut config = Config::new(HardwareAddress::Ip);
@@ -323,8 +366,11 @@ impl Drop for DriverGuard {
 /// 驱动任务：推接口，把要发的包加密发出去，清掉关完的连接。
 async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) {
     let (stack, wg) = (guard.stack.clone(), guard.wg.clone());
+    // 隧道交回来的一批包；推完接口后要发的包（和设备的发送队列轮换）
+    let mut received = Vec::with_capacity(BATCH);
+    let mut out = Outbox::default();
     loop {
-        let (out, delay, released) = {
+        let (delay, released) = {
             let mut inner = stack.lock();
             let now = since(stack.epoch);
             let Inner {
@@ -335,6 +381,11 @@ async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) 
                 closing,
                 ..
             } = &mut *inner;
+            for (_, _, packet) in received.drain(..) {
+                if device.rx.len() < QUEUE {
+                    device.rx.push_back(packet);
+                }
+            }
             iface.poll(now, device, sockets);
             // 关完了的删掉；关太久的 RST（下一次推的时候发出去，发出去了再删掉）
             let deadline = Instant::now();
@@ -357,13 +408,14 @@ async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) 
                 }
                 true
             });
-            let out = std::mem::take(&mut device.tx);
+            // 上一轮发完清空的换进去，这一轮要发的换出来
+            std::mem::swap(&mut device.tx, &mut out);
             let delay = iface
                 .poll_delay(now, sockets)
                 .map(|d| Duration::from_micros(d.total_micros()))
                 .unwrap_or(MAX_DELAY)
                 .min(MAX_DELAY);
-            (out, delay, released)
+            (delay, released)
         };
         let Some(wg) = wg.upgrade() else {
             return;
@@ -371,20 +423,15 @@ async fn drive(guard: DriverGuard, mut rx: mpsc::Receiver<(u64, u16, Vec<u8>)>) 
         for port in released {
             wg.close_tcp(port, &stack.tx);
         }
-        for packet in &out {
+        for packet in out.packets() {
             if let Err(e) = wg.send_ip(packet) {
                 tracing::trace!("WireGuard 的 TCP 包发不出去: {e}");
             }
         }
+        out.clear();
         drop(wg);
         tokio::select! {
-            packet = rx.recv() => {
-                let Some((_, _, packet)) = packet else { return };
-                let mut inner = stack.lock();
-                if inner.device.rx.len() < QUEUE {
-                    inner.device.rx.push_back(packet);
-                }
-            }
+            n = rx.recv_many(&mut received, BATCH) => if n == 0 { return },
             () = stack.wake.notified() => {}
             () = tokio::time::sleep(delay) => {}
         }
@@ -449,13 +496,17 @@ impl AsyncRead for WgStream {
             this.fin_seen = true;
         }
         if socket.can_recv() {
+            // 读之前窗口已经不到一半：读完窗口可能翻倍，smoltcp 这时要发窗口更新（对端可能正停着等它），
+            // 让驱动推一次。窗口还大的时候不用：确认里本来就带着窗口，推一次只是白白把所有连接过一遍
+            let window_was_small = socket.recv_queue() * 2 > socket.recv_capacity();
             let n = socket
                 .recv_slice(buf.initialize_unfilled())
                 .map_err(|e| io::Error::other(e.to_string()))?;
             buf.advance(n);
             drop(inner);
-            // 腾出了接收窗口：让驱动发窗口更新
-            this.stack.wake.notify_one();
+            if window_was_small {
+                this.stack.wake.notify_one();
+            }
             return Poll::Ready(Ok(()));
         }
         if !socket.may_recv() {
@@ -597,14 +648,11 @@ impl RxToken for Rx {
     }
 }
 
-struct Tx<'a>(&'a mut Vec<Vec<u8>>);
+struct Tx<'a>(&'a mut Outbox);
 
 impl TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut packet = vec![0u8; len];
-        let result = f(&mut packet);
-        self.0.push(packet);
-        result
+        self.0.push(len, f)
     }
 }
 
@@ -626,9 +674,16 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use etherparse::{PacketBuilder, TcpOptionElement};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::config::Config as ScepterConfig;
+    use crate::dial::{Budget, Dialer};
     use crate::inbound::tun::packet;
+    use crate::outbound::ping::EchoBackend;
+    use crate::outbound::server::Via;
+    use crate::outbound::wireguard::fake;
+    use crate::session::{Address, Dial};
 
     const LOCAL: [u8; 4] = [10, 0, 0, 2];
     const REMOTE: [u8; 4] = [10, 0, 0, 1];
@@ -652,7 +707,7 @@ mod tests {
         fn connect() -> Remote {
             let mut device = Queues {
                 rx: VecDeque::new(),
-                tx: Vec::new(),
+                tx: Outbox::default(),
                 mtu: 1420,
             };
             let now = smoltcp::time::Instant::from_millis(0);
@@ -712,7 +767,9 @@ mod tests {
         fn poll(&mut self) -> Vec<Vec<u8>> {
             self.iface
                 .poll(self.now, &mut self.device, &mut self.sockets);
-            std::mem::take(&mut self.device.tx)
+            let sent = self.device.tx.packets().map(<[u8]>::to_vec).collect();
+            self.device.tx.clear();
+            sent
         }
 
         /// 远端确认到 `ack`。
@@ -737,6 +794,32 @@ mod tests {
                 (len > 0).then(|| (p.tcp_seq(packet), len))
             })
             .collect()
+    }
+
+    /// 发送队列：包一个接一个放进同一块缓冲，取出来还是一个个的；清空后缓冲留着复用，突发长大的缩回去。
+    #[test]
+    fn outbox_reuses_one_buffer() {
+        let mut outbox = Outbox::default();
+        outbox.push(3, |b| b.copy_from_slice(b"abc"));
+        outbox.push(0, |_| ());
+        assert_eq!(
+            outbox.push(2, |b| {
+                b.copy_from_slice(b"de");
+                7
+            }),
+            7
+        );
+        let packets: Vec<&[u8]> = outbox.packets().collect();
+        assert_eq!(packets, [&b"abc"[..], b"", b"de"]);
+        assert_eq!(outbox.len(), 3);
+        outbox.clear();
+        assert_eq!(outbox.packets().count(), 0);
+        assert!(outbox.data.capacity() >= 5, "小的缓冲留着");
+        for _ in 0..100 {
+            outbox.push(1400, |_| ());
+        }
+        outbox.clear();
+        assert!(outbox.data.capacity() <= OUTBOX_KEEP, "突发长大的缩回去");
     }
 
     /// 拥塞控制限住在途量：对端通告的窗口很大、发送缓冲是满的，对端不确认时只发初始拥塞窗口那么多，
@@ -769,5 +852,120 @@ mod tests {
             last = sent;
         }
         assert!(last < BUFFER / 2, "几轮之后还远没把缓冲灌完");
+    }
+
+    /// 端点（假的对端在 `peer`）。
+    fn endpoint(peer: SocketAddr) -> (Arc<WireGuard>, Arc<crate::tunnel::Tunnel>) {
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: []
+outbounds: [{{ tag: direct, type: direct }}]
+{}route: {{ final: wg }}",
+            fake::endpoint(peer)
+        );
+        let config = ScepterConfig::parse(&text).unwrap();
+        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let wg = WireGuard::new(
+            match &config.endpoints[0] {
+                crate::config::EndpointConfig::Wireguard(c) => c,
+            },
+            tunnel.dns(),
+            &Dialer::default(),
+            &Budget::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), || {}),
+        )
+        .unwrap();
+        (Arc::new(wg), tunnel)
+    }
+
+    /// 隧道另一头的 TCP 服务端（10.77.0.9:80）：假的对端解出内层包交给自己的 smoltcp 接口，收到什么回什么。
+    async fn echo_server(mut peer: fake::Peer) {
+        let mut device = Queues {
+            rx: VecDeque::new(),
+            tx: Outbox::default(),
+            mtu: 1420,
+        };
+        let epoch = Instant::now();
+        let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, since(epoch));
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(
+                IpAddress::from(Ipv4Addr::new(10, 77, 0, 9)),
+                24,
+            ));
+        });
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 256 << 10]),
+            tcp::SocketBuffer::new(vec![0; 256 << 10]),
+        );
+        socket.listen(80).unwrap();
+        let handle = sockets.add(socket);
+        let mut chunk = vec![0u8; 64 << 10];
+        loop {
+            iface.poll(since(epoch), &mut device, &mut sockets);
+            let socket = sockets.get_mut::<tcp::Socket>(handle);
+            while socket.can_recv() && socket.send_capacity() > socket.send_queue() {
+                let room = socket.send_capacity() - socket.send_queue();
+                let len = room.min(chunk.len());
+                let n = socket.recv_slice(&mut chunk[..len]).unwrap();
+                assert_eq!(socket.send_slice(&chunk[..n]).unwrap(), n);
+            }
+            iface.poll(since(epoch), &mut device, &mut sockets);
+            let sent: Vec<Vec<u8>> = device.tx.packets().map(<[u8]>::to_vec).collect();
+            device.tx.clear();
+            for packet in sent {
+                peer.send(&packet).await;
+            }
+            let delay = iface
+                .poll_delay(since(epoch), &sockets)
+                .map_or(MAX_DELAY, |d| Duration::from_micros(d.total_micros()));
+            tokio::select! {
+                packet = peer.recv() => device.rx.push_back(packet),
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+
+    /// 经隧道往返 1 MiB：用户态栈的收发、窗口、拥塞控制、驱动整条路径都要对，数据一个字节不差。
+    #[tokio::test]
+    async fn bulk_echo_through_tunnel() {
+        let peer = fake::Peer::new().await;
+        let (wg, tunnel) = endpoint(peer.addr());
+        let server = tokio::spawn(echo_server(peer));
+        let dst = Address::parse("10.77.0.9:80").unwrap();
+        let dial = Dial {
+            dst: &dst,
+            inbound: None,
+            resolved: None,
+        };
+        let stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            wg.connect_tcp(Via::Local, dial, tunnel.dns()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let data: Vec<u8> = (0..1u32 << 20).map(|i| (i ^ (i >> 9)) as u8).collect();
+        let (mut read, mut write) = tokio::io::split(stream);
+        let sending = async {
+            write.write_all(&data).await.unwrap();
+            write
+        };
+        let receiving = async {
+            let mut back = vec![0u8; data.len()];
+            read.read_exact(&mut back).await.unwrap();
+            back
+        };
+        let (write, back) = tokio::time::timeout(
+            Duration::from_secs(60),
+            futures_util::future::join(sending, receiving),
+        )
+        .await
+        .expect("1 MiB 往返没在时限内完成");
+        assert!(back == data, "回来的数据不对");
+        drop(read.unsplit(write));
+        server.abort();
+        for task in wg.shutdown() {
+            let _ = task.await;
+        }
     }
 }
