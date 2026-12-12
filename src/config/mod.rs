@@ -116,15 +116,24 @@ impl Config {
 ///   必填的字符串还会被读成字面的 `"null"`。不要这一项就别写，要全匹配写 `match: {}`。
 /// - 列表里不能直接套列表：配置里没有这种字段，而 serde 在带 `type` 标签的项里按字段顺序也接受序列
 ///   （`accept: [[]]` 会被读成什么都不限的准入）。
+/// - 机密（[`SECRET_KEYS`]、`headers` 的值）只能是单个值：写成映射的话，里面的键会出现在错误的字段路径里。
+#[derive(Clone, Copy, Default)]
 struct Strict {
     in_list: bool,
+    /// 这是一个机密的值。
+    secret: bool,
+    /// 这是一个映射，它的值都是机密（WebSocket 的 `headers`）。
+    secret_values: bool,
 }
+
+/// 值是机密的字段（[`Secret`]）。
+const SECRET_KEYS: &[&str] = &["password", "private-key", "pre-shared-key"];
 
 impl Strict {
     /// serde_yaml 自己解析内置标签（`!!int x`）出错时，错误里带着原值（可能是口令）：这类错误只留字段路径和位置。
     fn check(text: &str) -> anyhow::Result<()> {
         serde::de::DeserializeSeed::deserialize(
-            Strict { in_list: false },
+            Strict::default(),
             serde_yaml_ng::Deserializer::from_str(text),
         )
         .map_err(|e| {
@@ -193,17 +202,68 @@ impl<'de> serde::de::Visitor<'de> for Strict {
         self.visit_unit()
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        if self.secret {
+            return Err(A::Error::custom(SECRET_NOT_SCALAR));
+        }
         if self.in_list {
             return Err(A::Error::custom("列表里不能直接套列表"));
         }
-        while seq.next_element_seed(Strict { in_list: true })?.is_some() {}
+        let item = Strict {
+            in_list: true,
+            ..Strict::default()
+        };
+        while seq.next_element_seed(item)?.is_some() {}
         Ok(())
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        while map.next_key_seed(Strict { in_list: false })?.is_some() {
-            map.next_value_seed(Strict { in_list: false })?;
+        if self.secret {
+            return Err(A::Error::custom(SECRET_NOT_SCALAR));
+        }
+        while let Some(StrictKey(key)) = map.next_key()? {
+            let key = key.as_deref();
+            map.next_value_seed(Strict {
+                in_list: false,
+                secret: self.secret_values || key.is_some_and(|k| SECRET_KEYS.contains(&k)),
+                secret_values: key == Some("headers"),
+            })?;
         }
         Ok(())
+    }
+}
+
+const SECRET_NOT_SCALAR: &str = "要写成字符串（数字等要加引号），这里不显示它的值";
+
+/// 映射的键，是字符串时记下来（判断是不是机密字段）。别的标量照常放过，null 报错。
+struct StrictKey(Option<String>);
+
+impl<'de> Deserialize<'de> for StrictKey {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = StrictKey;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("字段名")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<StrictKey, E> {
+                Ok(StrictKey(Some(v.to_string())))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<StrictKey, E> {
+                Ok(StrictKey(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<StrictKey, E> {
+                Ok(StrictKey(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<StrictKey, E> {
+                Ok(StrictKey(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<StrictKey, E> {
+                Ok(StrictKey(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<StrictKey, E> {
+                Err(E::custom("字段名不能是 null"))
+            }
+        }
+        d.deserialize_any(Visitor)
     }
 }
 
@@ -1765,18 +1825,22 @@ route: { final: direct }";
         assert!(e(wg).contains("列表里不能直接套列表"));
     }
 
-    /// 预检的错误里也不能带出值（可能是口令）：超长的数字、带 YAML 标签的值。
+    /// 预检的错误里也不能带出值（可能是口令）：超长的数字、带 YAML 标签的值、写成映射或列表的机密。
     #[test]
     fn strict_errors_hide_values() {
-        for password in [
-            "123456789012345678901234567890",
-            "1234567890123456789012345678901234567890123",
-            "!!int 98765432",
-            "!custom S-TAG",
-            "!!int S-INT",
-            "!!bool S-BOOL",
-            "!!float S-FLOAT",
-            "!!null S-NULL",
+        let long = "123456789012345678901234567890";
+        let longer = "1234567890123456789012345678901234567890123";
+        for (password, value) in [
+            (long, long),
+            (longer, longer),
+            ("!!int 98765432", "98765432"),
+            ("!custom S-TAG", "S-TAG"),
+            ("!!int S-INT", "S-INT"),
+            ("!!bool S-BOOL", "S-BOOL"),
+            ("!!float S-FLOAT", "S-FLOAT"),
+            ("!!null S-NULL", "S-NULL"),
+            ("{ S-KEY: 1 }", "S-KEY"),
+            ("[S-ITEM]", "S-ITEM"),
         ] {
             let text = format!(
                 "dns: {{ servers: [{{ tag: d, address: 'udp://1.1.1.1' }}], final: d }}
@@ -1785,9 +1849,16 @@ outbounds: [{{ tag: s, type: socks, server: '1.2.3.4:1080', username: u, passwor
 route: {{ final: s }}"
             );
             let e = format!("{:#}", parse_err(&text));
-            let value = password.rsplit(' ').next().unwrap();
             assert!(!e.contains(value), "{password}: {e}");
         }
+        // WebSocket 头的值同样
+        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds: [{ tag: s, type: socks, server: '1.2.3.4:1080',
+  transport: { type: ws, headers: { X-Key: { S-HEADER: 1 } } } }]
+route: { final: s }";
+        let e = format!("{:#}", parse_err(text));
+        assert!(!e.contains("S-HEADER") && e.contains("X-Key"), "{e}");
     }
 
     fn parse_err(text: &str) -> anyhow::Error {
