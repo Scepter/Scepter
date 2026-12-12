@@ -23,7 +23,7 @@ use anyhow::{Context, bail};
 use bytes::Bytes;
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -31,7 +31,7 @@ use super::server::{DnsDep, Server, Via, outer_path, packet_picked, target_error
 use super::{Picked, Runtime};
 use crate::config::{Hysteria2OutboundConfig, LimitsConfig, ObfsConfig, Secret, TlsConfig};
 use crate::dial::{
-    self, Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Stream,
+    self, Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Permit, Stream,
 };
 use crate::dns::Dns;
 use crate::protocol::h3;
@@ -938,7 +938,7 @@ struct SessionTx {
 struct Received {
     data: Bytes,
     from: Address,
-    _permit: OwnedSemaphorePermit,
+    _permit: Permit,
 }
 
 /// 一个会话正在拼的包：已经到的分片各自按长度占着 `udp-buffer` 预算（拼完转给整个包），
@@ -947,7 +947,7 @@ struct Received {
 struct Reassembly {
     defrag: Defrag,
     from: Option<Address>,
-    permits: Vec<OwnedSemaphorePermit>,
+    permits: Vec<Permit>,
     /// 第一片到的时间：拼得太久（丢了一片）就丢掉，还回预算。
     started: Option<Instant>,
 }
@@ -962,7 +962,7 @@ impl Reassembly {
         from: &Address,
         data: &[u8],
         budget: &Budget,
-    ) -> Option<(Bytes, OwnedSemaphorePermit)> {
+    ) -> Option<(Bytes, Permit)> {
         // 拼得太久的先丢掉（定时清理之间到的分片不会拼进过期的包）
         self.expire(Instant::now());
         if self.defrag.active()
@@ -1651,7 +1651,7 @@ mod tests {
     /// 重组中的分片占着预算；换包、来源不对、重复都不多占，拼完转给整个包。
     #[test]
     fn reassembly_budget() {
-        let sem = Arc::new(tokio::sync::Semaphore::new(10_000));
+        let sem = Arc::new(dial::ByteBudget::new(10_000));
         let budget = Budget::new(sem.clone(), || {});
         let a = Address::parse("1.1.1.1:53").unwrap();
         let b = Address::parse("2.2.2.2:53").unwrap();
@@ -1664,30 +1664,30 @@ mod tests {
         };
         let mut r = Reassembly::default();
         assert!(r.feed(&head(1, 0), &a, &[0; 1000], &budget).is_none());
-        assert_eq!(sem.available_permits(), 9000);
+        assert_eq!(sem.available(), 9000);
         // 重复的分片
         assert!(r.feed(&head(1, 0), &a, &[0; 1000], &budget).is_none());
-        assert_eq!(sem.available_permits(), 9000);
+        assert_eq!(sem.available(), 9000);
         // 来源不对：丢掉没拼完的，重新开始
         assert!(r.feed(&head(1, 1), &b, &[0; 500], &budget).is_none());
-        assert_eq!(sem.available_permits(), 9500);
+        assert_eq!(sem.available(), 9500);
         // 换了包
         assert!(r.feed(&head(2, 0), &b, &[0; 700], &budget).is_none());
-        assert_eq!(sem.available_permits(), 9300);
+        assert_eq!(sem.available(), 9300);
         let (whole, permit) = r.feed(&head(2, 1), &b, &[1; 300], &budget).unwrap();
         assert_eq!(whole.len(), 1000);
-        assert_eq!(sem.available_permits(), 9000);
+        assert_eq!(sem.available(), 9000);
         drop(permit);
-        assert_eq!(sem.available_permits(), 10_000);
+        assert_eq!(sem.available(), 10_000);
         // 丢了最后一片：过期后还回预算
         assert!(r.feed(&head(3, 0), &a, &[0; 400], &budget).is_none());
-        assert_eq!(sem.available_permits(), 9600);
+        assert_eq!(sem.available(), 9600);
         r.expire(Instant::now());
-        assert_eq!(sem.available_permits(), 9600);
+        assert_eq!(sem.available(), 9600);
         r.expire(Instant::now() + REASSEMBLY_TIMEOUT);
-        assert_eq!(sem.available_permits(), 10_000);
+        assert_eq!(sem.available(), 10_000);
         // 一片收不下：已经收的也丢掉
-        let small = Budget::new(Arc::new(tokio::sync::Semaphore::new(500)), || {});
+        let small = Budget::new(Arc::new(dial::ByteBudget::new(500)), || {});
         assert!(r.feed(&head(4, 0), &a, &[0; 400], &small).is_none());
         assert!(r.feed(&head(4, 1), &a, &[0; 400], &small).is_none());
         assert!(!r.defrag.active());

@@ -555,12 +555,12 @@ mod unix {
     mod tests {
         use std::sync::Arc;
 
-        use tokio::sync::Semaphore;
+        use crate::dial::ByteBudget;
 
         use super::*;
 
         fn budget() -> Budget {
-            Budget::new(Arc::new(Semaphore::new(1 << 20)), || {})
+            Budget::new(Arc::new(ByteBudget::new(1 << 20)), || {})
         }
 
         /// 真的 ping 本机环回：IPv4（Darwin 带 IP 头）、IPv6（会收到自己的请求）都能拿到对应的回复；

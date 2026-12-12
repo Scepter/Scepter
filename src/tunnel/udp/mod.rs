@@ -412,14 +412,14 @@ mod tests {
     #[test]
     fn budget_is_returned() {
         let min = dial::MIN_PACKET_CHARGE;
-        let budget = Arc::new(tokio::sync::Semaphore::new(2 * min + 100));
+        let budget = Arc::new(dial::ByteBudget::new(2 * min + 100));
         let small = Held::new(&budget, &[0; 8]).unwrap();
-        assert_eq!(budget.available_permits(), min + 100, "空包、小包也占预算");
+        assert_eq!(budget.available(), min + 100, "空包、小包也占预算");
         let big = Held::new(&budget, &vec![0; min + 50]).unwrap();
-        assert_eq!(budget.available_permits(), 50, "大包按实际长度");
+        assert_eq!(budget.available(), 50, "大包按实际长度");
         assert!(Held::new(&budget, &[0; 1]).is_none(), "超出预算");
         drop((small, big));
-        assert_eq!(budget.available_permits(), 2 * min + 100);
+        assert_eq!(budget.available(), 2 * min + 100);
     }
 
     fn tunnel(extra: &str) -> Arc<Tunnel> {

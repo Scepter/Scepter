@@ -1695,7 +1695,7 @@ outbounds: [{{ tag: direct, type: direct }}]
             },
             tunnel.dns(),
             &Dialer::default(),
-            &Budget::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), || {}),
+            &Budget::new(Arc::new(crate::dial::ByteBudget::new(1 << 20)), || {}),
         )
         .unwrap();
         (Arc::new(wg), tunnel)
@@ -1708,7 +1708,7 @@ outbounds: [{{ tag: direct, type: direct }}]
         let mut peer = fake::Peer::new().await;
         let (wg, tunnel) = endpoint(peer.addr()).await;
         let (mut send, mut recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
-        let budget = Arc::new(tokio::sync::Semaphore::new(1 << 20));
+        let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
         let to = Address::parse("10.77.0.9:53").unwrap();
         send.send_to(Held::new(&budget, b"question").unwrap(), &to)
             .unwrap();
@@ -1782,7 +1782,7 @@ outbounds: [{{ tag: direct, type: direct }}]
         assert!(closed.is_err(), "通道关了");
         assert!(wg.send_ip(&[0x45; 20]).is_err(), "运行停了");
         let (mut send, _recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
-        let budget = Arc::new(tokio::sync::Semaphore::new(1 << 20));
+        let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
         let to = Address::parse("10.77.0.9:53").unwrap();
         send.send_to(Held::new(&budget, b"again").unwrap(), &to)
             .unwrap();
@@ -1923,7 +1923,7 @@ route: {{ final: wg }}",
             .connect_packet(Via::Detour(&picked), tunnel.dns())
             .await
             .unwrap();
-        let budget = Arc::new(tokio::sync::Semaphore::new(1 << 20));
+        let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
         let to = Address::parse("10.77.0.9:53").unwrap();
         send.send_to(Held::new(&budget, b"question").unwrap(), &to)
             .unwrap();
@@ -2154,7 +2154,7 @@ route:
         wg.prepare(tunnel.dns()).await.unwrap();
         let (tx, mut rx) = mpsc::channel(4);
         let budget =
-            crate::dial::Budget::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), || {});
+            crate::dial::Budget::new(Arc::new(crate::dial::ByteBudget::new(1 << 20)), || {});
         let reply = EchoReplyTo {
             tx,
             flow: 1,

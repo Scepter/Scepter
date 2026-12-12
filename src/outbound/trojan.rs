@@ -10,14 +10,15 @@ use std::task::{Context as TaskContext, Poll};
 use anyhow::bail;
 use bytes::BufMut;
 use tokio::io::AsyncWrite;
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::io::poll_read_buf;
 
 use super::server::Via;
 use super::stack::{Stack, StackConfig};
 use crate::config::TrojanOutboundConfig;
-use crate::dial::{Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Stream};
+use crate::dial::{
+    Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Permit, Stream,
+};
 use crate::dns::Dns;
 use crate::protocol::trojan::{self, KEY_LEN, UdpHead};
 use crate::session::Address;
@@ -155,7 +156,7 @@ struct UdpRecv {
     /// 当前帧的帧头（已经从 `rbuf` 去掉）。
     head: Option<UdpHead>,
     /// 当前帧向 `udp-buffer` 申请的额度，交出去时还回去（映射交给会话时会再按回包申请）。
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<Permit>,
     /// 申请不到额度的帧还有多少字节没读完，读到就扔掉，下一帧照样对齐。
     skip: usize,
     budget: Budget,
@@ -340,16 +341,19 @@ impl PacketRecv for UdpRecv {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dial::ByteBudget;
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncRead, ReadBuf};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-    use tokio::sync::Semaphore;
 
     /// 直接在一条管道上建 UDP 通道两端，另一头是"服务器"。
-    fn channel(capacity: usize, budget: usize) -> (UdpSend, UdpRecv, DuplexStream, Arc<Semaphore>) {
+    fn channel(
+        capacity: usize,
+        budget: usize,
+    ) -> (UdpSend, UdpRecv, DuplexStream, Arc<ByteBudget>) {
         let (mine, theirs) = tokio::io::duplex(capacity);
-        let budget = Arc::new(Semaphore::new(budget));
+        let budget = Arc::new(ByteBudget::new(budget));
         let rejected = REJECTED.with(|r| r.clone());
         let (tx, rx) = mpsc::channel(SEND_QUEUE);
         let send = UdpSend {
@@ -381,7 +385,7 @@ mod tests {
         REJECTED.with(|r| r.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    fn held(budget: &Arc<Semaphore>, data: &[u8]) -> Held {
+    fn held(budget: &Arc<ByteBudget>, data: &[u8]) -> Held {
         Held::with_headroom(budget, data, crate::dial::HEADROOM).unwrap()
     }
 
@@ -430,7 +434,7 @@ mod tests {
         reader.abort();
         // 写完才还预算
         tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(budget.available_permits(), 1 << 20);
+        assert_eq!(budget.available(), 1 << 20);
     }
 
     /// 写被堵住（对方不读）时照样收包；对方开始读后，写完的部分不重发。
@@ -539,7 +543,7 @@ mod tests {
         assert_eq!(data, vec![2; 3000]);
         let (data, _) = next(&mut recv).await;
         assert_eq!(data, b"small");
-        assert_eq!(budget.available_permits(), 4000);
+        assert_eq!(budget.available(), 4000);
         assert_eq!(rejected(), 1, "扔掉的帧记一次拒绝");
     }
 
@@ -625,7 +629,7 @@ mod tests {
         assert!(got == expected, "上行的帧不对");
         assert!(back == data, "下行的包不对");
         assert_eq!(from, to);
-        assert_eq!(budget.available_permits(), 1 << 20);
+        assert_eq!(budget.available(), 1 << 20);
     }
 
     /// 调用方的缓冲放不下：丢掉这个包，下一个照样收。

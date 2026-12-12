@@ -13,13 +13,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::dns::Late;
 use crate::session::Address;
@@ -57,16 +57,101 @@ pub trait PacketSend: Send {
     fn send_to(&mut self, packet: Held, to: &Address) -> io::Result<()>;
 }
 
+/// `limits.udp-buffer` 的字节预算，一个字节一个名额，全内核共用一份（见 [`Budget`]、[`Held`]）。
+///
+/// 只会试着拿、拿不到就丢包，从不排队等，所以不用 tokio 的 `Semaphore`：它每次归还都要拿等待队列的锁，
+/// 而这里每个包都要拿一次、还一次，所有线程挤在同一把锁上。这里拿是一次 CAS，还是一次原子加。
+/// 它只计数、不用来同步别的数据，所以都用 `Relaxed`。
+pub struct ByteBudget {
+    available: AtomicUsize,
+}
+
+impl ByteBudget {
+    pub fn new(bytes: usize) -> Self {
+        ByteBudget {
+            available: AtomicUsize::new(bytes),
+        }
+    }
+
+    /// 还剩多少字节没被拿走。
+    pub fn available(&self) -> usize {
+        self.available.load(Ordering::Relaxed)
+    }
+
+    /// 拿 `bytes` 字节的额度，不够时返回 None，不等待。
+    pub fn try_take(self: &Arc<Self>, bytes: usize) -> Option<Permit> {
+        let mut left = self.available.load(Ordering::Relaxed);
+        loop {
+            let rest = left.checked_sub(bytes)?;
+            match self.available.compare_exchange_weak(
+                left,
+                rest,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(Permit {
+                        budget: self.clone(),
+                        bytes,
+                    });
+                }
+                Err(now) => left = now,
+            }
+        }
+    }
+}
+
+/// 从 [`ByteBudget`] 拿到的一份额度，丢掉时还回去。
+pub struct Permit {
+    budget: Arc<ByteBudget>,
+    bytes: usize,
+}
+
+impl Permit {
+    /// 这份额度有多少字节。
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// 从这份里分出 `bytes` 字节，成为单独的一份（比如截短的包把多出来的先还回去）。不够分时返回 None。
+    pub fn split(&mut self, bytes: usize) -> Option<Permit> {
+        self.bytes = self.bytes.checked_sub(bytes)?;
+        Some(Permit {
+            budget: self.budget.clone(),
+            bytes,
+        })
+    }
+
+    /// 把同一个预算的另一份并进来，之后一起还（比如分片拼成了整个包）。
+    pub fn merge(&mut self, mut other: Permit) {
+        assert!(
+            Arc::ptr_eq(&self.budget, &other.budget),
+            "不能合并两个预算的额度"
+        );
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget
+                .available
+                .fetch_add(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 /// `limits.udp-buffer` 的预算，交给流上的通道（读到大的帧时先申请额度再收）。
 /// 申请不到时调用 `rejected`，记进统计里的 `udp_buffer_rejects`（和别处预算不够丢包一样）。
 #[derive(Clone)]
 pub struct Budget {
-    bytes: Arc<Semaphore>,
+    bytes: Arc<ByteBudget>,
     rejected: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Budget {
-    pub fn new(bytes: Arc<Semaphore>, rejected: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn new(bytes: Arc<ByteBudget>, rejected: impl Fn() + Send + Sync + 'static) -> Self {
         Budget {
             bytes,
             rejected: Arc::new(rejected),
@@ -83,10 +168,8 @@ impl Budget {
     }
 
     /// 申请 `len` 字节的额度，不够时记一次拒绝、返回 None。
-    pub fn try_acquire(&self, len: usize) -> Option<OwnedSemaphorePermit> {
-        let permit = u32::try_from(len)
-            .ok()
-            .and_then(|len| self.bytes.clone().try_acquire_many_owned(len).ok());
+    pub fn try_acquire(&self, len: usize) -> Option<Permit> {
+        let permit = self.bytes.try_take(len);
         if permit.is_none() {
             (self.rejected)();
         }
@@ -117,19 +200,18 @@ pub struct Held {
     start: usize,
     /// 紧挨着数据前面存的原包包头有几个字节，见 [`set_quote`](Self::set_quote)。0 是没有。
     quote: u8,
-    _budget: OwnedSemaphorePermit,
+    permit: Permit,
 }
 
 impl Held {
     /// 先拿预算再复制，预算不够时不复制、返回 None，这个包就丢了。
-    pub fn new(budget: &Arc<Semaphore>, data: &[u8]) -> Option<Self> {
+    pub fn new(budget: &Arc<ByteBudget>, data: &[u8]) -> Option<Self> {
         Self::with_headroom(budget, data, 0)
     }
 
     /// 同 [`new`](Self::new)，数据前面留出 `headroom` 字节的空位。
-    pub fn with_headroom(budget: &Arc<Semaphore>, data: &[u8], headroom: usize) -> Option<Self> {
-        let len = u32::try_from(charge(data.len())).ok()?;
-        let _budget = budget.clone().try_acquire_many_owned(len).ok()?;
+    pub fn with_headroom(budget: &Arc<ByteBudget>, data: &[u8], headroom: usize) -> Option<Self> {
+        let permit = budget.try_take(charge(data.len()))?;
         let mut buf = Vec::with_capacity(headroom + data.len());
         buf.resize(headroom, 0);
         buf.extend_from_slice(data);
@@ -137,7 +219,7 @@ impl Held {
             buf,
             start: headroom,
             quote: 0,
-            _budget,
+            permit,
         })
     }
 
@@ -175,9 +257,9 @@ impl Held {
         self.buf.shrink_to_fit();
         // 按截短后的长度重新算（见 with_headroom），分出多余的部分丢掉就还回去了
         let keep = charge(len);
-        let held = self._budget.num_permits();
+        let held = self.permit.bytes();
         if held > keep {
-            drop(self._budget.split(held - keep));
+            drop(self.permit.split(held - keep));
         }
     }
 
@@ -698,33 +780,83 @@ mod tests {
         );
     }
 
+    /// 拿多少还多少：不够时拿不到也不扣；分出去、并回来的额度各自还对数；空的额度也能拿。
+    #[test]
+    fn byte_budget_accounting() {
+        let budget = Arc::new(ByteBudget::new(100));
+        let mut a = budget.try_take(60).unwrap();
+        assert!(budget.try_take(41).is_none(), "不够");
+        assert_eq!(budget.available(), 40);
+        let empty = budget.try_take(0).unwrap();
+        assert_eq!(empty.bytes(), 0);
+        let b = budget.try_take(40).unwrap();
+        assert_eq!(budget.available(), 0);
+
+        let part = a.split(25).unwrap();
+        assert!(a.split(36).is_none(), "不够分");
+        assert_eq!((a.bytes(), part.bytes()), (35, 25));
+        drop(part);
+        assert_eq!(budget.available(), 25);
+        a.merge(b);
+        assert_eq!(a.bytes(), 75);
+        drop((a, empty));
+        assert_eq!(budget.available(), 100);
+    }
+
+    /// 很多线程同时拿、还，最后一个字节不多不少：拿不到的不扣，还的不丢。
+    #[test]
+    fn byte_budget_concurrent() {
+        let total = 1000;
+        let budget = Arc::new(ByteBudget::new(total));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let budget = budget.clone();
+                std::thread::spawn(move || {
+                    let mut held = Vec::new();
+                    for n in 0..20_000 {
+                        if let Some(permit) = budget.try_take(1 + (i + n) % 97) {
+                            held.push(permit);
+                        }
+                        if held.len() > 4 {
+                            held.swap_remove(n % held.len());
+                        }
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(budget.available(), total);
+    }
+
     /// 预算按数据算（小包最少 MIN_PACKET_CHARGE），空位不算；加包头不挪数据，空位不够时也对。
     #[test]
     fn held_prepend() {
-        let budget = Arc::new(Semaphore::new(MIN_PACKET_CHARGE + 6));
+        let budget = Arc::new(ByteBudget::new(MIN_PACKET_CHARGE + 6));
         let mut held = Held::with_headroom(&budget, b"data", 4).unwrap();
-        assert_eq!(budget.available_permits(), 6);
+        assert_eq!(budget.available(), 6);
         held.prepend(b"hd");
         assert_eq!(held.data(), b"hddata");
         held.prepend(b"xyz");
         assert_eq!(held.data(), b"xyzhddata");
         assert!(Held::new(&budget, &[0; 7]).is_none(), "超出预算");
         drop(held);
-        assert_eq!(budget.available_permits(), MIN_PACKET_CHARGE + 6);
+        assert_eq!(budget.available(), MIN_PACKET_CHARGE + 6);
     }
 
     /// 原包包头存在空位里、不算预算；放不下就不存；加了代理协议的包头（原地或者挪数据）后就没有了，
     /// 数据只有包头和载荷。
     #[test]
     fn held_quote() {
-        let budget = Arc::new(Semaphore::new(MIN_PACKET_CHARGE + 96));
+        let budget = Arc::new(ByteBudget::new(MIN_PACKET_CHARGE + 96));
         let mut held = Held::with_headroom(&budget, b"data", 8).unwrap();
         assert_eq!(held.quote(), None);
         assert!(!held.set_quote(&[1; 9]), "空位放不下");
         assert!(held.set_quote(&[1, 2, 3]));
         assert_eq!(held.quote(), Some(&[1, 2, 3][..]));
         assert_eq!(held.data(), b"data");
-        assert_eq!(budget.available_permits(), 96, "包头不算预算");
+        assert_eq!(budget.available(), 96, "包头不算预算");
         held.prepend(b"hd");
         assert_eq!(held.quote(), None, "原地加包头后就没有了");
         assert_eq!(held.data(), b"hddata");
@@ -736,7 +868,7 @@ mod tests {
         assert_eq!(held.quote(), None, "挪数据后也没有了");
         assert_eq!(held.data(), b"longheaddata");
         drop(held);
-        assert_eq!(budget.available_permits(), MIN_PACKET_CHARGE + 96);
+        assert_eq!(budget.available(), MIN_PACKET_CHARGE + 96);
     }
 
     #[test]
