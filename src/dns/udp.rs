@@ -4,8 +4,10 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use tokio::net::UdpSocket;
+
 use super::message;
-use crate::dial::{self, Budget, Dialer, Packet};
+use crate::dial::{self, Budget, Dialer, Packet, PacketRecv, PacketSend};
 use crate::session::Address;
 
 /// 每次尝试（发送加等应答）最多多久。UDP 可能丢包，超时就重发。
@@ -26,58 +28,8 @@ pub async fn exchange<T>(
     parse: impl Fn(&[u8]) -> io::Result<T>,
 ) -> io::Result<Option<T>> {
     // 每次查询用一个新的 socket：本地端口随机，别人更难伪造应答
-    let socket = dialer.udp(server).await?;
-
-    for _ in 0..ATTEMPTS {
-        // 发送也算在这次尝试的时限里：发送缓冲满了也不会一直等
-        let attempt = async {
-            socket.send(query).await?;
-            // 连着丢掉了多少个包（ID 对不上、伪造的）：一直有这种包时也要让出，计时器才能及时到期
-            let mut discarded = 0;
-            loop {
-                socket.readable().await?;
-                // 收包缓冲用线程共用的那块：查询带 EDNS 时应答可以超过 512 字节，缓冲要按 UDP 最大报文准备，
-                // 每个在途查询各分一块的话，并发一高就是好几 MiB
-                let received = dial::with_scratch(|buf| {
-                    let n = match socket.try_recv(buf) {
-                        Ok(n) => n,
-                        // 假就绪，接着等
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    // ID、问题对不上的是迟到的旧应答或者伪造的包，丢掉继续等
-                    match message::check_header(query, &buf[..n]) {
-                        Ok(true) if !accept_truncated => return Some(Ok(None)),
-                        Ok(_) => {}
-                        Err(_) => return None,
-                    }
-                    match parse(&buf[..n]).map(Some) {
-                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                            tracing::debug!("丢掉 {server} 发来的错误应答: {e}");
-                            None
-                        }
-                        result => Some(result),
-                    }
-                });
-                match received {
-                    Some(result) => return result,
-                    None => {
-                        discarded += 1;
-                        if discarded % dial::READ_BATCH == 0 {
-                            tokio::task::yield_now().await;
-                        }
-                    }
-                }
-            }
-        };
-        if let Ok(result) = tokio::time::timeout(TIMEOUT, attempt).await {
-            return result;
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        format!("{server} 没有应答"),
-    ))
+    let mut channel = Channel::Socket(dialer.udp(server).await?);
+    attempts(&mut channel, server, query, accept_truncated, parse).await
 }
 
 /// 同 [`exchange`]，但经过 detour 选中的节点的报文通道（[`Packet`]，docs/design/dns-detour.md 第 5 节）。
@@ -91,47 +43,116 @@ pub async fn exchange_packet<T>(
     budget: &Budget,
     parse: impl Fn(&[u8]) -> io::Result<T>,
 ) -> io::Result<Option<T>> {
-    let (mut send, mut recv) = packet;
-    let to = Address::Ip(server);
-    let expected = (server.ip().to_canonical(), server.port());
-    // 有没有发出去过（通道接受了）。发出去过的，之后重发申请不到预算就不重发，接着等之前那次的应答
-    let mut sent = false;
-    for _ in 0..ATTEMPTS {
-        let attempt = async {
-            match budget.hold(query) {
-                Some(held) => match send.send_to(held, &to) {
-                    Ok(()) => sent = true,
+    let (send, recv) = packet;
+    let mut channel = Channel::Packet {
+        send,
+        recv,
+        server,
+        budget,
+        sent: false,
+    };
+    attempts(&mut channel, server, query, accept_truncated, parse).await
+}
+
+/// 一次交换独占的 UDP 通道：本机的 connected socket，或者经过节点的报文通道。
+enum Channel<'a> {
+    Socket(UdpSocket),
+    Packet {
+        send: Box<dyn PacketSend>,
+        recv: Box<dyn PacketRecv>,
+        /// 发往它；别的来源发来的包丢掉。
+        server: SocketAddr,
+        budget: &'a Budget,
+        /// 有没有发出去过（通道接受了）。发出去过的，之后重发申请不到预算就不重发，接着等之前那次的应答。
+        sent: bool,
+    },
+}
+
+impl Channel<'_> {
+    async fn send(&mut self, query: &[u8]) -> io::Result<()> {
+        match self {
+            Channel::Socket(socket) => socket.send(query).await.map(drop),
+            Channel::Packet {
+                send,
+                server,
+                budget,
+                sent,
+                ..
+            } => match budget.hold(query) {
+                Some(held) => match send.send_to(held, &Address::Ip(*server)) {
+                    Ok(()) => {
+                        *sent = true;
+                        Ok(())
+                    }
                     // 一时发不出去（队列满）：等这次尝试超时再重发
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+                    Err(e) => Err(e),
                 },
-                None if sent => {}
+                None if *sent => Ok(()),
                 // 一次都没发出去：马上失败。等下去也收不到应答，还占着查询名额（UDP 来的查询自己就占着一份预算）
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        "udp-buffer 的预算不够，发不出 DNS 查询",
-                    ));
+                None => Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "udp-buffer 的预算不够，发不出 DNS 查询",
+                )),
+            },
+        }
+    }
+
+    /// 等到可能有包。流上的通道（trojan）靠收包端推动写出，发完马上进来等。
+    async fn ready(&mut self) -> io::Result<()> {
+        match self {
+            Channel::Socket(socket) => socket.readable().await,
+            Channel::Packet { recv, .. } => recv.ready().await,
+        }
+    }
+
+    /// 不等待地收一个包到 `buf`，返回它的内容。`None`：假就绪、要丢掉的包、不是上游发来的。
+    fn try_recv<'b>(&mut self, buf: &'b mut [u8]) -> io::Result<Option<&'b [u8]>> {
+        let received = match self {
+            Channel::Socket(socket) => socket.try_recv(buf).map(|n| Some(&buf[..n])),
+            Channel::Packet { recv, server, .. } => match recv.try_recv(buf) {
+                Ok(Some((range, Address::Ip(from))))
+                    if (from.ip().to_canonical(), from.port())
+                        == (server.ip().to_canonical(), server.port()) =>
+                {
+                    Ok(Some(&buf[range]))
                 }
-            }
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
+            },
+        };
+        match received {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            received => received,
+        }
+    }
+}
+
+/// 在 `channel` 上发查询、等应答，每次尝试最多 [`TIMEOUT`]，最多 [`ATTEMPTS`] 次。收包的规则见 [`exchange`]。
+async fn attempts<T>(
+    channel: &mut Channel<'_>,
+    server: SocketAddr,
+    query: &[u8],
+    accept_truncated: bool,
+    parse: impl Fn(&[u8]) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    for _ in 0..ATTEMPTS {
+        // 发送也算在这次尝试的时限里：发送缓冲满了也不会一直等
+        let attempt = async {
+            channel.send(query).await?;
+            // 连着丢掉了多少个包（ID 对不上、伪造的）：一直有这种包时也要让出，计时器才能及时到期
             let mut discarded = 0;
             loop {
-                // 流上的通道（trojan）靠收包端推动写出，发完马上进来等
-                recv.ready().await?;
+                channel.ready().await?;
+                // 收包缓冲用线程共用的那块：查询带 EDNS 时应答可以超过 512 字节，缓冲要按 UDP 最大报文准备，
+                // 每个在途查询各分一块的话，并发一高就是好几 MiB
                 let received = dial::with_scratch(|buf| {
-                    let (range, from) = match recv.try_recv(buf) {
-                        Ok(Some(got)) => got,
+                    let data = match channel.try_recv(buf) {
+                        Ok(Some(data)) => data,
                         Ok(None) => return None,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
                         Err(e) => return Some(Err(e)),
                     };
-                    // 来源不是上游的 IP 和端口：丢掉
-                    match from {
-                        Address::Ip(addr)
-                            if (addr.ip().to_canonical(), addr.port()) == expected => {}
-                        _ => return None,
-                    }
-                    let data = &buf[range];
+                    // ID、问题对不上的是迟到的旧应答或者伪造的包，丢掉继续等
                     match message::check_header(query, data) {
                         Ok(true) if !accept_truncated => return Some(Ok(None)),
                         Ok(_) => {}
