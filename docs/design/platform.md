@@ -3,12 +3,13 @@
 相关文档：[tun.md](tun.md)
 
 前提：
-- Apple Network Extension：NE 只能在 App 的扩展里运行，内核不能自己打开 TUN，只能由 App 从系统拿到 fd 再交给内核。
-- Android VpnService：也是由 App 创建 TUN，再把 fd 交给内核。
+- Apple Network Extension：NE 只能在 App 的扩展里运行，内核不能自己打开 TUN。网卡由系统按扩展的设置建好，
+  包经公开的 `NEPacketTunnelFlow` 收发；系统不提供拿到底层 fd 的受支持的办法，也不保证它一定是一个 fd。
+- Android VpnService：由 App 创建 TUN，把 fd 交给内核。
 
 ---
 
-1. **TUN 入站的"打开网卡"做成可替换的**：桌面版自己创建，Apple 和 Android 从平台拿一个 fd。后面的协议栈、路由都不用关心 fd 是从哪来的。
+1. **TUN 入站的"网卡"做成可替换的**：桌面版自己创建，Apple 上是扩展交来的包流，Android 以后是平台给的 fd。后面的协议栈、路由都不用关心包是从哪来的。
 2. **内核从一开始就按"库"来组织代码**，命令行程序只是一层外壳（Rust 编译成 staticlib / xcframework，用 uniffi 或 C FFI 导出接口）。
 3. **内存上限是硬约束**（iOS 上 NE 进程大约 50MB）：fake-ip 映射表、连接表这类会增长的结构要有容量上限。
 4. TUN 的 `address` / `system-dns` 正好对应 NE 的地址设置和 `NEDNSSettings`。
@@ -16,7 +17,7 @@
 
    | 能力 | 为什么需要 |
    |---|---|
-   | 打开网卡，返回 fd | App 创建 TUN，内核只拿 fd |
+   | 打开网卡，返回 fd 或包流 | App 创建 TUN，内核只拿 fd（Android）或包流（Apple 的 `NEPacketTunnelFlow`） |
    | 保护 socket | VpnService 要求内核自己发出的 socket 先 `protect(fd)`，否则会被吸回 TUN 形成环路。direct 出站、DNS 上游、连接代理服务器的 socket 都要保护 |
    | 提供系统 DNS | Android App 读不到 `/etc/resolv.conf`，要由 App 推送进来 |
 
@@ -28,7 +29,7 @@
 
 | 能力 | 代码 | 说明 |
 |---|---|---|
-| 收发 IP 包 | `TunDevice` | 桌面上是 tun-rs 的网卡，测试里是假网卡，托管模式下是 App 交来的 fd 的副本（`adopt_tun`） |
+| 收发 IP 包 | `TunDevice` | 桌面上是 tun-rs 的网卡，托管模式下是宿主的包流（`hosted.rs` 的 `TunPort` / `PortDevice`），测试里两种都有 |
 | 保护 socket | `Network`，实现 `dial::Protect` | 只在开了 `auto-route` 时创建，交给 `Dialer`。Windows、macOS 绑默认网卡（`monitor.rs`），Linux 打标记。它还监控默认网卡，换了时让 `Tunnel` 关掉已有的连接和 UDP 映射（`Instance` 里一个单独的任务）。Android 以后换成调 App 的 `protect(fd)` |
 | 对系统的修改 | `Takeover` | TUN 打开后创建：路由、系统 DNS、Windows 防火墙。由几部分组成，各自 drop 时撤销，所以中途失败也会撤销已经做的。`Instance::stop` 先撤销它，再停入站 |
 | 算路由、挑网卡 | `net.rs` | 不碰系统，三个平台共用，有单元测试 |
@@ -38,18 +39,45 @@
 ### 托管模式（iOS / macOS 的 Network Extension）
 
 先 `HostedPrepared::new(config, selections, mode, cancel)`：按托管模式检查、换上下载好的远程规则集、建好内核要用的一切
-（不监听、不起任务），带着 App 要给网卡做的设置（地址、MTU、DNS、要进和不进网卡的路由）。App 按设置打开网卡、
-把路由和系统 DNS 装进系统后，`Instance::start_hosted(prepared, fd)` 启动的就是这一份，不再重新解析、读名单；
-内核只复制一份 fd（`F_DUPFD_CLOEXEC`）来收发包。准备好的实例只能启动一次。哪些流量进隧道由内核按配置决定，`auto-route`、`route-exclude` 的含义和桌面上一样，
+（不监听、不起任务），带着 App 要给网卡做的设置（地址、MTU、DNS、要进和不进网卡的路由）。App 按设置
+`setTunnelNetworkSettings` 之后，`Instance::start_hosted(prepared, port)` 启动的就是这一份，不再重新解析、读名单。
+准备好的实例只能启动一次。哪些流量进隧道由内核按配置决定，`auto-route`、`route-exclude` 的含义和桌面上一样，
 App 只负责装（iOS 上是 `includedRoutes`、`excludedRoutes`）；`strict-route` 托管模式下还不支持。
 
-- NE 不直接给 utun 的 fd，要扫一遍进程的 fd 找 utun 控制 socket（`platform::find_utun`，C 接口 `scepter_find_utun`）。
-  识别 utun 的结构和常量只在 `platform/apple.rs` 写一份，接管时还会用同样的方法再确认一次交来的 fd。
+**包流**（`platform/hosted.rs`，C 接口见 `ffi/include/scepter.h` 的包流一节）：包经公开的 `NEPacketTunnelFlow` 收发，
+内核不碰 utun。
+
+- 数据面句柄 `TunPort`（C 里是 `scepter_tun_port`）和实例分开：实例的控制接口要调用方串行，包流线程一直在交包，
+  不能和它们挤在一起。它是 `Arc`，扩展和内核各持一份。
+- 输入（`scepter_tun_input`）：扩展把 `readPackets` 读到的一批包交给内核，内核在调用里复制能放下的前几个，返回接受了几个；
+  没接受的尾部扩展留着以后再交。队列有两个上限同时生效：最多 256 个包、512 KiB（1 Gbit/s 下约 4 毫秒的流量，一个最大的
+  IP 包放进空队列一定放得下）。到了高水位（192 个包或 384 KiB）返回 PAUSED 和一个 pause_id，扩展不再发起新的读；
+  收包循环排空到低水位（不超过 64 个包而且不超过 128 KiB）时用这个 id 回调 `resume`，每个 id 最多一次。
+  高低水位隔开一段，免得在水位附近反复暂停、恢复。非法的包（空的、超长的、协议族和 IP 头对不上）算接受了、丢掉、计数，
+  不会让输入卡住。入队、水位、pause_id、关闭都在一把锁里改，一批包锁一次；回调扩展时不拿这把锁。
+- 输出：收包循环按轮处理（`TunDevice::flush`，见 [tun.md](tun.md) 第 1 节），写出的包复制进一块连续的缓冲，一轮处理完
+  或者攒满一批（64 个包或 256 KiB）时在当前的工作线程上同步回调 `write`，扩展在回调里直接 `writePackets`
+  （`NEPacketTunnelFlow` 声明了线程安全）。只有收包循环一个执行者，批次的先后就是包的先后。扩展报告写失败时这批按丢包算，
+  不重试：不知道写成了几个，重试可能重复交付。
+- 扩展这边（`apple/PacketTunnel/PacketFlow.swift`）：每一轮一个专门的串行输入队列，发起读、读完成、交给内核、留下尾部、
+  处理恢复、停止都在上面，任何时刻最多一个 `readPackets` 在途。`resume` 回调只往这个队列投递：它可能比
+  `scepter_tun_input` 的返回还早到，投递之后到了队列上时状态已经是 paused，再核对 id。交给内核的包桥接成 `NSData`
+  用它的 `bytes`，调用期间保活；写回调里用 `Data(bytes:count:)` 复制，整批一次 `writePackets`，用 `autoreleasepool` 包住。
+  读用 `readPackets`（写回时协议号是 `AF_INET`、`AF_INET6` 这样的小整数，NSNumber 不用分配；`writePacketObjects`
+  每个包要多建一个 `NEPacket`），和 `readPacketObjects` 的实际差别要真机比较。
+- **停止顺序**：扩展先停止发起新的读，在输入队列上同步走一次，确认没有正在执行的 `scepter_tun_input`（还没回来的
+  `readPackets` 不等，回来时发现已经停了就丢掉）；`scepter_stop` 先关掉包流（之后输入返回 CLOSED，等在途的回调返回，
+  之后不再回调），再停内核（最多等几秒，停不干净也返回），最后不再调用 `on_exit`；返回之后扩展才释放数据面句柄和回调的上下文。
+
+**TCP**：现在交给系统协议栈（[tun.md](tun.md) 第 1 节）。改写后的包经 `writePackets` 写回，和以前写 fd 一样进系统协议栈，
+由网卡地址上的本机监听接受。监听要绑在隧道网卡上（`IP_BOUND_IF`），不绑的话 iOS 上改写后写回网卡的 SYN 得不到回应，
+TCP 全部不通（真机验证过）。网卡序号按公开的接口找（`platform/apple.rs`）：`getifaddrs` 按配置的网卡地址和地址族匹配
+（不看名字是不是 utun 开头），`if_nametoindex` 取序号；每个地址都要正好在一块网卡上，双栈时还要是同一块；地址还没生效时
+隔 200 毫秒再找，最多 10 次；找不到或者认不出唯一的一块时启动失败，不退回去绑所有网卡。网卡（包流）和 TCP 终结
+（系统协议栈加监听）是分开的两层，以后换成用户态的 TCP 不用动包流。
 
 - 只在 `cfg(desktop)`（Linux、macOS、Windows，见 build.rs）上有 `open_tun`、`Takeover`、`Network`；iOS 只能走托管模式。
 - 不建 `Network`：Network Extension 进程自己的 socket 本来就不走隧道（不开 `includeAllNetworks`）。
-- 转发 TCP 用的监听要绑在 utun 上（`IP_BOUND_IF`）。不绑的话，
-  iOS 上改写后写回网卡的 SYN 得不到回应，TCP 全部不通（真机验证过）。
 - C 接口在 `ffi/`（头文件 `ffi/include/scepter.h`），iOS App 在 `apple/`。
 - 已知缺陷：网卡只配了 IPv4 时，IPv6 流量不进隧道，直接从物理网卡出去（相当于没有 `strict-route`）。
   托管模式下 IPv6 也还没在真机上验证过（没有测试环境）。见 `apple/README.md` 的"已知缺陷"和"待真机验证"。

@@ -248,10 +248,10 @@ ping 走路由规则已经实现（[design/icmp.md](design/icmp.md)，`tunnel/ec
 | TLS 只信任内置的 Mozilla 根证书（或者配置的 `trusted-certificate`、指纹），不跟随系统的信任设置（企业 CA） | 需要时接各平台的系统验证（Apple 的 SecTrust、Android 要宿主配合），见 [design/tls.md](design/tls.md) 1.1 |
 | `udp-buffer` 只管排队中的包。收包缓冲每个线程一块（`dial::with_scratch`）：报文通道先 `PacketRecv::ready` 等到可读，再 `try_recv` 收进这块缓冲、马上复制进排队的包，等待时不占缓冲。所以通道、socks5 关联、在途的 DNS 查询都不再各带一块 64 KiB（一个映射加一个 direct 独占通道约 8 KB；socks 通道还多一条控制连接）。trojan 通道读了一半的大帧（超过 2 KiB）先申请 `udp-buffer` 额度；TLS（rustls 的收发缓冲）、ws 的写缓冲（最多四个 16 KiB 的帧，flush 发完后还掉）算连接本身的成本，不进预算：排队的包写进 TLS 层就还了额度，底层发不出去时积压在 TLS 库里 | trojan 通道的实际内存要在真机上测，必要时调小 `udp-channels` |
 | 内核自己的解析（路由、拨号）里相同的并发查询已经合并（`dns/flight.rs`），要上游回答的客户端查询（`Dns::exchange`）还是每个都原样转发，各占一个 `dns-inflight` 名额（fake-ip 在本地回答，不占） | 需要时按问题合并客户端查询（应答的 ID 要换回各自的） |
-| TUN 的 TCP 转换记录在连接结束后还要留 5 分钟（防止旧连接迟到的包被当成新连接的），个数只受端口空间（约 5.5 万）限制，不受 `tcp-connections` 限制 | 内存紧时再加上限 |
+| TUN 的 TCP 转换记录在连接结束后还要隔离一段时间（防止旧连接迟到的包被当成新连接的）：看到完整收尾（两边的 FIN 都被确认，或者 RST）的隔离本机 TIME_WAIT 那么久（Apple 30 秒、Linux 60 秒、Windows 120 秒），没看到的 5 分钟。个数只受端口空间（约 5.5 万）限制，不受 `tcp-connections` 限制；用完时新连接的 SYN 回 RST | 内存紧时再加上限 |
 | 上游 socks5 回复的 UDP 中继地址是域名时不支持 | 用 `server-resolver` 解析 |
 | direct 入站监听 `0.0.0.0` 时，UDP 拿不到客户端实际发往的 IP，目标记成 `0.0.0.0:端口`，回包从系统选的地址发出 | 需要时用 IP_PKTINFO 拿目标地址、按它回包 |
-| TUN 写网卡在收包循环里就地等，没有单独的写任务：网卡写满时（Windows 的 tun-rs 会重试最多约 5 秒）两个方向一起停；写失败（包太大等）只记 debug 日志，丢掉这个包 | 真遇到写阻塞拖慢收包时再拆出写任务 |
+| TUN 写网卡在收包循环里就地写，没有单独的写任务：网卡写满时（Windows 的 tun-rs 会重试最多约 5 秒）两个方向一起停；写失败、系统的队列满了（ENOSPC、ENOBUFS）只丢那一个包，计数后限频报汇总 | 真遇到写阻塞拖慢收包时再拆出写任务 |
 | Windows 上 direct 还不能 ping（回不可达） | 用 IP Helper 的 `IcmpSendEcho2Ex` / `Icmp6SendEcho2`，要能取消、限制在途数，见 [design/icmp.md](design/icmp.md) 第 5 节 |
 | 自动路由时默认网卡变了，已有的 TCP 连接和 UDP 映射全部关掉，客户端重连时走新网卡；正在建立的 TCP 连接不打断（有自己的时限），连上之后一开始转发就关掉：连接登记时记下网络的代数，登记之后换过网就不再转发 | 不打算迁移连接 |
 | 内核自己的解析（路由、直连拨号）不过滤落在 fake-ip 地址池里的结果：上游本身是另一个 fake-ip 系统（比如路由器上的代理）时，这类地址经物理网卡出去是能用的。但桌面上不开 `auto-route`、手动把同一网段路由进本机 TUN 时，direct 拨这种地址会绕回本机，被当成映射表里别的域名。客户端查询的应答落在池里时回答 SERVFAIL | 两个 fake-ip 系统叠在一起时，地址池要错开 |

@@ -12,7 +12,8 @@
 //! 期间客户端重传的 SYN 换掉暂存的，不重新路由。future 本身就是续判的状态，不会重复 pick、不会重读模式。
 //!
 //! **哪些 SYN 要判**：纯 SYN（没有 ACK、RST），而且这个连接的转换没被监听接受着、也不在交接表里。
-//! 转换在连接结束后还留 5 分钟，同一个四元组重连时 SYN 落在旧转换上，也要判。
+//! 转换在连接结束后还要隔离一段时间（[`nat`](super::nat)），同一个四元组重连时 SYN 落在旧转换上，也要判。
+//! 只有判决通过的 SYN 能分转换端口；端口用完时回 RST。
 //!
 //! 连接表的记录归这里持有（暂存期间、交接期间），任务被取消、换网、过期时按实际情况关账。
 
@@ -29,6 +30,7 @@ use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, Sleep};
 
+use super::super::Throttle;
 use super::nat::Flow;
 use super::packet::{self, Packet};
 use super::through::{Client, Open, Through};
@@ -58,6 +60,8 @@ const DROP_TTL: Duration = Duration::from_secs(75);
 const RST_INTERVAL: Duration = Duration::from_secs(1);
 /// 有待清理的东西时多久扫一次（过期的交接、拒绝结果）。
 const SWEEP: Duration = Duration::from_secs(1);
+/// 转换端口用完的告警至少隔多久一次。
+const EXHAUSTED_WARN: Duration = Duration::from_secs(10);
 
 /// 路由已经做完、等 accept 的连接：转换端口 → 路由结果。TUN 的收包循环放进去，监听接受连接时取走。
 #[derive(Default)]
@@ -77,9 +81,15 @@ pub struct Routed {
 }
 
 impl Handoff {
-    /// 监听接受了 `port`（`v6` 那张转换表）上的连接：取走它的路由结果。
+    /// 监听接受了 `port`（`v6` 那张转换表）上的连接：取走它的路由结果。过了期限的自己作废（关账成"握手没完成"），
+    /// 不靠后台的清理赶在 accept 之前把它删掉。
     pub fn take(&self, v6: bool, port: u16) -> Option<Routed> {
-        self.lock().remove(&(v6, port))
+        let mut routed = self.lock().remove(&(v6, port))?;
+        if routed.expires <= Instant::now() {
+            routed.conn.fail(&"握手没完成");
+            return None;
+        }
+        Some(routed)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(bool, u16), Routed>> {
@@ -147,6 +157,8 @@ pub struct Judge {
     through: Through,
     /// 要写回网卡、还没交出去的包（关闭直通连接时的 RST）。
     out: VecDeque<Vec<u8>>,
+    /// 转换端口用完的告警。
+    exhausted: Throttle,
     resets: watch::Receiver<()>,
     sweep: Pin<Box<Sleep>>,
 }
@@ -166,6 +178,7 @@ impl Judge {
             handoff,
             through: Through::new(),
             out: VecDeque::new(),
+            exhausted: Throttle::new(EXHAUSTED_WARN),
             sweep: Box::pin(tokio::time::sleep(SWEEP)),
         }
     }
@@ -324,11 +337,17 @@ impl Judge {
                 || !self.handoff.lock().is_empty()
                 || !self.through.is_empty();
             tokio::select! {
-                // 换网先处理：不能把旧网络的判决改写进系统栈
+                // 换网先处理：不能把旧网络的判决改写进系统栈。到期的清理排在数据之前：直通的回包一直有的时候，
+                // 排在后面就一直轮不到它（过期的交接、拒绝结果、宿主关掉的直通连接都等着它）。
+                // 它清理完要一秒后才再到期，不会反过来饿着数据
                 biased;
                 Ok(()) = self.resets.changed() => {
                     self.resets.mark_unchanged();
                     self.reset();
+                }
+                () = &mut self.sweep, if busy => {
+                    self.expire(Instant::now());
+                    self.sweep.as_mut().reset(Instant::now() + SWEEP);
                 }
                 Some(joined) = self.tasks.join_next_with_id() => {
                     let (flow, epoch, meta, target) = match joined {
@@ -374,10 +393,6 @@ impl Judge {
                     if let Some(packet) = self.through.remote(endpoint, port, packet) {
                         return packet;
                     }
-                }
-                () = &mut self.sweep, if busy => {
-                    self.expire(Instant::now());
-                    self.sweep.as_mut().reset(Instant::now() + SWEEP);
                 }
             }
         }
@@ -473,11 +488,12 @@ impl Judge {
                     conn.fail(&"TCP 连接满了");
                     return Out::Drop;
                 }
-                // 分转换端口、改写 SYN 交给系统栈
-                let Some(port) = side.nat.forward(flow, true) else {
+                // 分转换端口、改写 SYN 交给系统栈。端口用完时回 RST：客户端马上失败，不用一遍遍重传 SYN 等超时
+                let Some(port) = side.nat.allocate(flow) else {
                     drop(handoff);
+                    self.ports_exhausted(Instant::now());
                     conn.fail(&"转换端口用完了");
-                    return Out::Drop;
+                    return rst(stack, syn, &p);
                 };
                 let listener = std::net::SocketAddr::new(side.net.addr(), side.port);
                 p.rewrite_tcp(syn, std::net::SocketAddr::new(side.peer, port), listener);
@@ -500,6 +516,17 @@ impl Judge {
                 conn.fail(&e);
                 rst(stack, syn, &p)
             }
+        }
+    }
+
+    /// 转换端口用完了（在用的和刚结束、还在隔离期里的连接太多）：限频告警，不逐个记。
+    fn ports_exhausted(&mut self, now: Instant) {
+        if let Some(more) = self.exhausted.hit(now) {
+            tracing::warn!(
+                "入站 {} 的 TCP 转换端口用完了（在用的和刚结束、还在隔离期里的连接太多），新连接回 RST{}",
+                self.inbound,
+                Throttle::since_last(more)
+            );
         }
     }
 
@@ -615,5 +642,65 @@ fn rst(stack: &Stack, syn: &[u8], p: &Packet) -> Out {
     match packet::tcp_rst(p.dst, p.src, p.syn_ack_number(syn)) {
         Some(packet) => Out::Packet(packet),
         None => Out::Drop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{self, Config};
+
+    /// 过了期限的交接条目：accept 时取不到，自己关账成"握手没完成"，不等后台清理；没过期的照常取走。
+    #[tokio::test(start_paused = true)]
+    async fn take_checks_expiry() {
+        let config = Config::parse(
+            "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:9' }], final: d }
+inbounds: [{ tag: tun-in, type: tun, address: [172.19.0.1/30] }]
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }",
+        )
+        .unwrap();
+        let tunnel = config::build::build_with(
+            &config,
+            &Default::default(),
+            &Default::default(),
+            true,
+            &Default::default(),
+        )
+        .unwrap();
+        let routed = |port: u16, expires: Instant| {
+            let meta = Metadata::new(
+                "tun-in".into(),
+                Network::Tcp,
+                SocketAddr::from(([172, 19, 0, 1], port)),
+                Address::from_ip([192, 0, 2, 1].into(), 443),
+            );
+            Routed {
+                conn: tunnel.open_record(&meta),
+                meta,
+                target: Target::Dns,
+                deadline: expires,
+                expires,
+            }
+        };
+        let handoff = Handoff::default();
+        let now = Instant::now();
+        handoff
+            .lock()
+            .insert((false, 1), routed(5001, now + HANDOFF_WAIT));
+        handoff
+            .lock()
+            .insert((false, 2), routed(5002, now + 2 * HANDOFF_WAIT));
+        tokio::time::advance(HANDOFF_WAIT).await;
+        assert!(handoff.take(false, 1).is_none(), "到期了");
+        assert!(handoff.take(false, 1).is_none(), "也取走了");
+        assert!(handoff.take(false, 2).is_some());
+        let page = tunnel.connections().read(0, 16, false);
+        let expired = page
+            .connections
+            .iter()
+            .find(|c| c.source == "172.19.0.1:5001")
+            .unwrap();
+        assert_eq!(expired.error.as_deref(), Some("握手没完成"));
     }
 }

@@ -158,19 +158,20 @@ impl Instance {
         })
     }
 
-    /// 托管模式：App 按 [`HostedPrepared::settings`] 打开网卡、设置好路由和 DNS（iOS / macOS 的 Network Extension），
-    /// 把网卡的 fd 交给内核。内核复制一份自己用，`tun_fd` 仍归调用方；运行期间调用方不能再从它收包
-    /// （副本和它共用收包队列），也不要改它的非阻塞设置。必须在 tokio 运行时里调用。
+    /// 托管模式：App 按 [`HostedPrepared::settings`] 设置好网卡、路由和 DNS（iOS / macOS 的 Network Extension），
+    /// 包经 App 的包流收发：App 读到的包交给 `port`（[`TunPort::input`](crate::platform::TunPort::input)），
+    /// 内核写出的包经 `port` 的回调交回 App。`port` 由 App 和内核共用；停止时由调用方先关掉它
+    /// （[`TunPort::close`](crate::platform::TunPort::close)），再 [`stop`](Self::stop)。必须在 tokio 运行时里调用。
     ///
     /// 内核自己的 socket 不做防回环处理：Network Extension 进程自己建的 socket 本来就不走隧道
     /// （没开 `includeAllNetworks` 时）。返回时所有入站都已经监听好，入站任务已经开始运行。
     ///
-    /// 只支持 Apple 系统（iOS、macOS）：tun-rs 对交来的 fd 有要求（Linux 上要是 `IFF_NO_PI` 的 TUN），
-    /// Apple 上内核会先确认它是 utun；Android 的 VpnService 以后再加。
+    /// 只支持 Apple 系统（iOS、macOS）：交给系统协议栈的 TCP 要按地址找到隧道的网卡、监听绑在上面
+    /// （`IP_BOUND_IF`）；Android 的 VpnService 以后再加。
     #[cfg(target_vendor = "apple")]
     pub async fn start_hosted(
         prepared: HostedPrepared,
-        tun_fd: std::os::fd::BorrowedFd<'_>,
+        port: std::sync::Arc<crate::platform::TunPort>,
     ) -> anyhow::Result<Self> {
         let HostedPrepared {
             mut tunnel,
@@ -181,7 +182,7 @@ impl Instance {
         let tunnel = Arc::new(tunnel);
         let mut servers = Vec::new();
         for inbound in inbounds {
-            servers.push(inbound::bind_hosted(inbound, tunnel.clone(), tun_fd).await?);
+            servers.push(inbound::bind_hosted(inbound, tunnel.clone(), &port).await?);
         }
         Ok(Instance {
             tasks: spawn(&tunnel, servers),

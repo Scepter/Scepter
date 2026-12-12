@@ -11,6 +11,8 @@ private final class TunnelRun {
     /// 准备好的内核只由这一轮持有：启动时取走，结束时放掉。系统迟迟不回调网卡设置时，也不会让它留在系统的闭包里。
     /// 只在生命周期队列上读写。
     var prepared: PreparedKernel?
+    /// 内核运行期间的包流。只在生命周期队列上读写。
+    var packets: PacketLink?
 
     init(_ provider: PacketTunnelProvider) {
         self.provider = provider
@@ -153,19 +155,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         run.prepared = nil
         do {
             if let error { throw scepterError("应用隧道网络设置失败，\(error.localizedDescription)") }
-            var detail: UnsafeMutablePointer<CChar>?
-            let fd = scepter_find_utun(&detail)
-            guard fd >= 0 else { throw rustFailure("查找 utun", detail) }
-
+            // 包经公开的 NEPacketTunnelFlow 收发（PacketFlow.swift）。两个上下文都保留到 scepter_stop 返回之后
+            let pump = PacketPump(flow: packetFlow)
+            let packetContext = Unmanaged.passRetained(pump)
+            var callbacks = pump.callbacks(context: packetContext.toOpaque())
             let context = Unmanaged.passRetained(run)
-            // NE 持有原 fd。Rust 用 F_DUPFD_CLOEXEC 复制，并在停止时关闭自己的副本。
+            var detail: UnsafeMutablePointer<CChar>?
+            var port: OpaquePointer?
             let started = withExtendedLifetime(prepared) {
-                scepter_start(prepared.handle, fd, rustExit, context.toOpaque(), &detail)
+                scepter_start(prepared.handle, &callbacks, rustExit, context.toOpaque(), &port, &detail)
             }
             guard let instance = started else {
                 context.release()
+                packetContext.release()
                 throw rustFailure("启动内核", detail)
             }
+            // 启动成功时一定给了数据面句柄（scepter.h）
+            let link = PacketLink(pump: pump, context: packetContext, port: port!)
+            run.packets = link
+            pump.start(port: link.port)
             state = .running(context, instance, RunInfo(id: UUID(), started: Date(), configDigest: digest))
             revision = 0
             log.write(SCEPTER_LOG_INFO, "隧道已启动")
@@ -222,8 +230,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         sampler?.stop()
         sampler = nil
         #endif
+        // 停止顺序见 scepter.h：先停止读、确认没有在交的包，内核再关掉包流、停下来；
+        // scepter_stop 返回后不会再有任何回调，这时才释放数据面句柄和传给 Rust 的上下文。
+        let run = context.takeUnretainedValue()
+        run.packets?.stop()
         scepter_stop(instance)
-        // scepter_stop 会等待 on_exit 返回，之后才能释放传给 Rust 的上下文。
+        run.packets?.release()
+        run.packets = nil
         context.release()
         scepter_set_logger(nil, nil, nil, 0)
     }

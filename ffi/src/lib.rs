@@ -477,24 +477,12 @@ pub unsafe extern "C" fn scepter_update_resources(
     unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
 }
 
-// ---------- utun ----------
-
-/// # Safety
-/// `err` 为 NULL 或可写。
-#[cfg(target_vendor = "apple")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scepter_find_utun(err: *mut *mut c_char) -> i32 {
-    let result = guard(|| scepter::find_utun().context("查找 utun 网卡失败"));
-    // SAFETY: 调用方保证
-    unsafe { finish(result, err) }.unwrap_or(-1)
-}
-
 // ---------- 实例 ----------
 
 /// 内核实例。托管模式只支持 Apple 系统（见 `Instance::start_hosted`）。
 #[cfg(target_vendor = "apple")]
 mod instance {
-    use std::sync::mpsc;
+    use std::sync::{PoisonError, mpsc};
     use std::time::Duration;
 
     use tokio::runtime::Runtime;
@@ -502,11 +490,104 @@ mod instance {
 
     use super::*;
 
+    /// 停止时最多等内核多久停干净（正常是毫秒级）。等不到也返回：回调在这之前已经全部关掉，不会再调用宿主，
+    /// 剩下的任务交给运行时的关闭超时。
+    const STOP_TIMEOUT: Duration = Duration::from_secs(3);
     /// 停止时等运行时里剩下的任务（比如阻塞的 DNS 解析）多久。内核的任务在这之前已经全部结束。
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
     pub type ExitFn = extern "C" fn(ctx: *mut c_void, msg: *const c_char);
     pub type ProbeFn = extern "C" fn(ctx: *mut c_void, ok: i32);
+    pub type TunWriteFn =
+        extern "C" fn(ctx: *mut c_void, packets: *const Packet, count: usize) -> bool;
+    pub type TunResumeFn = extern "C" fn(ctx: *mut c_void, pause_id: u64);
+
+    /// 一个 IP 包（`scepter_packet`）。
+    #[repr(C)]
+    pub struct Packet {
+        data: *const u8,
+        len: usize,
+        family: i32,
+    }
+
+    /// 宿主收发包的回调表（`scepter_tun_flow`）。
+    #[repr(C)]
+    pub struct TunFlow {
+        write: Option<TunWriteFn>,
+        resume: Option<TunResumeFn>,
+        ctx: *mut c_void,
+    }
+
+    /// `scepter_tun_input` 的结果（`scepter_tun_result`）。
+    #[repr(C)]
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct TunResult {
+        accepted: usize,
+        pause_id: u64,
+        status: u32,
+    }
+
+    /// `scepter_tun_status`。
+    const TUN_READY: u32 = 0;
+    const TUN_PAUSED: u32 = 1;
+    const TUN_CLOSED: u32 = 2;
+    const TUN_INVALID: u32 = 3;
+
+    /// Darwin 的 `AF_INET`、`AF_INET6`（sys/socket.h）：NEPacketTunnelFlow 的协议族就是它们。
+    const AF_INET: i32 = 2;
+    const AF_INET6: i32 = 30;
+
+    /// 按 IP 头的版本算出包的协议族。
+    fn family(packet: &[u8]) -> Option<i32> {
+        match packet.first()? >> 4 {
+            4 => Some(AF_INET),
+            6 => Some(AF_INET6),
+            _ => None,
+        }
+    }
+
+    impl Packet {
+        /// 宿主交来的包。描述不对（空指针、空包、超长、协议族和 IP 头对不上）时是 None，内核当非法包丢掉。
+        ///
+        /// # Safety
+        /// `data` 不是 NULL 时指向 `len` 个可读的字节，调用期间有效。
+        unsafe fn bytes(&self) -> Option<&[u8]> {
+            if self.data.is_null() || self.len == 0 || self.len > usize::from(u16::MAX) {
+                return None;
+            }
+            // SAFETY: 调用方保证；长度已经检查过不超过 64 KiB
+            let bytes = unsafe { std::slice::from_raw_parts(self.data, self.len) };
+            (family(bytes) == Some(self.family)).then_some(bytes)
+        }
+    }
+
+    /// 数据面句柄（`scepter_tun_port`）：和内核共用一个 `TunPort`，可以在任何线程上用。
+    pub struct Port(Arc<scepter::TunPort>);
+
+    /// 宿主的回调。`ctx` 存成整数：裸指针不是 Send / Sync，能不能在内核的线程上用由宿主保证（见头文件）。
+    struct FlowHost {
+        write: TunWriteFn,
+        resume: TunResumeFn,
+        ctx: usize,
+    }
+
+    impl scepter::TunHost for FlowHost {
+        fn write(&self, packets: &scepter::Packets<'_>) -> bool {
+            let packets: Vec<Packet> = packets
+                .iter()
+                .map(|p| Packet {
+                    data: p.as_ptr(),
+                    len: p.len(),
+                    family: family(p).unwrap_or(0),
+                })
+                .collect();
+            (self.write)(self.ctx as *mut c_void, packets.as_ptr(), packets.len())
+        }
+
+        fn resume(&self, pause_id: u64) {
+            (self.resume)(self.ctx as *mut c_void, pause_id);
+        }
+    }
 
     /// App 拿到的句柄。
     pub struct Instance {
@@ -517,6 +598,10 @@ mod instance {
         stop: oneshot::Sender<()>,
         /// 内核停干净后收到。
         done: mpsc::Receiver<()>,
+        /// 包流，停止时先关掉它。
+        port: Arc<scepter::TunPort>,
+        /// 内核自己停下时的通知。停止时取走，之后不再调用。
+        exit: Arc<Mutex<Option<Exit>>>,
     }
 
     /// 内核自己停下时通知 App。
@@ -536,20 +621,25 @@ mod instance {
 
     /// # Safety
     /// `prepared` 是 [`scepter_prepare`](super::scepter_prepare) 返回的、还没释放的句柄；
-    /// `tun_fd` 是打开的 fd，调用期间有效；`err` 为 NULL 或可写；
-    /// `exit_ctx` 由调用方保证在 `on_exit` 调用期间可用。
+    /// `flow` 为 NULL 或指向回调表，`flow->ctx` 和 `exit_ctx` 由调用方保证在 `scepter_stop` 返回之前一直可用；
+    /// `port` 为 NULL 或可写；`err` 为 NULL 或可写。
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn scepter_start(
         prepared: *mut super::Prepared,
-        tun_fd: i32,
+        flow: *const TunFlow,
         on_exit: Option<ExitFn>,
         exit_ctx: *mut c_void,
+        port: *mut *mut Port,
         err: *mut *mut c_char,
     ) -> *mut Instance {
-        let exit = Exit {
+        if !port.is_null() {
+            // SAFETY: 调用方保证可写
+            unsafe { *port = ptr::null_mut() };
+        }
+        let exit = Arc::new(Mutex::new(Some(Exit {
             on_exit,
             ctx: exit_ctx as usize,
-        };
+        })));
         let result = guard(|| {
             // SAFETY: 调用方保证
             let prepared = unsafe { prepared.as_ref() }.context("prepared 是 NULL")?;
@@ -560,21 +650,36 @@ mod instance {
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .context("这份准备好的实例已经启动过")?;
+            // SAFETY: 调用方保证
+            let flow = unsafe { flow.as_ref() }.context("flow 是 NULL")?;
+            let (Some(write), Some(resume)) = (flow.write, flow.resume) else {
+                anyhow::bail!("flow 的 write、resume 不能是 NULL");
+            };
+            anyhow::ensure!(!port.is_null(), "port 是 NULL");
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .thread_name("scepter")
                 .enable_all()
                 .build()
                 .context("创建 tokio 运行时失败")?;
-            if tun_fd < 0 {
-                anyhow::bail!("tun_fd {tun_fd} 无效");
-            }
-            // SAFETY: 调用方保证 fd 在调用期间打开；内核只在启动时复制它
-            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(tun_fd) };
-            let instance = runtime.block_on(scepter::Instance::start_hosted(prepared, fd))?;
+            let tun = scepter::TunPort::new(FlowHost {
+                write,
+                resume,
+                ctx: flow.ctx as usize,
+            });
+            let instance =
+                match runtime.block_on(scepter::Instance::start_hosted(prepared, tun.clone())) {
+                    Ok(instance) => instance,
+                    Err(e) => {
+                        // 启动失败返回之后也不能再回调宿主
+                        tun.close();
+                        return Err(e);
+                    }
+                };
             let control = instance.control();
             let (stop, mut stopped) = oneshot::channel();
             let (done_tx, done) = mpsc::channel();
+            let exited = exit.clone();
             runtime.spawn(async move {
                 let mut instance = instance;
                 // None：App 要求停止。两边同时就绪时算 App 要求的
@@ -593,19 +698,82 @@ mod instance {
                         Ok(()) => "所有入站都结束了".to_string(),
                     };
                     tracing::error!("内核出错停止: {msg}");
-                    exit.call(&msg);
+                    // 拿着锁回调：scepter_stop 拿到锁、取走它之后就不会再调用
+                    let exit = exited.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(exit) = &*exit {
+                        exit.call(&msg);
+                    }
                 }
                 let _ = done_tx.send(());
             });
+            // SAFETY: 上面检查过不是 NULL，调用方保证可写
+            unsafe { *port = Box::into_raw(Box::new(Port(tun.clone()))) };
             Ok(Box::into_raw(Box::new(Instance {
                 runtime,
                 control,
                 stop,
                 done,
+                port: tun,
+                exit,
             })))
         });
         // SAFETY: 调用方保证
         unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+    }
+
+    /// 宿主读到的一批包交给内核，见头文件。
+    ///
+    /// # Safety
+    /// `port` 为 NULL 或 [`scepter_start`] 给的、还没释放的句柄；`packets` 为 NULL 或指向 `count` 个描述，
+    /// 每个描述的 `data` 指向 `len` 个可读的字节，调用期间有效。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn scepter_tun_input(
+        port: *mut Port,
+        packets: *const Packet,
+        count: usize,
+    ) -> TunResult {
+        let invalid = || TunResult {
+            accepted: 0,
+            pause_id: 0,
+            status: TUN_INVALID,
+        };
+        catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: 调用方保证
+            let Some(port) = (unsafe { port.as_ref() }) else {
+                return invalid();
+            };
+            let packets: &[Packet] = match (packets.is_null(), count) {
+                (_, 0) => &[],
+                (true, _) => return invalid(),
+                // SAFETY: 调用方保证指向 count 个描述
+                (false, _) => unsafe { std::slice::from_raw_parts(packets, count) },
+            };
+            // SAFETY: 调用方保证每个描述指向的内容可读
+            let input = port.0.input(packets.iter().map(|p| unsafe { p.bytes() }));
+            let (pause_id, status) = match input.status {
+                scepter::TunStatus::Ready => (0, TUN_READY),
+                scepter::TunStatus::Paused(id) => (id, TUN_PAUSED),
+                scepter::TunStatus::Closed => (0, TUN_CLOSED),
+            };
+            TunResult {
+                accepted: input.accepted,
+                pause_id,
+                status,
+            }
+        }))
+        .unwrap_or_else(|_| invalid())
+    }
+
+    /// 释放数据面句柄。NULL 时什么都不做。
+    ///
+    /// # Safety
+    /// `port` 为 NULL 或 [`scepter_start`] 给的、还没释放的句柄，释放时没有别的调用在用它。
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn scepter_tun_port_free(port: *mut Port) {
+        if !port.is_null() {
+            // SAFETY: 调用方保证
+            drop(unsafe { Box::from_raw(port) });
+        }
     }
 
     /// 所有分组的状态，JSON 数组。只读内存，不等网络。格式和顺序见 `include/scepter.h`。
@@ -838,8 +1006,11 @@ mod instance {
         unsafe { finish(result, err) }.unwrap_or(-1)
     }
 
+    /// 停止的顺序见头文件：先关包流（等在途的回调返回），再停内核（等有上限），最后不再通知 on_exit。
+    /// 返回后不会再调用宿主的任何回调。
+    ///
     /// # Safety
-    /// `instance` 是 [`scepter_start`] 返回的、还没 stop 过的句柄，或者 NULL。不能在内核的线程上调用（比如 on_exit 里）。
+    /// `instance` 是 [`scepter_start`] 返回的、还没 stop 过的句柄，或者 NULL。不能在内核的线程上调用（比如回调里）。
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn scepter_stop(instance: *mut Instance) {
         if instance.is_null() {
@@ -853,14 +1024,381 @@ mod instance {
                 control: _,
                 stop,
                 done,
+                port,
+                exit,
             } = *instance;
+            // 之后 scepter_tun_input 返回 CLOSED；在途的回调返回后不再调用宿主的包流回调
+            port.close();
             // 内核已经自己停下时收不到，不要紧
             let _ = stop.send(());
-            // 停止的任务 panic 时发送端被丢掉，recv 返回错误，也算结束
-            let _ = done.recv();
+            // 停止的任务 panic 时发送端被丢掉，recv 返回 Disconnected，也算结束
+            if let Err(mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(STOP_TIMEOUT) {
+                tracing::error!("内核 {} 秒内没有停干净，不再等", STOP_TIMEOUT.as_secs());
+            }
+            // 正在调用的 on_exit 返回后才拿得到锁，之后不再调用
+            exit.lock().unwrap_or_else(PoisonError::into_inner).take();
             runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
             tracing::info!("内核已停止");
         }));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Condvar;
+        use std::time::Instant;
+
+        use super::*;
+
+        /// 测试用的宿主：记下写出的包、恢复的通知。回调里不能 panic（跨不过 C 边界），只记录。
+        #[derive(Default)]
+        struct Recorder {
+            state: Mutex<Recorded>,
+            changed: Condvar,
+        }
+
+        #[derive(Default)]
+        struct Recorded {
+            /// 写出的包和它的协议族。
+            written: Vec<(Vec<u8>, i32)>,
+            resumes: Vec<u64>,
+            calls: usize,
+        }
+
+        impl Recorder {
+            fn ctx(&self) -> *mut c_void {
+                self as *const Self as *mut c_void
+            }
+
+            fn flow(&self) -> TunFlow {
+                TunFlow {
+                    write: Some(record_write),
+                    resume: Some(record_resume),
+                    ctx: self.ctx(),
+                }
+            }
+
+            /// 等到 `f` 有结果，最多 5 秒。
+            fn wait<T>(&self, mut f: impl FnMut(&mut Recorded) -> Option<T>) -> T {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut state = self.state.lock().unwrap();
+                loop {
+                    if let Some(value) = f(&mut state) {
+                        return value;
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "等不到回调");
+                    state = self.changed.wait_timeout(state, left).unwrap().0;
+                }
+            }
+
+            fn calls(&self) -> usize {
+                self.state.lock().unwrap().calls
+            }
+        }
+
+        extern "C" fn record_write(ctx: *mut c_void, packets: *const Packet, count: usize) -> bool {
+            // SAFETY: ctx 是测试里活着的 Recorder；packets 指向 count 个描述，回调期间有效
+            let recorder = unsafe { &*(ctx as *const Recorder) };
+            let packets = unsafe { std::slice::from_raw_parts(packets, count) };
+            let mut state = recorder.state.lock().unwrap();
+            state.calls += 1;
+            for p in packets {
+                // SAFETY: 同上
+                let data = unsafe { std::slice::from_raw_parts(p.data, p.len) };
+                state.written.push((data.to_vec(), p.family));
+            }
+            recorder.changed.notify_all();
+            true
+        }
+
+        extern "C" fn record_resume(ctx: *mut c_void, pause_id: u64) {
+            // SAFETY: 同 record_write
+            let recorder = unsafe { &*(ctx as *const Recorder) };
+            let mut state = recorder.state.lock().unwrap();
+            state.calls += 1;
+            state.resumes.push(pause_id);
+            recorder.changed.notify_all();
+        }
+
+        fn take(s: *mut c_char) -> String {
+            assert!(!s.is_null());
+            let text = unsafe { CStr::from_ptr(s) }.to_str().unwrap().to_string();
+            unsafe { super::super::scepter_string_free(s) };
+            text
+        }
+
+        fn prepare(config: &str) -> *mut super::super::Prepared {
+            let config = CString::new(config).unwrap();
+            let mut err = ptr::null_mut();
+            let prepared = unsafe {
+                super::super::scepter_prepare(
+                    config.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    &mut err,
+                )
+            };
+            assert!(!prepared.is_null(), "{}", take(err));
+            prepared
+        }
+
+        fn packet(data: &[u8], family: i32) -> Packet {
+            Packet {
+                data: data.as_ptr(),
+                len: data.len(),
+                family,
+            }
+        }
+
+        const CONFIG: &str =
+            "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:1' }], final: d }
+inbounds: [{ tag: t, type: tun, address: [192.0.2.1/30] }]
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }";
+
+        /// 参数不对时启动失败、不给数据面句柄；启动失败也取走了准备好的实例。找不到隧道的网卡时明确失败。
+        #[test]
+        fn start_bad_arguments() {
+            let recorder = Recorder::default();
+            let flow = recorder.flow();
+            let mut err = ptr::null_mut();
+            let mut port = ptr::dangling_mut::<Port>();
+            let prepared = prepare(CONFIG);
+            let start = |prepared,
+                         flow: *const TunFlow,
+                         port: *mut *mut Port,
+                         err: &mut *mut c_char| unsafe {
+                scepter_start(prepared, flow, None, ptr::null_mut(), port, err)
+            };
+            assert!(start(prepared, ptr::null(), &mut port, &mut err).is_null());
+            assert!(take(err).contains("flow 是 NULL"));
+            assert!(port.is_null(), "失败时置成 NULL");
+            assert!(start(prepared, &flow, &mut port, &mut err).is_null());
+            assert!(take(err).contains("已经启动过"));
+            unsafe { super::super::scepter_prepared_free(prepared) };
+
+            let prepared = prepare(CONFIG);
+            let half = TunFlow {
+                write: None,
+                ..recorder.flow()
+            };
+            assert!(start(prepared, &half, &mut port, &mut err).is_null());
+            assert!(take(err).contains("write、resume"));
+            unsafe { super::super::scepter_prepared_free(prepared) };
+
+            let prepared = prepare(CONFIG);
+            assert!(start(prepared, &flow, ptr::null_mut(), &mut err).is_null());
+            assert!(take(err).contains("port 是 NULL"));
+            unsafe { super::super::scepter_prepared_free(prepared) };
+
+            // 192.0.2.1 不在任何网卡上：找不到隧道的网卡，不退回去绑所有网卡
+            let prepared = prepare(CONFIG);
+            assert!(start(prepared, &flow, &mut port, &mut err).is_null());
+            assert!(take(err).contains("找不到"));
+            assert!(port.is_null());
+            unsafe { super::super::scepter_prepared_free(prepared) };
+            assert_eq!(recorder.calls(), 0);
+
+            assert!(start(ptr::null_mut(), &flow, &mut port, &mut err).is_null());
+            assert!(take(err).contains("NULL"));
+            unsafe { scepter_stop(ptr::null_mut()) };
+        }
+
+        /// 描述不对的包算接受了、丢掉；参数不对返回 INVALID；关闭后返回 CLOSED。
+        #[test]
+        fn tun_input_contract() {
+            let recorder = Recorder::default();
+            let port = Box::into_raw(Box::new(Port(scepter::TunPort::new(FlowHost {
+                write: record_write,
+                resume: record_resume,
+                ctx: recorder.ctx() as usize,
+            }))));
+            let mut v4 = vec![0u8; 20];
+            v4[0] = 0x45;
+            let mut v6 = vec![0u8; 40];
+            v6[0] = 0x60;
+            let packets = [
+                packet(&v4, AF_INET),
+                packet(&v6, AF_INET),
+                Packet {
+                    data: ptr::null(),
+                    len: 20,
+                    family: AF_INET,
+                },
+                packet(&v4[..0], AF_INET),
+                packet(&v6, AF_INET6),
+            ];
+            let input = |port, packets: *const Packet, count| unsafe {
+                scepter_tun_input(port, packets, count)
+            };
+            assert_eq!(
+                input(port, packets.as_ptr(), packets.len()),
+                TunResult {
+                    accepted: 5,
+                    pause_id: 0,
+                    status: TUN_READY
+                }
+            );
+            assert_eq!(unsafe { &*port }.0.invalid(), 3);
+            assert_eq!(
+                input(ptr::null_mut(), packets.as_ptr(), 1).status,
+                TUN_INVALID
+            );
+            assert_eq!(input(port, ptr::null(), 1).status, TUN_INVALID);
+            assert_eq!(
+                input(port, ptr::null(), 0),
+                TunResult {
+                    accepted: 0,
+                    pause_id: 0,
+                    status: TUN_READY
+                }
+            );
+            unsafe { &*port }.0.close();
+            assert_eq!(
+                input(port, packets.as_ptr(), 1),
+                TunResult {
+                    accepted: 0,
+                    pause_id: 0,
+                    status: TUN_CLOSED
+                }
+            );
+            unsafe { scepter_tun_port_free(port) };
+            unsafe { scepter_tun_port_free(ptr::null_mut()) };
+            assert_eq!(recorder.calls(), 0);
+        }
+
+        /// 本机的一个局域网 IPv4 地址（有默认路由时）。
+        fn lan_ipv4() -> Option<Ipv4Addr> {
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+            socket.connect("192.0.2.1:9").ok()?;
+            match socket.local_addr().ok()?.ip() {
+                IpAddr::V4(ip)
+                    if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() =>
+                {
+                    Some(ip)
+                }
+                _ => None,
+            }
+        }
+
+        /// 一个 IPv4 的 DNS 查询（问 example.com 的 A 记录），UDP 校验和不算（IPv4 允许）。
+        fn dns_query(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+            let mut dns = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7];
+            dns.extend_from_slice(b"example\x03com\x00\x00\x01\x00\x01");
+            let udp_len = 8 + dns.len();
+            let total = 20 + udp_len;
+            let mut packet = vec![
+                0x45,
+                0,
+                (total >> 8) as u8,
+                total as u8,
+                0,
+                0,
+                0,
+                0,
+                64,
+                17,
+                0,
+                0,
+            ];
+            packet.extend_from_slice(&src.octets());
+            packet.extend_from_slice(&dst.octets());
+            packet.extend_from_slice(&[
+                0x13,
+                0x88,
+                0,
+                53,
+                (udp_len >> 8) as u8,
+                udp_len as u8,
+                0,
+                0,
+            ]);
+            packet.extend_from_slice(&dns);
+            packet
+        }
+
+        /// 经 C 接口走一遍：交一大批包过了高水位、暂停，内核排空后带着同一个 id 通知继续；system-dns 的查询
+        /// 经写回调答回来；停止后输入返回 CLOSED，不再回调。要一个真的网卡地址给系统协议栈的监听，没有时跳过。
+        #[test]
+        fn packet_flow_end_to_end() {
+            let Some(ip) = lan_ipv4().filter(|ip| u32::from(*ip) & 0xffff != 0xfffe) else {
+                eprintln!("跳过：没有可用的局域网地址");
+                return;
+            };
+            let peer = Ipv4Addr::from(u32::from(ip) + 1);
+            let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let dns = upstream.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 1500];
+                while let Ok((n, from)) = upstream.recv_from(&mut buf) {
+                    let mut answer = buf[..n].to_vec();
+                    answer[2] |= 0x80;
+                    answer[7] = 1;
+                    answer.extend_from_slice(&[
+                        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1,
+                    ]);
+                    let _ = upstream.send_to(&answer, from);
+                }
+            });
+            let prepared = prepare(&format!(
+                "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
+inbounds: [{{ tag: t, type: tun, system-dns: true, mtu: 1500, address: ['{ip}/16'] }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ final: direct }}"
+            ));
+            let recorder = Recorder::default();
+            let flow = recorder.flow();
+            let (mut port, mut err) = (ptr::null_mut(), ptr::null_mut());
+            let instance = unsafe {
+                scepter_start(prepared, &flow, None, ptr::null_mut(), &mut port, &mut err)
+            };
+            assert!(!instance.is_null(), "{}", take(err));
+            unsafe { super::super::scepter_prepared_free(prepared) };
+
+            // 256 个 2 KiB 的包（解析不出来，内核收下就丢）：正好放满，过了高水位
+            let junk: Vec<Vec<u8>> = (0..256)
+                .map(|_| {
+                    let mut p = vec![0u8; 2048];
+                    p[0] = 0x45;
+                    p
+                })
+                .collect();
+            let packets: Vec<Packet> = junk.iter().map(|p| packet(p, AF_INET)).collect();
+            let result = unsafe { scepter_tun_input(port, packets.as_ptr(), packets.len()) };
+            assert_eq!(
+                result,
+                TunResult {
+                    accepted: 256,
+                    pause_id: 1,
+                    status: TUN_PAUSED
+                }
+            );
+            recorder.wait(|r| (!r.resumes.is_empty()).then_some(()));
+            assert_eq!(recorder.state.lock().unwrap().resumes, [1]);
+
+            let query = dns_query(ip, peer);
+            let result = unsafe { scepter_tun_input(port, &packet(&query, AF_INET), 1) };
+            assert_eq!(result.status, TUN_READY);
+            let (answer, family) = recorder.wait(|r| r.written.pop());
+            assert_eq!(family, AF_INET);
+            assert_eq!(
+                (&answer[12..16], &answer[16..20]),
+                (&peer.octets()[..], &ip.octets()[..])
+            );
+            assert!(answer.ends_with(&[127, 0, 0, 1]));
+
+            unsafe { scepter_stop(instance) };
+            let calls = recorder.calls();
+            let result = unsafe { scepter_tun_input(port, &packet(&query, AF_INET), 1) };
+            assert_eq!(result.status, TUN_CLOSED);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(recorder.calls(), calls, "停止后不再回调");
+            unsafe { scepter_tun_port_free(port) };
+        }
     }
 }
 
@@ -1224,42 +1762,6 @@ route: { final: proxy }";
         );
     }
 
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn start_bad_fd() {
-        use super::instance::{scepter_start, scepter_stop};
-        let config = CString::new(CONFIG).unwrap();
-        let mut err = ptr::null_mut();
-        let prepared = unsafe {
-            scepter_prepare(
-                config.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                &mut err,
-            )
-        };
-        assert!(!prepared.is_null());
-        let start = |err: &mut *mut c_char| unsafe {
-            scepter_start(prepared, -1, None, ptr::null_mut(), err)
-        };
-        assert!(start(&mut err).is_null());
-        assert!(take(err).contains("tun_fd -1"));
-        // 启动失败也取走了：不能再启动，设置照样能读
-        assert!(start(&mut err).is_null());
-        assert!(take(err).contains("已经启动过"));
-        assert!(take(unsafe { scepter_prepared_settings(prepared) }).contains("\"mtu\":1500"));
-        unsafe { scepter_prepared_free(prepared) };
-        assert!(
-            unsafe { scepter_start(ptr::null_mut(), 3, None, ptr::null_mut(), &mut err) }.is_null()
-        );
-        assert!(take(err).contains("NULL"));
-        unsafe { scepter_stop(ptr::null_mut()) };
-        unsafe { scepter_prepared_free(ptr::null_mut()) };
-    }
-
     /// 保存的选择坏了不影响启动；NULL 句柄报错而不是崩溃。
     #[cfg(target_vendor = "apple")]
     #[test]
@@ -1340,13 +1842,5 @@ route: { final: proxy }";
             [&(2, "logs_api 一条 warn".to_string())],
             "回调只收 WARN 以上"
         );
-    }
-
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn find_utun_without_ne() {
-        let mut err = ptr::null_mut();
-        assert_eq!(unsafe { scepter_find_utun(&mut err) }, -1);
-        assert!(take(err).contains("utun"));
     }
 }

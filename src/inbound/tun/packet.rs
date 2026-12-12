@@ -142,11 +142,6 @@ pub fn parse(buf: &[u8]) -> Option<Packet> {
 }
 
 impl Packet {
-    /// TCP 连接的第一个包：有 SYN，没有 ACK。
-    pub fn is_syn(&self, buf: &[u8]) -> bool {
-        buf[self.l4 + 13] & 0x12 == 0x02
-    }
-
     /// 纯 SYN：有 SYN，没有 ACK、RST（新连接的第一个包，TUN 在它上面路由，inbound/tun/judge.rs）。
     pub fn is_pure_syn(&self, buf: &[u8]) -> bool {
         buf[self.l4 + 13] & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN
@@ -1056,7 +1051,7 @@ mod tests {
             let mut packet = tcp_packet(addr(src), addr(dst), true, false);
             let p = parse(&packet).unwrap();
             assert_eq!((p.proto, p.src, p.dst), (Proto::Tcp, addr(src), addr(dst)));
-            assert!(p.is_syn(&packet));
+            assert!(p.is_pure_syn(&packet));
             p.rewrite_tcp(&mut packet, addr(new_src), addr(new_dst));
             assert!(checksums_ok(&packet));
             let p = parse(&packet).unwrap();
@@ -1064,10 +1059,16 @@ mod tests {
         }
     }
 
+    /// 新连接的 SYN 只认纯 SYN：带 ACK 或 RST 的都不是（带 RST 的不能拿去分转换端口）。
     #[test]
-    fn syn_ack_is_not_syn() {
+    fn only_pure_syn() {
         let packet = tcp_packet(addr("1.1.1.1:1"), addr("2.2.2.2:2"), true, true);
-        assert!(!parse(&packet).unwrap().is_syn(&packet));
+        assert!(!parse(&packet).unwrap().is_pure_syn(&packet));
+        let mut packet = tcp_packet(addr("1.1.1.1:1"), addr("2.2.2.2:2"), true, false);
+        let p = parse(&packet).unwrap();
+        packet[p.l4 + 13] |= TCP_RST;
+        assert!(!p.is_pure_syn(&packet));
+        assert!(p.is_rst(&packet));
     }
 
     #[test]
