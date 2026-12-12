@@ -1092,13 +1092,14 @@ impl Driver {
             let Some((room, waiting)) = shared.rx_begin(limits.recv) else {
                 return;
             };
-            if waiting {
-                // 读的一方在等：不受合计预读的限制，一条流不读不会让别的流饿死
-                room
+            let used = self.shared.prefetched.load(Ordering::Relaxed);
+            let left = limits.prefetch.saturating_sub(used);
+            // 读的一方在等：合计的额度用完了也保底搬一小块，别的流的预读不会让它饿死
+            room.min(if waiting {
+                left.max(stream::WAITING_GRANT)
             } else {
-                let used = self.shared.prefetched.load(Ordering::Relaxed);
-                room.min(limits.prefetch.saturating_sub(used))
-            }
+                left
+            })
         };
         let mut moved = 0;
         let mut end = None;

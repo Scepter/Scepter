@@ -280,7 +280,7 @@ async fn serve_downloads(server: &Server, count: usize, size: usize) -> quinn::C
 }
 
 /// 一条流不读，另一条流一直下载：不读的那条只预读到上限（剩下的靠流控挡在对方），读的那条不受影响。
-/// 很多条不读的流把合计的预读额度用完了，读的流照样能读（读的一方在等时不受合计的限制）。
+/// 很多条不读的流把合计的预读额度用完了，读的流照样能读（读的一方在等时保底搬一小块）。
 #[tokio::test]
 async fn unread_stream_bounded_others_progress() {
     let server = server(quinn::TransportConfig::default());
@@ -323,6 +323,51 @@ async fn unread_stream_bounded_others_progress() {
         conn
     };
     let (_s, _c) = tokio::time::timeout(WAIT * 3, async { tokio::join!(accept, run) })
+        .await
+        .expect("超时");
+}
+
+/// 转发的读法：读到数据后再试着读一次，队列空了就登记等待，然后去写下游（下游慢时很久不再读）。
+/// 这样的流看起来都"在等"，但合计的预读照样有上限：额度用完以后每条只保底搬一小块
+/// （以前在等的流不受合计的限制，每条都搬到自己的上限）。
+#[tokio::test]
+async fn prefetch_cap_holds_with_probe_reads() {
+    const STREAMS: usize = 8;
+    let server = server(quinn::TransportConfig::default());
+    let limits = Limits {
+        recv: 16 * 1024,
+        send: 32 * 1024,
+        prefetch: 48 * 1024,
+    };
+    let accept = serve_downloads(&server, STREAMS, 1 << 20);
+    let run = async {
+        let (conn, _task, _) = connected(&server, limits, TransportConfig::default()).await;
+        let mut streams = Vec::new();
+        for i in 0..STREAMS {
+            streams.push(
+                conn.open_bi(Bytes::from(vec![i as u8]), false)
+                    .await
+                    .unwrap(),
+            );
+        }
+        // 等各条流的数据到了（大部分还在 quinn-proto 里），然后每条流读到要等为止（登记了等待），之后不再读
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut cx = Context::from_waker(Waker::noop());
+        for s in &mut streams {
+            while let Poll::Ready(r) = s.poll_read_chunk(&mut cx, usize::MAX) {
+                r.unwrap().expect("流没有结束");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let bound = limits.prefetch + STREAMS * stream::WAITING_GRANT;
+        assert!(
+            conn.prefetched() <= bound,
+            "预读了 {}，上限 {bound}",
+            conn.prefetched()
+        );
+        (conn, streams)
+    };
+    let (_s, _c) = tokio::time::timeout(WAIT, async { tokio::join!(accept, run) })
         .await
         .expect("超时");
 }
