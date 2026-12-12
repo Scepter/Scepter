@@ -53,7 +53,8 @@ const DEFAULT_MTU: u16 = 1420;
 const TIMER_TICK: Duration = Duration::from_millis(250);
 /// 外层 WireGuard 包比内层多多少字节（头 16 + 认证标签 16，再留点余量给握手包）。
 const OVERHEAD: usize = 32;
-/// 每个 UDP 通道最多排几个还没取走的回包，满了丢。
+/// 每个 UDP 通道最多排几个还没取走的回包，满了丢。排着的包还占 `udp-buffer` 预算（[`Shared::deliver_udp`]），
+/// 所有通道加起来有界；不排得更深：预算是所有通道共用的，一个卡住的通道排得越多，别的通道越容易拿不到预算。
 const CHANNEL_QUEUE: usize = 64;
 /// 内层 UDP 用的本地端口范围。
 const PORTS: Range<u16> = 32768..61000;
@@ -207,14 +208,22 @@ impl Peer {
 /// TUN 直通的 TCP 回包交给谁（inbound/tun/through.rs）：TUN 的收包循环。消息是（端点编号，本地端口，内层包）。
 pub type TcpReturn = mpsc::Sender<(u64, u16, Vec<u8>)>;
 
-/// UDP 通道收包的一端：（发送方，载荷）。
-type UdpInbox = mpsc::Sender<(SocketAddr, Vec<u8>)>;
+/// UDP 通道收包的一端。
+type UdpInbox = mpsc::Sender<Inbound>;
+
+/// UDP 通道里排着的一个回包，带着它占的 `udp-buffer` 预算，取走时还回去。
+struct Inbound {
+    from: SocketAddr,
+    data: Vec<u8>,
+    _budget: tokio::sync::OwnedSemaphorePermit,
+}
 
 /// 内层包的去处。
-#[derive(Default)]
 struct Shared {
     /// 端点编号，见 [`TcpReturn`]。
     id: u64,
+    /// `limits.udp-buffer`：UDP 通道里排着的回包按它占预算。
+    budget: Budget,
     /// UDP：本地端口 → 通道。
     udp: Mutex<HashMap<u16, UdpInbox>>,
     next_port: Mutex<u16>,
@@ -346,7 +355,13 @@ impl WireGuard {
             closed: AtomicBool::new(false),
             shared: Arc::new(Shared {
                 id,
-                ..Shared::default()
+                budget: budget.clone(),
+                udp: Mutex::default(),
+                next_port: Mutex::default(),
+                tcp: Mutex::default(),
+                inbound: Mutex::default(),
+                next_tcp_port: Mutex::default(),
+                echo: Mutex::default(),
             }),
             id,
             listen_port: config.listen_port,
@@ -1362,8 +1377,11 @@ impl Shared {
                     .cloned();
                 match sender {
                     Some(sender) => {
-                        let from = SocketAddr::new(src, udp.source_port());
-                        let _ = sender.try_send((from, udp.payload().to_vec()));
+                        self.deliver_udp(
+                            &sender,
+                            SocketAddr::new(src, udp.source_port()),
+                            udp.payload(),
+                        );
                     }
                     None => self.inbound(packet),
                 }
@@ -1431,6 +1449,25 @@ impl Shared {
         {
             let _ = back.try_send((self.id, port, packet.to_vec()));
         }
+    }
+
+    /// UDP 回包交给通道：先占队列里的位置、再拿 `udp-buffer` 预算（按载荷算，最少
+    /// [`dial::MIN_PACKET_CHARGE`]），都有了才复制载荷。队列满了丢；预算不够也丢，记一次拒绝（`udp_buffer_rejects`）。
+    fn deliver_udp(&self, sender: &UdpInbox, from: SocketAddr, payload: &[u8]) {
+        let Ok(slot) = sender.try_reserve() else {
+            return;
+        };
+        let Some(budget) = self
+            .budget
+            .try_acquire(payload.len().max(dial::MIN_PACKET_CHARGE))
+        else {
+            return;
+        };
+        slot.send(Inbound {
+            from,
+            data: payload.to_vec(),
+            _budget: budget,
+        });
     }
 
     /// 交给对端主动新建 flow 的处理（没开就丢）。
@@ -1529,7 +1566,7 @@ struct PortOwner {
     wg: Arc<WireGuard>,
     port: u16,
     /// 登记的通道（弱引用，不让它一直开着）：换网清表后端口可能分给了别人，不是自己的不删。
-    tx: mpsc::WeakSender<(SocketAddr, Vec<u8>)>,
+    tx: mpsc::WeakSender<Inbound>,
 }
 
 impl Drop for PortOwner {
@@ -1586,9 +1623,9 @@ impl PacketSend for UdpSend {
 }
 
 struct UdpRecv {
-    rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    rx: mpsc::Receiver<Inbound>,
     /// `ready` 取出来、还没被 `try_recv` 拿走的包。
-    next: Option<(SocketAddr, Vec<u8>)>,
+    next: Option<Inbound>,
     _owner: Arc<PortOwner>,
 }
 
@@ -1605,7 +1642,7 @@ impl PacketRecv for UdpRecv {
     }
 
     fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(Range<usize>, Address)>> {
-        let (from, data) = match self.next.take() {
+        let Inbound { from, data, .. } = match self.next.take() {
             Some(next) => next,
             None => match self.rx.try_recv() {
                 Ok(next) => next,
@@ -1741,6 +1778,17 @@ mod tests {
     use crate::config::Config;
 
     async fn endpoint(peer: SocketAddr) -> (Arc<WireGuard>, Arc<crate::tunnel::Tunnel>) {
+        endpoint_with(
+            peer,
+            &Budget::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), || {}),
+        )
+    }
+
+    /// 同 [`endpoint`]，UDP 通道排包用 `budget`。
+    fn endpoint_with(
+        peer: SocketAddr,
+        budget: &Budget,
+    ) -> (Arc<WireGuard>, Arc<crate::tunnel::Tunnel>) {
         let text = format!(
             "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
 inbounds: []
@@ -1757,7 +1805,7 @@ outbounds: [{{ tag: direct, type: direct }}]
             tunnel.dns(),
             &Dialer::default(),
             &LimitsConfig::default(),
-            &Budget::new(Arc::new(tokio::sync::Semaphore::new(1 << 20)), || {}),
+            budget,
         )
         .unwrap();
         (Arc::new(wg), tunnel)
@@ -1825,6 +1873,85 @@ outbounds: [{{ tag: direct, type: direct }}]
         );
         drop((send, recv));
         assert!(wg.shared.udp.lock().unwrap().is_empty(), "端口还回去了");
+        for task in wg.shutdown() {
+            let _ = task.await;
+        }
+    }
+
+    /// UDP 通道里排着的回包占 `udp-buffer` 预算：接收方不取时，预算用完后来的丢掉、记拒绝，不再排；
+    /// 取走一个还一个，通道关掉时排着的包占的也都还回来。
+    #[tokio::test]
+    async fn udp_queue_holds_budget() {
+        const BUDGET: usize = 2048;
+        let rejected = Arc::new(AtomicU64::new(0));
+        let counter = rejected.clone();
+        let bytes = Arc::new(tokio::sync::Semaphore::new(BUDGET));
+        let budget = Budget::new(bytes.clone(), move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut peer = fake::Peer::new().await;
+        let (wg, tunnel) = endpoint_with(peer.addr(), &budget);
+        let (mut send, mut recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
+        let to = Address::parse("10.77.0.9:53").unwrap();
+        let outgoing = Arc::new(tokio::sync::Semaphore::new(1 << 20));
+        send.send_to(Held::new(&outgoing, b"question").unwrap(), &to)
+            .unwrap();
+        let inner = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+            .await
+            .unwrap();
+        let headers = PacketHeaders::from_ip_slice(&inner).unwrap();
+        let Some(etherparse::TransportHeader::Udp(udp)) = &headers.transport else {
+            panic!()
+        };
+        // 每个回包 500 字节：预算只够排 4 个
+        for i in 0..10u8 {
+            let mut reply = Vec::new();
+            PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+                .udp(53, udp.source_port)
+                .write(&mut reply, &[i; 500])
+                .unwrap();
+            peer.send(&reply).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rejected.load(Ordering::Relaxed) < 6 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("预算用完后的回包要记拒绝");
+        assert_eq!(bytes.available_permits(), BUDGET - 4 * 500);
+        let mut buf = [0u8; 600];
+        for i in 0..4u8 {
+            tokio::time::timeout(Duration::from_secs(5), recv.ready())
+                .await
+                .unwrap()
+                .unwrap();
+            let (range, _) = recv.try_recv(&mut buf).unwrap().unwrap();
+            assert_eq!(&buf[range], &[i; 500][..], "排进去的是前 4 个");
+        }
+        assert_eq!(bytes.available_permits(), BUDGET, "取走了就还");
+        assert_eq!(
+            recv.try_recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // 排着包的通道关掉：预算都还回来
+        for _ in 0..2 {
+            let mut reply = Vec::new();
+            PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+                .udp(53, udp.source_port)
+                .write(&mut reply, &[9; 500])
+                .unwrap();
+            peer.send(&reply).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while bytes.available_permits() > BUDGET - 2 * 500 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop((send, recv));
+        assert_eq!(bytes.available_permits(), BUDGET);
         for task in wg.shutdown() {
             let _ = task.await;
         }
