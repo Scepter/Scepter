@@ -1,9 +1,9 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use socket2::SockRef;
 use tokio::net::{TcpStream, UdpSocket};
 
 use crate::config::{DirectResolveConfig, POLICY, Reuse};
@@ -85,27 +85,29 @@ impl Direct {
 
     /// 建一个 UDP 报文通道。一个通道可以发往很多目标，所以这里不解析，解析在 [`packet_targets`](Self::packet_targets)。
     ///
-    /// `to` 是通道只发往的那个地址（独占的 flow、经 direct 的 socks5 中继和 DNS 上游），这时 socket connect 到它：
-    /// 内核只收它发来的包。否则知道或者猜到这个端口的任何主机都能往里发包，独占通道上的回包还会被
-    /// 改写成客户端原来的目标交给客户端，等于让人冒充那个目标。共用的通道（`to` 是 None）不 connect，
-    /// 谁发来的都收（EIF，见 tunnel/udp/mapping.rs）。
+    /// `to` 是通道只发往的那个地址（独占的 flow、经 direct 的 socks5 中继和 DNS 上游），这时只收发往过的地址
+    /// 发来的包（[`Peers`]）。否则知道或者猜到这个端口的任何主机都能往里发包，独占通道上的回包还会被
+    /// 改写成客户端原来的目标交给客户端，等于让人冒充那个目标。共用的通道（`to` 是 None）谁发来的都收
+    /// （EIF，见 tunnel/udp/mapping.rs）。
+    ///
+    /// 来源在收包时比，socket 不 connect：connect 过的 UDP socket 会把之前的包引起的 ICMP 错误（主机不可达、
+    /// 包太大……）报在下一次收发上，那次发的包丢掉，收包端还以为通道坏了；源地址也在 connect 时定死，
+    /// 同一块网卡换了地址就发不出去；Apple 上双栈 socket connect 过 IPv4 地址后不能再 connect IPv6 地址，
+    /// flow 换不了另一种协议的地址。没 connect 的 socket 这些都没有。
     pub async fn connect_packet(&self, to: Option<SocketAddr>) -> io::Result<Packet> {
         let (socket, dual_stack) = self.dialer.udp_unconnected(to).await?;
         let socket = Arc::new(socket);
-        let mut send = DirectSend {
+        let (send_peers, recv_peers) = to.map(Peers::pair).unzip();
+        let send = DirectSend {
             socket: socket.clone(),
             dual_stack,
-            connected: to.is_some(),
-            peer: None,
+            peers: send_peers,
         };
-        // 现在连不上（比如本机没有这种协议的网络）不算失败：第一个包发出去时再连，
-        // 发不出去时 flow 会换另一种协议的地址（见 tunnel/udp/mapping.rs），跟着连那个
-        if let Some(to) = to
-            && let Err(e) = send.connect(to)
-        {
-            tracing::debug!("UDP 通道 connect {to} 失败，发包时再连: {e}");
-        }
-        Ok((Box::new(send), Box::new(DirectRecv { socket })))
+        let recv = DirectRecv {
+            socket,
+            peers: recv_peers,
+        };
+        Ok((Box::new(send), Box::new(recv)))
     }
 
     /// UDP flow 可以发往哪些地址。目标是域名时解析一次，按解析结果的顺序（IPv4 在前）。
@@ -244,16 +246,14 @@ fn loops_back(what: &str) -> io::Error {
     )
 }
 
-/// 直连报文通道的发送端。两端共用一个 UDP socket：共用的通道不 connect，能发往任何地址，
-/// 也能收到任何地址发来的包；只发往一个地址的通道 connect 到它（见 [`Direct::connect_packet`]）。
+/// 直连报文通道的发送端。两端共用一个没有 connect 的 UDP socket，能发往任何地址，也能收到任何地址发来的包；
+/// 只发往一个地址的通道收包时只留发往过的地址发来的（[`Peers`]）。
 struct DirectSend {
     socket: Arc<UdpSocket>,
     /// 是双栈 socket（见 [`dial::udp_unconnected`]），IPv4 地址要写成 `::ffff:a.b.c.d`。
     dual_stack: bool,
-    /// 只发往一个地址：socket connect 到它，发往别的地址时（独占的 flow 换了另一种协议的地址）改连那个。
-    connected: bool,
-    /// 现在 connect 着的地址（socket 上的写法）。
-    peer: Option<SocketAddr>,
+    /// 只发往一个地址的通道：发往过的地址，发往新地址时加上（独占的 flow 换了另一种协议的地址）。共用的通道是 None。
+    peers: Option<Peers>,
 }
 
 impl DirectSend {
@@ -270,14 +270,6 @@ impl DirectSend {
             _ => Ok(to),
         }
     }
-
-    /// connect 到 `to`，之后只收它发来的包。UDP 的 connect 不发包，只是记下对方、挑好路由，马上返回。
-    fn connect(&mut self, to: SocketAddr) -> io::Result<()> {
-        let addr = self.socket_addr(to)?;
-        SockRef::from(&*self.socket).connect(&addr.into())?;
-        self.peer = Some(addr);
-        Ok(())
-    }
 }
 
 impl PacketSend for DirectSend {
@@ -289,19 +281,20 @@ impl PacketSend for DirectSend {
                 format!("直连的 UDP 只能发往 IP，{to} 应该先解析"),
             ));
         };
+        let addr = self.socket_addr(*to)?;
+        // 发之前记下：回包可能在 sendto 返回之前就到了收包端
+        if let Some(peers) = &mut self.peers {
+            peers.add(*to);
+        }
         // 不等 socket 可写：发送缓冲满了就丢这个包，见 PacketSend 的约定
-        if !self.connected {
-            return dial::udp_send_now(&self.socket, packet.data(), Some(self.socket_addr(*to)?));
-        }
-        if self.peer != Some(self.socket_addr(*to)?) {
-            self.connect(*to)?;
-        }
-        dial::udp_send_now(&self.socket, packet.data(), None)
+        dial::udp_send_now(&self.socket, packet.data(), Some(addr))
     }
 }
 
 struct DirectRecv {
     socket: Arc<UdpSocket>,
+    /// 只发往一个地址的通道：只收这些地址发来的包。共用的通道是 None，谁发来的都收。
+    peers: Option<Peers>,
 }
 
 impl PacketRecv for DirectRecv {
@@ -311,16 +304,90 @@ impl PacketRecv for DirectRecv {
 
     fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(Range<usize>, Address)>> {
         match self.socket.try_recv_from(buf) {
-            // from_ip 会把双栈 socket 上的 ::ffff:a.b.c.d 换回 IPv4
-            Ok((n, from)) => Ok(Some((0..n, Address::from_ip(from.ip(), from.port())))),
-            // 之前发出的包被对方拒绝（ICMP 端口不可达），报在下一次收包上：Windows 上什么 socket 都这样，
-            // 别的系统只有 connect 过的。只是那个包没送到，不是通道坏了
-            Err(e) if dial::udp_reset(&e) || e.kind() == io::ErrorKind::ConnectionRefused => {
-                Ok(None)
+            Ok((n, from)) => {
+                // 双栈 socket 上的 ::ffff:a.b.c.d 换回 IPv4
+                let from = canonical(from);
+                if let Some(peers) = &mut self.peers
+                    && !peers.contains(from)
+                {
+                    tracing::debug!("丢掉 {from} 发来的包：这个通道没往那里发过");
+                    return Ok(None);
+                }
+                Ok(Some((0..n, Address::Ip(from))))
             }
+            // 之前发出的包被对方拒绝（Windows 报在下一次收包上），不是通道坏了
+            Err(e) if dial::udp_reset(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
+}
+
+/// 只发往一个地址的通道（见 [`Direct::connect_packet`]）发往过哪些地址：收包端只收这些地址发来的包，
+/// IP 和端口都要对上（RFC 4787 的 address and port-dependent filtering）。
+///
+/// 收发两端各拿一份。只有发送端加：建通道时的地址，独占的 flow 换了另一种协议的地址时再加那个（很少发生）。
+/// 列表只增不减，收包端每个包只比一下长度，变了才加锁取新的。地址都是 IPv4 映射的 IPv6 换回 IPv4 之后的。
+struct Peers {
+    shared: Arc<SharedPeers>,
+    /// 这一端看到的列表。加地址时整个换掉，所以两端平时共用同一份。
+    addrs: Arc<[SocketAddr]>,
+}
+
+/// [`Peers`] 两端共用的部分。
+struct SharedPeers {
+    /// `addrs` 的长度，收包端不加锁就能看出有没有加过。
+    len: AtomicUsize,
+    addrs: Mutex<Arc<[SocketAddr]>>,
+}
+
+impl Peers {
+    /// 发送端和收包端各一份，开始只有 `to`。
+    fn pair(to: SocketAddr) -> (Peers, Peers) {
+        let addrs: Arc<[SocketAddr]> = Arc::new([canonical(to)]);
+        let shared = Arc::new(SharedPeers {
+            len: AtomicUsize::new(addrs.len()),
+            addrs: Mutex::new(addrs.clone()),
+        });
+        let copy = || Peers {
+            shared: shared.clone(),
+            addrs: addrs.clone(),
+        };
+        (copy(), copy())
+    }
+
+    /// 发送端：要发往 `to`，没发往过就加上。
+    fn add(&mut self, to: SocketAddr) {
+        let to = canonical(to);
+        if self.addrs.contains(&to) {
+            return;
+        }
+        let addrs: Arc<[SocketAddr]> = self.addrs.iter().copied().chain([to]).collect();
+        *self
+            .shared
+            .addrs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = addrs.clone();
+        self.shared.len.store(addrs.len(), Ordering::Release);
+        self.addrs = addrs;
+    }
+
+    /// 收包端：`from`（已经换回了 IPv4）是不是发往过的地址。
+    fn contains(&mut self, from: SocketAddr) -> bool {
+        if self.shared.len.load(Ordering::Acquire) != self.addrs.len() {
+            self.addrs = self
+                .shared
+                .addrs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+        }
+        self.addrs.contains(&from)
+    }
+}
+
+/// 比较地址用的写法：IPv4 映射的 IPv6 换回 IPv4，不带 IPv6 的流标签和作用域（和 [`Address::from_ip`] 一样）。
+fn canonical(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
 #[cfg(test)]
@@ -332,7 +399,10 @@ mod tests {
     async fn packet_recv() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let local = socket.local_addr().unwrap();
-        let mut recv = DirectRecv { socket };
+        let mut recv = DirectRecv {
+            socket,
+            peers: None,
+        };
         let mut buf = vec![0u8; dial::MAX_PACKET];
         assert_eq!(
             recv.try_recv(&mut buf).unwrap_err().kind(),
@@ -370,22 +440,27 @@ mod tests {
         .expect("等包超时")
     }
 
-    /// 只发往一个地址的通道 connect 到它：别的地址发来的包收不到（不会被当成它的回包）；
-    /// 发往另一个地址时（独占的 flow 换了另一种协议的地址）改连那个，之后只收那个地址的包。
-    #[tokio::test]
-    async fn single_target_channel_is_connected() {
+    /// 测试用的 direct 出站（DNS 服务器不会被问到：目标都是 IP）。
+    fn direct() -> Direct {
         let text = "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:1' }], final: d }
 inbounds: []
 outbounds: []
 route: { final: x }";
         let config = crate::config::Config::parse(text).unwrap();
         let dns = Dns::new(&config.dns, &config.limits, &Dialer::default()).unwrap();
-        let direct =
-            Direct::new(&DirectResolveConfig::default(), &dns, &Dialer::default()).unwrap();
+        Direct::new(&DirectResolveConfig::default(), &dns, &Dialer::default()).unwrap()
+    }
+
+    /// 只发往一个地址的通道只收发往过的地址发来的包：陌生地址发来的收不到（不会被当成目标的回包）。
+    /// 独占的 flow 换了另一种协议的地址后，新旧两个地址的都收，换回来也照样能发
+    /// （Apple 上双栈 socket connect 过 IPv4 地址就不能再 connect IPv6 地址，所以不能靠 connect 过滤）。
+    #[tokio::test]
+    async fn single_target_channel_filters_sources() {
+        let direct = direct();
         let budget = Arc::new(dial::ByteBudget::new(1 << 20));
         let held = |data: &[u8]| Held::new(&budget, data).unwrap();
-        let local = || async { UdpSocket::bind("127.0.0.1:0").await.unwrap() };
-        let (target, other, stranger) = (local().await, local().await, local().await);
+        let bind = |at: &'static str| async move { UdpSocket::bind(at).await.unwrap() };
+        let (target, stranger) = (bind("127.0.0.1:0").await, bind("127.0.0.1:0").await);
         let addr = |s: &UdpSocket| s.local_addr().unwrap();
 
         let (mut send, mut recv) = direct.connect_packet(Some(addr(&target))).await.unwrap();
@@ -401,16 +476,59 @@ route: { final: x }";
             (b"reply".to_vec(), Address::Ip(addr(&target)))
         );
 
-        // 改发往另一个地址：改连它，原来的目标再发来的也收不到了
+        // 本机没有 IPv6 时只测上面的
+        let Ok(other) = UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let stranger6 = bind("[::1]:0").await;
         send.send_to(held(b"again"), &Address::Ip(addr(&other)))
             .unwrap();
-        let (n, _) = other.recv_from(&mut buf).await.unwrap();
+        let (n, channel6) = other.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"again");
-        target.send_to(b"old", channel).await.unwrap();
-        other.send_to(b"back", channel).await.unwrap();
+        stranger6.send_to(b"spoof", channel6).await.unwrap();
+        other.send_to(b"back", channel6).await.unwrap();
         assert_eq!(
             next(&mut recv).await,
             (b"back".to_vec(), Address::Ip(addr(&other)))
         );
+        // 换之前发往的地址迟到的回包也收
+        stranger.send_to(b"spoof", channel).await.unwrap();
+        target.send_to(b"late", channel).await.unwrap();
+        assert_eq!(
+            next(&mut recv).await,
+            (b"late".to_vec(), Address::Ip(addr(&target)))
+        );
+        // 换回原来的地址
+        send.send_to(held(b"home"), &Address::Ip(addr(&target)))
+            .unwrap();
+        let (n, _) = target.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"home");
+    }
+
+    /// 之前的包引起的 ICMP 错误（这里是本机回的端口不可达）不影响只发往一个地址的通道：
+    /// 下一个包照常发出，收包端也不报错。connect 过的 UDP socket 会把这类错误报在下一次收发上，
+    /// 那次发的包就丢了；报成主机不可达、包太大时，收包端还会以为通道坏了。
+    #[tokio::test]
+    async fn single_target_channel_ignores_icmp_errors() {
+        let direct = direct();
+        let budget = Arc::new(dial::ByteBudget::new(1 << 20));
+        let held = |data: &[u8]| Held::new(&budget, data).unwrap();
+        // 一个现在没人收的端口
+        let to = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+
+        let (mut send, mut recv) = direct.connect_packet(Some(to)).await.unwrap();
+        send.send_to(held(b"one"), &Address::Ip(to)).unwrap();
+        // 等端口不可达回来
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let target = UdpSocket::bind(to).await.unwrap();
+        send.send_to(held(b"two"), &Address::Ip(to)).unwrap();
+        let mut buf = [0u8; 16];
+        let (n, channel) = target.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"two");
+        target.send_to(b"reply", channel).await.unwrap();
+        assert_eq!(next(&mut recv).await, (b"reply".to_vec(), Address::Ip(to)));
     }
 }
