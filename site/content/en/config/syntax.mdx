@@ -32,17 +32,19 @@ match: { port: [80, 443] }
 
 This applies to the match conditions of route rules and DNS rules, the TUN `address` and `route-exclude`, the WireGuard `address` and `allowed-ips`, and other fields whose entries say "one or more".
 
-An empty list `[]` in a match condition is the same as omitting it: no restriction. Fields where an empty list could be misread as "allow nothing" reject `[]`, for example sniffing `protocol`, TLS `alpn`, and the fields of WireGuard `accept` entries. Their entries say "non-empty".
+These fields never accept an empty list `[]`. In a condition, `[]` could be read either as "no restriction" or as "nothing matches", so it fails to load with `不能是空列表（不限制就不写这个字段）` ("cannot be an empty list; omit the field for no restriction"). Omit the field instead.
+
+Lists of config items, such as `outbounds`, `groups` and `route.rules`, may be empty or omitted. Group `members` and WireGuard `peers` must not be empty.
 
 ## Null values
 
-An omitted optional field takes its default. Optional fields whose meaning would change if left empty **reject `null`** (including `~` and a key with nothing after the colon). These include `detour` on nodes, DNS servers and endpoints, `tls` on nodes and DNS servers, and every field of `limits`:
+An omitted optional field takes its default. No field accepts **`null`** (including `~` and a key with nothing after the colon); to use the default, omit the field:
 
 ```yaml
 detour: null   # error: 不能写成 null，不要这一项就别写 ("cannot be null; omit the field instead")
 ```
 
-The reason: if `detour: null` were treated as omitted, a connection meant to go through a proxy would silently go direct.
+The reason: if `detour: null` were treated as omitted, a connection meant to go through a proxy would silently go direct. Depending on the field, the error is the one above or `invalid type: unit value, …`.
 
 ## Durations
 
@@ -95,9 +97,10 @@ Type errors for these fields do not include the value, so secrets do not end up 
 
 A `tag` names a config item so that other fields can refer to it (see [Configuration overview](/en/config#components-refer-to-each-other-by-tag)).
 
-- Tags must be unique within their kind. Inbounds, outbounds, DNS servers and rule sets are separate namespaces, so an outbound and a DNS server can share a tag.
-- A WireGuard endpoint is both an inbound and an outbound. Its tag must not match any inbound or outbound.
-- Outbound and endpoint tags cannot contain `/` or NUL characters.
+- Nodes (`outbounds`), groups (`groups`) and endpoints (`endpoints`) share one namespace: a tag must be unique across all three, because each of them can be referenced wherever an outbound tag is accepted.
+- Inbounds, DNS servers and rule sets each have their own namespace, so a node and a DNS server can share a tag.
+- A WireGuard endpoint is also an inbound. Its tag must not match any inbound.
+- Node, group and endpoint tags cannot contain `/` or NUL characters.
 - A DNS server cannot be named `policy`; that value is reserved for the direct outbound's `resolve.server`.
 - A rule set tag cannot be empty and cannot contain whitespace, control characters or `/`.
 

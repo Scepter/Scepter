@@ -53,7 +53,7 @@ With none of the three fields written, global mode uses `final` and direct mode 
 route:
   rules:
     - match: { rule-set: cn }
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 
@@ -64,6 +64,7 @@ outbounds:
   - { tag: direct, type: direct }
   - { tag: hk, type: socks, server: 192.0.2.1:1080 }
   - { tag: jp, type: socks, server: 192.0.2.2:1080 }
+groups:
   - { tag: proxy, type: selector, members: [hk, jp, direct] }
   - { tag: global, type: selector, members: [hk, jp] }
 route:
@@ -79,12 +80,12 @@ Global and direct mode do not bypass the rule list. Rules are still matched in o
 
 | Matched | `rule` | `global`, `direct` |
 |---|---|---|
-| `outbound` | Hand to that outbound | Hand to the mode's outbound |
-| `action: reject` | Reject | Hand to the mode's outbound |
+| `route` | Hand to that outbound | Hand to the mode's outbound |
+| `reject` | Reject | Hand to the mode's outbound |
 | No rule matches | Hand to `final` | Hand to the mode's outbound |
-| `action: hijack-dns` | Answer as a DNS query | Same |
+| `hijack-dns` | Answer as a DNS query | Same |
 | `override` | Replace the destination, continue matching | Same |
-| `override` + `outbound` | Replace the destination, hand to that outbound | Replace the destination, hand to the mode's outbound |
+| `route` with `override` | Replace the destination, hand to that outbound | Replace the destination, hand to the mode's outbound |
 | `sniff` | Read the first packet, continue matching | Same if the rule comes before the last hijack or rewrite rule; skipped otherwise |
 
 <Callout type="warning">
@@ -119,7 +120,7 @@ For connections handed to the mode's outbound, the rule name in the log brackets
 
 | Config | Error | Meaning |
 |---|---|---|
-| `global: proxy`, `proxy` not declared | ``route.global：出站 `proxy` 不存在`` | `route.global`: outbound `proxy` does not exist |
-| `direct: proxy`, `proxy` not declared | ``route.direct：出站 `proxy` 不存在`` | `route.direct`: outbound `proxy` does not exist |
+| `global: proxy`, `proxy` not declared | ``route.global：`proxy` 不存在`` | `route.global`: `proxy` does not exist |
+| `direct: proxy`, `proxy` not declared | ``route.direct：`proxy` 不存在`` | `route.direct`: `proxy` does not exist |
 | `direct: proxy`, `proxy` is a group | ``route.direct：`proxy` 不是 direct 节点`` | `route.direct`: `proxy` is not a direct node |
 | `default-mode: auto` | ``route.default-mode: unknown variant `auto`, expected one of `rule`, `global`, `direct` `` (with line and column) | The value is not one of the three modes |

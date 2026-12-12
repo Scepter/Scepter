@@ -98,8 +98,8 @@ inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
   rules:
-    - {{ match: {{ port: 7 }}, override: '{named}' }}
-    - {{ match: {{ port: {PROBE_PORT} }}, override: '{http}' }}
+    - {{ match: {{ port: 7 }}, action: {{ type: override, target: '{named}' }} }}
+    - {{ match: {{ port: {PROBE_PORT} }}, action: {{ type: override, target: '{http}' }} }}
   final: direct"
     ))
     .await;
@@ -117,9 +117,10 @@ struct Setup {
     b: Upstream,
 }
 
-/// 实例 C：`groups` 是分组的配置（成员是 a、b），路由 final 到 `route`。
+/// 实例 C：节点 a、b 之外的节点写在 `nodes`，`groups` 是分组的配置（成员是 a、b 等），
+/// 两者都是 YAML 列表项（每项一行 `  - ...`，可以为空），路由 final 到 `route`。
 /// `extra` 接在配置最后（比如 `limits`）。
-async fn setup(groups: &str, route: &str, extra: &str) -> Setup {
+async fn setup(nodes: &str, groups: &str, route: &str, extra: &str) -> Setup {
     let dns = server(fake_dns).await;
     let (a, b) = (upstream(dns, b'A').await, upstream(dns, b'B').await);
     let port = free_port().await;
@@ -127,9 +128,11 @@ async fn setup(groups: &str, route: &str, extra: &str) -> Setup {
         "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds:
-{groups}
+{nodes}
   - {{ tag: a, type: socks, server: '127.0.0.1:{}' }}
   - {{ tag: b, type: socks, server: '127.0.0.1:{}' }}
+groups:
+{groups}
 route: {{ final: {route} }}
 {extra}",
         a.port, b.port
@@ -163,6 +166,7 @@ const PROBE_URL: &str = "url: 'http://127.0.0.1:9/generate_204'";
 #[tokio::test]
 async fn url_test_picks_fastest() {
     let setup = setup(
+        "",
         &format!("  - {{ tag: auto, type: url-test, members: [a, b], {PROBE_URL}, interval: 1m }}"),
         "auto",
         "",
@@ -204,6 +208,7 @@ async fn url_test_picks_fastest() {
 #[tokio::test]
 async fn fallback_switches_back_after_two_successes() {
     let setup = setup(
+        "",
         &format!(
             "  - {{ tag: backup, type: fallback, members: [a, b], {PROBE_URL}, interval: 1m }}"
         ),
@@ -248,6 +253,7 @@ async fn fallback_switches_back_after_two_successes() {
 #[tokio::test]
 async fn timeout_and_selector_probe() {
     let setup = setup(
+        "",
         &format!(
             "  - {{ tag: auto, type: url-test, members: [a, b], {PROBE_URL}, timeout: 300ms, interval: 1m }}
   - {{ tag: pick, type: selector, members: [auto, a, b] }}"
@@ -279,6 +285,7 @@ async fn timeout_and_selector_probe() {
 #[tokio::test]
 async fn round_published_as_a_whole() {
     let setup = setup(
+        "",
         &format!(
             "  - {{ tag: long, type: url-test, members: [a, b], {PROBE_URL}, tolerance: 1s, interval: 1m }}
   - {{ tag: short, type: url-test, members: [b], {PROBE_URL}, interval: 1m }}"
@@ -305,6 +312,7 @@ async fn round_published_as_a_whole() {
 #[tokio::test]
 async fn probe_done() {
     let setup = setup(
+        "",
         &format!("  - {{ tag: auto, type: url-test, members: [a, b], {PROBE_URL}, timeout: 300ms, interval: 1m }}"),
         "auto",
         "",
@@ -346,6 +354,7 @@ async fn probe_done() {
 #[tokio::test]
 async fn stop_cancels_probes() {
     let setup = setup(
+        "",
         &format!("  - {{ tag: auto, type: url-test, members: [a, b], {PROBE_URL} }}"),
         "auto",
         "",
@@ -396,6 +405,7 @@ async fn stop_cancels_probes() {
 #[tokio::test]
 async fn failed_dial_triggers_probe() {
     let mut setup = setup(
+        "",
         &format!("  - {{ tag: auto, type: url-test, members: [a, b], {PROBE_URL}, interval: 1m }}"),
         "auto",
         "",
@@ -443,6 +453,7 @@ async fn failed_dial_triggers_probe() {
 #[tokio::test]
 async fn load_balance() {
     let setup = setup(
+        "",
         &format!(
             "  - {{ tag: lb, type: load-balance, members: [a, b], {PROBE_URL}, interval: 1m }}"
         ),
@@ -493,11 +504,10 @@ async fn parent_waits_for_child() {
     let z = upstream(dns, b'Z').await;
     z.behavior.delay_ms.store(100, Ordering::Relaxed);
     let setup = setup(
+        &format!("  - {{ tag: z, type: socks, server: '127.0.0.1:{}' }}", z.port),
         &format!(
             "  - {{ tag: p, type: url-test, members: [c, z], {PROBE_URL}, tolerance: 1s, interval: 1m }}
-  - {{ tag: c, type: fallback, members: [a, b], {PROBE_URL}, interval: 1m }}
-  - {{ tag: z, type: socks, server: '127.0.0.1:{}' }}",
-            z.port
+  - {{ tag: c, type: fallback, members: [a, b], {PROBE_URL}, interval: 1m }}"
         ),
         "p",
         "",
@@ -546,11 +556,10 @@ async fn parent_not_starved() {
     let z = upstream(dns, b'Z').await;
     z.behavior.delay_ms.store(100, Ordering::Relaxed);
     let setup = setup(
+        &format!("  - {{ tag: z, type: socks, server: '127.0.0.1:{}' }}", z.port),
         &format!(
             "  - {{ tag: p, type: url-test, members: [c, z], {PROBE_URL}, timeout: 200ms, interval: 250ms }}
-  - {{ tag: c, type: fallback, members: [a, b], {PROBE_URL}, timeout: 190ms, interval: 250ms }}
-  - {{ tag: z, type: socks, server: '127.0.0.1:{}' }}",
-            z.port
+  - {{ tag: c, type: fallback, members: [a, b], {PROBE_URL}, timeout: 190ms, interval: 250ms }}"
         ),
         "p",
         "limits: { probes: 1 }",
@@ -576,10 +585,12 @@ async fn probe_path_keeps_switching() {
     z.behavior.delay_ms.store(200, Ordering::Relaxed);
     let setup = setup(
         &format!(
-            "  - {{ tag: auto, type: url-test, members: [exit], {PROBE_URL}, interval: 1m }}
-  - {{ tag: lb, type: load-balance, members: [a, b], {PROBE_URL}, interval: 1m }}
-  - {{ tag: exit, type: socks, server: '127.0.0.1:{}', detour: lb }}",
+            "  - {{ tag: exit, type: socks, server: '127.0.0.1:{}', detour: lb }}",
             z.port
+        ),
+        &format!(
+            "  - {{ tag: auto, type: url-test, members: [exit], {PROBE_URL}, interval: 1m }}
+  - {{ tag: lb, type: load-balance, members: [a, b], {PROBE_URL}, interval: 1m }}"
         ),
         "lb",
         "",

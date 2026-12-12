@@ -32,7 +32,7 @@ endpoints:
 route:
   rules:
     - match: { ip-cidr: 10.77.0.0/24 }
-      outbound: office-wg
+      action: { type: route, outbound: office-wg }
   final: direct
 ```
 

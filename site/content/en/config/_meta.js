@@ -5,6 +5,7 @@ export default {
   '-- traffic': { type: 'separator', title: 'Traffic' },
   inbounds: 'Inbounds',
   outbounds: 'Outbounds',
+  groups: 'Groups',
   route: 'Routing',
   dns: 'DNS',
   'rule-sets': 'Rule sets',

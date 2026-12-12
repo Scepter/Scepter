@@ -66,10 +66,10 @@ inbounds:
 
 ## direct 入站
 
-`type: direct` 的入站不做任何握手，把收到的 TCP 连接和 UDP 包原样交给路由。连接的目标就是监听地址本身，因此必须由路由规则决定如何处理：用 `action: hijack-dns` 当作 DNS 查询回答，或用 `override` 改写到真实的服务地址。
+`type: direct` 的入站不做任何握手，把收到的 TCP 连接和 UDP 包原样交给路由。连接的目标就是监听地址本身，因此必须由路由规则决定如何处理：用 `hijack-dns` 动作当作 DNS 查询回答，或用 `override` 改写到真实的服务地址（写在 `route` 动作里，或用 `override` 动作）。
 
 <Callout type="warning">
-没有规则处理 `direct` 入站的流量时，流量按目标（即这个入站自身）直连，又回到同一端口，形成环路。切换到直连、全局[出站模式](/zh/config/route/mode)时同样会发生，所以端口转发必须用 `override` 改写目标，不能只写 `outbound`。
+没有规则处理 `direct` 入站的流量时，流量按目标（即这个入站自身）直连，又回到同一端口，形成环路。切换到直连、全局[出站模式](/zh/config/route/mode)时同样会发生，所以端口转发必须用 `override` 改写目标，只写 `outbound` 的 `route` 动作不够。
 </Callout>
 
 ## 示例
@@ -94,7 +94,7 @@ inbounds:
 route:
   rules:
     - match: { inbound: dns-in }
-      action: hijack-dns
+      action: { type: hijack-dns }
   final: proxy
 ```
 
@@ -111,8 +111,7 @@ inbounds:
 route:
   rules:
     - match: { inbound: forward-in }
-      override: 192.0.2.10:80
-      outbound: direct
+      action: { type: route, outbound: direct, override: 192.0.2.10:80 }
   final: proxy
 ```
 

@@ -27,10 +27,10 @@ inbounds:
 outbounds: [{{ tag: direct, type: direct }}]
 route:
   rules:
-    - {{ match: {{ inbound: direct-in }}, override: '{echo}' }}
-    - {{ match: {{ network: tcp }}, sniff: {{ protocol: [tls, http] }} }}
-    - {{ match: {{ network: udp }}, sniff: {{ protocol: quic, skip-domain: skipped.test }} }}
-    - {{ match: {{ domain: [blocked.test, probe.test] }}, action: reject }}
+    - {{ match: {{ inbound: direct-in }}, action: {{ type: override, target: '{echo}' }} }}
+    - {{ match: {{ network: tcp }}, action: {{ type: sniff, protocol: [tls, http] }} }}
+    - {{ match: {{ network: udp }}, action: {{ type: sniff, protocol: quic, skip-domain: skipped.test }} }}
+    - {{ match: {{ domain: [blocked.test, probe.test] }}, action: {{ type: reject }} }}
   final: direct"
     ))
     .await

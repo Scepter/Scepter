@@ -10,7 +10,7 @@
 
 | | 做法 |
 |---|---|
-| 写法 | 拒绝可以是规则的动作（`action: reject`，再选 `default` / `drop` / `reply`），也可以做成特殊出站（`REJECT`、`REJECT-DROP`，规则把流量交给它）。这里用规则动作（第 2 节） |
+| 写法 | 拒绝可以是规则的动作（`action: { type: reject }`，再用 `method` 选 `default` / `drop` / `reply`），也可以做成特殊出站（`REJECT`、`REJECT-DROP`，规则把流量交给它）。这里用规则动作（第 2 节） |
 | TCP | TUN 下首包就能判定时在 SYN 上判：明确拒绝回 RST，静默丢弃吞掉 SYN；socks 回失败（`0x02`，规则不允许）。另一种是先回 socks 成功、再立即 EOF，客户端看到的是"连上又断"，分不清是被拒绝还是远端出错 |
 | UDP | TUN 下明确拒绝回 ICMP 端口不可达，静默丢弃吞包；别的入站没法回包，客户端只看到没有回包 |
 | 防重试 | 同一条规则短时间内命中太多次（比如 30 秒内超过 50 次），明确拒绝自动变成静默丢弃 |
@@ -24,14 +24,13 @@
 route:
   rules:
     - match: { domain: "+.ads.example" }
-      action: reject              # 尽快告诉客户端"被拒绝了"
+      action: { type: reject }                 # 尽快告诉客户端"被拒绝了"
     - match: { domain: "+.telemetry.example" }
-      action: reject
-      reject: drop                # 不回应，让客户端自己超时
+      action: { type: reject, method: drop }   # 不回应，让客户端自己超时
 ```
 
-- `reject` 只能和 `action: reject` 一起写，取值 `default`（不写就是它）、`drop`。
-- 和 `action: hijack-dns` 一样是终点，不能和 `outbound`、`override` 写在同一条（先改写再拒绝没有意义，要的话拆成两条）。
+- `method` 取值 `default`（不写就是它）、`drop`。
+- 和 `hijack-dns` 一样是终点，只能写 `method`：带不了 `outbound`、`override`（先改写再拒绝没有意义，要的话拆成一条 `override` 加一条 `reject`）。
 - `final`、分组成员、DNS 的 detour 这些位置只能引用出站，不能写动作（出站本身叫 `reject` 是可以的）。
 
 TUN 的 ICMP Echo（ping）也走规则和拒绝，见 [icmp.md](icmp.md)。
@@ -46,10 +45,10 @@ TUN 的 ICMP Echo（ping）也走规则和拒绝，见 [icmp.md](icmp.md)。
 
 | 命中 | `rule` | `global` / `direct` |
 |---|---|---|
-| `outbound` | 交给它 | 交给模式的出站，结束 |
-| `action: reject`（含 `drop`） | 拒绝，结束 | 交给模式的出站，结束 |
-| `action: hijack-dns` | 劫持 | 劫持 |
-| 只写 `override` | 改写后继续 | 改写后继续 |
+| `route` | 交给它 | 交给模式的出站，结束 |
+| `reject`（含 `drop`） | 拒绝，结束 | 交给模式的出站，结束 |
+| `hijack-dns` | 劫持 | 劫持 |
+| `override`、`sniff` | 改写、嗅探后继续 | 改写、嗅探后继续 |
 
 理由：切到全局、直连通常是"规则有问题，先绕开"的排障手段，误伤的拦截也该能绕开。另一个好处是强制模式只扫前缀不变：reject 和 forward 一样不延长前缀，以后很长的广告规则列表放在最后，也不会让强制模式为了中间的 `ip-cidr` 在本地解析。代价是**切到全局、直连后，规则里的安全拦截（禁 QUIC、禁上报）也失效**。
 

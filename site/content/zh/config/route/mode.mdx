@@ -53,7 +53,7 @@ route:
 route:
   rules:
     - match: { rule-set: cn }
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 
@@ -64,6 +64,7 @@ outbounds:
   - { tag: direct, type: direct }
   - { tag: hk, type: socks, server: 192.0.2.1:1080 }
   - { tag: jp, type: socks, server: 192.0.2.2:1080 }
+groups:
   - { tag: proxy, type: selector, members: [hk, jp, direct] }
   - { tag: global, type: selector, members: [hk, jp] }
 route:
@@ -79,12 +80,12 @@ route:
 
 | 命中 | `rule` | `global`、`direct` |
 |---|---|---|
-| `outbound` | 交给该出站 | 交给模式的出站 |
-| `action: reject` | 拒绝 | 交给模式的出站 |
+| `route` | 交给该出站 | 交给模式的出站 |
+| `reject` | 拒绝 | 交给模式的出站 |
 | 无规则命中 | 交给 `final` | 交给模式的出站 |
-| `action: hijack-dns` | 作为 DNS 查询回答 | 同左 |
+| `hijack-dns` | 作为 DNS 查询回答 | 同左 |
 | `override` | 替换目标，继续匹配 | 同左 |
-| `override` + `outbound` | 替换目标后交给该出站 | 替换目标后交给模式的出站 |
+| `route` 写了 `override` | 替换目标后交给该出站 | 替换目标后交给模式的出站 |
 | `sniff` | 读取首包，继续匹配 | 位于最后一条劫持或改写规则之前时同左；之后的不执行 |
 
 <Callout type="warning">
@@ -119,7 +120,7 @@ route:
 
 | 写法 | 报错 |
 |---|---|
-| `global: proxy`，`proxy` 未声明 | ``route.global：出站 `proxy` 不存在`` |
-| `direct: proxy`，`proxy` 未声明 | ``route.direct：出站 `proxy` 不存在`` |
+| `global: proxy`，`proxy` 未声明 | ``route.global：`proxy` 不存在`` |
+| `direct: proxy`，`proxy` 未声明 | ``route.direct：`proxy` 不存在`` |
 | `direct: proxy`，`proxy` 是分组 | ``route.direct：`proxy` 不是 direct 节点`` |
 | `default-mode: auto` | ``route.default-mode: unknown variant `auto`, expected one of `rule`, `global`, `direct` ``（附行号、列号） |

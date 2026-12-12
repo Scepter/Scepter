@@ -12,8 +12,8 @@ import { Callout } from 'nextra/components'
 
 ```yaml
 dns:
-  servers: []               # list, required. DNS servers
-  rules: []                 # list, default empty. DNS rules
+  servers: [...]            # list, required. DNS servers
+  rules: [...]              # list, default empty. DNS rules
   final: local              # DNS server tag, required. Used when no rule matches
   reverse-mapping: false    # boolean, default false. Remember which domain a real IP came from
 ```
@@ -68,19 +68,19 @@ DNS is not an inbound type. Queries from applications enter the DNS module throu
 | Query sent to | Handling |
 |---|---|
 | The DNS address of a TUN interface (TUN with `system-dns` enabled) | Passed straight to the DNS module |
-| Port 53 on any other address (hard-coded resolvers, queries sent over SOCKS5) | Passed to the DNS module by a route rule with `action: hijack-dns` |
-| The listen address of a `direct` inbound | Passed to the DNS module by an `action: hijack-dns` rule that selects the inbound with `inbound` |
+| Port 53 on any other address (hard-coded resolvers, queries sent over SOCKS5) | Passed to the DNS module by a route rule with a `hijack-dns` action |
+| The listen address of a `direct` inbound | Passed to the DNS module by a `hijack-dns` rule that selects the inbound with `inbound` |
 
 ```yaml
 route:
   rules:
     - match: { inbound: dns-in }
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { port: 53 }
-      action: hijack-dns
+      action: { type: hijack-dns }
 ```
 
-Once a query is in the DNS module, only `dns.rules` decides how it is answered; the entry point does not matter. To treat inbounds differently, use the `inbound` condition in the DNS rules. See [Rule actions](/en/config/route/actions#action) for `hijack-dns` and [TUN](/en/config/inbounds/tun) for `system-dns`.
+Once a query is in the DNS module, only `dns.rules` decides how it is answered; the entry point does not matter. To treat inbounds differently, use the `inbound` condition in the DNS rules. See [Rule actions](/en/config/route/actions#hijack-dns) for `hijack-dns` and [TUN](/en/config/inbounds/tun) for `system-dns`.
 
 ## Fields
 
@@ -153,6 +153,8 @@ outbounds:
   - tag: hk
     type: socks
     server: hk.example.com:1080
+
+groups:
   - tag: proxy
     type: selector
     members: [hk, direct]
@@ -160,13 +162,13 @@ outbounds:
 route:
   rules:
     - match: { inbound: dns-in }
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { port: 53 }
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { domain: [+.cn, +.qq.com, +.baidu.com] }
-      outbound: direct
+      action: { type: route, outbound: direct }
     - match: { rule-set: private }
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 

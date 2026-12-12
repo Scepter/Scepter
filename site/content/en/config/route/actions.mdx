@@ -1,6 +1,6 @@
 # Rule actions
 
-The fields of a route rule other than `match`. They define what happens to a connection when the rule matches. They are written in each rule under `route.rules`, and every rule needs at least one action.
+The `action` of a route rule. It defines what happens to a connection when the rule matches. Every rule under `route.rules` has exactly one `action`: a mapping whose `type` selects the kind of action, plus the fields of that kind.
 
 ## Structure
 
@@ -8,61 +8,132 @@ The fields of a route rule other than `match`. They define what happens to a con
 route:
   rules:
     - match: { ... }
-      outbound: proxy             # outbound tag; either this or action
-      action: reject              # hijack-dns or reject; either this or outbound
-      reject: default             # default or drop, default default; only with action: reject
-      override: 192.0.2.10:80     # host:port; not with action or sniff
-      sniff:                      # not with outbound, action or override
-        protocol: [tls, http]     # tls, http, quic, one or a list, required
-        timeout: 300ms            # duration, default 300ms, at most 2s
-        skip-domain: []           # domain, one or a list, default empty
+      action:
+        type: route               # route, override, sniff, hijack-dns or reject; required
+        outbound: proxy           # the other fields depend on type, see below
   final: direct
 ```
 
-The skeleton lists every field. A single rule uses one of these combinations:
-
-| Combination | Kind | Effect |
-|---|---|---|
-| `outbound` | Terminal | Hand to an outbound |
-| `action: hijack-dns` | Terminal | Answer as a DNS query |
-| `action: reject`, optionally with `reject` | Terminal | Reject |
-| `override` | Modifier | Replace the destination, then continue matching |
-| `override` + `outbound` | Terminal | Replace the destination, then hand to the outbound |
-| `sniff` | Modifier | Read a domain, then continue matching |
+| `type` | Fields | Kind | Effect |
+|---|---|---|---|
+| [`route`](#route) | `outbound`, `override` | Terminal | Hand to an outbound, optionally replacing the destination first |
+| [`override`](#override) | `target` | Modifier | Replace the destination, then continue matching |
+| [`sniff`](#sniff) | `protocol`, `timeout`, `skip-domain` | Modifier | Read a domain, then continue matching |
+| [`hijack-dns`](#hijack-dns) | none | Terminal | Answer as a DNS query |
+| [`reject`](#reject) | `method` | Terminal | Reject |
 
 Matching stops at a terminal rule. A modifier rule changes the connection and matching continues with the next rule. See [Routing](/en/config/route#terminal-and-modifier-rules).
 
-## Fields
+Each type accepts only its own fields. A field that belongs to another type, such as `outbound` in a `reject` action, fails to load.
 
-### outbound
+## route
 
-**Type**: outbound tag · **Default**: none · **Required**: no
+Hands the connection to an outbound.
 
-Hands the connection to this outbound, which can be a node, a group or a WireGuard endpoint. A group selects the actual node when the connection is dialed. Cannot be combined with `action`. In global or direct mode the outbound is replaced by the mode's outbound; see [Outbound mode](/en/config/route/mode).
+```yaml
+action:
+  type: route
+  outbound: proxy                 # outbound tag, required
+  override: 192.0.2.10:80         # host:port, default none
+```
 
-### action
+### route.outbound
 
-**Type**: `hijack-dns` or `reject` · **Default**: none · **Required**: no
+**Type**: outbound tag · **Default**: none · **Required**: yes
 
-Special handling for the connection. Cannot be combined with `outbound` or `override`.
+The outbound that receives the connection: a node, a [group](/en/config/groups) or a WireGuard endpoint. A group selects the actual node when the connection is dialed. In global or direct mode the outbound is replaced by the mode's outbound; see [Outbound mode](/en/config/route/mode).
 
-| Value | Effect |
-|---|---|
-| `hijack-dns` | Passes the connection to the core's DNS module as a DNS query. It is answered according to the [DNS rules](/en/config/dns/rules) (`purpose: client`) and the original destination is never contacted. Works for TCP and UDP |
-| `reject` | Rejects the connection. For UDP, the UDP flow to that destination is rejected (a UDP flow is the set of UDP packets from one source to one destination; see [Limits](/en/config/limits#udp-mappings-flows-and-channels)). The way it is rejected is set by [`reject`](#reject) |
+### route.override
 
-Notes on `hijack-dns`:
+**Type**: `host:port` · **Default**: none · **Required**: no
+
+Replaces the connection's destination with this address before handing it to `outbound`. The address has the same form as the [`override` action](#override)'s `target`. The rule's conditions are checked once, against the original destination; the connection then goes straight to `outbound` without further matching. ICMP skips rules that write `override`.
+
+## override
+
+Replaces the connection's destination and continues matching. Later rules see the new destination. Any resolution result or sniffed domain for the old destination is discarded. ICMP skips `override` rules.
+
+```yaml
+action:
+  type: override
+  target: 192.0.2.10:80           # host:port, required
+```
+
+### override.target
+
+**Type**: `host:port` · **Default**: none · **Required**: yes
+
+The new destination. The host can be a domain or an IP address; IPv6 addresses need brackets (`'[2001:db8::10]:80'`).
+
+## sniff
+
+Reads the first packet of the connection to find the domain the client wants to reach, and makes it available to later rules. A modifier: matching continues with the next rule.
+
+```yaml
+action:
+  type: sniff
+  protocol: [tls, http]           # tls, http, quic, one or a list, required
+  timeout: 300ms                  # duration, default 300ms, at most 2s
+  skip-domain: +.example.com      # domain, one or a list, default none
+```
+
+| Protocol | What is read | Network |
+|---|---|---|
+| `tls` | The SNI in the TLS ClientHello (the server name the client announces in the handshake) | TCP |
+| `http` | The `Host` of an HTTP/1 request | TCP |
+| `quic` | The SNI in the QUIC Initial packet | UDP |
+
+- Only connections whose destination is an IP address are sniffed. If the destination is already a domain (sent by a SOCKS5 client, or recovered from a fake IP), the rule is skipped.
+- The sniffed domain is used only for domain conditions and the domain entries of rule sets in later rules. The destination does not change, and `ip-cidr` still compares the original IP address.
+- The first packet is read once per connection. After the first sniffing rule that takes effect, all later sniffing rules are skipped, whether or not a domain was found.
+- Logs and the connection list show where the domain came from, for example `(tls example.com)`.
+
+### sniff.protocol
+
+**Type**: `tls`, `http`, `quic`, one or a list · **Default**: none · **Required**: yes
+
+The protocols to recognize. `tls` and `http` apply to TCP only, `quic` to UDP only. If the rule sets `network` and none of the listed protocols fits it, the config fails to load.
+
+### sniff.timeout
+
+**Type**: duration (`ms` allowed) · **Default**: `300ms` · **Required**: no
+
+How long to wait for the first packet. Must be greater than 0 and at most `2s`. On timeout, no domain is found and matching continues.
+
+### sniff.skip-domain
+
+**Type**: domain, one or a list · **Default**: none · **Required**: no
+
+Same syntax as `match.domain`. A sniffed domain that matches is treated as not found. Use it to exclude the public outer name used by ECH connections.
+
+## hijack-dns
+
+Passes the connection to the core's DNS module as a DNS query. It is answered according to the [DNS rules](/en/config/dns/rules) (`purpose: client`) and the original destination is never contacted. Works for TCP and UDP.
+
+```yaml
+action: { type: hijack-dns }      # no other fields
+```
 
 - It applies to every inbound. To hijack only some inbounds, list them in `match.inbound`.
 - ICMP skips hijack rules. A rule whose only network is `icmp` cannot use `hijack-dns`.
 
-Note on `reject`: in global or direct mode, reject rules are replaced by the mode's outbound just like `outbound` rules, so blocking does not take effect in those modes.
+## reject
 
-### reject
+Rejects the connection. For UDP, the UDP flow to that destination is rejected (a UDP flow is the set of UDP packets from one source to one destination; see [Limits](/en/config/limits#udp-mappings-flows-and-channels)).
+
+```yaml
+action:
+  type: reject
+  method: default                 # default or drop, default default
+```
+
+In global or direct mode, reject rules are replaced by the mode's outbound just like `route` rules, so blocking does not take effect in those modes.
+
+### reject.method
 
 **Type**: `default` or `drop` · **Default**: `default` · **Required**: no
 
-How the connection is rejected. Only allowed together with `action: reject`.
+How the connection is rejected.
 
 | Value | Effect |
 |---|---|
@@ -89,59 +160,13 @@ Additional behavior:
 
 `drop` suits applications that reconnect immediately after a failure: without a response, the client retries according to its own timeout and backoff.
 
-### override
-
-**Type**: `host:port` · **Default**: none · **Required**: no
-
-Replaces the connection's destination with this address. The host can be a domain or an IP address; IPv6 addresses need brackets (`'[2001:db8::10]:80'`).
-
-- With `override` alone, the rule is a modifier: after the replacement, matching continues with the next rule, and later rules see the new destination. Any resolution result or sniffed domain for the old destination is discarded.
-- Together with `outbound`, the rule is terminal: after the replacement, the connection goes straight to that outbound.
-- Cannot be combined with `action` or `sniff`.
-- ICMP skips `override` rules.
-
-### sniff
-
-**Type**: mapping · **Default**: none · **Required**: no
-
-Reads the first packet of the connection to find the domain the client wants to reach, and makes it available to later rules. A modifier; cannot be combined with `outbound`, `action` or `override`.
-
-| Protocol | What is read | Network |
-|---|---|---|
-| `tls` | The SNI in the TLS ClientHello (the server name the client announces in the handshake) | TCP |
-| `http` | The `Host` of an HTTP/1 request | TCP |
-| `quic` | The SNI in the QUIC Initial packet | UDP |
-
-- Only connections whose destination is an IP address are sniffed. If the destination is already a domain (sent by a SOCKS5 client, or recovered from a fake IP), the rule is skipped.
-- The sniffed domain is used only for domain conditions and the domain entries of rule sets in later rules. The destination does not change, and `ip-cidr` still compares the original IP address.
-- The first packet is read once per connection. After the first sniffing rule that takes effect, all later sniffing rules are skipped, whether or not a domain was found.
-- Logs and the connection list show where the domain came from, for example `(tls example.com)`.
-
-### sniff.protocol
-
-**Type**: `tls`, `http`, `quic`, one or a list · **Default**: none · **Required**: yes
-
-The protocols to recognize. Cannot be an empty list. `tls` and `http` apply to TCP only, `quic` to UDP only. If the rule sets `network` and none of the listed protocols fits it, the config fails to load.
-
-### sniff.timeout
-
-**Type**: duration (`ms` allowed) · **Default**: `300ms` · **Required**: no
-
-How long to wait for the first packet. Must be greater than 0 and at most `2s`. On timeout, no domain is found and matching continues.
-
-### sniff.skip-domain
-
-**Type**: domain, one or a list · **Default**: empty · **Required**: no
-
-Same syntax as `match.domain`. A sniffed domain that matches is treated as not found. Use it to exclude the public outer name used by ECH connections.
-
 ## Examples
 
 ### Answer every DNS query sent to port 53
 
 ```yaml
 - match: { port: 53 }
-  action: hijack-dns
+  action: { type: hijack-dns }
 ```
 
 ### Use a direct inbound as a DNS server
@@ -156,20 +181,19 @@ inbounds:
 route:
   rules:
     - match: { inbound: dns-in }
-      action: hijack-dns
+      action: { type: hijack-dns }
   final: proxy
 ```
 
-Every `direct` inbound needs a hijack or `override` rule; otherwise its connections loop back to the inbound itself. See [Inbounds](/en/config/inbounds).
+Every `direct` inbound needs a hijack rule or a rule that replaces the destination; otherwise its connections loop back to the inbound itself. See [Inbounds](/en/config/inbounds).
 
 ### Block ads and telemetry
 
 ```yaml
 - match: { rule-set: ads }
-  action: reject
+  action: { type: reject }
 - match: { domain: +.telemetry.example }
-  action: reject
-  reject: drop
+  action: { type: reject, method: drop }
 ```
 
 ### Port forwarding
@@ -184,8 +208,19 @@ inbounds:
 route:
   rules:
     - match: { inbound: forward-in }
-      override: 192.0.2.10:80
-      outbound: direct
+      action: { type: route, outbound: direct, override: 192.0.2.10:80 }
+  final: proxy
+```
+
+### Replace the destination and keep matching
+
+```yaml
+route:
+  rules:
+    - match: { inbound: forward-in }
+      action: { type: override, target: 192.0.2.10:80 }
+    - match: { ip-cidr: 192.0.2.0/24 }   # compared against the new destination
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 
@@ -195,13 +230,13 @@ route:
 route:
   rules:
     - match: { port: 53 }
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { inbound: tun-in, network: tcp, port: [80, 443] }
-      sniff: { protocol: [tls, http] }
+      action: { type: sniff, protocol: [tls, http] }
     - match: { inbound: tun-in, network: udp, port: 443 }
-      sniff: { protocol: quic, skip-domain: [+.cloudflare-ech.com] }
+      action: { type: sniff, protocol: quic, skip-domain: +.cloudflare-ech.com }
     - match: { rule-set: cn }
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 
@@ -214,13 +249,14 @@ route:
 
 | Config | Error | Meaning |
 |---|---|---|
-| Only `match` | `规则什么都没做：要写 outbound、action、override 或 sniff` | The rule does nothing; add `outbound`, `action`, `override` or `sniff` |
-| `outbound` and `action` together | `outbound 和 action 只能写一个` | Only one of `outbound` and `action` is allowed |
-| `reject: drop` without `action: reject` | `reject 只能和 action: reject 一起写` | `reject` is only allowed with `action: reject` |
-| `override` and `action` together | `override 不能和 action 一起写` | `override` cannot be combined with `action` |
-| `sniff` with `outbound` or `action` | `sniff 不能和 outbound、action 一起写：嗅出的域名只给后面的规则用` | `sniff` cannot be combined with `outbound` or `action`; the sniffed domain is only for later rules |
-| `sniff` and `override` together | `sniff 不能和 override 一起写：先后不清楚，要的话拆成两条` | `sniff` cannot be combined with `override`; the order would be ambiguous, so split them into two rules |
-| `match: { network: udp }` with `sniff: { protocol: tls }` | `sniff 的 protocol 和规则的 network 对不上：tls、http 只对 tcp，quic 只对 udp` | The sniff protocols do not fit the rule's network: `tls` and `http` are TCP only, `quic` is UDP only |
-| `sniff: { protocol: tls, timeout: 3s }` | `sniff.timeout 要大于 0、不超过 2s` | `sniff.timeout` must be greater than 0 and at most 2s |
-| `match: { network: icmp }` with `override` | `network: icmp 不能和 override 一起写：改写的是 host:port，ICMP 没有端口` | `network: icmp` cannot be combined with `override`; it rewrites `host:port` and ICMP has no port |
-| `match: { network: icmp }` with `action: hijack-dns` | `network: icmp 不能和 action: hijack-dns 一起写` | `network: icmp` cannot be combined with `action: hijack-dns` |
+| A rule without `action` | ``missing field `action` `` | Every rule needs an `action` |
+| `action: { type: foo }` | ``unknown variant `foo`, expected one of `route`, `override`, `sniff`, `hijack-dns`, `reject` `` | Unknown action type |
+| `action: { type: route }` | ``missing field `outbound` `` | A `route` action needs `outbound` |
+| `action: { type: reject, method: drop, outbound: direct }` | ``unknown field `outbound`, expected `method` `` | A `reject` action has only `method` |
+| `action: { type: hijack-dns, override: 192.0.2.1:53 }` | ``unknown field `override`, there are no fields`` | A `hijack-dns` action has no fields |
+| `action: { type: route, outbound: proxy }`, `proxy` not declared | under `第 1 条路由规则`: ``出站 `proxy` 不存在`` | Route rule 1: outbound `proxy` does not exist |
+| `action: { type: override, target: example.com }` | under `override`: `缺少端口，应为 host:port` | The port is missing; write `host:port` |
+| `match: { network: udp }` with `action: { type: sniff, protocol: tls }` | `sniff 的 protocol 和规则的 network 对不上：tls、http 只对 tcp，quic 只对 udp` | The sniff protocols do not fit the rule's network: `tls` and `http` are TCP only, `quic` is UDP only |
+| `action: { type: sniff, protocol: tls, timeout: 3s }` | `sniff.timeout 要大于 0、不超过 2s` | `sniff.timeout` must be greater than 0 and at most 2s |
+| `match: { network: icmp }` with an `override` action or `route.override` | `network: icmp 不能和 override 一起写：改写的是 host:port，ICMP 没有端口` | `network: icmp` cannot be combined with `override`; it rewrites `host:port` and ICMP has no port |
+| `match: { network: icmp }` with `action: { type: hijack-dns }` | `network: icmp 不能和 hijack-dns 一起写` | `network: icmp` cannot be combined with `hijack-dns` |

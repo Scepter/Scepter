@@ -36,14 +36,6 @@ outbounds:
   - tag: direct
     type: direct
 
-  - tag: proxy                         # switched manually; defaults to auto
-    type: selector
-    members: [auto, hk, jp, direct]
-
-  - tag: auto                          # picks the node with the lowest latency
-    type: url-test
-    members: [hk, jp]
-
   - tag: hk
     type: trojan
     server: hk.example.com:443
@@ -54,6 +46,15 @@ outbounds:
     type: hysteria2
     server: jp.example.com:443
     password: your-password
+
+groups:
+  - tag: proxy                         # switched manually; defaults to auto
+    type: selector
+    members: [auto, hk, jp, direct]
+
+  - tag: auto                          # picks the node with the lowest latency
+    type: url-test
+    members: [hk, jp]
 
 rule-sets:
   - tag: private
@@ -67,9 +68,9 @@ rule-sets:
 route:
   rules:
     - match: { port: 53 }              # connections to port 53 are answered as DNS queries
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { rule-set: [cn, private] }   # domain entries of both lists are checked first;
-      outbound: direct                     # IP ranges only if no domain entry matches
+      action: { type: route, outbound: direct }   # IP ranges only if no domain entry matches
   final: proxy
 ```
 
@@ -116,12 +117,6 @@ inbounds:
 outbounds:
   - tag: direct
     type: direct
-  - tag: proxy
-    type: selector
-    members: [auto, hk, jp, direct]
-  - tag: auto
-    type: url-test
-    members: [hk, jp]
   - tag: hk
     type: trojan
     server: hk.example.com:443
@@ -131,6 +126,14 @@ outbounds:
     type: hysteria2
     server: jp.example.com:443
     password: your-password
+
+groups:
+  - tag: proxy
+    type: selector
+    members: [auto, hk, jp, direct]
+  - tag: auto
+    type: url-test
+    members: [hk, jp]
 
 rule-sets:
   - tag: private
@@ -144,13 +147,13 @@ rule-sets:
 route:
   rules:
     - match: { port: 53 }              # programs with a hard-coded DNS server also reach the core
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { network: tcp, port: [80, 443] }
-      sniff: { protocol: [tls, http] } # reads the domain from the first packet when the target is an IP
+      action: { type: sniff, protocol: [tls, http] }   # reads the domain from the first packet when the target is an IP
     - match: { network: udp, port: 443 }
-      sniff: { protocol: quic }
+      action: { type: sniff, protocol: quic }
     - match: { rule-set: [cn, private] }
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 

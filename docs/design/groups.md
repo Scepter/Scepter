@@ -1,6 +1,6 @@
 # 分组设计
 
-分组是一种出站：它自己不拨号，只从成员里挑一条路线。成员怎么写（点名、查询）见 [providers.md](providers.md) 第 6 节；这篇讲分组的种类、运行时怎么选、健康检查和对外接口。
+分组写在顶层 `groups` 里：它自己不拨号，只从成员里挑一条路线。分组和节点、端点共用一个名字空间，路由规则、`route.final`、分组成员按 tag 引用时不用区分是哪一种。成员怎么写（点名、查询）见 [providers.md](providers.md) 第 6 节；这篇讲分组的种类、运行时怎么选、健康检查和对外接口。
 
 几个关键取舍汇总在第 11 节。
 
@@ -17,7 +17,7 @@
 ## 2. 种类和配置
 
 ```yaml
-outbounds:
+groups:
   - tag: proxy
     type: selector          # 手动选择
     members: [auto, hk, jp, direct]
@@ -46,12 +46,12 @@ outbounds:
 
 | 规则 | 说明 |
 |---|---|
-| `members` | 第一版只能点名（字符串）。可以点名分组，可以点名写在后面的出站。重复的按第一次出现保留 |
+| `members` | 第一版只能点名（字符串）。可以点名节点、端点、分组，可以点名写在后面的。同一个名字不能写两次：重复几乎总是笔误（本想写另一个），报错比悄悄合并好（providers.md 6.2） |
 | 不能为空 | 现在只有点名，空列表一定是写错了，报错。有了 provider 查询以后，展开为空时按 providers.md 6.2 给警告，被用到时报"没有可用成员"，**不会回退成直连** |
 | 成环 | 所有成员边（包括当前没选中的）合成一张图，在 `build` 里检查，报错时给出整条环：`proxy → auto → proxy` |
-| `default` | 必须是直接成员（去重之后检查） |
+| `default` | 必须是直接成员 |
 | 自动分组不能经过 load-balance | url-test、fallback、load-balance 都按成员"当前的叶节点"评分，而 load-balance 没有固定的叶节点（下一次轮询就换了）。它们经任何路径（包括隔着 selector）点名到 load-balance 时 `build` 报错；`selector → load-balance` 可以 |
-| tag 里不能有 `/` | providers.md 5.2：id 按第一个 `/` 切分 provider 和 tag |
+| tag | 和节点、端点的 tag 都不能重名。不能有 `/`：providers.md 5.2，id 按第一个 `/` 切分 provider 和 tag |
 | DNS 规则的 `outbound` | 只能写节点。写分组在 `build` 里报错："DNS 规则的 outbound 要写实际拨号的节点"。见第 5 节 |
 | 路由规则、`route.final` | 可以写分组 |
 
@@ -309,7 +309,7 @@ Rust：`Instance::control()` 返回一个可以 clone 的 `Control`，在 `Insta
 | `Instance::start_hosted(…, selections)` | `scepter_start(config, selections, …)` | 启动时恢复选中项，`selections` 是 JSON 对象，可以是 NULL。直接改 `scepter_start` 的签名，不留旧的：静态库和 App 在同一个仓库里一起编译，没有别的调用方 |
 | `Config::preview_groups(selections)` | `scepter_config_groups(config, selections, err) -> char*` | 不需要实例：只从配置和保存的选择算出各分组启动时的状态（7.1）。JSON 数组，按配置里的书写顺序：`[{"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],"selected":"auto"}]`，没有健康字段，成员只有 tag 和配置里的 `type`，自动分组的 `selected` 是 `null`。没有分组时是 `[]`。配置反序列化失败或分组检查失败返回 NULL，错误写进 `err`。配置按和 `scepter_start` 一样的平台默认值解析；`selections` 是 JSON 对象（不是文件里的数组，见第 7 节），NULL、格式不对和 `scepter_start` 一样处理（共用同一个函数）。返回值和错误串都用 `scepter_string_free` 释放。不起任务、不需要 tokio 运行时 |
 
-**预览和启动共用一份分组规则。** 分组规划（`config::plan`）只做不依赖 `Node`、`Dns` 的部分：所有出站 tag 的唯一性、`/` 和 NUL 检查、点名展开（前向引用、按第一次出现去重、不能为空、引用不存在）、全图判环、最多 16 层、自动分组不能经过 load-balance、各策略参数的检查、selector 的初始选择（先检查 `default`，写错了就报配置错，保存的选择有效也一样；再按保存的 → `default` → 第一个）。结果是按依赖顺序（内层在前）排的分组（tag、种类、直接成员 tag、初始选中下标、检查过的参数、`ui`），加上书写顺序（`listing`，前者的下标）。
+**预览和启动共用一份分组规则。** 分组规划（`config::plan`）只做不依赖 `Node`、`Dns` 的部分：节点、端点、分组 tag 的唯一性（共用一个名字空间）、`/` 和 NUL 检查、点名展开（前向引用、不能重复、不能为空、引用不存在）、全图判环、最多 16 层、自动分组不能经过 load-balance、各策略参数的检查、selector 的初始选择（先检查 `default`，写错了就报配置错，保存的选择有效也一样；再按保存的 → `default` → 第一个）。结果是按依赖顺序（内层在前）排的分组（tag、种类、直接成员 tag、初始选中下标、检查过的参数、`ui`），加上书写顺序（`listing`，前者的下标）。
 
 - 启动：`build_outbounds` 先规划，再建节点，再把成员 tag 换成 `Outbound`、按依赖顺序建 `Group`；`Tunnel` 另按 `listing` 留一份书写顺序的列表，`Control::groups` 照它输出。几处同时写错时先报分组的错。
 - 预览：按 `listing` 把规划结果投影成上面的 JSON，不建 `Dns`、TLS、`Tunnel`。
@@ -342,7 +342,7 @@ iOS：App 通过 `NETunnelProviderSession.sendProviderMessage` 发命令，扩�
 | 2 | 拆出拨号参数；HTTP 健康检查；调度器（去重、并发、取消）；健康表；`probe` | 只经 socks 可达的测试站能测通；拨号失败、超时、状态码不对分得清；读 `groups` 不发包；测试进行中 stop 能及时结束 |
 | 3 | url-test、fallback；空闲；被动触发 | 用虚拟时间覆盖：冷启动、抖动在容差内不换、全部失败、恢复要连续两次、空闲后再用 |
 | 4 | UDP 通道总数上限；load-balance（轮询） | 读状态不前进；同一个 flow 多次发包只选一次 |
-| 5 | 分组规划；`preview_groups` / `scepter_config_groups`；App 链接静态库；离线显示和预选；选择文件的跨进程锁（7、7.1） | Rust：合法配置下，预览（`scepter_config_groups`）和运行时快照（`Control::groups`）的分组顺序（书写顺序）、种类、成员、初始选中、`ui` 逐项相同（无保存、成员删了、分组删了、嵌套、重复成员、16 层、NFC/NFD 两个不同 tag）；不合法的（`default` 写错加有效保存、没选中的成员成环、17 层、自动分组经过 load-balance）两条路径都拒绝；连续预览两次 load-balance 结果相同。跨进程：用同步点固定"App 提交在先""NE 取快照在先"两种顺序；两个进程改不同分组都保留；点击后配置被替换时放弃；在线切换后断开，预览显示新选择。App 的 link map 里没有 BoringSSL、tokio 运行时、TUN |
+| 5 | 分组规划；`preview_groups` / `scepter_config_groups`；App 链接静态库；离线显示和预选；选择文件的跨进程锁（7、7.1） | Rust：合法配置下，预览（`scepter_config_groups`）和运行时快照（`Control::groups`）的分组顺序（书写顺序）、种类、成员、初始选中、`ui` 逐项相同（无保存、成员删了、分组删了、嵌套、16 层、NFC/NFD 两个不同 tag）；不合法的（重复成员、`default` 写错加有效保存、没选中的成员成环、17 层、自动分组经过 load-balance）两条路径都拒绝；连续预览两次 load-balance 结果相同。跨进程：用同步点固定"App 提交在先""NE 取快照在先"两种顺序；两个进程改不同分组都保留；点击后配置被替换时放弃；在线切换后断开，预览显示新选择。App 的 link map 里没有 BoringSSL、tokio 运行时、TUN |
 
 以后：provider 查询成员、热更新时带过选中项、UDP 探测、按网络（TCP/UDP）分别选、切换时中断已有连接、一致性哈希。
 

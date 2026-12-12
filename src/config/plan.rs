@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 
-use super::{AutoGroupConfig, GroupUi, OutboundConfig};
+use super::{AutoGroupConfig, Config, GroupConfig, GroupUi, NodeConfig, Target};
 use crate::control::Selections;
 use crate::health::{Condition, TestUrl};
 use crate::outbound::GroupKind;
@@ -21,7 +21,7 @@ pub(super) const MAX_GROUP_DEPTH: usize = 16;
 /// 规划好的一个分组。
 pub(crate) struct PlannedGroup<'a> {
     pub tag: &'a str,
-    /// 直接成员的 tag，去重后按书写顺序，不为空。
+    /// 直接成员的 tag，按书写顺序，不为空、不重复。
     pub members: Vec<&'a str>,
     /// 启动时选中的成员（`members` 的下标）。
     pub selected: usize,
@@ -41,43 +41,40 @@ pub(crate) struct Plan<'a> {
     pub listing: Vec<usize>,
 }
 
-/// 检查所有出站的 tag，按 tag 索引。
-fn index(configs: &[OutboundConfig]) -> anyhow::Result<HashMap<&str, &OutboundConfig>> {
+/// 检查所有目标（节点、端点、分组）的 tag，按 tag 索引。
+fn index(config: &Config) -> anyhow::Result<HashMap<&str, Target<'_>>> {
     let mut by_tag = HashMap::new();
-    for c in configs {
+    for c in config.targets() {
         let tag = c.tag();
         // id 按第一个 `/` 切分 provider 和 tag（docs/design/providers.md 5.2）
         if tag.contains('/') {
-            bail!("出站 tag `{tag}` 不能包含 `/`");
+            bail!("tag `{tag}` 不能包含 `/`");
         }
         // YAML 的转义能写出 NUL。经过 C 字符串（FFI 的 scepter_select）时会被截断，可能切到别的成员
         if tag.contains('\0') {
-            bail!("出站 tag `{}` 不能包含 NUL", tag.escape_debug());
+            bail!("tag `{}` 不能包含 NUL", tag.escape_debug());
         }
         if by_tag.insert(tag, c).is_some() {
-            bail!("出站 tag `{tag}` 重复");
+            bail!("tag `{tag}` 重复（节点、端点、分组共用一个名字空间）");
         }
     }
     Ok(by_tag)
 }
 
-/// 检查所有出站的 tag，按依赖顺序（内层在前）规划所有分组，没被路由引用的也在。
+/// 检查所有目标的 tag，按依赖顺序（内层在前）规划所有分组，没被路由引用的也在。
 /// 成员图成环时报错，给出整条环。`selections` 是宿主保存的选择（见 [`Selections`]）。
-pub(crate) fn plan<'a>(
-    configs: &'a [OutboundConfig],
-    selections: &Selections,
-) -> anyhow::Result<Plan<'a>> {
+pub(crate) fn plan<'a>(config: &'a Config, selections: &Selections) -> anyhow::Result<Plan<'a>> {
     let mut planner = Planner {
-        by_tag: index(configs)?,
+        by_tag: index(config)?,
         planned: HashMap::new(),
         groups: Vec::new(),
         path: Vec::new(),
         selections,
         reaches_lb: HashMap::new(),
     };
-    let listing = configs
+    let listing = config
+        .groups
         .iter()
-        .filter(|c| c.members().is_some())
         .map(|c| {
             planner.visit(c.tag())?;
             Ok(planner.planned[c.tag()].index)
@@ -104,7 +101,7 @@ struct Planned {
 
 /// 深度优先规划分组：成员是还没规划的分组时先规划它。
 struct Planner<'a, 's> {
-    by_tag: HashMap<&'a str, &'a OutboundConfig>,
+    by_tag: HashMap<&'a str, Target<'a>>,
     /// 规划好的分组，也用来判断一个分组是否已经规划好。
     planned: HashMap<&'a str, Planned>,
     /// 规划好的分组，内层在前。
@@ -119,8 +116,7 @@ struct Planner<'a, 's> {
 impl<'a> Planner<'a, '_> {
     /// `tag` 一定在 `by_tag` 里。是节点时什么都不做。
     fn visit(&mut self, tag: &'a str) -> anyhow::Result<()> {
-        let config = self.by_tag[tag];
-        let Some(names) = config.members() else {
+        let Target::Group(config) = self.by_tag[tag] else {
             return Ok(());
         };
         if self.planned.contains_key(tag) {
@@ -142,11 +138,10 @@ impl<'a> Planner<'a, '_> {
         let mut members: Vec<&'a str> = Vec::new();
         let mut seen = HashSet::new();
         let mut depth = 1;
-        for name in names {
+        for name in config.members() {
             let name = name.as_str();
-            // 重复的按第一次出现保留（docs/design/providers.md 6.2）
             if !seen.insert(name) {
-                continue;
+                bail!("分组 {tag} 的成员 `{name}` 重复");
             }
             if !self.by_tag.contains_key(name) {
                 bail!("分组 {tag} 的成员 `{name}` 不存在");
@@ -169,9 +164,9 @@ impl<'a> Planner<'a, '_> {
         let lb_member = members
             .iter()
             .find_map(|&m| self.reaches_lb.get(m).map(|&lb| (m, lb)));
-        let is_lb = matches!(config, OutboundConfig::LoadBalance(_));
+        let is_lb = matches!(config, GroupConfig::LoadBalance(_));
         if let Some((member, lb)) = lb_member {
-            if !matches!(config, OutboundConfig::Selector(_)) {
+            if !matches!(config, GroupConfig::Selector(_)) {
                 bail!(
                     "分组 {tag}：自动选择的分组不能经过 load-balance（成员 `{member}` 经过 `{lb}`），它没有固定的节点可以评分"
                 );
@@ -193,17 +188,17 @@ impl<'a> Planner<'a, '_> {
     fn group(
         &self,
         tag: &'a str,
-        config: &'a OutboundConfig,
+        config: &'a GroupConfig,
         members: Vec<&'a str>,
     ) -> anyhow::Result<PlannedGroup<'a>> {
         let (selected, kind, condition, interval, ui) = match config {
-            OutboundConfig::Selector(c) => {
+            GroupConfig::Selector(c) => {
                 let saved = self.selections.get(tag).map(String::as_str);
                 let selected = initial_selection(tag, &members, c.default.as_deref(), saved)?;
                 let interval = super::default_interval();
                 (selected, GroupKind::Selector, None, interval, c.ui.as_ref())
             }
-            OutboundConfig::UrlTest(c) => {
+            GroupConfig::UrlTest(c) => {
                 let tolerance = c.tolerance.unwrap_or(Duration::from_millis(50));
                 let kind = GroupKind::UrlTest {
                     idle: c.idle,
@@ -211,25 +206,20 @@ impl<'a> Planner<'a, '_> {
                 };
                 (0, kind, Some(auto_condition(c)?), c.interval, c.ui.as_ref())
             }
-            OutboundConfig::Fallback(c) => {
+            GroupConfig::Fallback(c) => {
                 if c.tolerance.is_some() {
                     bail!("tolerance 只有 url-test 能写");
                 }
                 let kind = GroupKind::Fallback { idle: c.idle };
                 (0, kind, Some(auto_condition(c)?), c.interval, c.ui.as_ref())
             }
-            OutboundConfig::LoadBalance(c) => {
+            GroupConfig::LoadBalance(c) => {
                 if c.tolerance.is_some() {
                     bail!("tolerance 只有 url-test 能写");
                 }
                 let kind = GroupKind::LoadBalance { idle: c.idle };
                 (0, kind, Some(auto_condition(c)?), c.interval, c.ui.as_ref())
             }
-            OutboundConfig::Direct { .. }
-            | OutboundConfig::Socks(_)
-            | OutboundConfig::Trojan(_)
-            | OutboundConfig::Hysteria2(_)
-            | OutboundConfig::WireGuard(_) => unreachable!("不是分组"),
         };
         Ok(PlannedGroup {
             tag,
@@ -308,7 +298,7 @@ pub struct GroupPreview {
     /// 配置里的 `type`，比如 `selector`。
     #[serde(rename = "type")]
     pub kind: &'static str,
-    /// 直接成员，去重后按书写顺序。
+    /// 直接成员，按书写顺序。
     pub members: Vec<MemberPreview>,
     /// 启动时选中的直接成员，只有 selector 有：按保存的 → `default` → 第一个。自动分组是 `None`：
     /// 还没有测试结果，启动时暂用的第一个成员不算选择（选择不持久化，见 docs/design/groups.md 7.1）。
@@ -328,7 +318,7 @@ pub struct MemberPreview {
 }
 
 impl GroupPreview {
-    /// `kinds`：所有出站的 tag 到 `type`。
+    /// `kinds`：所有目标的 tag 到 `type`。
     pub(super) fn new(g: &PlannedGroup<'_>, kinds: &HashMap<&str, &'static str>) -> Self {
         GroupPreview {
             tag: g.tag.to_string(),
@@ -368,27 +358,25 @@ impl ModeTargets<'_> {
     }
 }
 
-/// 和 [`plan`] 一样先检查所有出站的 tag：单独预览模式时也不会接受启动时通不过的配置。
-pub(crate) fn mode_targets(config: &super::Config) -> anyhow::Result<ModeTargets<'_>> {
+/// 和 [`plan`] 一样先检查所有目标的 tag：单独预览模式时也不会接受启动时通不过的配置。
+pub(crate) fn mode_targets(config: &Config) -> anyhow::Result<ModeTargets<'_>> {
     let route = &config.route;
-    let by_tag = index(&config.outbounds)?;
+    let by_tag = index(config)?;
     let find = |tag: &str| by_tag.get(tag).copied();
     let global = route.global.as_deref().unwrap_or(&route.final_outbound);
     if find(global).is_none() {
-        bail!("route.global：出站 `{global}` 不存在");
+        bail!("route.global：`{global}` 不存在");
     }
-    let is_direct = |c: &OutboundConfig| matches!(c, OutboundConfig::Direct { .. });
     let direct = match &route.direct {
         Some(tag) => match find(tag) {
-            Some(c) if is_direct(c) => Some(tag.as_str()),
+            Some(Target::Node(NodeConfig::Direct(_))) => Some(tag.as_str()),
             Some(_) => bail!("route.direct：`{tag}` 不是 direct 节点"),
-            None => bail!("route.direct：出站 `{tag}` 不存在"),
+            None => bail!("route.direct：`{tag}` 不存在"),
         },
-        None => config
-            .outbounds
-            .iter()
-            .find(|c| is_direct(c))
-            .map(|c| c.tag()),
+        None => config.outbounds.iter().find_map(|c| match c {
+            NodeConfig::Direct(d) => Some(d.tag.as_str()),
+            _ => None,
+        }),
     };
     Ok(ModeTargets { global, direct })
 }

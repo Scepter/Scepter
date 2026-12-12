@@ -24,6 +24,7 @@ outbounds:
     type: trojan
     server: exit.example:80
     password: secret
+    tls: { enabled: false }
     detour: access
     transport: { type: ws, path: /gateway }
 
@@ -31,18 +32,20 @@ outbounds:
     type: trojan
     server: 192.0.2.20:8080
     password: secret
+    tls: { enabled: false }
 ```
 
 | 字段 | 规则 | 理由 |
 |---|---|---|
-| `tls` | **不写就是不套 TLS**，所有协议一样（trojan 也不例外）。写了就必须写 `enabled`。`enabled: false` 时不能再写别的 TLS 字段（证书、ECH、指纹、ALPN……），写了报错 | 内核不替用户决定加不加密；`enabled` 显式写出，避免"写了 server-name 以为开了" |
+| `tls` | socks 不写就是不套 TLS；trojan 必须写。写了就必须写 `enabled`。`enabled: false` 时不能再写别的 TLS 字段（证书、ECH、指纹、ALPN……），写了报错 | 内核不替用户决定加不加密；`enabled` 显式写出，避免"写了 server-name 以为开了"。trojan 见下 |
 | `tls.*` | 其余字段见 [tls.md](tls.md) 第 6 节（所有场景共用） | |
 | `transport` | 不写就是协议直接跑在（TLS 或裸的）流上。现在只有 `ws`。明文 ws 直接做 HTTP Upgrade；有 TLS 时 ALPN 默认 `[http/1.1]`、也只能写它 | 传输层和 TLS 无关 |
 | `transport.host` | 默认：`tls.server-name`（开了 TLS 才有），再默认 server 的主机名 | 和原来一样 |
 | `detour` | 出站的 tag：节点或分组，可以写在后面。不写就从本机直接连服务器（不需要有叫 direct 的出站）。写 direct 节点等于直连，只是走它 | |
 
-**破坏性变化：** 原来 trojan 不写 `tls` 是默认 TLS，现在是明文。旧配置要补 `tls: { enabled: true }`。不做兼容开关：
-加载时不认识的情况都报错，但"不写 tls"本身合法，所以这条变化只能靠文档和提交说明告诉用户。
+**trojan 为什么必须写 `tls`。** trojan 生来就跑在 TLS 上，几乎所有人默认它是加密的；socks 则通常是明文。
+不写 `tls` 时按明文连，读配置的人会以为是加密的；按 TLS 连，又是内核替用户决定、和 socks 的规则不一致。
+所以 trojan 不给默认值：加密写 `tls: { enabled: true, ... }`，明文写 `tls: { enabled: false }`，一眼就能看出来。
 
 hysteria2 和 WireGuard 端点也能写 `detour`：它们的外层是 UDP，经 detour 时换成下一跳的报文通道（第 8 节）。
 

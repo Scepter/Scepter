@@ -6,31 +6,30 @@ import { Callout } from 'nextra/components'
 
 # 出站
 
-出站决定流量离开 Scepter 的方式：直接连接目标，或经过代理服务器。出站写在 `outbounds` 里，由路由规则、`route.final`、分组成员和 `detour` 按 tag 引用。
+出站决定流量离开 Scepter 的方式：直接连接目标，或经过代理服务器。`outbounds` 里的每一项是一个**节点**：自己拨号，直接连接目标或经某种代理协议连接服务器。节点由路由规则、`route.final`、分组成员和 `detour` 按 tag 引用。
 
-## 节点和分组
+`outbounds` 可以不写；不写节点时，流量只能交给[端点](/zh/config/endpoints)。
 
-出站分为两种：
+## 节点、分组和端点
 
-- **节点**：自己拨号，直接连接目标或经某种代理协议连接服务器。
-- **分组**：自己不拨号，从成员中选出一个并交给它。成员可以是节点或其他分组，最终总是落到某个节点。
+能接收流量的目标有三种，各写在自己的顶层列表里：
+
+- **节点**：写在 `outbounds` 里，即本页内容。
+- **分组**：写在 `groups` 里。自己不拨号，从成员中选出一个并交给它。成员可以是节点、端点或其他分组，最终总是落到某个节点或端点。见[分组](/zh/config/groups)。
+- **端点**：写在 `endpoints` 里，例如 WireGuard。见[端点](/zh/config/endpoints)。
+
+三者共用一个 tag 名字空间：凡是接受出站 tag 的位置（路由规则、`route.final`、`route.global`、分组的 `members`、`detour`），三者都可以引用。
 
 路由规则选中分组时，每条新 TCP 连接、每个新 UDP flow（同一来源发往同一目标的一组 UDP 包，见[资源上限](/zh/config/limits#udp-的映射flow-和通道)）选择一次成员，选定后不再更换。
 
-| `type` | 种类 | 说明 | UDP | ping |
-|---|---|---|---|---|
-| `direct` | 节点 | 直接连接目标。见[直连](/zh/config/outbounds/direct) | 支持 | 支持 |
-| `socks` | 节点 | 经上游 SOCKS5 代理。见 [SOCKS5](/zh/config/outbounds/socks) | 支持 | 不支持 |
-| `trojan` | 节点 | Trojan 协议，可叠加 TLS、WebSocket。见 [Trojan](/zh/config/outbounds/trojan) | 支持，可关闭 | 不支持 |
-| `hysteria2` | 节点 | 基于 QUIC 的 Hysteria 2 协议。见 [Hysteria 2](/zh/config/outbounds/hysteria2) | 支持，可关闭 | 不支持 |
-| `selector` | 分组 | 手动选择 | 取决于选中的成员 | 取决于选中的成员 |
-| `url-test` | 分组 | 选择延迟最低的成员 | 取决于选中的成员 | 取决于选中的成员 |
-| `fallback` | 分组 | 按顺序选择第一个可用成员 | 取决于选中的成员 | 取决于选中的成员 |
-| `load-balance` | 分组 | 新连接轮流使用成员 | 取决于选中的成员 | 取决于选中的成员 |
+| `type` | 说明 | UDP | ping |
+|---|---|---|---|
+| `direct` | 直接连接目标。见[直连](/zh/config/outbounds/direct) | 支持 | 支持 |
+| `socks` | 经上游 SOCKS5 代理。见 [SOCKS5](/zh/config/outbounds/socks) | 支持 | 不支持 |
+| `trojan` | Trojan 协议，基于 TLS（或明文），可叠加 WebSocket。见 [Trojan](/zh/config/outbounds/trojan) | 支持，可关闭 | 不支持 |
+| `hysteria2` | 基于 QUIC 的 Hysteria 2 协议。见 [Hysteria 2](/zh/config/outbounds/hysteria2) | 支持，可关闭 | 不支持 |
 
-“ping”指 TUN 入站收到的 ICMP Echo。路由到不支持 ping 的节点时，客户端收到“主机不可达”。WireGuard 端点支持 ping。
-
-分组的字段见[分组](/zh/config/outbounds/groups)。WireGuard 写在顶层 `endpoints` 里，但可以像节点一样被路由规则、分组、`detour` 引用，见[端点](/zh/config/endpoints)。
+“ping”指 TUN 入站收到的 ICMP Echo。路由到不支持 ping 的节点时，客户端收到“主机不可达”。WireGuard 端点支持 ping。经过分组时，是否支持 UDP 和 ping 取决于选中的成员。
 
 ## 代理节点的共同字段
 
@@ -49,7 +48,7 @@ outbounds:
 
 **类型**：字符串　**默认**：无　**必填**：是
 
-出站的名字。所有出站（包括分组）和[端点](/zh/config/endpoints)的 tag 互不重复，不能包含 `/` 和 NUL 字符。
+节点的名字。节点、[分组](/zh/config/groups)、[端点](/zh/config/endpoints)共用一个名字空间，三者的 tag 互不重复。不能包含 `/` 和 NUL 字符。
 
 ### server
 
@@ -73,7 +72,7 @@ outbounds:
 
 **类型**：出站的 tag　**默认**：本机直接连接　**必填**：否
 
-经另一个出站（节点或分组）连接到 `server`，用于链式代理。
+经另一个出站（节点、分组或端点）连接到 `server`，用于链式代理。
 
 - 本节点的 `server` 仍在本机解析，交给下一跳的是 IP。
 - `trojan` 经 `detour` 建立 TCP 连接，UDP 也封装在这条连接里。
@@ -98,12 +97,13 @@ outbounds:
     password: your-password
     tls: { enabled: true }
 
+groups:
   - tag: proxy
     type: selector
     members: [hk, direct]
 ```
 
-路由规则写 `outbound: proxy` 时，流量走 `proxy` 当前选中的成员。
+路由规则写 `action: { type: route, outbound: proxy }` 时，流量走 `proxy` 当前选中的成员。
 
 ### 链式代理
 
@@ -165,8 +165,8 @@ Error: 拨号依赖成环：`hk` -detour-> `jp` -detour-> `hk`
 
 | 写法 | 报错 |
 |---|---|
-| 两个出站都写 `tag: hk` | ``出站 tag `hk` 重复`` |
-| `tag: a/b` | ``出站 tag `a/b` 不能包含 `/` `` |
+| 两个节点都写 `tag: hk`，或节点与分组同名 | ``tag `hk` 重复（节点、端点、分组共用一个名字空间）`` |
+| `tag: a/b` | ``tag `a/b` 不能包含 `/` `` |
 | `detour: x`（`x` 不存在） | ``出站 `x` 不存在`` |
 | `server: 192.0.2.1:0` | ``server `192.0.2.1:0` 的端口不能是 0`` |
 | `server-resolver: fake`（假 IP 服务器） | ``DNS 服务器 `fake` 是 fake-ip，不能用来解析`` |

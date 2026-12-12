@@ -10,7 +10,7 @@ inbounds:
     type: tun                # required
     address: 172.19.0.1/30   # prefix, one or a list; default 172.19.0.1/30
     auto-route: false        # boolean; default false
-    route-exclude: []        # prefix, one or a list; default empty; requires auto-route
+    route-exclude: 192.168.0.0/16   # prefix, one or a list; default none; requires auto-route
     strict-route: false      # boolean; default false; requires auto-route
     system-dns: false        # boolean; default false
     mtu: 9000                # integer 1280–65535; default 9000 on desktop, 4064 in hosted mode
@@ -92,7 +92,7 @@ inbounds:
     system-dns: true
 ```
 
-Both IPv4 and IPv6 enter the interface, and the system DNS is handed to Scepter. The macOS command line does not support `system-dns`: remove that line and hijack DNS queries with a route rule `match: { port: 53 }` and `action: hijack-dns` instead.
+Both IPv4 and IPv6 enter the interface, and the system DNS is handed to Scepter. The macOS command line does not support `system-dns`: remove that line and hijack DNS queries with a route rule `match: { port: 53 }` with `action: { type: hijack-dns }` instead.
 
 ### Keep the LAN out of TUN
 

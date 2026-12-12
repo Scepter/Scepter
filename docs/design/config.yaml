@@ -91,52 +91,53 @@ inbounds:
 # 在此之前就命中的连接不会触发解析。
 # 不带 no-resolve 的规则，匹配结果与“一开始就解析”完全相同，只是省掉了不必要的解析。
 # 带 no-resolve 的规则只看匹配到它时已有的 IP，结果会受前面规则是否触发过解析的影响（见 README 4.5）。
-# 一条规则的结果是 outbound（交给某个出站），或者 action（特殊处理）。
-# 写了 outbound / action 的规则命中就结束；都没写的只修改连接，然后继续匹配。
-# 修改项有 override: host:port（改写目标，端口转发用），后面的规则看到新目标；不能和 action 一起写。
-# 还有 sniff：目标是 IP 时从首包嗅出域名，只给后面的规则用（sniff.md）；不能和 outbound、action、override 一起写。
+# 每条规则是 match + 一个 action，action 的 type 决定能写哪些字段、命中后怎么走：
+#   route：交给某个出站（outbound），命中就结束。可以带 override: host:port，先改写目标再交出
+#   hijack-dns：交给 DNS 模块回答，命中就结束
+#   reject：拒绝（method: default | drop），命中就结束
+#   override：改写目标（target: host:port，端口转发用），然后继续匹配，后面的规则看到新目标
+#   sniff：目标是 IP 时从首包嗅出域名，只给后面的规则用（sniff.md），然后继续匹配
 route:
   rules:
     # direct 入站没有规则接住时会按目标直连回自己，形成环路
     - match: { inbound: lan-dns }
-      action: hijack-dns
+      action: { type: hijack-dns }
 
     # 任何入站里发往别处 53 端口的流量（写死 8.8.8.8 的应用、socks5 UDP 里的 DNS）
     # 都交给 DNS 模块。不想劫持某个入站，就在 match 里加 inbound 条件
     - match: { port: 53 }
-      action: hijack-dns
+      action: { type: hijack-dns }
 
-    # 端口转发：只写 override 的规则改写目标后继续匹配，后面的规则看到的是新目标
+    # 端口转发：override 改写目标后继续匹配，后面的规则看到的是新目标
     - match: { inbound: forward-in }
-      override: example.com:80
+      action: { type: override, target: example.com:80 }
 
     # 嗅探（sniff.md）：目标是 IP 的连接读首包（TLS 的 SNI、HTTP 的 Host、QUIC Initial 里的 SNI），
     # 嗅出的域名给后面的域名规则用，不改目标。timeout 默认 300ms，最长 2s；skip-domain 里的不认。
     # 只嗅客户端先说话的端口：服务器先说话的协议（SMTP 等）会白等 timeout
     - match: { inbound: tun-in, port: [80, 443] }
-      sniff: { protocol: [tls, http, quic], timeout: 300ms, skip-domain: [+.cloudflare-ech.com] }
+      action: { type: sniff, protocol: [tls, http, quic], timeout: 300ms, skip-domain: [+.cloudflare-ech.com] }
 
     # 拒绝（reject.md）：default 尽快告诉客户端，drop 不回应。全局、直连模式下不生效
     - match: { rule-set: geosite:category-ads-all }
-      action: reject
+      action: { type: reject }
 
     - match: { rule-set: geosite:cn }
-      outbound: direct
+      action: { type: route, outbound: direct }
     - match: { rule-set: geosite:geolocation-!cn }
-      outbound: proxy
+      action: { type: route, outbound: proxy }
 
     # 混合规则集（同时包含域名和 IP）：
     # 先比对域名条目，没命中且集合里有 IP 条目时才触发解析
     - match: { rule-set: my-mixed-list }
-      outbound: proxy
+      action: { type: route, outbound: proxy }
 
-    # no-resolve：只用连接上已有的 IP 匹配，不主动触发解析
-    - match: { rule-set: geoip:private }
-      outbound: direct
-      no-resolve: true
+    # no-resolve：只用连接上已有的 IP 匹配，不主动触发解析（是匹配条件，写在 match 里）
+    - match: { rule-set: geoip:private, no-resolve: true }
+      action: { type: route, outbound: direct }
 
     - match: { rule-set: geoip:cn }   # 第一条需要 IP 的规则 → 在这里解析（若前面还没解析过）
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 
 # ============================================================
@@ -172,7 +173,7 @@ outbounds:
     type: trojan
     server: 104.16.0.1:443      # CDN 的 IP
     password: secret
-    tls: { enabled: true, server-name: a.example.com }   # 不写 tls 就是明文；SNI，ws 的 Host 默认也用它
+    tls: { enabled: true, server-name: a.example.com }   # tls 必须写、要写 enabled（明文是 enabled: false）；SNI，ws 的 Host 默认也用它
     transport: { type: ws, path: /ws }
 
   - tag: proxy-d               # 链式代理：经过 proxy-c 连到这台 socks（layers.md）
@@ -181,15 +182,17 @@ outbounds:
     detour: proxy-c             # 可以是节点或分组；不写就是本机直接连
     tls: { enabled: true, server-name: socks.example.com }   # socks 也能套 TLS、ws
 
-  # ---------- 分组：本身也是出站，只是“从几条路线里挑一条” ----------
-  # 种类和参数见 groups.md 第 2 节；这里主要演示 members（详见 providers.md 第 6 节）
-  # members 的每一项：
-  #   字符串 = 点名一个手写条目（可以是分组）
-  #   映射   = 查询，在所有非分组出站中挑选
-  #            from：来源，可写多个；不写 = 所有来源；config = 手写的条目
-  #            name：名字正则    type：协议类型    not：从本项结果中排除
-  #            同一项内字段为“且”，字段内列表为“或”
-  # 从上往下展开，按 id 去重（先出现的保留），顺序即书写顺序
+# ---------- 分组：不拨号，只是“从几条路线里挑一条” ----------
+# 和节点、端点共用一个名字空间：路由、分组成员、detour 按 tag 引用，tag 不能重名
+# 种类和参数见 groups.md 第 2 节；这里主要演示 members（详见 providers.md 第 6 节）
+# members 的每一项：
+#   字符串 = 点名一个手写条目（可以是分组）
+#   映射   = 查询，在所有节点中挑选
+#            from：来源，可写多个；不写 = 所有来源；config = 手写的条目
+#            name：名字正则    type：协议类型    not：从本项结果中排除
+#            同一项内字段为“且”，字段内列表为“或”
+# 从上往下展开，顺序即书写顺序；同一个名字不能点名两次（providers.md 6.2）
+groups:
   - tag: proxy
     type: selector
     members: [auto, proxy-a, direct]
@@ -205,7 +208,7 @@ outbounds:
 # 五、provider：配置片段的来源
 # ============================================================
 # 定期拉取一份与主配置格式相同的片段，合并进 outbounds。
-# 第一版片段里只能有节点（不是分组的出站），有分组或入站时拒绝这次更新（见 providers.md 第 3 节）
+# 第一版片段里只能有节点（outbounds），有 groups 或入站时拒绝这次更新（见 providers.md 第 3 节）
 # 合并后的条目自动带上 provider 标记，id = provider/tag。详见 providers.md
 # provider 的名字不能叫 config（保留给“手写的条目”）
 providers:

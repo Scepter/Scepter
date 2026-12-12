@@ -32,7 +32,7 @@ async fn upstream(dns: SocketAddr, name: SocketAddr) -> (u16, Instance) {
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
-  rules: [{{ match: {{ port: 7 }}, override: '{name}' }}]
+  rules: [{{ match: {{ port: 7 }}, action: {{ type: override, target: '{name}' }} }}]
   final: direct"
     ))
     .await;
@@ -57,12 +57,13 @@ async fn setup(backup_port: u16, extra: &str) -> Setup {
         "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds:
-  - {{ tag: proxy, type: selector, members: [a, b] }}
-  - {{ tag: backup, type: selector, members: [a] }}
   - {{ tag: a, type: socks, server: '127.0.0.1:{port_a}' }}
   - {{ tag: b, type: socks, server: '127.0.0.1:{port_b}' }}
+groups:
+  - {{ tag: proxy, type: selector, members: [a, b] }}
+  - {{ tag: backup, type: selector, members: [a] }}
 route:
-  rules: [{{ match: {{ port: {backup_port} }}, outbound: backup }}]
+  rules: [{{ match: {{ port: {backup_port} }}, action: {{ type: route, outbound: backup }} }}]
   final: proxy
 {extra}"
     ))
@@ -172,9 +173,9 @@ async fn dns_sees_node() {
   final: sc
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds:
-  - {{ tag: proxy, type: selector, members: [da, db] }}
   - {{ tag: da, type: direct }}
   - {{ tag: db, type: direct }}
+groups: [{{ tag: proxy, type: selector, members: [da, db] }}]
 route: {{ final: proxy }}"
     ))
     .await;

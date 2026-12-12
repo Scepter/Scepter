@@ -176,7 +176,7 @@ endpoints:
 route:
   rules:
     - match: { ip-cidr: 10.77.0.0/24 }
-      outbound: office-wg
+      action: { type: route, outbound: office-wg }
   final: direct
 ```
 
@@ -200,9 +200,9 @@ dns:
 route:
   rules:
     - match: { domain: "+.corp.example" }
-      outbound: office-wg
+      action: { type: route, outbound: office-wg }
     - match: { ip-cidr: 10.77.0.0/24 }
-      outbound: office-wg
+      action: { type: route, outbound: office-wg }
   final: direct
 ```
 
@@ -245,8 +245,7 @@ endpoints:
 route:
   rules:
     - match: { inbound: office-wg, port: 8443 }
-      override: 127.0.0.1:8443
-      outbound: direct
+      action: { type: route, outbound: direct, override: 127.0.0.1:8443 }
   final: direct
 ```
 

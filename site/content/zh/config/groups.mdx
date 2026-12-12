@@ -2,15 +2,15 @@ import { Callout } from 'nextra/components'
 
 # 分组
 
-`type` 为 `selector`、`url-test`、`fallback` 或 `load-balance` 的出站。分组自身不建立连接，而是从成员中选出一个，把连接交给它。写在 `outbounds` 里，可以在任何引用出站的位置使用。
+分组自身不建立连接，而是从成员中选出一个，把连接交给它。分组写在顶层的 `groups` 里，`type` 为 `selector`、`url-test`、`fallback` 或 `load-balance`。分组可以用在任何引用出站的位置：路由规则、`route.final`、出站模式、`detour`，以及其他分组的成员。
 
 ## 结构
 
 ```yaml
-outbounds:
+groups:
   - tag: proxy                    # 字符串，必填
     type: selector                # selector、url-test、fallback、load-balance，必填
-    members: [auto, hk, jp]       # 出站 tag 的列表，必填，不能为空
+    members: [auto, hk, jp]       # 出站 tag 的列表，必填，不能为空，不能重复
     default: auto                 # 成员的 tag，默认第一个成员（只有 selector）
     ui:                           # 映射，默认不写
       hidden: false               # 布尔，默认 false
@@ -36,7 +36,7 @@ outbounds:
 
 **类型**：字符串　**默认**：无　**必填**：是
 
-分组的名字。规则同其他出站，见[写法约定](/zh/config/syntax#tag)。
+分组的名字。节点、端点、分组共用一个名字空间，分组不能与节点或端点同名。见[写法约定](/zh/config/syntax#tag)。
 
 ### type
 
@@ -57,7 +57,7 @@ outbounds:
 
 **类型**：出站 tag 的列表　**默认**：无　**必填**：是
 
-分组的成员：节点、端点或其他分组。可以引用写在后面的出站。重复的 tag 只保留第一次出现。不能为空。
+分组的成员：节点（写在 `outbounds` 里）、端点或其他分组。成员可以写在配置中的任何位置，包括写在分组之后。不能为空，同一个 tag 不能出现两次。
 
 成员是分组时，外层分组使用内层分组当前选中的节点。
 
@@ -134,15 +134,6 @@ inbounds:
     listen: 127.0.0.1:1080
 
 outbounds:
-  - tag: proxy
-    type: selector
-    members: [auto, hk, jp, direct]
-    default: auto
-
-  - tag: auto
-    type: url-test
-    members: [hk, jp]
-
   - tag: hk
     type: socks
     server: 203.0.113.10:1080
@@ -151,6 +142,16 @@ outbounds:
     server: 203.0.113.20:1080
   - tag: direct
     type: direct
+
+groups:
+  - tag: proxy
+    type: selector
+    members: [auto, hk, jp, direct]
+    default: auto
+
+  - tag: auto
+    type: url-test
+    members: [hk, jp]
 
 route:
   final: proxy
@@ -165,30 +166,33 @@ route:
 平时使用 `hk`，`hk` 不可用时切到 `jp`，`hk` 恢复后切回：
 
 ```yaml
-- tag: proxy
-  type: fallback
-  members: [hk, jp]
-  interval: 1m
+groups:
+  - tag: proxy
+    type: fallback
+    members: [hk, jp]
+    interval: 1m
 ```
 
 ### 使用 HTTPS 测试地址
 
 ```yaml
-- tag: auto
-  type: url-test
-  members: [hk, jp]
-  url: https://www.example.com/healthz
-  expect: 200
+groups:
+  - tag: auto
+    type: url-test
+    members: [hk, jp]
+    url: https://www.example.com/healthz
+    expect: 200
 ```
 
 ### 在策略页中隐藏
 
 ```yaml
-- tag: lb
-  type: load-balance
-  members: [hk, jp]
-  ui:
-    hidden: true
+groups:
+  - tag: lb
+    type: load-balance
+    members: [hk, jp]
+    ui:
+      hidden: true
 ```
 
 ## 说明
@@ -243,6 +247,9 @@ route:
 | 写法 | 报错 |
 |---|---|
 | `members: []` | `分组 proxy 的 members 不能为空` |
+| `members: [hk, jp, hk]` | ``分组 proxy 的成员 `hk` 重复`` |
+| 分组与节点同名 | ``tag `hk` 重复（节点、端点、分组共用一个名字空间）`` |
+| 分组写在 `outbounds` 里 | ``unknown variant `selector`, expected one of `direct`, `socks`, `trojan`, `hysteria2` `` |
 | 成员不存在 | ``分组 proxy 的成员 `us` 不存在`` |
 | 分组互相引用 | `分组成环：proxy → auto → proxy` |
 | `default` 不是直接成员 | ``default `us` 不是这个分组的成员`` |

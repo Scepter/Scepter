@@ -12,10 +12,10 @@ rule-sets:
     # 来源三选一：
     inline:                        # 映射。直接写在配置里的名单
       domain: [+.cn]               #   字符串，一个或列表
-      domain-keyword: []           #   字符串，一个或列表
-      domain-wildcard: []          #   字符串，一个或列表
-      domain-regex: []             #   字符串，一个或列表
-      ip-cidr: []                  #   网段，一个或列表
+      domain-keyword: cdn          #   字符串，一个或列表
+      domain-wildcard: '*.cn.example'   #   字符串，一个或列表
+      domain-regex: '^cn\d+\.'     #   字符串，一个或列表
+      ip-cidr: 10.0.0.0/8          #   网段，一个或列表
     path: rules/cn.yaml            # 相对路径。资源目录下的名单文件
     url: https://example.com/cn.yaml   # https 地址。远程名单
     interval: 24h                  # 时长，默认 24h，最短 1h。只用于 url
@@ -161,7 +161,7 @@ rule-sets:
 route:
   rules:
     - match: { rule-set: private }
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 
@@ -185,7 +185,7 @@ rule-sets:
 route:
   rules:
     - match: { rule-set: cn }
-      outbound: direct
+      action: { type: route, outbound: direct }
 dns:
   rules:
     - match: { rule-set: cn }

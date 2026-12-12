@@ -88,15 +88,14 @@ fn config(port: u16, rules: &str, fake: bool) -> String {
     let (extra_dns, dns_rules) = if fake {
         (
             ", { tag: fake, type: fake-ip, inet4-range: 198.18.0.0/15 }",
-            "[{ match: { purpose: client, qtype: [A] }, server: fake }]",
+            "\n  rules: [{ match: { purpose: client, qtype: [A] }, server: fake }]",
         )
     } else {
-        ("", "[]")
+        ("", "")
     };
     format!(
         "dns:
-  servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}{extra_dns}]
-  rules: {dns_rules}
+  servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}{extra_dns}]{dns_rules}
   final: d
 inbounds: [{{ tag: in, type: direct, listen: '127.0.0.1:{port}' }}]
 outbounds: [{{ tag: direct, type: direct }}]
@@ -116,7 +115,9 @@ async fn tcp_connection() {
     let port = free_port().await;
     let _instance = start(&config(
         port,
-        &format!("{{ match: {{ inbound: in }}, override: '{target}' }}"),
+        &format!(
+            "{{ match: {{ inbound: in }}, action: {{ type: override, target: '{target}' }} }}"
+        ),
         false,
     ))
     .await;
@@ -162,7 +163,9 @@ async fn udp_mapping_with_channel() {
     let port = free_port().await;
     let instance = start(&config(
         port,
-        &format!("{{ match: {{ inbound: in }}, override: '{target}' }}"),
+        &format!(
+            "{{ match: {{ inbound: in }}, action: {{ type: override, target: '{target}' }} }}"
+        ),
         false,
     ))
     .await;
@@ -204,7 +207,7 @@ async fn dns_mapping_and_fake_ip() {
     let port = free_port().await;
     let _instance = start(&config(
         port,
-        "{ match: { inbound: in }, action: hijack-dns }",
+        "{ match: { inbound: in }, action: { type: hijack-dns } }",
         true,
     ))
     .await;

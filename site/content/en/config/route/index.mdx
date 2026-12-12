@@ -14,7 +14,7 @@ Routing decides what happens to each connection: it is handed to an outbound, an
 route:
   rules:                  # list of rules, default empty
     - match: { ... }      # match conditions, required
-      outbound: proxy     # or action / override / sniff, see "Rule actions"
+      action: { type: route, outbound: proxy }   # see "Rule actions"
   final: proxy            # outbound tag, required
   default-mode: rule      # rule, global or direct, default rule
   global: proxy           # outbound tag, defaults to final
@@ -29,7 +29,7 @@ A connection is compared against `rules` in the order they are written:
 connection: socks-in  tcp  www.example.cn:443
 
  #1  match: { port: 53 }               port is not 53, no match
- #2  match: { domain: [+.cn] }         match → outbound: direct, done
+ #2  match: { domain: [+.cn] }         match → route to direct, done
  #3  …                                 not evaluated
      final                             not used
 ```
@@ -42,22 +42,22 @@ connection: socks-in  tcp  www.example.cn:443
 
 | Kind | Written as | When it matches |
 |---|---|---|
-| Terminal rule | `outbound`, or `action` (`hijack-dns`, `reject`) | The connection is handled as the rule says and matching stops |
-| Modifier rule | only `override` or `sniff` | The connection is modified and matching continues with the next rule |
+| Terminal rule | `action` of type `route`, `hijack-dns` or `reject` | The connection is handled as the rule says and matching stops |
+| Modifier rule | `action` of type `override` or `sniff` | The connection is modified and matching continues with the next rule |
 
-Modifier rules change the connection itself before it is routed: `override` replaces the destination address, and `sniff` reads a domain name from the first packet. Rules after a modifier see the modified connection:
+Modifier rules change the connection itself before it is routed: an `override` action replaces the destination address, and a `sniff` action reads a domain name from the first packet. Rules after a modifier see the modified connection:
 
 ```yaml
 route:
   rules:
     - match: { inbound: forward-in }
-      override: 192.0.2.10:80       # destination becomes 192.0.2.10:80, matching continues
+      action: { type: override, target: 192.0.2.10:80 }   # destination becomes 192.0.2.10:80, matching continues
     - match: { ip-cidr: 192.0.2.0/24 }
-      outbound: direct              # compared against the new destination: match
+      action: { type: route, outbound: direct }           # compared against the new destination: match
   final: proxy
 ```
 
-Fields and restrictions for each action are on [Rule actions](/en/config/route/actions).
+The fields of each action type are on [Rule actions](/en/config/route/actions).
 
 ## When domains are resolved
 
@@ -109,13 +109,13 @@ When a TUN inbound enables `system-dns`, queries sent to the interface's DNS add
 
 **Type**: list of rules · **Default**: empty · **Required**: no
 
-Route rules, evaluated in the order written. Each rule has a `match` and at least one action (`outbound`, `action`, `override`, `sniff`). See [Match conditions](/en/config/route/match) and [Rule actions](/en/config/route/actions).
+Route rules, evaluated in the order written. Each rule has a `match` and an `action`. See [Match conditions](/en/config/route/match) and [Rule actions](/en/config/route/actions).
 
 ### final
 
 **Type**: outbound tag · **Default**: none · **Required**: yes
 
-The outbound used when no rule matches. It can be a node, a group, or a WireGuard endpoint. Referring to an outbound that does not exist is a load error.
+The outbound used when no rule matches. It can be a node, a [group](/en/config/groups), or a WireGuard endpoint. Referring to an outbound that does not exist is a load error.
 
 ### default-mode
 
@@ -143,11 +143,11 @@ The outbound that receives ordinary traffic in direct mode. It must be a direct 
 route:
   rules:
     - match: { port: 53 }
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { rule-set: ads }
-      action: reject
+      action: { type: reject }
     - match: { rule-set: [private, cn] }
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 
@@ -159,7 +159,7 @@ The lists `private`, `cn` and `ads` are declared in [`rule-sets`](/en/config/rul
 route:
   rules:
     - match: { domain: [+.example.com, +.example.net] }
-      outbound: proxy
+      action: { type: route, outbound: proxy }
   final: direct
 ```
 
@@ -169,7 +169,7 @@ route:
 route:
   rules:
     - match: { inbound: socks-in }
-      outbound: proxy
+      action: { type: route, outbound: proxy }
   final: direct
 ```
 
@@ -178,10 +178,10 @@ route:
 | Config | Error | Meaning |
 |---|---|---|
 | `final: proxy`, `proxy` not declared | under ``route.final``: ``出站 `proxy` 不存在`` | Outbound `proxy` does not exist |
-| `global: proxy`, `proxy` not declared | ``route.global：出站 `proxy` 不存在`` | `route.global`: outbound `proxy` does not exist |
-| `direct: proxy`, `proxy` not declared | ``route.direct：出站 `proxy` 不存在`` | `route.direct`: outbound `proxy` does not exist |
+| `global: proxy`, `proxy` not declared | ``route.global：`proxy` 不存在`` | `route.global`: `proxy` does not exist |
+| `direct: proxy`, `proxy` not declared | ``route.direct：`proxy` 不存在`` | `route.direct`: `proxy` does not exist |
 | `direct: proxy`, `proxy` is a group | ``route.direct：`proxy` 不是 direct 节点`` | `route.direct`: `proxy` is not a direct node |
-| Rule 2 has `outbound: proxy`, `proxy` not declared | under `第 2 条路由规则`: ``出站 `proxy` 不存在`` | Route rule 2: outbound `proxy` does not exist |
+| Rule 2 has `action: { type: route, outbound: proxy }`, `proxy` not declared | under `第 2 条路由规则`: ``出站 `proxy` 不存在`` | Route rule 2: outbound `proxy` does not exist |
 
 Errors are printed in layers: the line after `Error` is the location, and the lines under `Caused by` give the reason:
 

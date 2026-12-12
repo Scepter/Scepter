@@ -31,13 +31,14 @@ tls:
 
 ### enabled
 
-**类型**：布尔　**默认**：见下表　**必填**：TCP 上的节点写了 `tls` 时必填
+**类型**：布尔　**默认**：见下表　***必填**：`trojan` 节点必填；`socks` 节点写了 `tls` 时必填
 
 是否启用 TLS。
 
 | 场景 | 不写 `tls` | 写了 `tls` |
 |---|---|---|
-| `socks`、`trojan` 节点 | 不加密 | 必须写 `enabled`；为 `false` 时不能再写其他字段 |
+| `socks` 节点 | 不加密 | 必须写 `enabled`；为 `false` 时不能再写其他字段 |
+| `trojan` 节点 | 不允许：`tls` 必填 | 必须写 `enabled`；为 `false` 时不能再写其他字段 |
 | `hysteria2` 节点 | 使用 TLS | 可以不写；不能为 `false` |
 | DNS `tls://`、`https://` | 使用 TLS | 可以不写；不能为 `false` |
 

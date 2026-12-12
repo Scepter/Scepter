@@ -17,26 +17,27 @@ TLS ClientHello 的 SNI、HTTP/1 的 Host、QUIC Initial 里 ClientHello 的 SNI
 
 ## 2. 写法
 
-和 `override` 一样是**修饰**（不是终点）：只写 `sniff` 的规则嗅完从下一条接着匹配，后面的规则就能用嗅出的域名。
+和 `override` 一样是**修饰**（不是终点）：`action` 的 `type` 是 `sniff` 的规则嗅完从下一条接着匹配，后面的规则就能用嗅出的域名。
 
 ```yaml
 route:
   rules:
     - match: { port: 53 }
-      action: hijack-dns
+      action: { type: hijack-dns }
     # 能在 SYN 上确定的终点写在前面：这些连接不等首包，WireGuard 还能直通
     - match: { ip-cidr: 10.20.0.0/16 }
-      outbound: corp-wg
+      action: { type: route, outbound: corp-wg }
 
     - match: { network: tcp, port: [80, 443, 8080, 8443] }
-      sniff: { protocol: [tls, http] }
+      action: { type: sniff, protocol: [tls, http] }
     - match: { network: udp, port: 443 }
-      sniff:
+      action:
+        type: sniff
         protocol: quic
         skip-domain: [+.cloudflare-ech.com]   # ECH 的外层 SNI 只是公共名，不要
 
     - match: { rule-set: geosite:cn }
-      outbound: direct
+      action: { type: route, outbound: direct }
     ...
 ```
 
@@ -45,8 +46,8 @@ route:
 - `timeout`：最多等多久（从开始读首包起），默认 300ms，最长 2 秒。
 - `skip-domain`：嗅出的名字命中（写法和 `match.domain` 一样）就当没嗅出。用来排除 ECH 的公共名：
   客户端用 ECH 时外层 SNI 是公共名，而 GREASE 让"带 ECH 扩展"不能说明真的用了 ECH，只能按名字排除。
-- 不能和 `outbound`、`action`、`override` 写在同一条：嗅出的域名只影响**后面**的规则；
-  和 `override` 的先后不清楚，要的话拆成两条。
+- 只能写上面三个字段，带不了 `outbound`、`override`：嗅出的域名只影响**后面**的规则，
+  同一条里再交出或改写，嗅出的名字就用不上了；要改写，另写一条 `override`，先后由规则顺序说清楚。
 - `protocol` 和规则的 `network` 一个都对不上（比如 `network: udp` 配 `tls`）时加载配置报错。
 - 只想对某些入站嗅探，在 `match.inbound` 里列出它们（比如只列 TUN，socks5 就保留"连上才回复"，见 4.1）。
 

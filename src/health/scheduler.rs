@@ -374,7 +374,8 @@ mod tests {
     fn running_flag() {
         let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
 inbounds: []
-outbounds: [{ tag: g, type: selector, members: [direct] }, { tag: direct, type: direct }]
+outbounds: [{ tag: direct, type: direct }]
+groups: [{ tag: g, type: selector, members: [direct] }]
 route: { final: g }";
         let tunnel = Arc::new(build(&Config::parse(text).unwrap(), &Default::default()).unwrap());
         assert!(!tunnel.checker().is_running(), "build 不起调度器");

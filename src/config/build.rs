@@ -14,8 +14,8 @@ use tokio::sync::Semaphore;
 
 use super::plan;
 use super::{
-    ActionConfig, Config, InboundConfig, LimitsConfig, MatchConfig, OutboundConfig, RuleConfig,
-    SniffConfig, TunConfig, tun_peer,
+    ActionConfig, Config, DirectConfig, InboundConfig, LimitsConfig, MatchConfig, NodeConfig,
+    RuleConfig, SniffConfig, TunConfig, tun_peer,
 };
 use crate::control::Selections;
 use crate::dial::{self, Budget, Dialer};
@@ -86,11 +86,9 @@ fn build_with(
         }
     }
     // 端点也是入站来源（对端主动新建的 flow 以它的 tag 进来，docs/design/endpoint.md 第 4 节）
-    for c in &config.outbounds {
-        if let crate::config::OutboundConfig::WireGuard(wg) = c
-            && !inbounds.insert(&wg.tag)
-        {
-            bail!("端点 `{}` 和入站重名", wg.tag);
+    for c in &config.endpoints {
+        if !inbounds.insert(c.tag()) {
+            bail!("端点 `{}` 和入站重名", c.tag());
         }
     }
     let check_inbound = |tag: &str| {
@@ -120,7 +118,7 @@ fn build_with(
     let buffer = UdpBuffer::new(&config.limits);
     let budget = buffer.budget();
     let (outbounds, groups) = build_outbounds(
-        &config.outbounds,
+        config,
         &dns,
         dialer,
         &config.limits,
@@ -162,16 +160,16 @@ fn build_with(
     for tag in dns.inbound_tags() {
         check_inbound(tag)?;
     }
-    // 节点的 detour 引用的出站要存在（可以写在后面，可以是分组）
-    for c in &config.outbounds {
-        if let Some(Outbound::Node(node)) = outbounds.get(c.tag())
-            && let Some(tag) = node.detour()
+    // 节点的 detour 引用的目标要存在（可以写在后面，可以是分组）
+    let order: Vec<&str> = config.targets().map(|c| c.tag()).collect();
+    for &tag in &order {
+        if let Some(Outbound::Node(node)) = outbounds.get(tag)
+            && let Some(detour) = node.detour()
         {
-            outbound(tag).with_context(|| format!("出站 {} 的 detour", c.tag()))?;
+            outbound(detour).with_context(|| format!("{tag} 的 detour"))?;
         }
     }
     // DNS 服务器和节点的 detour 指向出站：出站建好以后再绑上，并检查 DNS 和出站之间的拨号依赖有没有环
-    let order: Vec<&str> = config.outbounds.iter().map(|c| c.tag()).collect();
     check_dial_cycles(&dns, &outbounds, &order)?;
     let mut detours = dns.bind(&outbounds)?;
     // 节点只弱引用 detour，被引用的出站由实例强持有（只被 detour 引用的节点也要活着）
@@ -223,10 +221,10 @@ fn build_with(
     let direct = match targets.direct {
         Some(tag) => outbound(tag)?,
         None => {
-            let implicit = OutboundConfig::Direct {
+            let implicit = NodeConfig::Direct(DirectConfig {
                 tag: plan::IMPLICIT_DIRECT.to_string(),
                 resolve: Default::default(),
-            };
+            });
             Outbound::Node(Arc::new(Node::new(
                 &implicit,
                 &dns,
@@ -482,7 +480,7 @@ type Outbounds = (HashMap<String, Outbound>, Groups);
 /// 建出所有出站。分组的成员、顺序、初始选择和参数都来自 [`plan`]（和 App 的离线预览共用），
 /// 这里只把成员 tag 换成对象。
 fn build_outbounds(
-    configs: &[OutboundConfig],
+    config: &Config,
     dns: &Arc<Dns>,
     dialer: &Dialer,
     limits: &crate::config::LimitsConfig,
@@ -490,11 +488,15 @@ fn build_outbounds(
     selections: &Selections,
     checker: &Arc<Checker>,
 ) -> anyhow::Result<Outbounds> {
-    let plan = plan::plan(configs, selections)?;
+    let plan = plan::plan(config, selections)?;
 
     let mut built = HashMap::new();
-    for c in configs.iter().filter(|c| c.members().is_none()) {
+    for c in &config.outbounds {
         let node = Node::new(c, dns, dialer, limits, budget)?;
+        built.insert(c.tag().to_string(), Outbound::Node(Arc::new(node)));
+    }
+    for c in &config.endpoints {
+        let node = Node::endpoint(c, dns, dialer, budget)?;
         built.insert(c.tag().to_string(), Outbound::Node(Arc::new(node)));
     }
     // selector 手动测试用的默认测试条件，所有 selector 共用一份
@@ -716,37 +718,21 @@ fn build_rule(
     let sets = rule_sets
         .get(&c.matcher.rule_set)
         .context("match.rule-set")?;
-    let override_dst = match &c.override_dst {
-        Some(dst) => Some(Address::parse(dst).context("override")?),
-        None => None,
+    let target = |dst: &str| Address::parse(dst).context("override");
+    let (override_dst, action, sniff) = match &c.action {
+        ActionConfig::Route {
+            outbound: tag,
+            override_dst,
+        } => (
+            override_dst.as_deref().map(target).transpose()?,
+            Some(Action::Forward(outbound(tag)?)),
+            None,
+        ),
+        ActionConfig::Override { target: dst } => (Some(target(dst)?), None, None),
+        ActionConfig::Sniff(s) => (None, None, Some(sniff_rule(s, &c.matcher.network)?)),
+        ActionConfig::HijackDns {} => (None, Some(Action::HijackDns), None),
+        ActionConfig::Reject { method } => (None, Some(Action::Reject(*method)), None),
     };
-    if c.reject.is_some() && !matches!(c.action, Some(ActionConfig::Reject)) {
-        bail!("reject 只能和 action: reject 一起写");
-    }
-    if c.sniff.is_some() && (c.outbound.is_some() || c.action.is_some()) {
-        bail!("sniff 不能和 outbound、action 一起写：嗅出的域名只给后面的规则用");
-    }
-    let action = match (&c.outbound, c.action) {
-        (Some(tag), None) => Some(Action::Forward(outbound(tag)?)),
-        // 改写对劫持、拒绝没有意义；想先改写再劫持，拆成两条
-        (None, Some(_)) if override_dst.is_some() => bail!("override 不能和 action 一起写"),
-        (None, Some(ActionConfig::HijackDns)) => Some(Action::HijackDns),
-        (None, Some(ActionConfig::Reject)) => Some(Action::Reject(c.reject.unwrap_or_default())),
-        (Some(_), Some(_)) => bail!("outbound 和 action 只能写一个"),
-        (None, None) if override_dst.is_none() && c.sniff.is_none() => {
-            bail!("规则什么都没做：要写 outbound、action、override 或 sniff")
-        }
-        // 只修改连接，继续往下匹配
-        (None, None) => None,
-    };
-    if c.sniff.is_some() && override_dst.is_some() {
-        bail!("sniff 不能和 override 一起写：先后不清楚，要的话拆成两条");
-    }
-    let sniff = c
-        .sniff
-        .as_ref()
-        .map(|s| sniff_rule(s, &c.matcher.network))
-        .transpose()?;
     // 只写了 icmp 的规则配上这些就永远不会命中（ICMP 跳过它们，docs/design/icmp.md 第 2 节），多半是写错了
     let network = &c.matcher.network;
     if !network.is_empty() && network.iter().all(|&n| n == Network::Icmp) {
@@ -757,7 +743,7 @@ fn build_rule(
             bail!("network: icmp 不能和 override 一起写：改写的是 host:port，ICMP 没有端口");
         }
         if matches!(action, Some(Action::HijackDns)) {
-            bail!("network: icmp 不能和 action: hijack-dns 一起写");
+            bail!("network: icmp 不能和 hijack-dns 一起写");
         }
     }
     let label = crate::route::label(number, &c.matcher);
@@ -889,62 +875,108 @@ route: {route}"
         assert!(build_yaml("{ final: direct }").is_ok());
         assert!(build_yaml("{ final: proxy }").is_err());
         assert!(
-            build_yaml("{ rules: [{ match: { port: 53 }, action: hijack-dns }], final: direct }")
+            build_yaml(
+                "{ rules: [{ match: { port: 53 }, action: { type: hijack-dns } }], final: direct }"
+            )
+            .is_ok()
+        );
+        // 没有动作的规则
+        assert!(build_yaml("{ rules: [{ match: { port: 53 } }], final: direct }").is_err());
+        // override 可以单独一种动作（改写后继续匹配），也可以写在 route 里（改写后交出）
+        let rule = |r: &str| build_yaml(&format!("{{ rules: [{r}], final: direct }}"));
+        assert!(
+            rule("{ match: { port: 80 }, action: { type: override, target: '10.0.0.5:80' } }")
                 .is_ok()
         );
-        // 什么都不做的规则；outbound 和 action 只能写一个
-        assert!(build_yaml("{ rules: [{ match: { port: 53 } }], final: direct }").is_err());
         assert!(
-            build_yaml(
-                "{ rules: [{ match: { port: 53 }, outbound: direct, action: hijack-dns }], final: direct }"
-            )
-            .is_err()
+            rule("{ match: { port: 80 }, action: { type: route, outbound: direct, override: '10.0.0.5:80' } }")
+                .is_ok()
         );
-        // override 可以单独写（改写后继续匹配），也可以跟 outbound 写在一起，但不能跟 action
+        // 每种动作只能写自己的字段
         assert!(
-            build_yaml(
-                "{ rules: [{ match: { port: 80 }, override: '10.0.0.5:80' }], final: direct }"
-            )
-            .is_ok()
+            rule("{ match: { port: 53 }, action: { type: hijack-dns, override: '10.0.0.5:53' } }")
+                .is_err()
         );
         assert!(
-            build_yaml(
-                "{ rules: [{ match: { port: 80 }, outbound: direct, override: '10.0.0.5:80' }], final: direct }"
-            )
-            .is_ok()
+            rule("{ match: { port: 80 }, action: { type: override, target: '10.0.0.5:80', outbound: direct } }")
+                .is_err()
         );
+        assert!(rule("{ match: { port: 80 }, action: { type: route } }").is_err());
+        assert!(rule("{ match: { port: 80 }, action: { type: route, outbound: x } }").is_err());
+        // 改写的目标要是 host:port
         assert!(
-            build_yaml(
-                "{ rules: [{ match: { port: 53 }, action: hijack-dns, override: '10.0.0.5:53' }], final: direct }"
-            )
-            .is_err()
+            rule("{ match: { port: 80 }, action: { type: route, outbound: direct, override: x } }")
+                .is_err()
         );
-        assert!(
-            build_yaml(
-                "{ rules: [{ match: { port: 80 }, outbound: direct, override: x }], final: direct }"
-            )
-            .is_err()
-        );
+        assert!(rule("{ match: { port: 80 }, action: { type: override, target: x } }").is_err());
         // 引用不存在的入站
         assert!(
-            build_yaml("{ rules: [{ match: { inbound: x }, outbound: direct }], final: direct }")
-                .is_err()
+            rule("{ match: { inbound: x }, action: { type: route, outbound: direct } }").is_err()
         );
     }
 
-    /// reject：方法只能和 action: reject 一起写；和 outbound、override 不能写在同一条。
+    /// 规则的动作：override 只改写目标、继续匹配；route 带 override 时改写和交出是一步，条件只按原目标判断一次，
+    /// 后面的规则看不到改写后的目标。
+    #[tokio::test]
+    async fn rule_actions() {
+        let tunnel = build_yaml(
+            "{ rules: [
+                { match: { port: 80 }, action: { type: override, target: 'b.test:81' } },
+                { match: { port: 81 }, action: { type: route, outbound: direct, override: 'c.test:82' } },
+                { match: { port: 82 }, action: { type: reject } }],
+              final: direct }",
+        )
+        .unwrap();
+        let route = async |dst: &str| {
+            let addr = "127.0.0.1:1".parse().unwrap();
+            let mut meta = crate::session::Metadata::new(
+                "in".into(),
+                Network::Tcp,
+                addr,
+                Address::parse(dst).unwrap(),
+            );
+            let (action, rule) = tunnel.router().route(&mut meta, tunnel.dns()).await;
+            (action.to_string(), rule.to_string(), meta.dst.to_string())
+        };
+        let found = |a: &str, r: &str, d: &str| (a.to_string(), r.to_string(), d.to_string());
+        assert_eq!(
+            route("a.test:80").await,
+            found("direct", "#2 port=81", "c.test:82"),
+            "改写后继续匹配到第 2 条，第 2 条改写后直接交出"
+        );
+        assert_eq!(
+            route("c.test:82").await,
+            found("reject", "#3 port=82", "c.test:82")
+        );
+    }
+
+    /// reject：方法只能写在 reject 动作里，没写是 default。
     #[test]
     fn reject_rules() {
         let rule = |r: &str| build_yaml(&format!("{{ rules: [{r}], final: direct }}"));
-        assert!(rule("{ match: { port: 80 }, action: reject }").is_ok());
-        assert!(rule("{ match: { port: 80 }, action: reject, reject: default }").is_ok());
-        assert!(rule("{ match: { port: 80 }, action: reject, reject: drop }").is_ok());
-        assert!(rule("{ match: { port: 80 }, action: reject, reject: reply }").is_err());
-        assert!(rule("{ match: { port: 80 }, reject: drop }").is_err());
-        assert!(rule("{ match: { port: 80 }, outbound: direct, reject: drop }").is_err());
-        assert!(rule("{ match: { port: 53 }, action: hijack-dns, reject: drop }").is_err());
-        assert!(rule("{ match: { port: 80 }, outbound: direct, action: reject }").is_err());
-        assert!(rule("{ match: { port: 80 }, action: reject, override: '10.0.0.5:80' }").is_err());
+        assert!(rule("{ match: { port: 80 }, action: { type: reject } }").is_ok());
+        assert!(rule("{ match: { port: 80 }, action: { type: reject, method: default } }").is_ok());
+        assert!(rule("{ match: { port: 80 }, action: { type: reject, method: drop } }").is_ok());
+        assert!(rule("{ match: { port: 80 }, action: { type: reject, method: reply } }").is_err());
+        assert!(
+            rule(
+                "{ match: { port: 80 }, action: { type: reject, method: drop, outbound: direct } }"
+            )
+            .is_err()
+        );
+        assert!(
+            rule("{ match: { port: 80 }, action: { type: reject, override: '10.0.0.5:80' } }")
+                .is_err()
+        );
+        assert!(
+            rule(
+                "{ match: { port: 80 }, action: { type: route, outbound: direct, method: drop } }"
+            )
+            .is_err()
+        );
+        assert!(
+            rule("{ match: { port: 53 }, action: { type: hijack-dns, method: drop } }").is_err()
+        );
         // final 只能是出站
         assert!(build_yaml("{ final: reject }").is_err());
     }
@@ -953,88 +985,98 @@ route: {route}"
     #[test]
     fn network_rules() {
         let rule = |r: &str| build_yaml(&format!("{{ rules: [{r}], final: direct }}"));
-        assert!(rule("{ match: { network: icmp }, action: reject }").is_ok());
-        assert!(rule("{ match: { network: [tcp, udp, icmp] }, outbound: direct }").is_ok());
-        assert!(rule("{ match: { network: quic }, outbound: direct }").is_err());
-        assert!(rule("{ match: { network: icmp, port: 80 }, outbound: direct }").is_err());
-        assert!(rule("{ match: { network: icmp }, action: hijack-dns }").is_err());
+        let error = |r: &str| format!("{:#}", rule(r).err().expect("应该报错"));
+        assert!(rule("{ match: { network: icmp }, action: { type: reject } }").is_ok());
         assert!(
-            rule("{ match: { network: icmp }, outbound: direct, override: '10.0.0.5:80' }")
+            rule("{ match: { network: [tcp, udp, icmp] }, action: { type: route, outbound: direct } }")
+                .is_ok()
+        );
+        assert!(
+            rule("{ match: { network: quic }, action: { type: route, outbound: direct } }")
                 .is_err()
         );
-        assert!(rule("{ match: { network: [udp, icmp], port: 53 }, action: hijack-dns }").is_ok());
+        assert!(
+            error(
+                "{ match: { network: icmp, port: 80 }, action: { type: route, outbound: direct } }"
+            )
+            .contains("port")
+        );
+        assert!(
+            error("{ match: { network: icmp }, action: { type: hijack-dns } }")
+                .contains("hijack-dns")
+        );
+        assert!(
+            error("{ match: { network: icmp }, action: { type: route, outbound: direct, override: '10.0.0.5:80' } }")
+                .contains("override")
+        );
+        assert!(
+            error(
+                "{ match: { network: icmp }, action: { type: override, target: '10.0.0.5:80' } }"
+            )
+            .contains("override")
+        );
+        assert!(
+            rule("{ match: { network: [udp, icmp], port: 53 }, action: { type: hijack-dns } }")
+                .is_ok()
+        );
     }
 
     /// 域名字段写错时，报出是第几条路由规则、哪个字段的第几项。
     #[test]
     fn domain_rules() {
-        let rule = |r: &str| {
+        let rule = |m: &str| {
             build_yaml(&format!(
-                "{{ rules: [{{ match: {{ port: 1 }}, outbound: direct }}, {r}], final: direct }}"
+                "{{ rules: [{{ match: {{ port: 1 }}, action: {{ type: route, outbound: direct }} }}, \
+                 {{ match: {m}, action: {{ type: route, outbound: direct }} }}], final: direct }}"
             ))
         };
-        assert!(
-            rule("{ match: { domain-keyword: a, domain-wildcard: '*.b', domain-regex: '^c$' }, outbound: direct }")
-                .is_ok()
-        );
-        let error = |r: &str| format!("{:#}", rule(r).err().expect("应该报错"));
-        let e = error("{ match: { domain-regex: ['^a$', '('] }, outbound: direct }");
+        assert!(rule("{ domain-keyword: a, domain-wildcard: '*.b', domain-regex: '^c$' }").is_ok());
+        let error = |m: &str| format!("{:#}", rule(m).err().expect("应该报错"));
+        let e = error("{ domain-regex: ['^a$', '('] }");
         assert!(
             e.contains("第 2 条路由规则") && e.contains("match.domain-regex 第 2 项"),
             "{e}"
         );
-        let e = error("{ match: { domain: '*.a.com' }, outbound: direct }");
+        let e = error("{ domain: '*.a.com' }");
         assert!(e.contains("domain-wildcard"), "{e}");
-        assert!(rule("{ match: { domain-keyword: '' }, outbound: direct }").is_err());
-        assert!(
-            rule("{ match: { domain-glob: a }, outbound: direct }").is_err(),
-            "不认识的字段"
-        );
+        assert!(rule("{ domain-keyword: '' }").is_err());
+        assert!(rule("{ domain-glob: a }").is_err(), "不认识的字段");
     }
 
-    /// 嗅探规则（docs/design/sniff.md 第 2 节）：只能单独写；协议要和 network 对得上；时限有上下限。
+    /// 嗅探规则（docs/design/sniff.md 第 2 节）：动作里只能写嗅探的字段；协议要和 network 对得上；时限有上下限。
     #[test]
     fn sniff_rules() {
-        let rule = |r: &str| build_yaml(&format!("{{ rules: [{r}], final: direct }}"));
-        let error = |r: &str| format!("{:#}", rule(r).err().expect("应该报错"));
-        assert!(rule("{ match: {}, sniff: { protocol: [tls, http, quic] } }").is_ok());
+        let rule = |m: &str, sniff: &str| {
+            build_yaml(&format!(
+                "{{ rules: [{{ match: {m}, action: {{ type: sniff{sniff} }} }}], final: direct }}"
+            ))
+        };
+        let error = |m: &str, sniff: &str| format!("{:#}", rule(m, sniff).err().expect("应该报错"));
+        assert!(rule("{}", ", protocol: [tls, http, quic]").is_ok());
         assert!(
-            rule("{ match: { network: tcp }, sniff: { protocol: tls, timeout: 1s, skip-domain: +.a.test } }")
-                .is_ok()
+            rule(
+                "{ network: tcp }",
+                ", protocol: tls, timeout: 1s, skip-domain: +.a.test"
+            )
+            .is_ok()
         );
-        assert!(
-            error("{ match: {}, sniff: { protocol: tls }, outbound: direct }")
-                .contains("sniff 不能和 outbound")
-        );
-        assert!(
-            error("{ match: {}, sniff: { protocol: tls }, action: reject }")
-                .contains("sniff 不能和 outbound")
-        );
-        assert!(
-            error("{ match: {}, sniff: { protocol: tls }, override: 'a.test:1' }")
-                .contains("override")
-        );
-        assert!(
-            error("{ match: { network: udp }, sniff: { protocol: [tls, http] } }")
-                .contains("对不上")
-        );
-        assert!(error("{ match: {}, sniff: { protocol: tls, timeout: 3s } }").contains("timeout"));
-        assert!(
-            error("{ match: {}, sniff: { protocol: tls, skip-domain: '*.a' } }")
-                .contains("skip-domain")
-        );
-        assert!(
-            rule("{ match: {}, sniff: { protocol: [] } }").is_err(),
-            "协议不能是空的"
-        );
-        assert!(
-            rule("{ match: {}, sniff: { protocol: ssh } }").is_err(),
-            "不认识的协议"
-        );
-        assert!(rule("{ match: {}, sniff: {} }").is_err(), "协议必填");
+        assert!(error("{}", ", protocol: tls, outbound: direct").contains("unknown field"));
+        assert!(error("{}", ", protocol: tls, method: drop").contains("unknown field"));
+        assert!(error("{}", ", protocol: tls, target: 'a.test:1'").contains("unknown field"));
+        assert!(error("{ network: udp }", ", protocol: [tls, http]").contains("对不上"));
+        assert!(error("{}", ", protocol: tls, timeout: 3s").contains("timeout"));
+        assert!(error("{}", ", protocol: tls, skip-domain: '*.a'").contains("skip-domain"));
+        assert!(rule("{}", ", protocol: []").is_err(), "协议不能是空的");
+        assert!(rule("{}", ", protocol: ssh").is_err(), "不认识的协议");
+        assert!(rule("{}", "").is_err(), "协议必填");
     }
 
-    fn build_groups(outbounds: &str, selections: &[(&str, &str)]) -> anyhow::Result<Tunnel> {
+    /// `outbounds`、`groups` 是 YAML 列表。
+    fn build_groups(
+        outbounds: &str,
+        groups: &str,
+        selections: &[(&str, &str)],
+    ) -> anyhow::Result<Tunnel> {
         let text = format!(
             "dns:
   servers: [{{ tag: d, address: 'udp://1.1.1.1' }}]
@@ -1042,6 +1084,7 @@ route: {route}"
   final: d
 inbounds: [{{ tag: t, type: tun }}]
 outbounds: {outbounds}
+groups: {groups}
 route: {{ final: direct }}"
         );
         let selections = selections
@@ -1095,15 +1138,16 @@ route: {{ final: direct }}"
     /// 读两次不推进 load-balance；规范等价、字节不同的两个 tag 是两个分组。和启动的一致由 `build_groups` 检查。
     #[test]
     fn preview_groups() {
-        let outbounds = "[{ tag: proxy, type: selector, members: [auto, lb, a], default: a },
-                          { tag: auto, type: url-test, members: [b, a] },
-                          { tag: fb, type: fallback, members: [b, a] },
-                          { tag: lb, type: load-balance, members: [b, a] },
-                          { tag: \"\\u00e9\", type: selector, members: [a, b] },
-                          { tag: \"e\\u0301\", type: selector, members: [a, b] },
-                          { tag: a, type: direct }, { tag: b, type: direct }, { tag: direct, type: direct }]";
+        let outbounds =
+            "[{ tag: a, type: direct }, { tag: b, type: direct }, { tag: direct, type: direct }]";
+        let groups = "[{ tag: proxy, type: selector, members: [auto, lb, a], default: a },
+                       { tag: auto, type: url-test, members: [b, a] },
+                       { tag: fb, type: fallback, members: [b, a] },
+                       { tag: lb, type: load-balance, members: [b, a] },
+                       { tag: \"\\u00e9\", type: selector, members: [a, b] },
+                       { tag: \"e\\u0301\", type: selector, members: [a, b] }]";
         let saved = [("proxy", "auto"), ("\u{e9}", "b")];
-        let tunnel = build_groups(outbounds, &saved).unwrap();
+        let tunnel = build_groups(outbounds, groups, &saved).unwrap();
         let preview = snapshot(&tunnel);
         let selected: Vec<_> = preview
             .iter()
@@ -1128,6 +1172,7 @@ route: {{ final: direct }}"
             "dns: {{ servers: [{{ tag: d, address: 'udp://1.1.1.1' }}], final: d }}
 inbounds: []
 outbounds: {outbounds}
+groups: {groups}
 route: {{ final: direct }}"
         ))
         .unwrap();
@@ -1159,10 +1204,10 @@ route: { final: nowhere }",
     #[test]
     fn group_ui() {
         let tunnel = build_groups(
+            "[{ tag: a, type: direct }, { tag: b, type: direct }, { tag: direct, type: direct }]",
             "[{ tag: proxy, type: selector, members: [lb, a], default: lb, ui: {} },
               { tag: lb, type: load-balance, members: [a, b], ui: { hidden: true } },
-              { tag: fb, type: fallback, members: [a] },
-              { tag: a, type: direct }, { tag: b, type: direct }, { tag: direct, type: direct }]",
+              { tag: fb, type: fallback, members: [a] }]",
             &[],
         )
         .unwrap();
@@ -1184,39 +1229,43 @@ route: { final: nowhere }",
         );
         assert_eq!(tunnel.listing()[0].info().selected, "lb");
 
-        for bad in [
+        // 节点不能写 ui
+        let e = error(build_groups(
+            "[{ tag: direct, type: direct, ui: { hidden: true } }]",
+            "[]",
+            &[],
+        ));
+        assert!(e.contains("unknown field `ui`"), "{e}");
+        let direct = "[{ tag: direct, type: direct }]";
+        for (group, want) in [
             (
-                "[{ tag: direct, type: direct, ui: { hidden: true } }]",
-                "unknown field `ui`",
-            ),
-            (
-                "[{ tag: p, type: selector, members: [direct], ui: { hiden: true } }, { tag: direct, type: direct }]",
+                "{ tag: p, type: selector, members: [direct], ui: { hiden: true } }",
                 "unknown field `hiden`",
             ),
             (
-                "[{ tag: p, type: url-test, members: [direct], ui: { icon: x } }, { tag: direct, type: direct }]",
+                "{ tag: p, type: url-test, members: [direct], ui: { icon: x } }",
                 "unknown field `icon`",
             ),
             // 按字段顺序写的序列、数字键都不能当成 hidden: true
             (
-                "[{ tag: p, type: selector, members: [direct], ui: [true] }, { tag: direct, type: direct }]",
+                "{ tag: p, type: selector, members: [direct], ui: [true] }",
                 "要写成映射",
             ),
             (
-                "[{ tag: p, type: selector, members: [direct], ui: null }, { tag: direct, type: direct }]",
+                "{ tag: p, type: selector, members: [direct], ui: null }",
                 "不能写成 null",
             ),
             (
-                "[{ tag: p, type: selector, members: [direct], ui: { 0: true } }, { tag: direct, type: direct }]",
+                "{ tag: p, type: selector, members: [direct], ui: { 0: true } }",
                 "invalid type",
             ),
             (
-                "[{ tag: p, type: selector, members: [direct], ui: { hidden: false, hidden: true } }, { tag: direct, type: direct }]",
+                "{ tag: p, type: selector, members: [direct], ui: { hidden: false, hidden: true } }",
                 "duplicate",
             ),
         ] {
-            let e = format!("{:#}", build_groups(bad.0, &[]).err().expect(bad.0));
-            assert!(e.contains(bad.1), "{e}");
+            let e = error(build_groups(direct, &format!("[{group}]"), &[]));
+            assert!(e.contains(want), "{group}: {e}");
         }
     }
 
@@ -1237,10 +1286,16 @@ route: { final: nowhere }",
 
     /// `servers`、`outbounds` 是 YAML 列表的内容。
     fn build_detour(servers: &str, outbounds: &str) -> anyhow::Result<Tunnel> {
+        build_detour_groups(servers, outbounds, "")
+    }
+
+    /// 同 [`build_detour`]，`groups` 也是 YAML 列表的内容。
+    fn build_detour_groups(servers: &str, outbounds: &str, groups: &str) -> anyhow::Result<Tunnel> {
         let text = format!(
             "dns: {{ servers: [{servers}], final: l }}
 inbounds: []
 outbounds: [{outbounds}]
+groups: [{groups}]
 route: {{ final: direct }}"
         );
         build(&Config::parse(&text)?, &Dialer::default())
@@ -1262,9 +1317,9 @@ route: {{ final: direct }}"
 inbounds: []
 outbounds:
   - {{ tag: direct, type: direct }}
-  - {{ tag: proxy, type: selector, members: [ip, hk] }}
   - {{ tag: ip, type: socks, server: '1.2.3.4:1080' }}
   - {{ tag: hk, type: socks, server: 'hk.example:1080' }}
+groups: [{{ tag: proxy, type: selector, members: [ip, hk] }}]
 route: {{ final: direct }}"
             );
             build(&Config::parse(&text)?, &Dialer::default())
@@ -1346,12 +1401,12 @@ route: {{ final: direct }}"
             "{e}"
         );
         // 经过分组里没选中的成员
-        let e = error(build_detour(
+        let e = error(build_detour_groups(
             &format!("{LOCAL}, {{ tag: r, address: 'udp://8.8.8.8', detour: g }}"),
             &format!(
-                "{direct}, {{ tag: g, type: selector, members: [direct, a] }}, \
-                 {{ tag: a, type: socks, server: 'x.test:1080', server-resolver: r }}"
+                "{direct}, {{ tag: a, type: socks, server: 'x.test:1080', server-resolver: r }}"
             ),
+            "{ tag: g, type: selector, members: [direct, a] }",
         ));
         assert!(
             e.contains("DNS `r` -detour-> `g` -成员-> `a` -server-resolver-> DNS `r`"),
@@ -1398,7 +1453,10 @@ route: {{ final: direct }}"
             LOCAL,
             &format!("{direct}, {}", socks("a", "nope")),
         ));
-        assert!(e.contains("出站 a 的 detour") && e.contains("nope"), "{e}");
+        assert!(
+            e.contains("a 的 detour") && e.contains("`nope` 不存在"),
+            "{e}"
+        );
         // 写成 null、空着：不能悄悄变成直连
         for detour in ["null", "''", "~"] {
             let e = error(build_detour(
@@ -1418,21 +1476,19 @@ route: {{ final: direct }}"
             &format!("{direct}, {}, {}", socks("a", "b"), socks("b", "a")),
         ));
         assert!(e.contains("`a` -detour-> `b` -detour-> `a`"), "{e}");
-        let e = error(build_detour(
+        let e = error(build_detour_groups(
             LOCAL,
-            &format!(
-                "{direct}, {}, {{ tag: g, type: selector, members: [direct, a] }}",
-                socks("a", "g")
-            ),
+            &format!("{direct}, {}", socks("a", "g")),
+            "{ tag: g, type: selector, members: [direct, a] }",
         ));
         assert!(e.contains("`a` -detour-> `g` -成员-> `a`"), "{e}");
         // hysteria2 的外层经 detour：同样参与判环（经过包含自己的分组）
-        let e = error(build_detour(
+        let e = error(build_detour_groups(
             LOCAL,
             &format!(
-                "{direct}, {{ tag: h, type: hysteria2, server: '1.2.3.4:443', password: x, detour: g }}, \
-                 {{ tag: g, type: selector, members: [direct, h] }}"
+                "{direct}, {{ tag: h, type: hysteria2, server: '1.2.3.4:443', password: x, detour: g }}"
             ),
+            "{ tag: g, type: selector, members: [direct, h] }",
         ));
         assert!(e.contains("`h` -detour-> `g` -成员-> `h`"), "{e}");
         // hysteria2 经 socks 合法
@@ -1445,12 +1501,10 @@ route: {{ final: direct }}"
         )
         .unwrap();
         // 没被路由引用、没选中的成员成环也要报
-        let e = error(build_detour(
+        let e = error(build_detour_groups(
             LOCAL,
-            &format!(
-                "{direct}, {{ tag: g, type: selector, members: [direct, a] }}, {}",
-                socks("a", "g")
-            ),
+            &format!("{direct}, {}", socks("a", "g")),
+            "{ tag: g, type: selector, members: [direct, a] }",
         ));
         assert!(e.contains("成环"), "{e}");
         // 经过 DNS：DNS r 经过 s，s 的 ECH 要问 r（s 的地址是 IP，只有 ECH 这条边）
@@ -1491,14 +1545,15 @@ route: {{ final: direct }}"
         chain(8).unwrap();
         assert!(error(chain(9)).contains("detour 太深"));
         // 不成环的都行：指向分组、指向 direct、后面才写的
-        build_detour(
+        build_detour_groups(
             LOCAL,
             &format!(
-                "{direct}, {}, {{ tag: g, type: selector, members: [b, direct] }}, {}, {}",
+                "{direct}, {}, {}, {}",
                 socks("a", "g"),
                 socks("b", "direct"),
                 socks("c", "a")
             ),
+            "{ tag: g, type: selector, members: [b, direct] }",
         )
         .unwrap();
     }
@@ -1506,12 +1561,12 @@ route: {{ final: direct }}"
     /// 节点只弱引用 detour：只被 detour 引用的节点由实例持有，能选到；实例停了都能释放。
     #[test]
     fn outbound_detour_held() {
-        let tunnel = build_detour(
+        let tunnel = build_detour_groups(
             LOCAL,
             "{ tag: direct, type: socks, server: '1.2.3.4:1080', detour: only }, \
              { tag: only, type: socks, server: '1.2.3.5:1080', detour: g }, \
-             { tag: g, type: selector, members: [last] }, \
-             { tag: last, type: direct }, \
+             { tag: last, type: direct }",
+            "{ tag: g, type: selector, members: [last] }, \
              { tag: top, type: selector, members: [direct] }",
         )
         .unwrap();
@@ -1625,11 +1680,11 @@ route: {{ final: direct }}"
     #[test]
     fn groups() {
         // 点名写在后面的分组；按依赖顺序排列，内层在前；没被路由引用的分组也在
+        let nodes = "[{ tag: b, type: direct }, { tag: direct, type: direct }]";
         let tunnel = build_groups(
+            nodes,
             "[{ tag: proxy, type: selector, members: [auto, direct] },
-              { tag: auto, type: selector, members: [b, direct, b], default: direct },
-              { tag: b, type: direct },
-              { tag: direct, type: direct }]",
+              { tag: auto, type: selector, members: [b, direct], default: direct }]",
             &[],
         )
         .unwrap();
@@ -1640,47 +1695,49 @@ route: {{ final: direct }}"
                 ("proxy".into(), "auto".into())
             ]
         );
-        // 重复的成员只留第一个
-        let members: Vec<_> = tunnel.groups()[0]
-            .info()
-            .members
-            .into_iter()
-            .map(|m| m.tag)
-            .collect();
-        assert_eq!(members, ["b", "direct"]);
 
         // 成环，包括没选中的分支、指向自己
+        let direct = "[{ tag: direct, type: direct }]";
         let e = error(build_groups(
+            direct,
             "[{ tag: a, type: selector, members: [direct, b] },
               { tag: b, type: selector, members: [c] },
-              { tag: c, type: selector, members: [a] },
-              { tag: direct, type: direct }]",
+              { tag: c, type: selector, members: [a] }]",
             &[],
         ));
         assert!(e.contains("a → b → c → a"), "{e}");
         let e = error(build_groups(
-            "[{ tag: a, type: selector, members: [a] }, { tag: direct, type: direct }]",
+            direct,
+            "[{ tag: a, type: selector, members: [a] }]",
             &[],
         ));
         assert!(e.contains("a → a"), "{e}");
 
-        for (outbounds, want) in [
-            ("[{ tag: a, type: selector, members: [x] }]", "不存在"),
-            ("[{ tag: a, type: selector, members: [] }]", "不能为空"),
+        // 节点前面都有 `{ tag: direct, type: direct }`
+        for (outbounds, groups, want) in [
+            ("", "{ tag: a, type: selector, members: [x] }", "不存在"),
+            ("", "{ tag: a, type: selector, members: [] }", "不能为空"),
             (
-                "[{ tag: a, type: selector, members: [direct], default: b }, { tag: b, type: direct }]",
+                ", { tag: b, type: direct }",
+                "{ tag: a, type: selector, members: [direct], default: b }",
                 "default",
             ),
-            ("[{ tag: a/b, type: direct }]", "/"),
-            ("[{ tag: \"a\\0b\", type: direct }]", "NUL"),
             (
-                "[{ tag: a, type: direct }, { tag: a, type: selector, members: [a] }]",
-                "重复",
+                ", { tag: b, type: direct }",
+                "{ tag: a, type: selector, members: [b, direct, b] }",
+                "成员 `b` 重复",
+            ),
+            (", { tag: a/b, type: direct }", "", "/"),
+            (", { tag: \"a\\0b\", type: direct }", "", "NUL"),
+            (
+                ", { tag: a, type: direct }",
+                "{ tag: a, type: selector, members: [direct] }",
+                "共用一个名字空间",
             ),
         ] {
-            let outbounds = format!("[{{ tag: direct, type: direct }}, {}", &outbounds[1..]);
-            let e = error(build_groups(&outbounds, &[]));
-            assert!(e.contains(want), "{outbounds}: {e}");
+            let outbounds = format!("[{{ tag: direct, type: direct }}{outbounds}]");
+            let e = error(build_groups(&outbounds, &format!("[{groups}]"), &[]));
+            assert!(e.contains(want), "{outbounds} {groups}: {e}");
         }
     }
 
@@ -1702,26 +1759,30 @@ route: {{ final: direct }}"
             if reversed {
                 items.reverse();
             }
-            items.push("{ tag: direct, type: direct }".into());
             format!("[{}]", items.join(", "))
         };
+        let direct = "[{ tag: direct, type: direct }]";
         for reversed in [false, true] {
-            assert!(build_groups(&chain(MAX_GROUP_DEPTH, reversed), &[]).is_ok());
-            let e = error(build_groups(&chain(MAX_GROUP_DEPTH + 1, reversed), &[]));
+            assert!(build_groups(direct, &chain(MAX_GROUP_DEPTH, reversed), &[]).is_ok());
+            let e = error(build_groups(
+                direct,
+                &chain(MAX_GROUP_DEPTH + 1, reversed),
+                &[],
+            ));
             assert!(e.contains("嵌套"), "{e}");
             // 平铺写的一长串前向引用：报错而不是栈溢出
-            let e = error(build_groups(&chain(10_000, reversed), &[]));
+            let e = error(build_groups(direct, &chain(10_000, reversed), &[]));
             assert!(e.contains("嵌套"), "{e}");
         }
     }
 
     #[test]
     fn auto_groups() {
+        let direct = "[{ tag: direct, type: direct }]";
         let auto = |kind: &str, extra: &str| {
             build_groups(
-                &format!(
-                    "[{{ tag: g, type: {kind}, members: [direct]{extra} }}, {{ tag: direct, type: direct }}]"
-                ),
+                direct,
+                &format!("[{{ tag: g, type: {kind}, members: [direct]{extra} }}]"),
                 &[],
             )
         };
@@ -1752,19 +1813,19 @@ route: {{ final: direct }}"
         }
 
         // 自动分组不能经过 load-balance（直接或者隔着 selector），selector 可以
-        let lb =
-            "{ tag: lb, type: load-balance, members: [direct] }, { tag: direct, type: direct }";
+        let lb = "{ tag: lb, type: load-balance, members: [direct] }";
         build_groups(
+            direct,
             &format!("[{{ tag: s, type: selector, members: [lb] }}, {lb}]"),
             &[],
         )
         .unwrap();
         for outer in ["url-test", "fallback", "load-balance"] {
             for via in ["lb", "s"] {
-                let text = format!(
+                let groups = format!(
                     "[{{ tag: g, type: {outer}, members: [direct, {via}] }}, {{ tag: s, type: selector, members: [lb] }}, {lb}]"
                 );
-                let e = error(build_groups(&text, &[]));
+                let e = error(build_groups(direct, &groups, &[]));
                 assert!(e.contains("load-balance"), "{outer} → {via}: {e}");
             }
         }
@@ -1775,14 +1836,14 @@ route: {{ final: direct }}"
 
     #[test]
     fn group_references() {
-        let outbounds =
-            "[{ tag: proxy, type: selector, members: [direct] }, { tag: direct, type: direct }]";
+        let targets = "outbounds: [{ tag: direct, type: direct }]
+groups: [{ tag: proxy, type: selector, members: [direct] }]";
         // 路由可以写分组
         let text = format!(
             "dns: {{ servers: [{{ tag: d, address: 'udp://1.1.1.1' }}], final: d }}
 inbounds: []
-outbounds: {outbounds}
-route: {{ rules: [{{ match: {{ port: 80 }}, outbound: proxy }}], final: proxy }}"
+{targets}
+route: {{ rules: [{{ match: {{ port: 80 }}, action: {{ type: route, outbound: proxy }} }}], final: proxy }}"
         );
         build(&Config::parse(&text).unwrap(), &Dialer::default()).unwrap();
         // DNS 规则的 outbound 比较的是实际拨号的节点，写分组永远不会命中
@@ -1792,7 +1853,7 @@ route: {{ rules: [{{ match: {{ port: 80 }}, outbound: proxy }}], final: proxy }}
   rules: [{{ match: {{ outbound: proxy }}, server: d }}]
   final: d
 inbounds: []
-outbounds: {outbounds}
+{targets}
 route: {{ final: direct }}"
         );
         let e = error(build(&Config::parse(&text).unwrap(), &Dialer::default()));
@@ -1801,10 +1862,11 @@ route: {{ final: direct }}"
 
     #[test]
     fn restore_selections() {
-        let outbounds = "[{ tag: proxy, type: selector, members: [a, b], default: b },
-                          { tag: a, type: direct }, { tag: b, type: direct }, { tag: direct, type: direct }]";
+        let outbounds =
+            "[{ tag: a, type: direct }, { tag: b, type: direct }, { tag: direct, type: direct }]";
         let pick = |selections: &[(&str, &str)]| {
-            selected(&build_groups(outbounds, selections).unwrap())[0]
+            let groups = "[{ tag: proxy, type: selector, members: [a, b], default: b }]";
+            selected(&build_groups(outbounds, groups, selections).unwrap())[0]
                 .1
                 .clone()
         };
@@ -1813,9 +1875,8 @@ route: {{ final: direct }}"
         assert_eq!(pick(&[("proxy", "gone")]), "b", "成员不在了回到 default");
         assert_eq!(pick(&[("gone", "a")]), "b", "分组不在了忽略");
         // default 写错是配置错误，保存的选择有效也一样（预览也报错，见 build_groups）
-        let bad = "[{ tag: proxy, type: selector, members: [a], default: x },
-                    { tag: a, type: direct }, { tag: direct, type: direct }]";
-        assert!(build_groups(bad, &[("proxy", "a")]).is_err());
+        let bad = "[{ tag: proxy, type: selector, members: [a], default: x }]";
+        assert!(build_groups(outbounds, bad, &[("proxy", "a")]).is_err());
     }
 
     #[test]

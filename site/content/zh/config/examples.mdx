@@ -36,14 +36,6 @@ outbounds:
   - tag: direct
     type: direct
 
-  - tag: proxy                         # 手动选择，默认用自动测速的 auto
-    type: selector
-    members: [auto, hk, jp, direct]
-
-  - tag: auto                          # 选延迟最低的节点
-    type: url-test
-    members: [hk, jp]
-
   - tag: hk
     type: trojan
     server: hk.example.com:443
@@ -54,6 +46,15 @@ outbounds:
     type: hysteria2
     server: jp.example.com:443
     password: your-password
+
+groups:
+  - tag: proxy                         # 手动选择，默认用自动测速的 auto
+    type: selector
+    members: [auto, hk, jp, direct]
+
+  - tag: auto                          # 选延迟最低的节点
+    type: url-test
+    members: [hk, jp]
 
 rule-sets:
   - tag: private
@@ -67,9 +68,9 @@ rule-sets:
 route:
   rules:
     - match: { port: 53 }              # 发往 53 端口的连接当作 DNS 查询回答
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { rule-set: [cn, private] }   # 先比对两份名单的域名条目，都没命中才按网段判断
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 
@@ -116,12 +117,6 @@ inbounds:
 outbounds:
   - tag: direct
     type: direct
-  - tag: proxy
-    type: selector
-    members: [auto, hk, jp, direct]
-  - tag: auto
-    type: url-test
-    members: [hk, jp]
   - tag: hk
     type: trojan
     server: hk.example.com:443
@@ -131,6 +126,14 @@ outbounds:
     type: hysteria2
     server: jp.example.com:443
     password: your-password
+
+groups:
+  - tag: proxy
+    type: selector
+    members: [auto, hk, jp, direct]
+  - tag: auto
+    type: url-test
+    members: [hk, jp]
 
 rule-sets:
   - tag: private
@@ -144,13 +147,13 @@ rule-sets:
 route:
   rules:
     - match: { port: 53 }              # 写死了 DNS 服务器地址的程序，查询也交给内核
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { network: tcp, port: [80, 443] }
-      sniff: { protocol: [tls, http] } # 目标是 IP 的连接，从首包里读出域名
+      action: { type: sniff, protocol: [tls, http] }   # 目标是 IP 的连接，从首包里读出域名
     - match: { network: udp, port: 443 }
-      sniff: { protocol: quic }
+      action: { type: sniff, protocol: quic }
     - match: { rule-set: [cn, private] }   # 先比对两份名单的域名条目，都没命中才按网段判断
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 

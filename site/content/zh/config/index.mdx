@@ -32,19 +32,20 @@ route:
 
 ## 配置文件的结构
 
-配置文件有七个顶层键，前四个必填：
+配置文件有八个顶层键，前三个必填：
 
 | 键 | 必填 | 管什么 |
 |---|---|---|
 | `dns` | 是 | 有哪些 DNS 服务器，每个域名该问哪一台。见 [DNS](/zh/config/dns) |
 | `inbounds` | 是 | 流量从哪里进来：SOCKS5 端口、TUN 网卡等。见[入站](/zh/config/inbounds) |
-| `outbounds` | 是 | 流量从哪里出去：直连、代理节点，以及在几个节点中挑一个的分组。见[出站](/zh/config/outbounds) |
 | `route` | 是 | 每条连接交给哪个出站。见[路由](/zh/config/route) |
+| `outbounds` | 否 | 节点，流量从哪里出去：直连、代理节点。见[出站](/zh/config/outbounds) |
+| `groups` | 否 | 在几个节点中挑一个的分组。见[分组](/zh/config/groups) |
 | `endpoints` | 否 | WireGuard 这类既能发也能收的端点。见[端点](/zh/config/endpoints) |
 | `rule-sets` | 否 | 具名的域名、网段名单，给路由规则和 DNS 分流表引用。见[规则集](/zh/config/rule-sets) |
 | `limits` | 否 | 连接数、缓存大小等资源上限，不写就用默认值。见[资源上限](/zh/config/limits) |
 
-四个必填的键都不能省略。至少要有一个接收流量的入口：`inbounds` 中的入站，或接受对端主动访问的 WireGuard 端点，否则启动时报错“没有配置任何入站”。`route.final` 必须引用一个出站或端点。
+三个必填的键都不能省略。至少要有一个接收流量的入口：`inbounds` 中的入站，或接受对端主动访问的 WireGuard 端点，否则启动时报错“没有配置任何入站”。`route.final` 必须引用一个节点、分组或端点。
 
 ## 一条连接经过哪些部分
 
@@ -58,8 +59,8 @@ route:
  路由 route.rules ──────── 从上往下逐条匹配，第一条命中的规则决定去向
    │                       都没命中时用 route.final
    ▼
- 出站 outbounds ────────── 分组从成员里挑一个节点，节点连到目标
-   │
+ 出站 ──────────────────── 分组（groups）从成员里挑一个，节点（outbounds）
+   │                       或端点连到目标
    ▼
   网络
 
@@ -70,12 +71,12 @@ route:
 要点：
 
 - **去向只由路由规则决定。** 一条连接经过哪个出站，取决于它命中的规则。
-- **DNS 不是入站。** 应用发出的 DNS 查询是一条普通连接（通常发往 53 端口），由路由规则交给 DNS 模块回答。见 [规则动作 · hijack-dns](/zh/config/route/actions#action)。
+- **DNS 不是入站。** 应用发出的 DNS 查询是一条普通连接（通常发往 53 端口），由路由规则交给 DNS 模块回答。见 [规则动作 · hijack-dns](/zh/config/route/actions#hijack-dns)。
 - **域名按需解析。** 仅凭域名即可决定去向的连接不在本地解析；交给代理节点的连接以域名发出，由远端解析。
 
 ## 各部分靠 tag 互相引用
 
-入站、出站、DNS 服务器、规则集都有 `tag`，配置的其他位置按 tag 引用它们：
+入站、节点、分组、端点、DNS 服务器、规则集都有 `tag`，配置的其他位置按 tag 引用它们：
 
 ```yaml
 dns:
@@ -89,20 +90,20 @@ rule-sets:
     inline: { ip-cidr: [10.0.0.0/8, 192.168.0.0/16] }
 
 outbounds:
-  - tag: direct                 # ← 出站的 tag
+  - tag: direct                 # ← 节点的 tag
     type: direct
 
 route:
   rules:
     - match: { rule-set: private }   # 引用规则集
-      outbound: direct               # 引用出站
+      action: { type: route, outbound: direct }   # 引用节点
   final: direct
 ```
 
 | 在哪里写 | 引用的是 |
 |---|---|
-| `route.rules[].outbound`、`route.final`、`route.global`、分组的 `members`、各处的 `detour` | 出站或端点的 tag |
-| `route.direct` | `type: direct` 的出站的 tag |
+| 规则 `route` 动作的 `outbound`、`route.final`、`route.global`、分组的 `members`、各处的 `detour` | 节点、分组或端点的 tag（三者共用一个名字空间） |
+| `route.direct` | `type: direct` 的节点的 tag |
 | `match.inbound` | 入站的 tag（端点的 tag 也可以，表示对端主动发来的流量） |
 | `match.rule-set` | 规则集的 tag |
 | `dns.rules[].server`、`dns.final`、`server-resolver`、`resolve.server`、`tls.ech.resolver` | DNS 服务器的 tag |

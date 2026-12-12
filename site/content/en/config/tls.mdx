@@ -31,13 +31,14 @@ tls:
 
 ### enabled
 
-**Type**: boolean · **Default**: see the table · **Required**: for `socks` and `trojan` nodes that have a `tls` block
+**Type**: boolean · **Default**: see the table · ***Required**: for `trojan` nodes, and for `socks` nodes that have a `tls` block
 
 Whether TLS is used.
 
 | Context | No `tls` block | With a `tls` block |
 |---|---|---|
-| `socks`, `trojan` nodes | Plaintext | `enabled` is required; when `false`, no other field may be set |
+| `socks` nodes | Plaintext | `enabled` is required; when `false`, no other field may be set |
+| `trojan` nodes | Not allowed: `tls` is required | `enabled` is required; when `false`, no other field may be set |
 | `hysteria2` nodes | TLS | May be omitted; cannot be `false` |
 | DNS `tls://`, `https://` | TLS | May be omitted; cannot be `false` |
 

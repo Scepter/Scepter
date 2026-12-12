@@ -29,7 +29,7 @@ pub enum Reject {
     UdpBuffer,
     /// 发回客户端的包排满了（入站来不及发），回包丢掉（一个包算一次）。
     UdpReplyQueue,
-    /// 同时在等的 `reject: drop` TCP 连接满了，改成立即拒绝（一条连接算一次）。
+    /// 同时在等的 `method: drop` TCP 连接满了，改成立即拒绝（一条连接算一次）。
     TcpDropWait,
 }
 
@@ -45,7 +45,7 @@ impl Reject {
             Reject::SystemDns => "同时在回答的系统 DNS 查询太多，丢掉新查询",
             Reject::UdpBuffer => "UDP 缓冲用完了（limits.udp-buffer），丢包",
             Reject::UdpReplyQueue => "发回客户端的 UDP 包排满了，丢包",
-            Reject::TcpDropWait => "同时在等的 reject: drop 连接太多，改成立即拒绝",
+            Reject::TcpDropWait => "同时在等的 method: drop 的连接太多，改成立即拒绝",
         }
     }
 }

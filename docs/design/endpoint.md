@@ -45,6 +45,8 @@ endpoints:
 
 outbounds:
   - { tag: direct, type: direct }
+
+groups:
   - { tag: office, type: selector, members: [office-wg, direct] }
 
 dns:
@@ -57,8 +59,8 @@ dns:
 
 route:
   rules:
-    - { match: { domain: "+.corp.example" }, outbound: office }
-    - { match: { ip-cidr: [10.77.0.0/24, "fd77::/64"] }, outbound: office-wg }
+    - { match: { domain: "+.corp.example" }, action: { type: route, outbound: office } }
+    - { match: { ip-cidr: [10.77.0.0/24, "fd77::/64"] }, action: { type: route, outbound: office-wg } }
   final: direct
 ```
 
@@ -71,7 +73,7 @@ route:
 **独立配置，一个运行时，两边复用。** `Instance` 持有每个 endpoint 的一个运行时（密钥、对端表、外层 socket、握手、重连、停止）。它对路由暴露一个普通的出站节点（`Outbound::Node`），所以 `pick()`、连接表的链、分组都照旧；开放对端主动访问后，再以同一个 tag 注册成入站来源。不为两个方向各建一个设备、各绑一次端口。
 
 - endpoint 的 tag 同时占入站和出站两个名字空间，加载时检查和已有的入站、节点、分组重名。
-- 可以引用它的地方：`outbound`、`final`、`route.global`、分组的 `members`、DNS 的 `detour`。`route.direct` 仍只接受 `type: direct` 的节点。
+- 可以引用它的地方：路由规则的 `outbound`、`final`、`route.global`、分组的 `members`、DNS 的 `detour`。`route.direct` 仍只接受 `type: direct` 的节点。
 - 健康检查照旧经过节点实际拨 TCP：握手成功不代表目标服务可达。
 - 解析**对端外层域名**是 `purpose=node`，用 `server-resolver` 或分流表；"DNS 经过它 → 它又靠这个 DNS 解析对端"加入现有的依赖图判环（[dns-detour.md](dns-detour.md) 第 3 节）。
 - 外层 UDP 默认从受保护的物理网卡直接发出（像 direct 一样经 `Protect`）；写了 `detour` 时经那个出站的报文通道发出，
@@ -111,13 +113,12 @@ endpoints:
 route:
   rules:
     - match: { inbound: office-wg, network: tcp, port: 8443 }
-      override: "127.0.0.1:8443"
-      outbound: direct
+      action: { type: route, outbound: direct, override: "127.0.0.1:8443" }
 ```
 
 - 解密、校验内层源地址后，先分出属于已有 flow 的回包；剩下的才是新 flow，先过 `accept`，再以 endpoint 的 tag 和对端身份进入 `Tunnel` 路由。
 - 一条准入里字段之间是"且"、列表内是"或"，没写的字段不限制；写成空列表（`source: []`）是配置错误，免得被误读成"谁都不行"。
-- **`accept` 在路由之前，三个模式都不能扩大它。** 如果只靠路由规则 `action: reject` 拒绝对端拿本机当出口，用户一切到全局 / 直连（reject 不生效，[reject.md](reject.md) 第 3 节）边界就没了。
+- **`accept` 在路由之前，三个模式都不能扩大它。** 如果只靠路由规则 `type: reject` 拒绝对端拿本机当出口，用户一切到全局 / 直连（reject 不生效，[reject.md](reject.md) 第 3 节）边界就没了。
 - 通过准入后，普通路由照常遵循模式。选回同一个 endpoint 的流量要拦住（回环）。访问本机环回、转发到局域网、当出口节点，都要明确配置。
 - 现在 TUN 的"改写 SYN → 写回网卡 → 系统 listener accept"依赖系统网卡和反向转换；内存里解密出的包没有这条返回路径，直接用 `Stack::tcp` 会丢掉入站和对端归属。所以对端主动的 TCP 要用户态栈 accept（依赖 B1b）。
 

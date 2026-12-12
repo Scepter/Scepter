@@ -27,7 +27,7 @@ async fn start_a(dns: SocketAddr, port: u16) -> Instance {
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
-  rules: [{{ match: {{ port: 53 }}, action: hijack-dns }}]
+  rules: [{{ match: {{ port: 53 }}, action: {{ type: hijack-dns }} }}]
   final: direct"
     ))
     .await

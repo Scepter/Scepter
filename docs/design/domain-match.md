@@ -21,12 +21,12 @@
 route:
   rules:
     - match: { domain: "+.example.com", domain-keyword: [cdn, media] }
-      outbound: direct
+      action: { type: route, outbound: direct }
     - match: { port: 443, domain-wildcard: "*.googlevideo.com" }
-      outbound: proxy
+      action: { type: route, outbound: proxy }
 ```
 
-**四个字段合起来是一个条件，之间是"或"**：任何一项命中就算，再和规则的其他条件（`inbound`、`port`、`ip-cidr`、DNS 的 `purpose`……）"且"。上面第一条命中 `a.example.com` 和 `mycdn.net`。四个字段都没写（或者都写成空列表 `[]`，和没写一样）时不参与判断；写了任何一项的话，目标是 IP 又没有反查到的域名时不命中，连 `domain-wildcard: '*'` 也不命中。
+**四个字段合起来是一个条件，之间是"或"**：任何一项命中就算，再和规则的其他条件（`inbound`、`port`、`ip-cidr`、DNS 的 `purpose`……）"且"。上面第一条命中 `a.example.com` 和 `mycdn.net`。四个字段都没写时不参与判断（写成空列表 `[]` 是配置错误，不当成没写）；写了任何一项的话，目标是 IP 又没有反查到的域名时不命中，连 `domain-wildcard: '*'` 也不命中。
 
 为什么不是"且"：同一条规则里同时写 `domain` 和 `domain-keyword`，用意几乎都是"这些域名之一"，"且"的组合（既是 `example.com` 的子域名、又含 `cdn`）用正则或通配符一项就能写出来。
 
@@ -57,7 +57,7 @@ route:
 
 | 字段 | 检查 |
 |---|---|
-| 全部 | 每一项不能是空字符串（空列表 `[]` 可以，等于没写）；不能有空白、控制字符 |
+| 全部 | 每一项不能是空字符串；配置里写成空列表 `[]` 报错（不用就不写），规则集文件里 `[]` 是零项（[rule-set.md](rule-set.md) 第 3 节）；不能有空白、控制字符 |
 | `domain` | 不能有 `*` `?`：提示改用 `domain-wildcard`，真要匹配字面的 `*`（DNS 查询名可以有）用 `domain-regex: '^\*\.a\.com$'`。`+.`、只有点（单独的 `.` 除外）、空标签（去掉末尾的点后，开头的点或连续的点，包括 `+..a.com`）报错 |
 | `domain-wildcard` | 只能是字母、数字和 `- _ . * ?`；不能以 `+.` 开头（提示这是 `domain` 的写法）；不能有空标签（去掉末尾的点后，开头的点或连续的点；所以 `*.a.com..` 是可以的，和 `domain` 一样） |
 | `domain-regex` | 原文最长 2 KiB，嵌套最深 64 层，编译出的 NFA 最大 64 KiB（挡住 `(a{100}){100}` 这类原文短、展开大的；这是编译规模的上限，不是这个正则总共占多少内存）；不支持的语法（环视、反向引用、`\p{…}`） |

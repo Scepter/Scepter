@@ -231,7 +231,7 @@ transport:
 
 | 字段 | TCP 节点（socks、trojan） | QUIC 节点（hysteria2） | DNS `tls://` | DNS `https://` |
 |---|---|---|---|---|
-| `enabled` | 写了 `tls` 就必须写；不写 `tls` 是明文 | 可以不写或写 `true`；`false` 是协议限制（QUIC 的握手就是 TLS，最低 TLS 1.3，RFC 9001 4.2） | 同 QUIC：`false` 是协议限制（DoT 就是 TLS） | 同左（`https` 就是 TLS） |
+| `enabled` | 写了 `tls` 就必须写。socks 不写 `tls` 是明文；trojan 必须写 `tls`，明文写 `enabled: false`（[layers.md](layers.md) 第 1 节） | 可以不写或写 `true`；`false` 是协议限制（QUIC 的握手就是 TLS，最低 TLS 1.3，RFC 9001 4.2） | 同 QUIC：`false` 是协议限制（DoT 就是 TLS） | 同左（`https` 就是 TLS） |
 | `server-name` | 支持 | 支持 | 支持 | 支持 |
 | `alpn` | 支持，不写就不发。套 ws 时不写默认发 `http/1.1`，也只能写它：WebSocket over HTTP/2（RFC 8441）暂不支持 | 协议限制：hysteria2 的认证是 HTTP/3 请求，必须协商出 `h3`（RFC 9114），内核固定发它；写了（哪怕是 `[h3]`）报错，提示去掉 | 暂不支持（固定发 `dot`，RFC 7858 没有规定 ALPN，`dot` 是 IANA 登记的） | 暂不支持（固定发 `http/1.1`；HTTP/2 的 DoH 暂不支持） |
 | `trusted-certificate` | 支持 | 支持 | 支持 | 支持 |

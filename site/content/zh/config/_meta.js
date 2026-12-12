@@ -5,6 +5,7 @@ export default {
   '-- traffic': { type: 'separator', title: '流量' },
   inbounds: '入站',
   outbounds: '出站',
+  groups: '分组',
   route: '路由',
   dns: 'DNS',
   'rule-sets': '规则集',

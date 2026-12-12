@@ -26,7 +26,7 @@ rule-sets:
 route:
   rules:
     - match: { network: tcp, port: 443, rule-set: [office, push] }
-      outbound: select
+      action: { type: route, outbound: select }
   final: direct
 
 dns:
@@ -41,7 +41,7 @@ dns:
 | `tag` | 名字。不能是空的，不能有空白、控制字符和 `/`（和 provider 一样，留给以后的 id），不能重复 |
 | `inline` / `path` | 恰好写一个。`inline` 是一个映射，字段同文件里的 `entries`（第 3 节）；`path` 是相对资源目录的文件 |
 
-`rule-set` 只有一个值时可以不写成列表；写成 `[]` 和没写一样（和其他字段的约定一致）。没有被任何规则引用的规则集也照样加载、检查。
+`rule-set` 只有一个值时可以不写成列表；写成 `[]` 是配置错误，不引用就不写（和其他字段的约定一致）。没有被任何规则引用的规则集也照样加载、检查。
 
 `geosite:cn` 这类名字没有特殊含义，只是一个需要声明的 tag。
 
@@ -73,7 +73,7 @@ inline: { domain: [vpn.example, +.office.example], ip-cidr: 192.0.2.0/24 }
 ```
 
 - **字段**：`domain`、`domain-keyword`、`domain-wildcard`、`domain-regex`、`ip-cidr`，写法和语义同 `match` 里的同名字段（[domain-match.md](domain-match.md)）：`domain` 的 `+.` 开头是后缀、单独的 `.` 是 DNS 的根；`ip-cidr` 要写前缀长度（单个地址写 `/32`、`/128`），主机位按掩码规整，地址和前缀长度的写法要严格（IPv4 不能有前导 0，前缀长度不能有前导 0）。
-- 每个字段可以写一个值或一个列表，顺序任意，每个字段最多写一次；写成 `[]` 是零项。整份名单至少要有一项。条目顺序无关，重复的去掉。
+- 每个字段可以写一个值或一个列表，顺序任意，每个字段最多写一次；文件里写成 `[]` 是零项，配置里的 `inline` 不能写 `[]`（和配置里别的列表一样，没有就不写）。整份名单至少要有一项。条目顺序无关，重复的去掉。
 - **`entries` 里任何一项命中就算**（集合里的条目之间都是"或"）。这和 `match` 不一样：`match` 里域名条件和 `ip-cidr` 是"且"。所以叫 `entries` 而不是 `match`，从规则里搬一段过来时要想清楚。
 - 不认识的字段报错：写 `port`、`network`、`inbound` 这类条件不行，名单只回答"目标在不在里面"。
 - `rule-set-version` 是文件格式的版本：以后格式变了换数字，旧内核读到新版本时明确报错，而不是读错。

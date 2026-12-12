@@ -30,9 +30,11 @@ use crate::session::Network;
 pub struct Config {
     pub dns: DnsConfig,
     pub inbounds: Vec<InboundConfig>,
-    /// 出站。`endpoints` 里的端点也在这里（[`OutboundConfig::WireGuard`]，排在配置写的出站后面）：
-    /// 它们的出站侧就是普通节点，分组、路由、DNS detour 都能引用（docs/design/endpoint.md 第 4 节）。
-    pub outbounds: Vec<OutboundConfig>,
+    /// 节点。
+    pub outbounds: Vec<NodeConfig>,
+    /// 端点（docs/design/endpoint.md）。出站侧和节点一样能被分组、路由、DNS detour 引用（第 4 节）。
+    pub endpoints: Vec<EndpointConfig>,
+    pub groups: Vec<GroupConfig>,
     pub route: RouteConfig,
     /// 规则集（docs/design/rule-set.md），路由规则和 DNS 分流表用 `rule-set` 引用。
     pub rule_sets: Vec<RuleSetConfig>,
@@ -49,9 +51,12 @@ pub struct Config {
 struct ConfigInput {
     dns: DnsConfig,
     inbounds: Vec<InboundConfig>,
-    outbounds: Vec<OutboundConfig>,
+    #[serde(default)]
+    outbounds: Vec<NodeConfig>,
     #[serde(default)]
     endpoints: Vec<EndpointConfig>,
+    #[serde(default)]
+    groups: Vec<GroupConfig>,
     route: RouteConfig,
     #[serde(default)]
     rule_sets: Vec<RuleSetConfig>,
@@ -61,11 +66,6 @@ struct ConfigInput {
 
 impl ConfigInput {
     fn resolve(mut self, defaults: &Defaults) -> Config {
-        for endpoint in self.endpoints.drain(..) {
-            match endpoint {
-                EndpointConfig::Wireguard(c) => self.outbounds.push(OutboundConfig::WireGuard(c)),
-            }
-        }
         for inbound in &mut self.inbounds {
             if let InboundConfig::Tun(tun) = inbound {
                 tun.mtu.get_or_insert(defaults.tun_mtu);
@@ -75,6 +75,8 @@ impl ConfigInput {
             dns: self.dns,
             inbounds: self.inbounds,
             outbounds: self.outbounds,
+            endpoints: self.endpoints,
+            groups: self.groups,
             route: self.route,
             rule_sets: self.rule_sets,
             limits: self.limits.resolve(&defaults.limits),
@@ -91,6 +93,15 @@ impl From<ConfigInput> for Config {
 }
 
 impl Config {
+    /// 所有可以引用的目标：节点、端点、分组，各按书写顺序。
+    pub fn targets(&self) -> impl Iterator<Item = Target<'_>> {
+        let nodes = self.outbounds.iter().map(Target::Node);
+        let endpoints = self.endpoints.iter().map(Target::Endpoint);
+        nodes
+            .chain(endpoints)
+            .chain(self.groups.iter().map(Target::Group))
+    }
+
     /// 从文本解析，没写的项用桌面的默认值。只收文本、不读文件：配置从哪来（文件、App 传入、远程下载）是外壳的事。
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         Self::parse_with(text, &Defaults::default())
@@ -177,8 +188,8 @@ impl Config {
         &self,
         selections: &crate::Selections,
     ) -> anyhow::Result<Vec<GroupPreview>> {
-        let plan = plan::plan(&self.outbounds, selections)?;
-        let kinds = self.outbounds.iter().map(|c| (c.tag(), c.kind())).collect();
+        let plan = plan::plan(self, selections)?;
+        let kinds = self.targets().map(|c| (c.tag(), c.kind())).collect();
         Ok(plan
             .listing
             .iter()
@@ -311,7 +322,7 @@ pub struct TunConfig {
     pub tag: String,
     /// 网卡自己的地址，IPv4、IPv6 各最多一个。网段里要有网卡地址的下一个地址：
     /// 转发 TCP 时用它当源地址，`system-dns` 也在这个地址上。
-    #[serde(default = "default_tun_address", deserialize_with = "one_or_many")]
+    #[serde(default = "default_tun_address", deserialize_with = "one_or_more")]
     pub address: Vec<IpNet>,
     /// 把系统 DNS 设成 `address` 的下一个地址，发往那里 53 端口的查询直接交给 DNS 模块
     /// （隐含一条最前面的 hijack-dns 规则）。macOS 上内核自己打开网卡时还不支持；
@@ -324,7 +335,7 @@ pub struct TunConfig {
     #[serde(default)]
     pub auto_route: bool,
     /// 开了 `auto-route` 时不进网卡的网段。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub route_exclude: Vec<IpNet>,
     /// 开了 `auto-route` 时，网卡接不住的流量不让走：`address` 里没有 IPv6 时禁止 IPv6；
     /// Windows 上开了 `system-dns` 时，禁止发往其他网卡 DNS 服务器的查询（Windows 会同时问所有网卡的 DNS）。
@@ -374,20 +385,32 @@ impl InboundConfig {
     }
 }
 
+/// 节点：`outbounds` 里的一项，描述怎么连到一个出口。分组在 [`GroupConfig`]，端点在 [`EndpointConfig`]，
+/// 三者共用一个名字空间（[`Target`]），路由、分组成员、detour 都按 tag 引用。
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum OutboundConfig {
-    Direct {
-        tag: String,
-        #[serde(default)]
-        resolve: DirectResolveConfig,
-    },
+pub enum NodeConfig {
+    Direct(DirectConfig),
     Socks(Box<SocksOutboundConfig>),
     /// trojan，可以叠 WebSocket，见 docs/design/trojan.md。
     Trojan(Box<TrojanOutboundConfig>),
     /// Hysteria 2（QUIC），见 docs/design/hysteria2.md。
     Hysteria2(Box<Hysteria2OutboundConfig>),
-    /// 手动选择的分组，见 docs/design/groups.md。
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DirectConfig {
+    pub tag: String,
+    #[serde(default)]
+    pub resolve: DirectResolveConfig,
+}
+
+/// 分组：`groups` 里的一项，在成员里选一个（docs/design/groups.md）。
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum GroupConfig {
+    /// 手动选择。
     Selector(SelectorConfig),
     /// 选延迟最低的成员。
     UrlTest(AutoGroupConfig),
@@ -395,14 +418,11 @@ pub enum OutboundConfig {
     Fallback(AutoGroupConfig),
     /// 每条新连接、每个新 UDP flow 轮流用可用的成员。
     LoadBalance(AutoGroupConfig),
-    /// `endpoints` 里的 WireGuard（不能写在 `outbounds` 里），见 [`Config::outbounds`]。
-    #[serde(skip)]
-    WireGuard(Box<WireGuardConfig>),
 }
 
 /// 端点（docs/design/endpoint.md）：可收发内层 IP 流量的网络端点。
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum EndpointConfig {
     Wireguard(Box<WireGuardConfig>),
 }
@@ -413,16 +433,19 @@ pub enum EndpointConfig {
 pub struct WireGuardConfig {
     pub tag: String,
     /// 本端的内层地址，IPv4、IPv6 各最多一个（前缀长度不用，内层源地址就是这个 IP）。
-    #[serde(deserialize_with = "one_or_many")]
+    #[serde(deserialize_with = "one_or_more")]
     pub address: Vec<IpNet>,
     /// 本端私钥（base64）。
     pub private_key: Secret,
     /// 内层 IP 包最大多大，不写是 1420（WireGuard 的常用值）。
+    #[serde(default, deserialize_with = "present")]
     pub mtu: Option<u16>,
     /// 对端的 `server` 是域名时用哪个 DNS 服务器解析，不写时按分流表选（purpose=node）。
+    #[serde(default, deserialize_with = "present")]
     pub server_resolver: Option<String>,
     pub peers: Vec<WireGuardPeerConfig>,
     /// 外层 UDP 监听的端口：写了才能让对端主动握手（对端可以不写 `server`，从它发来的包认地址）。
+    #[serde(default, deserialize_with = "present")]
     pub listen_port: Option<u16>,
     /// 外层 UDP 经过哪个出站发出，不写是本机直接发。和 `listen-port` 不能同时写，每个对端都要写 `server`。
     /// 见 docs/design/layers.md 第 8 节。写成 `null` 报错：不能悄悄变成直连。
@@ -452,61 +475,108 @@ pub struct AcceptConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WireGuardPeerConfig {
     /// 握手的外层 UDP 地址 `host:port`。只等对端连过来（端点写了 `listen-port`）时可以不写。
+    #[serde(default, deserialize_with = "present")]
     pub server: Option<String>,
     /// 对端公钥（base64）。
     pub public_key: String,
     #[serde(default, deserialize_with = "present")]
     pub pre_shared_key: Option<Secret>,
     /// 这个对端承载哪些内层地址（也是从它收到的包允许的内层源地址），至少一个。
-    #[serde(deserialize_with = "one_or_many")]
+    #[serde(deserialize_with = "one_or_more")]
     pub allowed_ips: Vec<IpNet>,
     /// 多久发一次保活包（`25s`），不写不发。
     #[serde(default, deserialize_with = "optional_duration")]
     pub keepalive: Option<Duration>,
 }
 
-impl OutboundConfig {
+impl NodeConfig {
     pub fn tag(&self) -> &str {
         match self {
-            OutboundConfig::Direct { tag, .. } => tag,
-            OutboundConfig::Socks(c) => &c.tag,
-            OutboundConfig::Trojan(c) => &c.tag,
-            OutboundConfig::Hysteria2(c) => &c.tag,
-            OutboundConfig::Selector(c) => &c.tag,
-            OutboundConfig::UrlTest(c)
-            | OutboundConfig::Fallback(c)
-            | OutboundConfig::LoadBalance(c) => &c.tag,
-            OutboundConfig::WireGuard(c) => &c.tag,
+            NodeConfig::Direct(c) => &c.tag,
+            NodeConfig::Socks(c) => &c.tag,
+            NodeConfig::Trojan(c) => &c.tag,
+            NodeConfig::Hysteria2(c) => &c.tag,
         }
     }
 
     /// 配置里的 `type`。
     pub fn kind(&self) -> &'static str {
         match self {
-            OutboundConfig::Direct { .. } => "direct",
-            OutboundConfig::Socks(_) => "socks",
-            OutboundConfig::Trojan(_) => "trojan",
-            OutboundConfig::Hysteria2(_) => "hysteria2",
-            OutboundConfig::Selector(_) => "selector",
-            OutboundConfig::UrlTest(_) => "url-test",
-            OutboundConfig::Fallback(_) => "fallback",
-            OutboundConfig::LoadBalance(_) => "load-balance",
-            OutboundConfig::WireGuard(_) => "wireguard",
+            NodeConfig::Direct(_) => "direct",
+            NodeConfig::Socks(_) => "socks",
+            NodeConfig::Trojan(_) => "trojan",
+            NodeConfig::Hysteria2(_) => "hysteria2",
+        }
+    }
+}
+
+impl EndpointConfig {
+    pub fn tag(&self) -> &str {
+        match self {
+            EndpointConfig::Wireguard(c) => &c.tag,
         }
     }
 
-    /// 分组的成员（点名的 tag，按书写顺序）。不是分组时为 None。
-    pub fn members(&self) -> Option<&[String]> {
+    pub fn kind(&self) -> &'static str {
         match self {
-            OutboundConfig::Selector(c) => Some(&c.members),
-            OutboundConfig::UrlTest(c)
-            | OutboundConfig::Fallback(c)
-            | OutboundConfig::LoadBalance(c) => Some(&c.members),
-            OutboundConfig::Direct { .. }
-            | OutboundConfig::Socks(_)
-            | OutboundConfig::Trojan(_)
-            | OutboundConfig::Hysteria2(_)
-            | OutboundConfig::WireGuard(_) => None,
+            EndpointConfig::Wireguard(_) => "wireguard",
+        }
+    }
+}
+
+impl GroupConfig {
+    pub fn tag(&self) -> &str {
+        match self {
+            GroupConfig::Selector(c) => &c.tag,
+            GroupConfig::UrlTest(c) | GroupConfig::Fallback(c) | GroupConfig::LoadBalance(c) => {
+                &c.tag
+            }
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            GroupConfig::Selector(_) => "selector",
+            GroupConfig::UrlTest(_) => "url-test",
+            GroupConfig::Fallback(_) => "fallback",
+            GroupConfig::LoadBalance(_) => "load-balance",
+        }
+    }
+
+    /// 点名的成员，按书写顺序。
+    pub fn members(&self) -> &[String] {
+        match self {
+            GroupConfig::Selector(c) => &c.members,
+            GroupConfig::UrlTest(c) | GroupConfig::Fallback(c) | GroupConfig::LoadBalance(c) => {
+                &c.members
+            }
+        }
+    }
+}
+
+/// 一个可以被路由、分组成员、detour 引用的目标：节点、端点或分组（共用一个名字空间）。
+#[derive(Clone, Copy, Debug)]
+pub enum Target<'a> {
+    Node(&'a NodeConfig),
+    Endpoint(&'a EndpointConfig),
+    Group(&'a GroupConfig),
+}
+
+impl<'a> Target<'a> {
+    pub fn tag(self) -> &'a str {
+        match self {
+            Target::Node(c) => c.tag(),
+            Target::Endpoint(c) => c.tag(),
+            Target::Group(c) => c.tag(),
+        }
+    }
+
+    /// 配置里的 `type`。
+    pub fn kind(self) -> &'static str {
+        match self {
+            Target::Node(c) => c.kind(),
+            Target::Endpoint(c) => c.kind(),
+            Target::Group(c) => c.kind(),
         }
     }
 }
@@ -515,9 +585,10 @@ impl OutboundConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SelectorConfig {
     pub tag: String,
-    /// 点名的出站，可以是分组，可以写在后面。重复的按第一次出现保留。
+    /// 点名的目标（节点、端点或分组），可以写在后面，不能重复。
     pub members: Vec<String>,
     /// 没有保存过选择时用哪个，必须是直接成员。不写就是第一个。
+    #[serde(default, deserialize_with = "present")]
     pub default: Option<String>,
     #[serde(default, deserialize_with = "present_map")]
     pub ui: Option<GroupUi>,
@@ -587,8 +658,10 @@ pub struct SocksOutboundConfig {
     pub tag: String,
     pub server: String,
     /// `server` 是域名时用哪个 DNS 服务器解析它。不写时按分流表选（purpose=node）。
+    #[serde(default, deserialize_with = "present")]
     pub server_resolver: Option<String>,
     /// 用户名密码认证（RFC 1929），两个要么都写，要么都不写。
+    #[serde(default, deserialize_with = "present")]
     pub username: Option<String>,
     #[serde(default, deserialize_with = "present")]
     pub password: Option<Secret>,
@@ -601,6 +674,7 @@ pub struct SocksOutboundConfig {
     #[serde(default, deserialize_with = "present_map")]
     pub tls: Option<TlsConfig>,
     /// 不写就直接跑在（TLS 或裸的）流上。
+    #[serde(default, deserialize_with = "present_map")]
     pub transport: Option<TransportConfig>,
 }
 
@@ -612,6 +686,7 @@ pub struct TrojanOutboundConfig {
     pub server: String,
     /// 同 socks：`server` 是域名时用哪个 DNS 服务器解析它，不写时按分流表选。
     /// 动态 ECH 没写 `tls.ech.resolver` 时只继承这里写出来的；两个都没写时按 ECH 的查询名另外查分流表。
+    #[serde(default, deserialize_with = "present")]
     pub server_resolver: Option<String>,
     pub password: Secret,
     /// 是否经过它转发 UDP。
@@ -621,11 +696,11 @@ pub struct TrojanOutboundConfig {
     /// 写成 `null` 报错：不能悄悄变成直连。
     #[serde(default, deserialize_with = "present")]
     pub detour: Option<String>,
-    /// 不写就不套 TLS（明文 trojan）。
-    /// 写成 `null` 报错（不当成没写）。
-    #[serde(default, deserialize_with = "present_map")]
-    pub tls: Option<TlsConfig>,
+    /// 必须写，`enabled` 也要写：明文 trojan 要明确写 `enabled: false`，不替你决定加不加密。
+    #[serde(deserialize_with = "mapping")]
+    pub tls: TlsConfig,
     /// 不写就直接跑在（TLS 或裸的）流上。
+    #[serde(default, deserialize_with = "present_map")]
     pub transport: Option<TransportConfig>,
 }
 
@@ -637,6 +712,7 @@ pub struct Hysteria2OutboundConfig {
     /// `host:port`。端口跳跃时这个端口也在跳跃的范围里。
     pub server: String,
     /// 同 trojan：`server` 是域名时用哪个 DNS 服务器解析它，不写时按分流表选。
+    #[serde(default, deserialize_with = "present")]
     pub server_resolver: Option<String>,
     /// 认证用的密码（`Hysteria-Auth` 头）。
     pub password: Secret,
@@ -756,6 +832,7 @@ pub struct WsConfig {
     #[serde(default)]
     pub max_early_data: usize,
     /// early data 放在哪个请求头里（常见的约定是 `Sec-WebSocket-Protocol`）。不写就接在路径后面。
+    #[serde(default, deserialize_with = "present")]
     pub early_data_header_name: Option<String>,
 }
 
@@ -846,9 +923,10 @@ pub struct DnsConfig {
 pub struct DnsServerConfig {
     pub tag: String,
     /// 不写是普通的上游服务器，要写 `address`。
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default, deserialize_with = "present")]
     pub kind: Option<DnsServerKind>,
     /// 普通上游的地址：`udp://`、`tcp://`、`tls://`、`https://` 加 IP（docs/design/dns-transport.md 第 2 节）。
+    #[serde(default, deserialize_with = "present")]
     pub address: Option<Url>,
     /// `tls://`、`https://` 的 TLS 设置（和节点同一个块，docs/design/tls.md 第 6 节）。
     #[serde(default, deserialize_with = "present_map")]
@@ -859,10 +937,13 @@ pub struct DnsServerConfig {
     pub detour: Option<String>,
     /// 发给这台上游的查询带上的客户端子网（ECS，RFC 7871）：网段，或者 IP（IPv4 取 /24、IPv6 取 /56）。
     /// 客户端查询里原有的 ECS 换成它。见 docs/design/dns-transport.md 第 7 节。
+    #[serde(default, deserialize_with = "present")]
     pub client_subnet: Option<String>,
     /// fake-ip 的 IPv4 地址池。
+    #[serde(default, deserialize_with = "present")]
     pub inet4_range: Option<Ipv4Net>,
     /// fake-ip 的 IPv6 地址池。
+    #[serde(default, deserialize_with = "present")]
     pub inet6_range: Option<Ipv6Net>,
 }
 
@@ -885,34 +966,34 @@ pub struct DnsRuleConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct DnsMatchConfig {
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub inbound: Vec<String>,
     /// 写法同路由规则的 `domain`；四个域名字段之间是"或"，见 [`MatchConfig::domain`]。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub domain: Vec<String>,
     /// 域名里含有这段文字（不分大小写，点也照样算，可以跨标签）。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub domain_keyword: Vec<String>,
     /// 通配符，要匹配整个域名：`*` 是任意多个字符、`?` 是一个字符，都可以是点。
     /// `*.example.com` 命中所有子域名，不命中 `example.com` 本身。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub domain_wildcard: Vec<String>,
     /// 正则（regex crate 的语法，关了 Unicode），不分大小写，不自动加 `^…$`。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub domain_regex: Vec<String>,
     /// 规则集的 tag：查询名在所列集合的域名部分里（网段不参与，DNS 选上游时还没有 IP）。
     /// 和其他字段（包括四个域名字段）是"且"，见 docs/design/rule-set.md 4.2。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub rule_set: Vec<String>,
     /// 是谁在问。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub purpose: Vec<PurposeConfig>,
     /// 哪个出站在拨号时问（或哪个节点在解析自己）。写了它，就只会匹配 purpose 是 dial、node 的查询。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub outbound: Vec<String>,
     /// 客户端查询的记录类型。只有客户端的查询带着类型（内核自己解析时 A、AAAA 一起查），
     /// 所以写了它就要写 `purpose: client`。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub qtype: Vec<QtypeConfig>,
 }
 
@@ -983,27 +1064,44 @@ pub struct RouteConfig {
     #[serde(default)]
     pub default_mode: Mode,
     /// 全局模式交给谁（节点或分组），没写是 `final`。
+    #[serde(default, deserialize_with = "present")]
     pub global: Option<String>,
     /// 直连模式交给谁，要是 `type: direct` 的节点。没写是第一个 direct 节点，一个也没有时内核自己建一个。
+    #[serde(default, deserialize_with = "present")]
     pub direct: Option<String>,
 }
 
-/// 写了 `outbound`（交给出站）或 `action`（特殊处理）的规则是终点，命中就结束，两者只能写一个。
-/// 都没写的规则只修改连接（`override`、`sniff`），然后继续往下匹配。
+/// 一条路由规则：命中 `match` 就执行 `action`。`route`、`hijack-dns`、`reject` 是终点，命中就结束；
+/// `override`、`sniff` 只修改连接，然后从下一条继续匹配。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct RuleConfig {
     #[serde(rename = "match")]
     pub matcher: MatchConfig,
-    pub outbound: Option<String>,
-    pub action: Option<ActionConfig>,
-    /// `action: reject` 怎么拒绝，不写是 `default`（docs/design/reject.md）。只能和 `action: reject` 一起写。
-    pub reject: Option<RejectMethod>,
-    /// 把目标改成这个地址（`host:port`），用来做端口转发、反向代理。后面的规则看到的是新目标。
-    #[serde(rename = "override")]
-    pub override_dst: Option<String>,
+    pub action: ActionConfig,
+}
+
+/// 规则的动作，按 `type` 区分，每种只能写自己的字段。
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ActionConfig {
+    /// 交给出站（节点、端点或分组）。写了 `override` 时先把目标改成它再交出：条件只按原目标判断一次。
+    Route {
+        outbound: String,
+        #[serde(default, rename = "override", deserialize_with = "present")]
+        override_dst: Option<String>,
+    },
+    /// 把目标改成这个地址（`host:port`），用来做端口转发、反向代理，然后继续匹配：后面的规则看到的是新目标。
+    Override { target: String },
     /// 读首包，嗅出域名给后面的规则用（docs/design/sniff.md）。
-    pub sniff: Option<SniffConfig>,
+    Sniff(SniffConfig),
+    /// 把这条连接当作 DNS 查询，交给 DNS 模块回答。
+    HijackDns {},
+    /// 拒绝这条连接（UDP 是这个 flow），docs/design/reject.md。
+    Reject {
+        #[serde(default)]
+        method: RejectMethod,
+    },
 }
 
 /// 规则的 `sniff`（docs/design/sniff.md 第 2 节）。
@@ -1017,17 +1115,8 @@ pub struct SniffConfig {
     #[serde(default, deserialize_with = "opt_duration_ms")]
     pub timeout: Option<Duration>,
     /// 嗅出的名字命中这些（写法同 `match.domain`）就当没嗅出，比如 ECH 的公共名。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub skip_domain: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ActionConfig {
-    /// 把这条连接当作 DNS 查询，交给 DNS 模块回答。
-    HijackDns,
-    /// 拒绝这条连接（UDP 是这个 flow），怎么拒绝看 `reject`。
-    Reject,
 }
 
 /// 同一条规则里，不同字段之间是"且"，同一字段的列表内是"或"。不写的字段不参与判断。
@@ -1037,35 +1126,35 @@ pub enum ActionConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct MatchConfig {
     /// 入站 tag。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub inbound: Vec<String>,
     /// `tcp`、`udp`、`icmp`（docs/design/icmp.md 第 2 节）。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub network: Vec<Network>,
     /// 目标端口。写了它的规则不会命中 ICMP（没有端口）。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub port: Vec<u16>,
     /// `example.com` 只匹配它本身；`+.example.com` 匹配它本身和所有子域名。
     /// `domain`、`domain-keyword`、`domain-wildcard`、`domain-regex` 合起来是一个条件：
     /// 有一项命中就算（不是"且"），都没写才不参与判断。写法见 docs/design/domain-match.md。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub domain: Vec<String>,
     /// 域名里含有这段文字（不分大小写，点也照样算，可以跨标签）。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub domain_keyword: Vec<String>,
     /// 通配符，要匹配整个域名：`*` 是任意多个字符、`?` 是一个字符，都可以是点。
     /// `*.example.com` 命中所有子域名，不命中 `example.com` 本身。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub domain_wildcard: Vec<String>,
     /// 正则（regex crate 的语法，关了 Unicode），不分大小写，不自动加 `^…$`。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub domain_regex: Vec<String>,
     /// 需要 IP 才能判断：目标是域名时，走到这里才解析（惰性解析）。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub ip_cidr: Vec<IpNet>,
     /// 规则集的 tag：目标在所列任何一个集合里（域名条目先判，都没命中且集合有网段时才解析）。
     /// 是一个独立的条件，和其他字段（包括域名组、`ip-cidr`）是"且"，见 docs/design/rule-set.md 4.1。
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub rule_set: Vec<String>,
 }
 
@@ -1078,13 +1167,16 @@ pub struct RuleSetConfig {
     #[serde(default, deserialize_with = "inline_entries")]
     pub inline: Option<RuleSetEntries>,
     /// 资源目录下的相对路径（文件格式见 docs/design/rule-set.md 第 3 节）。
+    #[serde(default, deserialize_with = "present")]
     pub path: Option<String>,
     /// 远程名单（https），下载到缓存目录，下载下来的新版本下次启动生效（docs/design/rule-set.md 7.4）。
+    #[serde(default, deserialize_with = "present")]
     pub url: Option<Url>,
     /// `url` 多久刷新一次，默认 24h，最少 1h。
     #[serde(default, deserialize_with = "opt_duration_ms")]
     pub interval: Option<Duration>,
     /// 下载 `url` 经哪个出站（节点或分组），不写用直连模式的目标。
+    #[serde(default, deserialize_with = "present")]
     pub detour: Option<String>,
 }
 
@@ -1093,15 +1185,15 @@ pub struct RuleSetConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct RuleSetEntries {
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub domain: Vec<String>,
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub domain_keyword: Vec<String>,
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub domain_wildcard: Vec<String>,
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub domain_regex: Vec<String>,
-    #[serde(default, deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub ip_cidr: Vec<String>,
 }
 
@@ -1441,12 +1533,25 @@ where
     if value.is_null() {
         return Err(D::Error::custom("不能写成 null，不要这一项就别写"));
     }
+    mapping_value(value).map(Some)
+}
+
+/// 必须写的设置块，同 [`present_map`] 只能写成映射。
+fn mapping<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    mapping_value(serde_yaml_ng::Value::deserialize(deserializer)?)
+}
+
+fn mapping_value<T: DeserializeOwned, E: serde::de::Error>(
+    value: serde_yaml_ng::Value,
+) -> Result<T, E> {
     if !value.is_mapping() {
-        return Err(D::Error::custom("要写成映射（{ 字段: 值 }）"));
+        return Err(E::custom("要写成映射（{ 字段: 值 }）"));
     }
-    serde_yaml_ng::from_value(value)
-        .map(Some)
-        .map_err(D::Error::custom)
+    serde_yaml_ng::from_value(value).map_err(E::custom)
 }
 
 /// 可以不写的"一个值或非空列表"：写成 `null` 或 `[]` 都报错。
@@ -1462,7 +1567,8 @@ where
     one_or_more(value).map(Some).map_err(D::Error::custom)
 }
 
-/// 同 [`one_or_many`]，但写出来的列表不能是空的：准入里"没写"是不限制，`[]` 容易被当成"谁都不行"。
+/// 同 [`one_or_many`]，但写出来的列表不能是空的。条件里"没写"是不限制，`[]` 容易被当成"谁都不行"，
+/// 反过来又会意外扩大匹配范围；不要这一项就别写。配置里所有"一个值或列表"的字段都用它。
 fn one_or_more<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -1494,9 +1600,11 @@ outbounds:
     type: trojan
     server: '1.2.3.4:443'
     password: S-TROJAN
+    tls: { enabled: false }
     transport: { type: ws, path: '/ws?token=S-PATH', headers: { X-Key: S-HEADER } }
   - { tag: h, type: hysteria2, server: '1.2.3.4:443', password: S-HY2,
       obfs: { type: salamander, password: S-OBFS } }
+groups:
   - { tag: g, type: url-test, members: [s], url: 'https://u:S-USER@check.example/?k=S-PROBE' }
 endpoints:
   - tag: w
@@ -1515,7 +1623,7 @@ route: { final: s }";
     fn secret_not_in_error() {
         let text = "dns: { servers: [], final: x }
 inbounds: []
-outbounds: [{ tag: t, type: trojan, server: '1.2.3.4:443', password: 98765432 }]
+outbounds: [{ tag: t, type: trojan, server: '1.2.3.4:443', password: 98765432, tls: { enabled: false } }]
 route: { final: t }";
         let e = format!("{:#}", Config::parse(text).expect_err("数字密码要报错"));
         assert!(!e.contains("98765432"), "{e}");
@@ -1523,7 +1631,7 @@ route: { final: t }";
         // ws 请求头的值也一样
         let text = "dns: { servers: [], final: x }
 inbounds: []
-outbounds: [{ tag: t, type: trojan, server: '1.2.3.4:443', password: p,
+outbounds: [{ tag: t, type: trojan, server: '1.2.3.4:443', password: p, tls: { enabled: false },
   transport: { type: ws, headers: { X-Key: 55667788 } } }]
 route: { final: t }";
         let e = format!("{:#}", Config::parse(text).expect_err("数字值要报错"));
@@ -1547,7 +1655,45 @@ route: {{ final: x }}
         assert!(serde_yaml_ng::from_str::<DnsMatchConfig>("{ purpose: dail }").is_err());
     }
 
-    /// 准入写空列表报错，不写是不限制。
+    /// 动作按 `type` 解码，每种只收自己的字段。
+    #[test]
+    fn actions() {
+        let action = |text: &str| serde_yaml_ng::from_str::<ActionConfig>(text);
+        assert!(matches!(
+            action("{ type: route, outbound: x, override: 'a.example:443' }").unwrap(),
+            ActionConfig::Route {
+                override_dst: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            action("{ type: hijack-dns }").unwrap(),
+            ActionConfig::HijackDns {}
+        ));
+        assert!(matches!(
+            action("{ type: reject }").unwrap(),
+            ActionConfig::Reject {
+                method: RejectMethod::Default
+            }
+        ));
+        assert!(matches!(
+            action("{ type: sniff, protocol: tls }").unwrap(),
+            ActionConfig::Sniff(_)
+        ));
+        for bad in [
+            "{ type: hijack-dns, override: 'a.example:443' }",
+            "{ type: reject, method: drop, outbound: x }",
+            "{ type: override, target: 'a.example:443', outbound: x }",
+            "{ type: sniff, protocol: tls, outbound: x }",
+            "{ type: route }",
+            "{ type: route, outbound: x, override: null }",
+            "hijack-dns",
+        ] {
+            assert!(action(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// 写空列表报错，不写是不限制。
     #[test]
     fn accept_rejects_empty_list() {
         assert!(serde_yaml_ng::from_str::<AcceptConfig>("{ network: udp, source: [] }").is_err());

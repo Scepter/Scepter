@@ -1691,9 +1691,8 @@ outbounds: [{{ tag: direct, type: direct }}]
         let config = Config::parse(&text).unwrap();
         let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
         let wg = WireGuard::new(
-            match config.outbounds.last().unwrap() {
-                crate::config::OutboundConfig::WireGuard(c) => c,
-                _ => unreachable!(),
+            match &config.endpoints[0] {
+                crate::config::EndpointConfig::Wireguard(c) => c,
             },
             tunnel.dns(),
             &Dialer::default(),
@@ -2084,8 +2083,8 @@ endpoints:
       - {{ network: tcp, port: 8080 }}
 route:
   rules:
-    - {{ match: {{ network: tcp }}, sniff: {{ protocol: http }} }}
-    - {{ match: {{ domain: blocked.test }}, action: reject }}
+    - {{ match: {{ network: tcp }}, action: {{ type: sniff, protocol: http }} }}
+    - {{ match: {{ domain: blocked.test }}, action: {{ type: reject }} }}
   final: direct",
             fake::private_b64(fake::OURS),
             fake::public_b64(fake::THEIRS)

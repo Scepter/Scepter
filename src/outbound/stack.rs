@@ -553,6 +553,24 @@ mod tests {
     use crate::dial::Dialer;
     use crate::outbound::Trojan;
 
+    /// trojan 节点 `t` 的 YAML（server 是 a.example.com:443）。trojan 必须写 `tls`，`fields` 里没写时补上明文的
+    /// `tls: { enabled: false }`。
+    fn trojan_yaml(fields: &str) -> String {
+        let tls = if fields.contains("tls:") {
+            ""
+        } else {
+            "tls: { enabled: false }"
+        };
+        let sep = if fields.is_empty() || tls.is_empty() {
+            ""
+        } else {
+            ", "
+        };
+        format!(
+            "{{ tag: t, server: 'a.example.com:443', server-resolver: d, password: p, {fields}{sep}{tls} }}"
+        )
+    }
+
     fn ws(path: &str, host: Option<&str>, headers: &[(&str, &str)]) -> anyhow::Result<ws::Request> {
         let config = WsConfig {
             path: path.into(),
@@ -579,11 +597,10 @@ route: { final: x }";
         let dns = Dns::new(&config.dns, &config.limits, &Dialer::default()).unwrap();
         for header in ["", ", early-data-header-name: Sec-WebSocket-Protocol"] {
             let build = |pad: usize| {
-                let yaml = format!(
-                    "{{ tag: t, server: 'a.example.com:443', server-resolver: d, password: p, \
-                     transport: {{ type: ws, path: /ws, max-early-data: 4096{header}, headers: {{ X-Pad: '{}' }} }} }}",
+                let yaml = trojan_yaml(&format!(
+                    "transport: {{ type: ws, path: /ws, max-early-data: 4096{header}, headers: {{ X-Pad: '{}' }} }}",
                     "a".repeat(pad)
-                );
+                ));
                 let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&yaml).unwrap();
                 Trojan::new(&config, &dns, &Dialer::default())
             };
@@ -614,10 +631,7 @@ route: { final: x }";
         let config = crate::config::Config::parse(text).unwrap();
         let dns = Dns::new(&config.dns, &config.limits, &Dialer::default()).unwrap();
         let build = |yaml: &str| -> anyhow::Result<Trojan> {
-            let yaml = format!(
-                "{{ tag: t, server: 'a.example.com:443', server-resolver: d, password: p, {yaml} }}"
-            );
-            let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&yaml)?;
+            let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&trojan_yaml(yaml))?;
             Trojan::new(&config, &dns, &Dialer::default())
         };
         let error = |yaml: &str| format!("{:#}", build(yaml).err().expect(yaml));
@@ -760,7 +774,7 @@ route: { final: x }";
         let e = format!(
             "{:#}",
             serde_yaml_ng::from_str::<TrojanOutboundConfig>(
-                "{ tag: t, server: 'a:1', password: '' }"
+                "{ tag: t, server: 'a:1', password: '', tls: { enabled: false } }"
             )
             .map_err(anyhow::Error::from)
             .and_then(|c| Trojan::new(&c, &dns, &Dialer::default()))
@@ -770,23 +784,25 @@ route: { final: x }";
         assert!(e.contains("password"), "{e}");
         // server 是域名可以不写 server-resolver（按分流表选）；端口不能是 0
         let bare = |server: &str| {
-            let config: TrojanOutboundConfig =
-                serde_yaml_ng::from_str(&format!("{{ tag: t, server: '{server}', password: p }}"))
-                    .unwrap();
+            let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&format!(
+                "{{ tag: t, server: '{server}', password: p, tls: {{ enabled: false }} }}"
+            ))
+            .unwrap();
             Trojan::new(&config, &dns, &Dialer::default()).is_ok()
         };
         assert!(bare("a.example.com:443"));
         assert!(bare("1.2.3.4:443"));
         assert!(!bare("1.2.3.4:0"));
         // 密码不出现在 Debug 里
-        let config: TrojanOutboundConfig =
-            serde_yaml_ng::from_str("{ tag: t, server: '1.2.3.4:443', password: hunter2 }")
-                .unwrap();
+        let config: TrojanOutboundConfig = serde_yaml_ng::from_str(
+            "{ tag: t, server: '1.2.3.4:443', password: hunter2, tls: { enabled: false } }",
+        )
+        .unwrap();
         assert!(!format!("{config:?}").contains("hunter2"));
     }
 
-    /// `tls` 不写就是明文；写了就要写 `enabled`；`enabled: false` 不能再写别的字段（哪怕是默认值）；`tls: null` 报错
-    /// （docs/design/layers.md 第 1 节）。socks 也一样。
+    /// socks 的 `tls` 不写就是明文，trojan 必须写（下面 trojan 的 `""` 由 [`trojan_yaml`] 补成明文）；写了就要写
+    /// `enabled`；`enabled: false` 不能再写别的字段（哪怕是默认值）；`tls: null` 报错（docs/design/layers.md 第 1 节）。
     #[test]
     fn tls_switch() {
         let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
@@ -796,10 +812,7 @@ route: { final: x }";
         let config = crate::config::Config::parse(text).unwrap();
         let dns = Dns::new(&config.dns, &config.limits, &Dialer::default()).unwrap();
         let trojan = |fields: &str| -> anyhow::Result<Trojan> {
-            let yaml = format!(
-                "{{ tag: t, server: 'a.example.com:443', server-resolver: d, password: p, {fields} }}"
-            );
-            let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&yaml)?;
+            let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&trojan_yaml(fields))?;
             Trojan::new(&config, &dns, &Dialer::default())
         };
         let socks = |fields: &str| -> anyhow::Result<crate::outbound::Socks> {
@@ -816,7 +829,6 @@ route: { final: x }";
             for (fields, want) in [
                 ("tls: {}", "enabled"),
                 ("tls: { server-name: a.example }", "enabled"),
-                ("tls: null", "null"),
                 // 按位置的序列不算：不然 tls: [false] 会被当成 enabled: false
                 ("tls: [false]", "映射"),
                 ("tls: { enabled: true, ech: [true] }", "映射"),
@@ -841,6 +853,18 @@ route: { final: x }";
         };
         check(&|f| trojan(f).map(drop));
         check(&|f| socks(f).map(drop));
+        // tls: null：socks 的 tls 可以不写，写成 null 报错；trojan 的 tls 必填，null 不是映射
+        let e = format!("{:#}", socks("tls: null").map(drop).unwrap_err());
+        assert!(e.contains("null"), "{e}");
+        let e = format!("{:#}", trojan("tls: null").map(drop).unwrap_err());
+        assert!(e.contains("映射"), "{e}");
+        // trojan 不写 tls 报错，不当成明文
+        let e = serde_yaml_ng::from_str::<TrojanOutboundConfig>(
+            "{ tag: t, server: 'a.example.com:443', server-resolver: d, password: p }",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("tls"), "{e}");
         // 写成 null 不当成没写：enabled: false 时写了 null 也算写了（detour: null 见 config::build 的测试）
         for fields in [
             "tls: { enabled: false, ech: null }",
@@ -857,13 +881,13 @@ route: { final: x }";
         }
         // 不开 TLS 时 ws 的默认 Host 是 server 的主机名，也要合法
         let config: TrojanOutboundConfig = serde_yaml_ng::from_str(
-            "{ tag: t, server: '1.2.3.4:80', password: p, transport: { type: ws } }",
+            "{ tag: t, server: '1.2.3.4:80', password: p, tls: { enabled: false }, transport: { type: ws } }",
         )
         .unwrap();
         let ip = Trojan::new(&config, &dns, &Dialer::default()).unwrap();
         assert_eq!(ip.stack().ws().unwrap().host, "1.2.3.4");
         let config: TrojanOutboundConfig = serde_yaml_ng::from_str(
-            "{ tag: t, server: '[::1]:80', password: p, transport: { type: ws } }",
+            "{ tag: t, server: '[::1]:80', password: p, tls: { enabled: false }, transport: { type: ws } }",
         )
         .unwrap();
         let ip = Trojan::new(&config, &dns, &Dialer::default()).unwrap();

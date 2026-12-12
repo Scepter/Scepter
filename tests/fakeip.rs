@@ -78,8 +78,8 @@ outbounds:
   - {{ tag: fallback, type: socks, server: '{fallback_addr}' }}
 route:
   rules:
-    - {{ match: {{ inbound: dns-in }}, action: hijack-dns }}
-    - {{ match: {{ domain: '+.test' }}, outbound: direct }}
+    - {{ match: {{ inbound: dns-in }}, action: {{ type: hijack-dns }} }}
+    - {{ match: {{ domain: '+.test' }}, action: {{ type: route, outbound: direct }} }}
   final: fallback"
     );
     Setup {

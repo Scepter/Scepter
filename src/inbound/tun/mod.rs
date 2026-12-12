@@ -635,7 +635,7 @@ mod tests {
 inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
 outbounds: [{{ tag: direct, type: direct }}, {{ tag: socks, type: socks, server: '127.0.0.1:1' }}]
 route:
-  rules: [{rules} {{ match: {{ ip-cidr: 192.0.2.1/32 }}, override: '{echo}' }}]
+  rules: [{rules} {{ match: {{ ip-cidr: 192.0.2.1/32 }}, action: {{ type: override, target: '{echo}' }} }}]
   final: direct
 limits: {limits}"
             );
@@ -826,7 +826,7 @@ limits: {limits}"
         let mut host = Host::with_config(
             dns,
             echo,
-            "{ match: { port: 9 }, action: reject }, { match: { port: 10 }, action: reject, reject: drop },",
+            "{ match: { port: 9 }, action: { type: reject } }, { match: { port: 10 }, action: { type: reject, method: drop } },",
             "{}",
         )
         .await;
@@ -906,7 +906,7 @@ limits: {limits}"
         let mut host = Host::with_config(
             dns,
             echo,
-            "{ match: { ip-cidr: 198.51.100.0/24 }, action: reject, reject: drop },",
+            "{ match: { ip-cidr: 198.51.100.0/24 }, action: { type: reject, method: drop } },",
             "{}",
         )
         .await;
@@ -1017,10 +1017,10 @@ limits: {limits}"
         let mut host = Host::with_config(
             dns,
             echo,
-            "{ match: { network: icmp, ip-cidr: 198.51.100.1/32 }, action: reject },
-             { match: { network: icmp, ip-cidr: 198.51.100.2/32 }, action: reject, reject: drop },
-             { match: { network: icmp, ip-cidr: 198.51.100.3/32 }, outbound: socks },
-             { match: { port: 7 }, action: reject },",
+            "{ match: { network: icmp, ip-cidr: 198.51.100.1/32 }, action: { type: reject } },
+             { match: { network: icmp, ip-cidr: 198.51.100.2/32 }, action: { type: reject, method: drop } },
+             { match: { network: icmp, ip-cidr: 198.51.100.3/32 }, action: { type: route, outbound: socks } },
+             { match: { port: 7 }, action: { type: reject } },",
             "{}",
         )
         .await;
@@ -1216,7 +1216,7 @@ limits: {limits}"
         let mut host = Host::with_config(
             dns,
             echo,
-            "{ match: { port: 9 }, action: reject }, { match: { port: 10 }, action: reject, reject: drop },",
+            "{ match: { port: 9 }, action: { type: reject } }, { match: { port: 10 }, action: { type: reject, method: drop } },",
             "{}",
         )
         .await;
@@ -1287,8 +1287,13 @@ limits: {limits}"
     async fn syn_handoff() {
         let dns = udp_server(fake_dns).await;
         let echo = udp_server(|data| data.to_vec()).await;
-        let mut host =
-            Host::with_config(dns, echo, "{ match: { port: 9 }, action: reject },", "{}").await;
+        let mut host = Host::with_config(
+            dns,
+            echo,
+            "{ match: { port: 9 }, action: { type: reject } },",
+            "{}",
+        )
+        .await;
         let client = v4(CLIENT, 6000);
         let remote = v4(REMOTE, 7);
         host.send(syn_packet(client, remote, 1, b"")).await;
@@ -1344,9 +1349,9 @@ limits: {limits}"
         let mut host = Host::with_config(
             dns,
             echo,
-            "{ match: { port: 9 }, action: reject },
-             { match: { network: tcp }, sniff: { protocol: tls } },
-             { match: { port: 443 }, action: reject },",
+            "{ match: { port: 9 }, action: { type: reject } },
+             { match: { network: tcp }, action: { type: sniff, protocol: tls } },
+             { match: { port: 443 }, action: { type: reject } },",
             "{}",
         )
         .await;
@@ -1376,7 +1381,7 @@ limits: {limits}"
 inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
-  rules: [{{ match: {{ ip-cidr: 127.0.0.0/8 }}, action: reject }}]
+  rules: [{{ match: {{ ip-cidr: 127.0.0.0/8 }}, action: {{ type: reject }} }}]
   final: direct"
         );
         let mut host = Host::from_text(&text).await;
@@ -1419,7 +1424,7 @@ route:
 inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
-  rules: [{{ match: {{ ip-cidr: 127.0.0.0/8 }}, action: reject }}, {{ match: {{ ip-cidr: 192.0.2.1/32 }}, override: '{echo}' }}]
+  rules: [{{ match: {{ ip-cidr: 127.0.0.0/8 }}, action: {{ type: reject }} }}, {{ match: {{ ip-cidr: 192.0.2.1/32 }}, action: {{ type: override, target: '{echo}' }} }}]
   final: direct"
         );
         let mut host = Host::from_text(&text).await;
@@ -1515,7 +1520,7 @@ route:
 inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
 outbounds: [{{ tag: direct, type: direct }}]
 {}route:
-  rules: [{{ match: {{ ip-cidr: ['10.77.0.0/24', 'fd77::/64'] }}, outbound: wg }}]
+  rules: [{{ match: {{ ip-cidr: ['10.77.0.0/24', 'fd77::/64'] }}, action: {{ type: route, outbound: wg }} }}]
   final: direct",
             fake::endpoint(peer.addr())
         );

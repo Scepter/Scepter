@@ -27,7 +27,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use anyhow::Context;
 
-use crate::config::{LimitsConfig, OutboundConfig};
+use crate::config::{EndpointConfig, LimitsConfig, NodeConfig};
 use crate::dial::{Budget, Dialer, Packet, Stream};
 use crate::dns::Dns;
 use crate::session::{Address, Dial};
@@ -182,51 +182,54 @@ pub trait Runtime: Send + Sync {
 }
 
 impl Node {
-    /// `config` 不能是分组，分组在 config::build 里单独建。
     pub fn new(
-        config: &OutboundConfig,
+        config: &NodeConfig,
         dns: &Arc<Dns>,
         dialer: &Dialer,
         limits: &LimitsConfig,
         budget: &Budget,
     ) -> anyhow::Result<Self> {
-        let (tag, kind, detour) = match config {
-            OutboundConfig::Direct { tag, resolve } => {
-                let direct = Direct::new(resolve, dns, dialer);
-                (tag, direct.map(Kind::Direct), None)
-            }
-            OutboundConfig::Socks(config) => (
-                &config.tag,
-                Socks::new(config, dns, dialer).map(Kind::Socks),
-                config.detour.clone(),
+        let (kind, detour) = match config {
+            NodeConfig::Direct(c) => (
+                Direct::new(&c.resolve, dns, dialer).map(Kind::Direct),
+                &None,
             ),
-            OutboundConfig::Trojan(config) => (
-                &config.tag,
-                Trojan::new(config, dns, dialer).map(Kind::Trojan),
-                config.detour.clone(),
-            ),
-            OutboundConfig::Hysteria2(config) => (
-                &config.tag,
-                Hysteria2::new(config, dns, dialer, limits, budget)
+            NodeConfig::Socks(c) => (Socks::new(c, dns, dialer).map(Kind::Socks), &c.detour),
+            NodeConfig::Trojan(c) => (Trojan::new(c, dns, dialer).map(Kind::Trojan), &c.detour),
+            NodeConfig::Hysteria2(c) => (
+                Hysteria2::new(c, dns, dialer, limits, budget)
                     .map(|h| Kind::Hysteria2(Arc::new(h))),
-                config.detour.clone(),
+                &c.detour,
             ),
-            OutboundConfig::WireGuard(config) => (
-                &config.tag,
-                WireGuard::new(config, dns, dialer, budget).map(|wg| Kind::WireGuard(Arc::new(wg))),
-                config.detour.clone(),
-            ),
-            OutboundConfig::Selector(_)
-            | OutboundConfig::UrlTest(_)
-            | OutboundConfig::Fallback(_)
-            | OutboundConfig::LoadBalance(_) => {
-                unreachable!("分组 {} 不是节点", config.tag())
-            }
         };
+        Self::with(config.tag(), kind, detour)
+    }
+
+    /// 端点的出站侧。
+    pub fn endpoint(
+        config: &EndpointConfig,
+        dns: &Arc<Dns>,
+        dialer: &Dialer,
+        budget: &Budget,
+    ) -> anyhow::Result<Self> {
+        let (kind, detour) = match config {
+            EndpointConfig::Wireguard(c) => (
+                WireGuard::new(c, dns, dialer, budget).map(|wg| Kind::WireGuard(Arc::new(wg))),
+                &c.detour,
+            ),
+        };
+        Self::with(config.tag(), kind, detour)
+    }
+
+    fn with(
+        tag: &str,
+        kind: anyhow::Result<Kind>,
+        detour: &Option<String>,
+    ) -> anyhow::Result<Self> {
         Ok(Node {
-            tag: tag.clone(),
-            kind: kind.with_context(|| format!("出站 {tag} 配置错误"))?,
-            detour,
+            tag: tag.to_string(),
+            kind: kind.with_context(|| format!("{tag} 配置错误"))?,
+            detour: detour.clone(),
             detour_target: OnceLock::new(),
         })
     }

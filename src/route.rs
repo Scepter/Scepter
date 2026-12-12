@@ -25,15 +25,15 @@ use crate::sniff::{self, Protocols};
 
 /// 一条规则命中后做什么。
 pub enum Action {
-    /// 交给出站（可能是分组，执行时再选到节点）。配置里的 `outbound: x` 就是它。
+    /// 交给出站（可能是分组，执行时再选到节点）。配置里的 `{ type: route, outbound: x }` 就是它。
     Forward(Outbound),
-    /// 这条连接是 DNS 查询，交给 DNS 模块回答（配置里的 `action: hijack-dns`）。
+    /// 这条连接是 DNS 查询，交给 DNS 模块回答（配置里的 `{ type: hijack-dns }`）。
     HijackDns,
-    /// 拒绝（配置里的 `action: reject`，docs/design/reject.md）。全局、直连模式下和 `Forward` 一样换成模式的出站。
+    /// 拒绝（配置里的 `{ type: reject }`，docs/design/reject.md）。全局、直连模式下和 `Forward` 一样换成模式的出站。
     Reject(RejectMethod),
 }
 
-/// 怎么拒绝（配置里的 `reject`）。
+/// 怎么拒绝（配置里 `reject` 动作的 `method`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RejectMethod {

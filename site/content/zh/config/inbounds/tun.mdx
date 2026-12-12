@@ -10,7 +10,7 @@ inbounds:
     type: tun                # 必填
     address: 172.19.0.1/30   # 网段，一个或列表；默认 172.19.0.1/30
     auto-route: false        # 布尔；默认 false
-    route-exclude: []        # 网段，一个或列表；默认空，需要 auto-route
+    route-exclude: 192.168.0.0/16   # 网段，一个或列表；默认无，需要 auto-route
     strict-route: false      # 布尔；默认 false，需要 auto-route
     system-dns: false        # 布尔；默认 false
     mtu: 9000                # 整数 1280–65535；默认桌面 9000，托管模式 4064
@@ -92,7 +92,7 @@ inbounds:
     system-dns: true
 ```
 
-IPv4、IPv6 都进入网卡，系统 DNS 交给 Scepter。macOS 命令行不支持 `system-dns`，需要去掉这一行，改用路由规则 `match: { port: 53 }` 加 `action: hijack-dns` 劫持 DNS 查询。
+IPv4、IPv6 都进入网卡，系统 DNS 交给 Scepter。macOS 命令行不支持 `system-dns`，需要去掉这一行，改用路由规则 `match: { port: 53 }` 加 `action: { type: hijack-dns }` 劫持 DNS 查询。
 
 ### 局域网不经过 TUN
 

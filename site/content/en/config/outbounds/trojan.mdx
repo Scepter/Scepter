@@ -2,7 +2,7 @@ import { Callout } from 'nextra/components'
 
 # Trojan
 
-An outbound with `type: trojan` connects to a proxy server over the Trojan protocol, optionally over TLS and WebSocket. It is listed under `outbounds`.
+An outbound with `type: trojan` connects to a proxy server over the Trojan protocol, over TLS (or plaintext) and optionally WebSocket. It is listed under `outbounds`.
 
 ## Structure
 
@@ -15,8 +15,8 @@ outbounds:
     password: your-password            # string, required
     udp: true                          # boolean; default true
     detour: jp                         # outbound tag; default dials from this host
-    tls:                               # mapping; default no encryption (plaintext Trojan), see TLS
-      enabled: true                    #   boolean, required when tls is present
+    tls:                               # mapping, required, see TLS
+      enabled: true                    #   boolean, required; false for plaintext Trojan
       server-name: hk.example.com      #   default: host of server
       certificate-sha256: ...          #   server identity and other fields: see the TLS page
     transport:                         # mapping; default none, see WebSocket transport
@@ -66,9 +66,9 @@ Connects to `server` through another outbound. See [Outbounds · detour](/en/con
 
 ### tls
 
-**Type**: mapping · **Default**: no encryption · **Required**: no
+***Type**: mapping · **Default**: none · **Required**: yes
 
-TLS client settings. When `tls` is present, `tls.enabled` is required. Without `tls` the node speaks plaintext Trojan, and neither the password nor the traffic is encrypted.
+TLS client settings. Both `tls` and `tls.enabled` are required, so whether the connection is encrypted is always written out. With `tls: { enabled: false }` the node speaks plaintext Trojan, and neither the password nor the traffic is encrypted; no other TLS field is allowed then.
 
 - `tls.server-name` defaults to the host of `server`. When `server` is an IP address, the certificate is verified against the IP and no SNI is sent.
 - With WebSocket, `tls.alpn` defaults to `http/1.1` and can only be `http/1.1`.
@@ -149,23 +149,24 @@ A connection is built from these layers:
 ```text
  Trojan protocol   password, udp
  WebSocket         transport (optional)
- TLS               tls (optional, normally present)
+ TLS               tls (enabled: false skips this layer)
  TCP               to server, or through detour
 ```
 
 UDP packets are carried inside the Trojan connection to the server.
 
 <Callout type="warning">
-Without `tls` the node speaks plaintext Trojan. Use it only inside a channel that is already encrypted, for example when `detour` leads into another tunnel. A typical Trojan server needs `tls: { enabled: true }`.
+With `tls: { enabled: false }` the node speaks plaintext Trojan. Use it only inside a channel that is already encrypted, for example when `detour` leads into another tunnel. A typical Trojan server needs `tls: { enabled: true }`.
 </Callout>
 
 ## Load errors
 
 | Config | Error | Meaning |
 |---|---|---|
+| `tls` omitted | ``missing field `tls` `` | `tls` is required |
 | `password: ""` | `password 不能为空` | `password` must not be empty |
 | `password: 12345678` | `要写成字符串（数字等要加引号），这里不显示它的值` | Must be a string (quote numbers); the value is not shown |
 | `tls: { server-name: hk.example.com }` | `写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密` | `tls` requires `enabled`; encryption is never decided implicitly |
 | `tls: { enabled: false, server-name: hk.example.com }` | `tls.enabled 是 false，不能再写别的 TLS 设置` | With `enabled: false`, no other TLS field is allowed |
 | `transport: { type: ws }` with `tls.alpn: h2` | ``alpn 里的 `h2` 用不了：WebSocket 现在只能跑在 http/1.1 上（HTTP/2 上的 WebSocket 暂不支持）`` | WebSocket runs only over HTTP/1.1; WebSocket over HTTP/2 is not supported |
-| `tls: null` | `不能写成 null，不要这一项就别写` | Omit the field instead of writing `null` |
+| `tls: null` | `要写成映射（{ 字段: 值 }）` | `tls` must be a mapping |

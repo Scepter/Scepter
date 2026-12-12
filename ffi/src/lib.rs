@@ -1000,7 +1000,7 @@ route: { final: direct }";
         .unwrap();
         let text = CONFIG.replace(
             "route: { final: direct }",
-            "rule-sets: [{ tag: a, path: a.yaml }]\nroute: { final: direct, rules: [{ match: { rule-set: a }, outbound: direct }] }",
+            "rule-sets: [{ tag: a, path: a.yaml }]\nroute: { final: direct, rules: [{ match: { rule-set: a }, action: { type: route, outbound: direct } }] }",
         );
         let config = CString::new(text).unwrap();
         let root = CString::new(dir.to_str().unwrap()).unwrap();
@@ -1092,9 +1092,10 @@ route: { final: direct }";
         let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
 inbounds: []
 outbounds:
+  - { tag: direct, type: direct }
+groups:
   - { tag: proxy, type: selector, members: [auto, direct] }
   - { tag: auto, type: url-test, members: [direct], ui: { hidden: true } }
-  - { tag: direct, type: direct }
 route: { final: proxy }";
         let config = CString::new(text).unwrap();
         let preview = |selections: Option<&str>| {

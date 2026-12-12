@@ -38,6 +38,8 @@ outbounds:
   - tag: proxy
     type: socks
     server: 192.168.161.10:7891
+
+groups:
   - tag: select
     type: selector              # 手动选择，切换只影响之后的新连接
     members: [direct, proxy]
@@ -46,11 +48,11 @@ outbounds:
 route:
   rules:
     - match: { port: 53 }
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"] }
-      outbound: direct
+      action: { type: route, outbound: direct }
     - match: { ip-cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] }
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: select
 
 # limits 和 tun 的 mtu 不用写：iOS 上没写的项用内存受限环境的默认值（NE 进程约 50 MB 内存上限），

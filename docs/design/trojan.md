@@ -2,7 +2,7 @@
 
 第一个正式的代理协议。配置分成协议、`tls`、`transport` 三块，字段名按本仓库的习惯（kebab-case、`server: host:port`、`server-resolver`）。
 
-> TLS、传输层和 `detour` 后来拆成了和协议无关的几层（[layers.md](layers.md)）：**`tls` 不写就是明文 trojan**，写了要写 `enabled`；
+> TLS、传输层和 `detour` 后来拆成了和协议无关的几层（[layers.md](layers.md)）：**trojan 必须写 `tls`，并写明 `enabled`**（明文 trojan 写 `enabled: false`）；
 > 可以只套 ws；可以经过别的出站。下面第 1 节的字段含义不变，第 2 节的分层以 layers.md 为准。
 > 第一版推迟的 ECH、TLS 指纹、ws early data 后来在 [tls.md](tls.md) 里做了，证书 pin 是 `tls.certificate-sha256` / `tls.public-key-sha256`（tls.md 6.2）。
 
@@ -18,8 +18,8 @@ outbounds:
     server-resolver: local          # server 是域名时用哪个 DNS 解析，不写按分流表选（purpose=node，README 4.6）
     password: secret
     udp: true                      # 默认 true
-    tls:                           # 不写就是明文 trojan（layers.md 第 1 节）
-      enabled: true                # 写了 tls 就要写
+    tls:                           # 必须写（layers.md 第 1 节）
+      enabled: true                # 必须写；明文 trojan 写 false，别的 tls 字段都不写
       server-name: cert.example.org  # SNI 和证书校验用的名字，默认 server 的主机名
       alpn: [http/1.1]             # 默认：有 ws 时 [http/1.1]，没有时不发
       trusted-certificate: |       # 只信任这些（PEM）；和指纹、insecure 四选一，见 tls.md 6.2

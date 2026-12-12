@@ -12,8 +12,8 @@ import { Callout } from 'nextra/components'
 
 ```yaml
 dns:
-  servers: []               # 列表，必填。DNS 服务器
-  rules: []                 # 列表，默认空。分流表
+  servers: [...]            # 列表，必填。DNS 服务器
+  rules: [...]              # 列表，默认空。分流表
   final: local              # DNS 服务器的 tag，必填。所有规则都未命中时使用
   reverse-mapping: false    # 布尔，默认 false。记录真实 IP 与域名的对应关系
 ```
@@ -68,19 +68,19 @@ DNS 不是一种入站。应用发出的 DNS 查询经由以下三种入口进�
 | 查询的目标 | 处理方式 |
 |---|---|
 | TUN 网卡的 DNS 地址（TUN 开启 `system-dns`） | 直接交给 DNS 模块 |
-| 其他地址的 53 端口（应用写死的 DNS 地址、经 SOCKS5 发出的查询） | 由 `action: hijack-dns` 的路由规则交给 DNS 模块 |
-| `direct` 入站的监听地址 | 由 `action: hijack-dns` 的路由规则交给 DNS 模块，用 `inbound` 条件选中该入站 |
+| 其他地址的 53 端口（应用写死的 DNS 地址、经 SOCKS5 发出的查询） | 由 `hijack-dns` 动作的路由规则交给 DNS 模块 |
+| `direct` 入站的监听地址 | 由 `hijack-dns` 动作的路由规则交给 DNS 模块，用 `inbound` 条件选中该入站 |
 
 ```yaml
 route:
   rules:
     - match: { inbound: dns-in }
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { port: 53 }
-      action: hijack-dns
+      action: { type: hijack-dns }
 ```
 
-查询进入 DNS 模块后，回答方式只由 `dns.rules` 决定，与入口无关。不同入站需要不同行为时，在分流表中使用 `inbound` 条件。`hijack-dns` 见[规则动作](/zh/config/route/actions#action)，`system-dns` 见 [TUN](/zh/config/inbounds/tun)。
+查询进入 DNS 模块后，回答方式只由 `dns.rules` 决定，与入口无关。不同入站需要不同行为时，在分流表中使用 `inbound` 条件。`hijack-dns` 见[规则动作](/zh/config/route/actions#hijack-dns)，`system-dns` 见 [TUN](/zh/config/inbounds/tun)。
 
 ## 字段
 
@@ -153,6 +153,8 @@ outbounds:
   - tag: hk
     type: socks
     server: hk.example.com:1080
+
+groups:
   - tag: proxy
     type: selector
     members: [hk, direct]
@@ -160,13 +162,13 @@ outbounds:
 route:
   rules:
     - match: { inbound: dns-in }
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { port: 53 }
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { domain: [+.cn, +.qq.com, +.baidu.com] }
-      outbound: direct
+      action: { type: route, outbound: direct }
     - match: { rule-set: private }
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 

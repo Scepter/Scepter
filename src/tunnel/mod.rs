@@ -49,7 +49,7 @@ use crate::sniff::{Found, Protocols, Sniffed};
 
 /// 从开始路由到连接建立，最多花多久。
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// `reject: drop` 的 TCP 连接最多挂多久（从判决起，收到数据不续期），docs/design/reject.md 第 4 节。
+/// `method: drop` 的 TCP 连接最多挂多久（从判决起，收到数据不续期），docs/design/reject.md 第 4 节。
 pub const DROP_WAIT: Duration = Duration::from_secs(30);
 /// 劫持的 DNS 连接上，多久没有收到一个完整的新查询就关闭（RFC 7766 建议几秒到几十秒）。
 /// 写应答也用这个限时。
@@ -95,7 +95,7 @@ pub struct Tunnel {
     tcp_connections: Arc<Semaphore>,
     /// TCP 转发每个方向的缓冲最大多少（`limits.relay-buffer`，relay.rs）。
     relay_buffer: usize,
-    /// 同时在等的 `reject: drop` TCP 连接（它们还各占着一个 `tcp_connections` 名额），满了改成立即拒绝。
+    /// 同时在等的 `method: drop` TCP 连接（它们还各占着一个 `tcp_connections` 名额），满了改成立即拒绝。
     drop_waits: Arc<Semaphore>,
     /// 被规则拒绝的次数（TCP 按连接，UDP 按判决）和其中 `drop` 的次数，见 [`Stats`](crate::Stats)。
     route_rejects: AtomicU64,
@@ -180,7 +180,7 @@ pub enum Peer {
     Sniff(Box<Paused>, tokio::time::Instant),
 }
 
-/// 一条 `reject: drop` 的 TCP 连接的等待，判决时就定下：名额、截止时间、换网通知都从判决起算，
+/// 一条 `method: drop` 的 TCP 连接的等待，判决时就定下：名额、截止时间、换网通知都从判决起算，
 /// 不会因为入站在 connect 和 serve 之间耽搁了而晚开始、错过这期间的换网。
 pub struct DropWait {
     _permit: OwnedSemaphorePermit,
@@ -1071,7 +1071,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<'_, S> {
     }
 }
 
-/// 同时最多几条 `reject: drop` 的 TCP 连接在等：`tcp-connections` 的八分之一，1 到 32 条。
+/// 同时最多几条 `method: drop` 的 TCP 连接在等：`tcp-connections` 的八分之一，1 到 32 条。
 fn drop_wait_limit(tcp_connections: usize) -> usize {
     (tcp_connections / 8).clamp(1, 32)
 }
@@ -1266,10 +1266,10 @@ route:
         let (dns, asked) = recording_dns(Some([10, 1, 2, 3]), None).await;
         let tunnel = tunnel_with(
             dns,
-            r"[{ match: { domain-keyword: cdn, ip-cidr: 10.0.0.0/8 }, outbound: a },
-               { match: { domain: [], domain-wildcard: '*.w.test' }, outbound: b },
-               { match: { domain: exact.test, domain-regex: '^r[0-9]+\.test$' }, outbound: a },
-               { match: { domain-keyword: kw }, outbound: b }]",
+            r"[{ match: { domain-keyword: cdn, ip-cidr: 10.0.0.0/8 }, action: { type: route, outbound: a } },
+               { match: { domain-wildcard: '*.w.test' }, action: { type: route, outbound: b } },
+               { match: { domain: exact.test, domain-regex: '^r[0-9]+\.test$' }, action: { type: route, outbound: a } },
+               { match: { domain-keyword: kw }, action: { type: route, outbound: b } }]",
         );
         for (domain, outbound) in [
             ("x.y.w.test", "b"),
@@ -1292,7 +1292,10 @@ route:
         assert!(meta.resolved.is_some());
 
         // 目标是 IP、没有反查到的域名时，域名条件不命中：连 `*` 也不命中（不能把 IP 的文字交给域名匹配）
-        let any = tunnel_with(dns, "[{ match: { domain-wildcard: '*' }, outbound: b }]");
+        let any = tunnel_with(
+            dns,
+            "[{ match: { domain-wildcard: '*' }, action: { type: route, outbound: b } }]",
+        );
         assert_eq!(route_to(&any, "10.9.9.9").await.0, "c");
         assert_eq!(route_to(&any, "a.test").await.0, "b");
     }
@@ -1302,7 +1305,10 @@ route:
     async fn route_queries_only_needed_family() {
         let (dns, asked) =
             recording_dns(Some([10, 1, 2, 3]), Some("fd00::1".parse().unwrap())).await;
-        let tunnel = tunnel_with(dns, "[{ match: { ip-cidr: 10.0.0.0/8 }, outbound: a }]");
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { ip-cidr: 10.0.0.0/8 }, action: { type: route, outbound: a } }]",
+        );
         let (outbound, meta) = route_to(&tunnel, "x.test").await;
         assert_eq!(outbound, "a");
         assert_eq!(*asked.lock().unwrap(), vec![1], "只问了 A");
@@ -1317,7 +1323,7 @@ route:
             recording_dns(Some([1, 1, 1, 1]), Some("fd00::1".parse().unwrap())).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { ip-cidr: [10.0.0.0/8, 'fd00::/8'] }, outbound: a }]",
+            "[{ match: { ip-cidr: [10.0.0.0/8, 'fd00::/8'] }, action: { type: route, outbound: a } }]",
         );
         let (outbound, meta) = route_to(&tunnel, "y.test").await;
         assert_eq!(outbound, "a", "AAAA 的地址命中");
@@ -1340,7 +1346,7 @@ route:
             recording_dns(Some([10, 1, 2, 3]), Some("2001:db8::1".parse().unwrap())).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { ip-cidr: 'fd00::/8' }, outbound: a }, { match: { ip-cidr: 10.0.0.0/8 }, outbound: b }]",
+            "[{ match: { ip-cidr: 'fd00::/8' }, action: { type: route, outbound: a } }, { match: { ip-cidr: 10.0.0.0/8 }, action: { type: route, outbound: b } }]",
         );
         let (outbound, meta) = route_to(&tunnel, "w.test").await;
         assert_eq!(outbound, "b");
@@ -1380,15 +1386,18 @@ route:
         let (dns, asked) =
             recording_dns(Some([10, 1, 2, 3]), Some("fd00::1".parse().unwrap())).await;
         for rules in [
-            "[{ match: { rule-set: [ips, names] }, outbound: a }]",
-            "[{ match: { rule-set: [names, ips] }, outbound: a }]",
+            "[{ match: { rule-set: [ips, names] }, action: { type: route, outbound: a } }]",
+            "[{ match: { rule-set: [names, ips] }, action: { type: route, outbound: a } }]",
         ] {
             let tunnel = tunnel_with_sets(dns, rules);
             assert_eq!(route_to(&tunnel, "x.N.test.").await.0, "a");
             assert_eq!(route_to(&tunnel, "w7.test").await.0, "a");
             assert!(asked.lock().unwrap().is_empty(), "域名命中，没有解析");
         }
-        let tunnel = tunnel_with_sets(dns, "[{ match: { rule-set: [ips, names] }, outbound: a }]");
+        let tunnel = tunnel_with_sets(
+            dns,
+            "[{ match: { rule-set: [ips, names] }, action: { type: route, outbound: a } }]",
+        );
         let (outbound, meta) = route_to(&tunnel, "other.test").await;
         assert_eq!(outbound, "a", "A 记录落在 ips 里");
         assert_eq!(
@@ -1409,7 +1418,10 @@ route:
 
         // 只有域名的集合没命中：不解析，不命中
         asked.lock().unwrap().clear();
-        let tunnel = tunnel_with_sets(dns, "[{ match: { rule-set: names }, outbound: a }]");
+        let tunnel = tunnel_with_sets(
+            dns,
+            "[{ match: { rule-set: names }, action: { type: route, outbound: a } }]",
+        );
         assert_eq!(route_to(&tunnel, "other.test").await.0, "c");
         assert!(asked.lock().unwrap().is_empty());
     }
@@ -1421,9 +1433,9 @@ route:
             recording_dns(Some([10, 1, 2, 3]), Some("fd00::1".parse().unwrap())).await;
         let tunnel = tunnel_with_sets(
             dns,
-            "[{ match: { domain: a.n.test, rule-set: v6 }, outbound: a },
-              { match: { port: 80, rule-set: names }, outbound: a },
-              { match: { ip-cidr: 10.0.0.0/8, rule-set: v6 }, outbound: b }]",
+            "[{ match: { domain: a.n.test, rule-set: v6 }, action: { type: route, outbound: a } },
+              { match: { port: 80, rule-set: names }, action: { type: route, outbound: a } },
+              { match: { ip-cidr: 10.0.0.0/8, rule-set: v6 }, action: { type: route, outbound: b } }]",
         );
         // 第一条：domain 命中但 v6 集合的域名没命中，要看网段；第三条：A 命中 ip-cidr、AAAA 命中集合
         let (outbound, meta) = route_to(&tunnel, "a.n.test").await;
@@ -1456,7 +1468,7 @@ route:
         .await;
         let tunnel = tunnel_with_sets(
             dns,
-            "[{ match: { ip-cidr: 'fd00::/8', rule-set: ips }, outbound: a }]",
+            "[{ match: { ip-cidr: 'fd00::/8', rule-set: ips }, action: { type: route, outbound: a } }]",
         );
         let route = tokio::spawn({
             let tunnel = tunnel.clone();
@@ -1476,8 +1488,8 @@ route:
             recording_dns(Some([10, 1, 2, 3]), Some("fd00::1".parse().unwrap())).await;
         let tunnel = tunnel_with_sets(
             dns,
-            "[{ match: { ip-cidr: 12.0.0.0/8 }, outbound: a },
-              { match: { ip-cidr: 'fd00::/8', rule-set: eleven }, outbound: b }]",
+            "[{ match: { ip-cidr: 12.0.0.0/8 }, action: { type: route, outbound: a } },
+              { match: { ip-cidr: 'fd00::/8', rule-set: eleven }, action: { type: route, outbound: b } }]",
         );
         assert_eq!(route_to(&tunnel, "x.test").await.0, "c");
         assert_eq!(*asked.lock().unwrap(), vec![1], "没有为第二条补查 AAAA");
@@ -1490,9 +1502,9 @@ route:
             recording_dns(Some([10, 1, 2, 3]), Some("fd00::1".parse().unwrap())).await;
         let tunnel = tunnel_with_sets(
             dns,
-            "[{ match: { port: 80, rule-set: ips }, outbound: a },
-              { match: { ip-cidr: 11.0.0.0/8 }, outbound: a },
-              { match: { rule-set: dual }, outbound: b }]",
+            "[{ match: { port: 80, rule-set: ips }, action: { type: route, outbound: a } },
+              { match: { ip-cidr: 11.0.0.0/8 }, action: { type: route, outbound: a } },
+              { match: { rule-set: dual }, action: { type: route, outbound: b } }]",
         );
         let (outbound, meta) = route_to(&tunnel, "x.test").await;
         assert_eq!(outbound, "b");
@@ -1510,13 +1522,16 @@ route:
         asked.lock().unwrap().clear();
         let tunnel = tunnel_with_sets(
             dns,
-            "[{ match: { port: 80, rule-set: [ips, dual] }, outbound: a }]",
+            "[{ match: { port: 80, rule-set: [ips, dual] }, action: { type: route, outbound: a } }]",
         );
         assert_eq!(route_to(&tunnel, "x.test").await.0, "c");
         assert!(asked.lock().unwrap().is_empty());
 
         // 强制模式下只是交给出站的集合规则不看，不解析（forced_scan）
-        let tunnel = tunnel_with_sets(dns, "[{ match: { rule-set: dual }, outbound: a }]");
+        let tunnel = tunnel_with_sets(
+            dns,
+            "[{ match: { rule-set: dual }, action: { type: route, outbound: a } }]",
+        );
         let (_, rule, _) = decide(&tunnel, Mode::Global, "x.test:443").await;
         assert_eq!(rule, "mode=global");
         assert!(asked.lock().unwrap().is_empty());
@@ -1528,7 +1543,7 @@ route:
         let (dns, _) = recording_dns(None, Some("::ffff:10.1.2.3".parse().unwrap())).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { ip-cidr: ['::ffff:0:0/96', 10.0.0.0/8] }, outbound: a }]",
+            "[{ match: { ip-cidr: ['::ffff:0:0/96', 10.0.0.0/8] }, action: { type: route, outbound: a } }]",
         );
         let (outbound, meta) = route_to(&tunnel, "z.test").await;
         assert_eq!(outbound, "c");
@@ -1559,11 +1574,11 @@ route:
         use crate::sniff::{Found, Protocol};
         let tunnel = tunnel_with(
             "127.0.0.1:1".parse().unwrap(),
-            "[{ match: { network: udp }, sniff: { protocol: quic } },
-              { match: { network: tcp }, sniff: { protocol: [tls, quic], skip-domain: +.cdn.test } },
-              { match: { domain: x.test }, outbound: a },
-              { match: { network: tcp }, sniff: { protocol: http } },
-              { match: { network: tcp, port: 1 }, outbound: b }]",
+            "[{ match: { network: udp }, action: { type: sniff, protocol: quic } },
+              { match: { network: tcp }, action: { type: sniff, protocol: [tls, quic], skip-domain: +.cdn.test } },
+              { match: { domain: x.test }, action: { type: route, outbound: a } },
+              { match: { network: tcp }, action: { type: sniff, protocol: http } },
+              { match: { network: tcp, port: 1 }, action: { type: route, outbound: b } }]",
         );
         let conn = tunnel.connections.open(
             &Metadata::new(
@@ -1645,9 +1660,9 @@ route:
         let (dns, asked) = recording_dns(Some([10, 1, 2, 3]), None).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { port: 53 }, action: hijack-dns },
-              { match: { domain: x.test }, outbound: b },
-              { match: { ip-cidr: 10.0.0.0/8 }, outbound: b }]",
+            "[{ match: { port: 53 }, action: { type: hijack-dns } },
+              { match: { domain: x.test }, action: { type: route, outbound: b } },
+              { match: { ip-cidr: 10.0.0.0/8 }, action: { type: route, outbound: b } }]",
         );
         let label = |mode, dst| {
             let tunnel = &tunnel;
@@ -1695,7 +1710,7 @@ route:
         let (dns, _) = recording_dns(None, None).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { port: 53 }, outbound: b }, { match: { port: 53 }, action: hijack-dns }]",
+            "[{ match: { port: 53 }, action: { type: route, outbound: b } }, { match: { port: 53 }, action: { type: hijack-dns } }]",
         );
         let (action, rule, _) = decide(&tunnel, Mode::Global, "x.test:53").await;
         assert_eq!((action.as_str(), rule.as_str()), ("c", "mode=global"));
@@ -1707,7 +1722,7 @@ route:
         let (dns, _) = recording_dns(None, None).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { port: 80 }, outbound: b, override: 'z.test:81' }]",
+            "[{ match: { port: 80 }, action: { type: route, outbound: b, override: 'z.test:81' } }]",
         );
         let (action, rule, dst) = decide(&tunnel, Mode::Global, "x.test:80").await;
         assert_eq!((action.as_str(), rule.as_str()), ("c", "mode=global"));
@@ -1721,11 +1736,11 @@ route:
         let (dns, asked) = recording_dns(Some([10, 1, 2, 3]), None).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { domain: p.test }, override: 'q.test:80' },
-              { match: { domain: [p.test, q.test] }, action: hijack-dns },
-              { match: { port: 0 }, outbound: a },
-              { match: { network: tcp, domain: p.test }, outbound: a },
-              { match: { ip-cidr: 10.0.0.0/8, network: [udp, icmp] }, outbound: b }]",
+            "[{ match: { domain: p.test }, action: { type: override, target: 'q.test:80' } },
+              { match: { domain: [p.test, q.test] }, action: { type: hijack-dns } },
+              { match: { port: 0 }, action: { type: route, outbound: a } },
+              { match: { network: tcp, domain: p.test }, action: { type: route, outbound: a } },
+              { match: { ip-cidr: 10.0.0.0/8, network: [udp, icmp] }, action: { type: route, outbound: b } }]",
         );
         let route = |mode, network, dst: &str| {
             let tunnel = &tunnel;
@@ -1765,7 +1780,10 @@ route:
             false,
         )
         .await;
-        let tunnel = tunnel_with(dns, "[{ match: { domain: v.test }, outbound: a }]");
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { domain: v.test }, action: { type: route, outbound: a } }]",
+        );
         let addr = "127.0.0.1:1".parse().unwrap();
         let mut meta = Metadata::new(
             "in".into(),
@@ -1822,9 +1840,9 @@ route:
         let (dns, _) = recording_dns(None, None).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { domain: x.test }, action: reject },
-              { match: { domain: y.test }, action: reject, reject: drop },
-              { match: { port: 53 }, action: hijack-dns }]",
+            "[{ match: { domain: x.test }, action: { type: reject } },
+              { match: { domain: y.test }, action: { type: reject, method: drop } },
+              { match: { port: 53 }, action: { type: hijack-dns } }]",
         );
         let label = |mode, dst| {
             let tunnel = &tunnel;
@@ -1863,9 +1881,9 @@ route:
         let (dns, asked) = recording_dns(Some([10, 1, 2, 3]), None).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { port: 53 }, action: hijack-dns },
-              { match: { ip-cidr: 10.0.0.0/8 }, outbound: b },
-              { match: { domain: ads.test }, action: reject }]",
+            "[{ match: { port: 53 }, action: { type: hijack-dns } },
+              { match: { ip-cidr: 10.0.0.0/8 }, action: { type: route, outbound: b } },
+              { match: { domain: ads.test }, action: { type: reject } }]",
         );
         let (action, rule, _) = decide(&tunnel, Mode::Global, "ads.test:443").await;
         assert_eq!((action.as_str(), rule.as_str()), ("c", "mode=global"));
@@ -1892,8 +1910,8 @@ route:
         let (dns, _) = recording_dns(None, None).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { domain: x.test }, action: reject },
-              { match: { domain: y.test }, action: reject, reject: drop }]",
+            "[{ match: { domain: x.test }, action: { type: reject } },
+              { match: { domain: y.test }, action: { type: reject, method: drop } }]",
         );
         let mut meta = connect_meta("x.test:443");
         let connected = tunnel.connect(&mut meta).await.unwrap();
@@ -1935,7 +1953,7 @@ route:
         let (dns, _) = recording_dns(None, None).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { port: 1 }, action: reject, reject: drop }]",
+            "[{ match: { port: 1 }, action: { type: reject, method: drop } }]",
         );
         let first = tunnel.connect(&mut connect_meta("x.test:1")).await.unwrap();
         assert_eq!(first.rejected(), Some(RejectMethod::Drop));
@@ -1959,7 +1977,7 @@ route:
         let (dns, _) = recording_dns(None, None).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { port: 1 }, action: reject, reject: drop }]",
+            "[{ match: { port: 1 }, action: { type: reject, method: drop } }]",
         );
         let serve = |tunnel: Arc<Tunnel>| {
             let (client, mut peer) = tokio::io::duplex(64);
@@ -2023,7 +2041,7 @@ route:
         let (dns, _) = recording_dns(None, None).await;
         let tunnel = tunnel_with(
             dns,
-            "[{ match: { port: 1 }, action: reject, reject: drop }]",
+            "[{ match: { port: 1 }, action: { type: reject, method: drop } }]",
         );
         let free = tunnel.drop_waits.available_permits();
         let mut meta = connect_meta("x.test:1");
@@ -2068,7 +2086,10 @@ route:
             return; // 碰巧 IPv4 的同一个端口上有服务
         }
         let (dns, asked) = recording_dns(Some([127, 0, 0, 1]), Some("::1".parse().unwrap())).await;
-        let tunnel = tunnel_with(dns, "[{ match: { ip-cidr: 127.0.0.0/8 }, outbound: a }]");
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { ip-cidr: 127.0.0.0/8 }, action: { type: route, outbound: a } }]",
+        );
         let addr = "127.0.0.1:1".parse().unwrap();
         let mut meta = Metadata::new(
             "in".into(),
@@ -2090,7 +2111,10 @@ route:
     #[tokio::test]
     async fn concurrent_routes_share_query() {
         let (dns, asked) = recording_dns(Some([10, 1, 2, 3]), None).await;
-        let tunnel = tunnel_with(dns, "[{ match: { ip-cidr: 10.0.0.0/8 }, outbound: a }]");
+        let tunnel = tunnel_with(
+            dns,
+            "[{ match: { ip-cidr: 10.0.0.0/8 }, action: { type: route, outbound: a } }]",
+        );
         let routes = (0..10).map(|_| route_to(&tunnel, "same.test"));
         for (outbound, _) in futures_util::future::join_all(routes).await {
             assert_eq!(outbound, "a");
@@ -2145,7 +2169,7 @@ route:
 inbounds: []
 outbounds: [{{ tag: a, type: direct, resolve: {{ reuse: always }} }}, {{ tag: b, type: direct }}]
 route:
-  rules: [{{ match: {{ ip-cidr: 'fd00::/8' }}, outbound: b }}]
+  rules: [{{ match: {{ ip-cidr: 'fd00::/8' }}, action: {{ type: route, outbound: b }} }}]
   final: a"
         );
         let config = crate::config::Config::parse(&text).unwrap();
@@ -2179,7 +2203,10 @@ route:
             }
         });
         let (dns, _) = recording_dns(None, None).await;
-        let rules = format!("[{{ match: {{ port: {} }}, outbound: a }}]", addr.port());
+        let rules = format!(
+            "[{{ match: {{ port: {} }}, action: {{ type: route, outbound: a }} }}]",
+            addr.port()
+        );
         let tunnel = tunnel_with(dns, &rules);
         let source = "127.0.0.1:1".parse().unwrap();
         let mut meta = Metadata::new("in".into(), Network::Tcp, source, Address::Ip(addr));

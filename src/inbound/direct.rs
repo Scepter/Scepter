@@ -8,7 +8,7 @@
 //! route:
 //!   rules:
 //!     - match: { inbound: dns-in }
-//!       action: hijack-dns
+//!       action: { type: hijack-dns }
 //! ```
 //!
 //! 没有规则接住时，流量会按目标（也就是自己）直连出去，又连回这个端口，形成环路。

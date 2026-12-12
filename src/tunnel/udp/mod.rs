@@ -611,7 +611,7 @@ route: {{ final: direct }}",
             "dns: {{ servers: [{{ tag: d, address: 'udp://{}' }}], final: d }}
 inbounds: []
 outbounds: [{{ tag: direct, type: direct }}]
-route: {{ rules: [{{ match: {{ port: 53 }}, action: hijack-dns }}], final: direct }}",
+route: {{ rules: [{{ match: {{ port: 53 }}, action: {{ type: hijack-dns }} }}], final: direct }}",
             upstream.local_addr().unwrap()
         );
         let config = crate::config::Config::parse(&text).unwrap();

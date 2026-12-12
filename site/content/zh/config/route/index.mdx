@@ -14,7 +14,7 @@ import { Callout } from 'nextra/components'
 route:
   rules:                  # 规则列表，默认空
     - match: { ... }      # 匹配条件，必填
-      outbound: proxy     # 或 action / override / sniff，见“规则动作”
+      action: { type: route, outbound: proxy }   # 见“规则动作”
   final: proxy            # 出站 tag，必填
   default-mode: rule      # rule、global 或 direct，默认 rule
   global: proxy           # 出站 tag，默认同 final
@@ -29,7 +29,7 @@ route:
 连接：socks-in  tcp  www.example.cn:443
 
  #1  match: { port: 53 }               端口不是 53，不命中
- #2  match: { domain: [+.cn] }         命中 → outbound: direct，结束
+ #2  match: { domain: [+.cn] }         命中 → 交给 direct，结束
  #3  …                                 不再比较
      final                             不使用
 ```
@@ -42,22 +42,22 @@ route:
 
 | 类型 | 写法 | 命中后 |
 |---|---|---|
-| 终点规则 | 写了 `outbound`，或 `action`（`hijack-dns`、`reject`） | 按该规则处理，匹配结束 |
-| 修饰规则 | 只写了 `override` 或 `sniff` | 修改连接，从下一条规则继续匹配 |
+| 终点规则 | `action` 的 `type` 为 `route`、`hijack-dns` 或 `reject` | 按该规则处理，匹配结束 |
+| 修饰规则 | `action` 的 `type` 为 `override` 或 `sniff` | 修改连接，从下一条规则继续匹配 |
 
-修饰规则在分流前改变连接本身：`override` 替换目标地址，`sniff` 从首包中读出域名。其后的规则按修改后的连接比较：
+修饰规则在分流前改变连接本身：`override` 动作替换目标地址，`sniff` 动作从首包中读出域名。其后的规则按修改后的连接比较：
 
 ```yaml
 route:
   rules:
     - match: { inbound: forward-in }
-      override: 192.0.2.10:80       # 目标改为 192.0.2.10:80，继续匹配
+      action: { type: override, target: 192.0.2.10:80 }   # 目标改为 192.0.2.10:80，继续匹配
     - match: { ip-cidr: 192.0.2.0/24 }
-      outbound: direct              # 按新目标比较，命中
+      action: { type: route, outbound: direct }           # 按新目标比较，命中
   final: proxy
 ```
 
-各动作的字段与限制见[规则动作](/zh/config/route/actions)。
+各种动作的字段见[规则动作](/zh/config/route/actions)。
 
 ## 域名的解析时机
 
@@ -109,13 +109,13 @@ TUN 入站开启 `system-dns` 时，发往网卡 DNS 地址的查询直接交给
 
 **类型**：规则列表　**默认**：空　**必填**：否
 
-路由规则，按书写顺序匹配。每条规则包含 `match` 和至少一种动作（`outbound`、`action`、`override`、`sniff`）。条件见[匹配条件](/zh/config/route/match)，动作见[规则动作](/zh/config/route/actions)。
+路由规则，按书写顺序匹配。每条规则包含 `match` 和 `action`。条件见[匹配条件](/zh/config/route/match)，动作见[规则动作](/zh/config/route/actions)。
 
 ### final
 
 **类型**：出站 tag　**默认**：无　**必填**：是
 
-所有规则都不命中时使用的出站。可以是节点、分组或 WireGuard 端点。引用不存在的出站时加载报错。
+所有规则都不命中时使用的出站。可以是节点、[分组](/zh/config/groups)或 WireGuard 端点。引用不存在的出站时加载报错。
 
 ### default-mode
 
@@ -143,11 +143,11 @@ TUN 入站开启 `system-dns` 时，发往网卡 DNS 地址的查询直接交给
 route:
   rules:
     - match: { port: 53 }
-      action: hijack-dns
+      action: { type: hijack-dns }
     - match: { rule-set: ads }
-      action: reject
+      action: { type: reject }
     - match: { rule-set: [private, cn] }
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 
@@ -159,7 +159,7 @@ route:
 route:
   rules:
     - match: { domain: [+.example.com, +.example.net] }
-      outbound: proxy
+      action: { type: route, outbound: proxy }
   final: direct
 ```
 
@@ -169,7 +169,7 @@ route:
 route:
   rules:
     - match: { inbound: socks-in }
-      outbound: proxy
+      action: { type: route, outbound: proxy }
   final: direct
 ```
 
@@ -178,10 +178,10 @@ route:
 | 写法 | 报错 |
 |---|---|
 | `final: proxy`，`proxy` 未声明 | ``route.final`` 之下：``出站 `proxy` 不存在`` |
-| `global: proxy`，`proxy` 未声明 | ``route.global：出站 `proxy` 不存在`` |
-| `direct: proxy`，`proxy` 未声明 | ``route.direct：出站 `proxy` 不存在`` |
+| `global: proxy`，`proxy` 未声明 | ``route.global：`proxy` 不存在`` |
+| `direct: proxy`，`proxy` 未声明 | ``route.direct：`proxy` 不存在`` |
 | `direct: proxy`，`proxy` 是分组 | ``route.direct：`proxy` 不是 direct 节点`` |
-| 第 2 条规则写 `outbound: proxy`，`proxy` 未声明 | `第 2 条路由规则` 之下：``出站 `proxy` 不存在`` |
+| 第 2 条规则写 `action: { type: route, outbound: proxy }`，`proxy` 未声明 | `第 2 条路由规则` 之下：``出站 `proxy` 不存在`` |
 
 报错分层输出，`Error` 后为出错位置，`Caused by` 下为原因：
 

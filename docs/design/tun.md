@@ -14,7 +14,7 @@
 
 ### 现状（第一版）
 
-- 已实现：打开网卡（`tun-rs`，Windows 要 wintun.dll）→ TCP/UDP 交给 Tunnel；`system-dns` 是在所有路由规则前面隐含一条 `match: { inbound: 本入站, ip-cidr: 下一个地址, port: 53 }, action: hijack-dns`。
+- 已实现：打开网卡（`tun-rs`，Windows 要 wintun.dll）→ TCP/UDP 交给 Tunnel；`system-dns` 是在所有路由规则前面隐含一条 `match: { inbound: 本入站, ip-cidr: 下一个地址, port: 53 }, action: { type: hijack-dns } }`。
   发往这个地址的 UDP 查询不再建 UDP 映射、不路由，直接交给 DNS 模块（`UdpSession::submit_dns`，结果和那条隐含规则一样）：系统每个查询换一个源端口，
   按普通 UDP 走的话每个查询占一个映射十秒（改成这样之前的实测：每秒四十几个查询就把映射名额占满），之后 DNS 和其他 UDP 一起断。TCP 的查询照常经过隐含规则。
 - TCP 用系统协议栈：网卡地址上开一个 TCP 监听，客户端的包改写成"下一个地址:转换端口 → 监听"写回网卡，系统回的包再改回去。只有 SYN 建转换，重传的 SYN 复用同一个端口。用户态协议栈以后可能自己写。
@@ -75,7 +75,7 @@ inbounds:
 route:
   rules:
     - match: { port: 53 }
-      action: hijack-dns
+      action: { type: hijack-dns }
 ```
 
 DNS 模块收到查询后怎么回答（假 IP 还是真实 IP、问哪个上游），全部由 `dns.rules` 决定，与查询从哪个入口进来无关。不同入站要不同行为，用 `inbound` 条件匹配（见 README 4.3）。

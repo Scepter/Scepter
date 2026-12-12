@@ -8,6 +8,7 @@
 #   domain-keyword：域名里含有这段文字；domain-wildcard：通配符，* 任意多个字符、? 一个字符（都可以是点），要匹配整个域名；
 #   domain-regex：正则，不分大小写，不自动加 ^…$。这四个域名字段之间是"或"，再和其他字段"且"（docs/design/domain-match.md）
 #   rule-set：引用下面 rule-sets 里的名单，名单里任何一条命中就算；和其他字段（包括上面的域名字段）"且"
+#   列表不能写成 []：不需要就不写这一项；可选项也不能写成 null
 
 dns:
   servers:
@@ -87,7 +88,16 @@ outbounds:
     # username: user            # 用户名密码认证，两个要么都写，要么都不写
     # password: pass
 
-  # 分组：自己不拨号，从成员里挑一个（详见 docs/design/groups.md）
+  # server 写成域名时，按 DNS 分流表选服务器解析它（purpose=node，上面那条规则）；
+  # 也可以用 server-resolver 直接指定，不查分流表
+  # - tag: proxy-b
+  #   type: socks
+  #   server: proxy.example.com:1080
+  #   server-resolver: local
+
+# 分组：自己不拨号，从成员里挑一个（详见 docs/design/groups.md）。和节点、端点共用一个名字空间（tag 不能重名），
+# 成员不能重复
+groups:
   # selector 手动选择：成员可以是分组，可以写在后面；路由规则、final 可以写分组，DNS 规则的 outbound 不行
   # 切换后新连接走新成员，已有的连接不受影响。现在只能经 iOS App（或嵌入内核的程序）切换
   - tag: select
@@ -110,13 +120,6 @@ outbounds:
   #   tolerance: 50ms
   #   idle: 30m
 
-  # server 写成域名时，按 DNS 分流表选服务器解析它（purpose=node，上面那条规则）；
-  # 也可以用 server-resolver 直接指定，不查分流表
-  # - tag: proxy-b
-  #   type: socks
-  #   server: proxy.example.com:1080
-  #   server-resolver: local
-
 # 端点（docs/design/endpoint.md）：可收发内层 IP 流量的网络端点，出站侧和普通节点一样能被路由、分组、DNS detour 引用。
 # 现在只有 WireGuard：TUN 的 TCP 包级直通隧道，UDP、ping 由端点自己构造内层包；socks、direct 入站的 TCP 用用户态协议栈
 # endpoints:
@@ -138,7 +141,7 @@ outbounds:
 #     # accept:
 #     #   - { network: tcp, port: 8443, source: 10.77.0.0/24 }
 #     #   - { network: icmp }            # 本端地址的 ping 本地回答
-# route 里：- { match: { inbound: office-wg, port: 8443 }, override: '127.0.0.1:8443', outbound: direct }
+# route 里：- { match: { inbound: office-wg, port: 8443 }, action: { type: route, outbound: direct, override: '127.0.0.1:8443' } }
 
 # 规则集（docs/design/rule-set.md）：具名的域名、网段名单，路由规则和 DNS 分流表用 rule-set 引用
 # 名单的字段同 match 的地址字段：domain（+. 开头是后缀）、domain-keyword、domain-wildcard、domain-regex、ip-cidr，
@@ -162,43 +165,49 @@ rule-sets:
   #   detour: select
 
 route:
-  # 从上往下匹配。写了 outbound 或 action 的规则命中就结束，两者只能写一个；
-  # 只写 override 的规则改写目标后继续匹配
+  # 从上往下匹配。每条规则一个 action，type 决定能写哪些字段、命中后怎么走：
+  #   route（交给出站）、hijack-dns（交给 DNS 模块）、reject（拒绝）命中就结束；
+  #   override（改写目标）、sniff（嗅探域名，docs/design/sniff.md）修改连接后从下一条继续匹配
   # 可以按 inbound、network（tcp、udp、icmp）、port、domain（还有 domain-keyword、domain-wildcard、domain-regex）、ip-cidr、rule-set 匹配
   # TUN 收到的 ping（ICMP Echo）也走规则（docs/design/icmp.md）：交给 direct 真的 ping 出去，
-  # 交给不能 ping 的代理节点回"主机不可达"；写了 port、override、hijack-dns 的规则对 ping 跳过
+  # 交给不能 ping 的代理节点回"主机不可达"；写了 port 的规则和 override、hijack-dns 动作对 ping 跳过
   rules:
     # direct 入站没有规则接住时会按目标直连回自己，形成环路。交给代理的也一样：切到直连模式
     # （或者全局选中了直连）就会连回自己，所以端口转发要用 override 改写到实际的服务地址
     - match: { inbound: dns-in }
-      action: hijack-dns
+      action: { type: hijack-dns }
     # 发往 53 端口的连接当作 DNS 查询，由 DNS 模块按分流表回答（purpose=client）。TCP 和 UDP 都算
     - match: { port: 53 }
-      action: hijack-dns
+      action: { type: hijack-dns }
 
     # 端口转发：把 forward-in 的连接改写到 example.com:80，后面的规则看到的是新目标
-    # override 也可以和 outbound 写在同一条里，但不能和 action 一起写
     # - match: { inbound: forward-in }
-    #   override: example.com:80
+    #   action: { type: override, target: example.com:80 }
+    # 改写后直接交出（不再匹配后面的规则）写在 route 里：条件只按原目标判断一次
+    # - match: { inbound: forward-in }
+    #   action: { type: route, outbound: direct, override: example.com:80 }
+
+    # 嗅探：读首包拿到域名（TLS 的 SNI、HTTP 的 Host、QUIC），后面的规则就能按域名匹配（docs/design/sniff.md）
+    # - match: { network: tcp, port: 443 }
+    #   action: { type: sniff, protocol: tls }   # 还可以写 timeout（默认 300ms）、skip-domain
 
     # 拒绝（docs/design/reject.md）：default 尽快告诉客户端（socks 回 0x02、TCP 回 RST、TUN 的 UDP 回 ICMP 端口不可达），
     # drop 不回应、让客户端自己超时（TCP 最多挂 30 秒）。全局、直连模式下不生效，和交给出站的规则一样换成模式的目标
     # - match: { domain: ["+.ads.example"] }
-    #   action: reject
-    #   # reject: drop
+    #   action: { type: reject }               # method: drop 是不回应
     # - match: { network: udp, port: 443 }    # 禁 QUIC，让浏览器回落到 TCP
-    #   action: reject
+    #   action: { type: reject }
     - match: { domain: ["+.cn", "+.baidu.com", "+.qq.com"] }
-      outbound: direct
+      action: { type: route, outbound: direct }
     # - match: { domain-wildcard: "*.googlevideo.com", domain-regex: '^img\d+\.example\.net$' }
-    #   outbound: select
+    #   action: { type: route, outbound: select }
     # 规则集先比域名条目；都没命中、名单里有网段时才解析（purpose=route，只查名单里有的 IPv4/IPv6，前面的规则命中就不解析）
     - match: { rule-set: private }
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: select                 # 都没命中时用这个（可以是分组）
 
   # 出站模式（docs/design/mode.md）：rule 按上面的规则；global、direct 时，命中的规则（或 final）
-  # 是交给出站或拒绝（reject）的，一律换成下面的目标，劫持（hijack-dns）和 override 照常。App 里可以随时切换，保存的模式优先
+  # 是交给出站（route）或拒绝（reject）的，一律换成下面的目标，hijack-dns、override、sniff 照常。App 里可以随时切换，保存的模式优先
   # default-mode: rule          # rule | global | direct
   # global: select              # 全局模式交给谁，默认 = final
   # direct: direct              # 直连模式交给谁（direct 节点），默认 = 第一个 direct 节点

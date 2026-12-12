@@ -82,12 +82,12 @@ pub struct Stats {
     pub udp_buffer_rejects: u64,
     /// 发回客户端的 UDP 包（回包队列满）。
     pub udp_reply_queue_rejects: u64,
-    /// `reject: drop` 的 TCP 连接（同时在等的太多，改成立即拒绝）。
+    /// `method: drop` 的拒绝动作的 TCP 连接（同时在等的太多，改成立即拒绝）。
     pub tcp_drop_wait_rejects: u64,
     /// 被路由规则拒绝的次数（累计）：TCP 按连接，UDP 按判决（记着的目标再来的包不算），
     /// docs/design/reject.md 第 7 节。和上面这些名额满了的拒绝不是一回事。
     pub route_rejects: u64,
-    /// 其中 `reject: drop` 的次数（等待名额满、改成立即拒绝的也算）。
+    /// 其中 `method: drop` 的次数（等待名额满、改成立即拒绝的也算）。
     pub route_drops: u64,
 }
 

@@ -53,7 +53,7 @@ async fn node(dns: SocketAddr) -> (u16, Instance) {
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
-  rules: [{{ match: {{ port: 53 }}, override: '{dns}' }}]
+  rules: [{{ match: {{ port: 53 }}, action: {{ type: override, target: '{dns}' }} }}]
   final: direct"
     ))
     .await;
@@ -129,13 +129,13 @@ async fn via_selector() {
 inbounds: [{{ tag: dns-in, type: direct, listen: '127.0.0.1:{port}' }}]
 outbounds:
   - {{ tag: direct, type: direct }}
-  - {{ tag: proxy, type: selector, members: [a, b] }}
   - {{ tag: a, type: socks, server: '127.0.0.1:{port_a}' }}
   - {{ tag: b, type: socks, server: '127.0.0.1:{port_b}' }}
+groups: [{{ tag: proxy, type: selector, members: [a, b] }}]
 route:
   rules:
-    - {{ match: {{ inbound: dns-in }}, action: hijack-dns }}
-    - {{ match: {{ port: 53 }}, action: hijack-dns }}
+    - {{ match: {{ inbound: dns-in }}, action: {{ type: hijack-dns }} }}
+    - {{ match: {{ port: 53 }}, action: {{ type: hijack-dns }} }}
   final: direct"
     ))
     .await;
@@ -179,7 +179,7 @@ outbounds:
   - {{ tag: direct, type: direct }}
   - {{ tag: a, type: socks, server: 'a.test:{port_a}', server-resolver: local }}
 route:
-  rules: [{{ match: {{ inbound: dns-in }}, action: hijack-dns }}]
+  rules: [{{ match: {{ inbound: dns-in }}, action: {{ type: hijack-dns }} }}]
   final: direct
 limits: {{ dns-inflight: 1 }}"
     ))
@@ -210,7 +210,7 @@ outbounds:
   - {{ tag: direct, type: direct }}
   - {{ tag: a, type: socks, server: '127.0.0.1:{dead}' }}
 route:
-  rules: [{{ match: {{ inbound: dns-in }}, action: hijack-dns }}]
+  rules: [{{ match: {{ inbound: dns-in }}, action: {{ type: hijack-dns }} }}]
   final: direct"
     ))
     .await;
@@ -335,11 +335,11 @@ async fn truncation_retry_keeps_node() {
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
 outbounds:
   - {{ tag: direct, type: direct }}
-  - {{ tag: proxy, type: selector, members: [a, b] }}
   - {{ tag: a, type: socks, server: '127.0.0.1:{port_a}' }}
   - {{ tag: b, type: socks, server: '127.0.0.1:{port_b}' }}
+groups: [{{ tag: proxy, type: selector, members: [a, b] }}]
 route:
-  rules: [{{ match: {{ ip-cidr: 10.0.0.0/8 }}, outbound: direct }}]
+  rules: [{{ match: {{ ip-cidr: 10.0.0.0/8 }}, action: {{ type: route, outbound: direct }} }}]
   final: direct"
     ))
     .await;
@@ -376,7 +376,7 @@ outbounds:
   - {{ tag: direct, type: direct }}
   - {{ tag: a, type: socks, server: 'a.test:{port_a}' }}
 route:
-  rules: [{{ match: {{ inbound: dns-in }}, action: hijack-dns }}]
+  rules: [{{ match: {{ inbound: dns-in }}, action: {{ type: hijack-dns }} }}]
   final: direct
 limits: {{ dns-inflight: 1 }}"
     ))

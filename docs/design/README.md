@@ -216,26 +216,35 @@ TUN 地址与 fake-ip 地址池的关系、TUN 接管哪些 IP，见 [tun.md](tu
 ```yaml
 rules:
   - match: { port: 53 }                     # 发往别处 53 端口的流量
-    action: hijack-dns                      # 交给 DNS 模块
+    action: { type: hijack-dns }            # 交给 DNS 模块
   - match: { rule-set: geosite:cn }       # 只看域名
-    outbound: direct
+    action: { type: route, outbound: direct }
   - match: { rule-set: geosite:geolocation-!cn }
-    outbound: proxy
+    action: { type: route, outbound: proxy }
   - match: { rule-set: my-mixed-list }      # 混合：既有域名又有 IP
-    outbound: proxy
-  - match: { rule-set: geoip:private }        # 看 IP，但不主动解析
-    outbound: direct
-    no-resolve: true
+    action: { type: route, outbound: proxy }
+  - match: { rule-set: geoip:private, no-resolve: true }   # 看 IP，但不主动解析
+    action: { type: route, outbound: direct }
   - match: { rule-set: geoip:cn }             # 看 IP
-    outbound: direct
+    action: { type: route, outbound: direct }
 final: proxy
 ```
 
 `rule-set` 引用顶层 `rule-sets` 里声明的名单（`geosite:cn` 这类名字也只是 tag，要声明），写法、格式和匹配语义见 [rule-set.md](rule-set.md)。上面的 `no-resolve` 还没有实现。
 
-一条规则的结果是 `outbound`（交给某个出站），或者 `action`（特殊处理）。`hijack-dns` 把这条流量当作 DNS 查询交给 DNS 模块，对所有入站都生效。某个入站不想被劫持，就在 `match` 里加上 `inbound` 条件。劫持写在路由规则上，而不是写在 TUN 上，所以不只对 TUN 生效。
+每条规则是 `match` 加一个 `action`，`action` 的 `type` 决定这条规则做什么、能写哪些字段：
 
-写了 `outbound` 或 `action` 的规则是**终点**，命中就结束。两者都没写的规则只**修改连接**，然后继续往下匹配。修改项有 `override: host:port` 和 `sniff`（[sniff.md](sniff.md)）。`override`：把目标改成这个地址，用来做端口转发、反向代理（配合 `direct` 入站）。后面的规则看到的是新目标，路由时为原目标解析出的 IP 随之作废。`override` 也可以和 `outbound` 写在同一条，意思是改完直接交给这个出站；和 `action` 写在一起则报错。
+| `type` | 字段 | 命中后 |
+|---|---|---|
+| `route` | `outbound`（节点、端点或分组），可选 `override` | 交给出站，结束 |
+| `hijack-dns` | 无 | 当作 DNS 查询交给 DNS 模块，结束 |
+| `reject` | 可选 `method`（[reject.md](reject.md)） | 拒绝，结束 |
+| `override` | `target: host:port` | 改写目标，继续往下匹配 |
+| `sniff` | `protocol`，可选 `timeout`、`skip-domain`（[sniff.md](sniff.md)） | 嗅出域名，继续往下匹配 |
+
+`hijack-dns` 对所有入站都生效。某个入站不想被劫持，就在 `match` 里加上 `inbound` 条件。劫持写在路由规则上，而不是写在 TUN 上，所以不只对 TUN 生效。
+
+`route`、`hijack-dns`、`reject` 是**终点**，命中就结束；`override`、`sniff` 只**修改连接**，然后继续往下匹配。`override`：把目标改成这个地址，用来做端口转发、反向代理（配合 `direct` 入站）。后面的规则看到的是新目标，路由时为原目标解析出的 IP 随之作废。`route` 也可以带 `override`，意思是条件按原目标判断，命中后改写目标直接交给这个出站，不再匹配后面的规则。
 
 ```yaml
 inbounds:
@@ -243,12 +252,12 @@ inbounds:
 route:
   rules:
     - match: { inbound: web-in }
-      override: 10.0.0.5:80       # 改目标，继续匹配
+      action: { type: override, target: 10.0.0.5:80 }    # 改目标，继续匹配
     - match: { ip-cidr: 10.0.0.0/8 }
-      outbound: direct            # 看到的是 10.0.0.5:80
+      action: { type: route, outbound: direct }         # 看到的是 10.0.0.5:80
 ```
 
-这两种靠"有没有写 outbound / action"区分，不另起动作名。嗅探（`sniff`）也是修改类，见 [sniff.md](sniff.md)。
+终点还是修改由 `type` 一处决定，每种 `type` 只能写自己的字段，没有意义的组合（改写再劫持、拒绝时带出站）写不出来。为什么这样分见 [architecture.md](../architecture.md) 5.5。
 
 规则**从上往下按顺序匹配**。解析时机是**用到时再解析**：
 
@@ -264,16 +273,15 @@ route:
 
 一个域名解析出多个 IP 时，IP 规则**只要有一个 IP 命中就算命中**。规则判断的是"这个域名该走哪个出站"，而不是"该连哪个 IP"：命中后，出站拿到的是全部 IP，由它们竞速（见 4.6）。这样规则仍然严格按顺序生效，也不用为不同的 IP 分别走规则、重复发起连接。
 
-**`no-resolve: true`**：这条规则只用**匹配到这一条时**连接上已有的 IP（比如客户端直接访问 IP、real-ip 模式下已经带着 IP、或者前面的规则已经触发过解析），不会为它专门发起解析。
+**`no-resolve: true`**（写在 `match` 里）：这条规则只用**匹配到这一条时**连接上已有的 IP（比如客户端直接访问 IP、real-ip 模式下已经带着 IP、或者前面的规则已经触发过解析），不会为它专门发起解析。
 
 所以带 `no-resolve` 的规则，结果取决于前面有没有规则触发过解析，和"一开始就解析"**不等价**。例如：
 
 ```yaml
-- match: { rule-set: geoip:cn }     # 第 1 条，no-resolve
-  outbound: direct
-  no-resolve: true
+- match: { rule-set: geoip:cn, no-resolve: true }   # 第 1 条
+  action: { type: route, outbound: direct }
 - match: { domain: [a.com] }      # 第 2 条
-  outbound: proxy
+  action: { type: route, outbound: proxy }
 ```
 
 连接 `a.com` 时，惰性解析下第 1 条没有 IP 可用、直接跳过，命中第 2 条走 proxy；如果一开始就解析，而 `a.com` 恰好是国内 IP，第 1 条就会命中走 direct。这正是 `no-resolve` 想要的效果（"不要为我解析"），但要知道它会受前面规则的影响。
@@ -309,7 +317,7 @@ server-resolver: local     # 节点自己的域名用哪个 DNS 解析，可以�
 
 目标域名原样交给远端解析。
 
-代理节点（socks、trojan）的 `tls`（不写就是明文）、`transport`（WebSocket）、`detour`（经过别的出站连到节点，链式代理）
+代理节点（socks、trojan）的 `tls`（socks 不写就是明文；trojan 必须写，要写 `enabled`）、`transport`（WebSocket）、`detour`（经过别的出站连到节点，链式代理）
 见 [layers.md](layers.md)；hysteria2 和 WireGuard 端点也能写 `detour`（外层 UDP 经它的报文通道发出，layers.md 第 8 节），trojan 的字段见 [trojan.md](trojan.md)。经过 detour 时节点的域名仍按下面的方式在本机解析，交给下一跳的是 IP。
 
 时刻 ④：代理节点经常写成域名，连接它之前得先查出它的 IP。写了 `server-resolver` 就问这台；没写时查分流表，

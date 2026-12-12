@@ -55,7 +55,7 @@ impl Trojan {
         )?;
         let stack = Stack::new(
             StackConfig {
-                tls: config.tls.as_ref(),
+                tls: Some(&config.tls),
                 transport: config.transport.as_ref(),
                 server_resolver: config.server_resolver.as_deref(),
                 node: &config.tag,

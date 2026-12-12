@@ -19,7 +19,7 @@ route:
         domain-regex: '^api\d+\.'    # 正则，一个或列表，默认不限
         ip-cidr: 192.0.2.0/24        # 网段，一个或列表，默认不限
         rule-set: cn                 # 规则集 tag，一个或列表，默认不限
-      outbound: proxy
+      action: { type: route, outbound: proxy }
   final: direct
 ```
 
@@ -27,7 +27,7 @@ route:
 
 - 不同条件之间为“且”，同一条件的列表内为“或”。
 - 例外：`domain`、`domain-keyword`、`domain-wildcard`、`domain-regex` 合为一个域名条件，四者之间为“或”，再与其他条件为“且”。
-- 未写的条件不参与判断；写成空列表 `[]` 与未写相同。`match: {}` 命中所有连接。
+- 未写的条件不参与判断；条件不能写成空列表 `[]`，不需要时直接不写。`match: {}` 命中所有连接。
 - 只有一个值时可以不写成列表：`port: 443` 与 `port: [443]` 相同。
 
 ```yaml
@@ -49,7 +49,7 @@ match: { domain: +.example.com, domain-keyword: cdn, port: 443 }
 
 连接的网络类型。`icmp` 指 TUN 入站收到的 ICMP Echo 请求（ping），其他入站不产生 ICMP 连接。
 
-ICMP 会跳过写了 `port`、`override` 或 `action: hijack-dns` 的规则；只写 `network: icmp` 的规则与这三者同写时加载报错。`sniff` 只作用于 TCP 和 UDP，只写 `network: icmp` 的规则写 `sniff` 同样加载报错。
+ICMP 会跳过写了 `port` 的规则、替换目标的规则（`override` 动作，或 `route` 动作写了 `override`）和 `hijack-dns` 规则；只写 `network: icmp` 的规则与这三者同写时加载报错。嗅探只作用于 TCP 和 UDP，只写 `network: icmp` 的规则配 `sniff` 动作同样加载报错。
 
 ### port
 
@@ -135,14 +135,14 @@ ICMP 会跳过写了 `port`、`override` 或 `action: hijack-dns` 的规则；�
 
 ```yaml
 - match: { inbound: socks-in, network: tcp, port: [80, 443], domain: +.example.com }
-  outbound: proxy
+  action: { type: route, outbound: proxy }
 ```
 
 ### 拒绝 QUIC
 
 ```yaml
 - match: { network: udp, port: 443 }
-  action: reject
+  action: { type: reject }
 ```
 
 只写 `port: 443` 时，TCP 443 也会被拒绝。
@@ -153,9 +153,9 @@ ICMP 会跳过写了 `port`、`override` 或 `action: hijack-dns` 的规则；�
 
 ```yaml
 - match: { domain: +.example.com }
-  outbound: proxy
+  action: { type: route, outbound: proxy }
 - match: { ip-cidr: 192.0.2.0/24 }
-  outbound: proxy
+  action: { type: route, outbound: proxy }
 ```
 
 ### 国际化域名
@@ -164,7 +164,7 @@ ICMP 会跳过写了 `port`、`override` 或 `action: hijack-dns` 的规则；�
 
 ```yaml
 - match: { domain: +.xn--fiqs8s }
-  outbound: direct
+  action: { type: route, outbound: direct }
 ```
 
 ## 说明
@@ -193,6 +193,7 @@ ICMP 会跳过写了 `port`、`override` 或 `action: hijack-dns` 的规则；�
 
 | 写法 | 报错 |
 |---|---|
+| `port: []` | `不能是空列表（不限制就不写这个字段）` |
 | `domain: ''` | `不能是空的` |
 | `domain: 'a b.com'` | `不能有空白或控制字符` |
 | `domain: '*.example.com'` | `domain 里不能有 * 和 ?：通配符写在 domain-wildcard 里；要匹配字面的 *，用 domain-regex（比如 '^\*\.a\.com$'）` |
@@ -203,7 +204,7 @@ ICMP 会跳过写了 `port`、`override` 或 `action: hijack-dns` 的规则；�
 | `inbound: tun-in`，`tun-in` 未声明 | ``规则引用了不存在的入站 `tun-in` `` |
 | `rule-set: cn`，`cn` 未声明 | `match.rule-set` 之下：``第 1 项：规则集 `cn` 不存在`` |
 | `match: { network: icmp, port: 80 }` | `network: icmp 不能和 port 一起写：ICMP 没有端口` |
-| `match: { network: icmp }` 配 `sniff` | `sniff 的 protocol 和规则的 network 对不上：tls、http 只对 tcp，quic 只对 udp` |
+| `match: { network: icmp }` 配 `sniff` 动作 | `sniff 的 protocol 和规则的 network 对不上：tls、http 只对 tcp，quic 只对 udp` |
 
 报错指出规则序号、字段和第几项：
 

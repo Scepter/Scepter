@@ -51,7 +51,7 @@ async fn serve_dns() {
 inbounds: [{{ tag: dns-in, type: direct, listen: '127.0.0.1:{port}' }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
-  rules: [{{ match: {{ inbound: dns-in }}, action: hijack-dns }}]
+  rules: [{{ match: {{ inbound: dns-in }}, action: {{ type: hijack-dns }} }}]
   final: direct"
     );
     let _instance = start(&text).await;
@@ -96,8 +96,8 @@ inbounds: [{{ tag: fwd-in, type: direct, listen: '127.0.0.1:{port}' }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
   rules:
-    - {{ match: {{ inbound: fwd-in }}, outbound: direct, override: '{backend}' }}
-    - {{ match: {{ inbound: fwd-in }}, action: hijack-dns }}
+    - {{ match: {{ inbound: fwd-in }}, action: {{ type: route, outbound: direct, override: '{backend}' }} }}
+    - {{ match: {{ inbound: fwd-in }}, action: {{ type: hijack-dns }} }}
   final: direct"
     );
     let _instance = start(&text).await;
@@ -139,8 +139,8 @@ inbounds: [{{ tag: fwd-in, type: direct, listen: '127.0.0.1:{port}' }}]
 outbounds: [{{ tag: dead, type: socks, server: '127.0.0.1:{dead}' }}]
 route:
   rules:
-    - {{ match: {{ inbound: fwd-in }}, override: '192.0.2.1:53' }}
-    - {{ match: {{ port: 53 }}, action: hijack-dns }}
+    - {{ match: {{ inbound: fwd-in }}, action: {{ type: override, target: '192.0.2.1:53' }} }}
+    - {{ match: {{ port: 53 }}, action: {{ type: hijack-dns }} }}
   final: dead"
     );
     let _instance = start(&text).await;
@@ -167,7 +167,7 @@ async fn stop_ends_everything() {
 inbounds: [{{ tag: fwd-in, type: direct, listen: '127.0.0.1:{port}' }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
-  rules: [{{ match: {{ inbound: fwd-in }}, outbound: direct, override: '{backend}' }}]
+  rules: [{{ match: {{ inbound: fwd-in }}, action: {{ type: route, outbound: direct, override: '{backend}' }} }}]
   final: direct"
     );
     let instance = start(&text).await;
@@ -207,7 +207,7 @@ async fn stop_with_pending_dns() {
 inbounds: [{{ tag: dns-in, type: direct, listen: '127.0.0.1:{port}' }}]
 outbounds: [{{ tag: direct, type: direct }}]
 route:
-  rules: [{{ match: {{ inbound: dns-in }}, action: hijack-dns }}]
+  rules: [{{ match: {{ inbound: dns-in }}, action: {{ type: hijack-dns }} }}]
   final: direct",
         silent.local_addr().unwrap()
     );

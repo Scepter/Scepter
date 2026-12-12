@@ -19,7 +19,7 @@ route:
         domain-regex: '^api\d+\.'    # regular expression, one or a list, default: any
         ip-cidr: 192.0.2.0/24        # IP range, one or a list, default: any
         rule-set: cn                 # rule set tag, one or a list, default: any
-      outbound: proxy
+      action: { type: route, outbound: proxy }
   final: direct
 ```
 
@@ -27,7 +27,7 @@ How conditions combine:
 
 - Different conditions are combined with AND; values within one condition's list are combined with OR.
 - Exception: `domain`, `domain-keyword`, `domain-wildcard` and `domain-regex` together form a single domain condition. The four fields are combined with OR, and the result is combined with the other conditions using AND.
-- A condition that is not written is not checked. An empty list `[]` is the same as not writing the condition. `match: {}` matches every connection.
+- A condition that is not written is not checked. A condition cannot be an empty list `[]`; omit it instead. `match: {}` matches every connection.
 - A single value does not need to be a list: `port: 443` is the same as `port: [443]`.
 
 ```yaml
@@ -49,7 +49,7 @@ The inbound the connection arrived on. The tag of a WireGuard endpoint is also a
 
 The network type of the connection. `icmp` means ICMP Echo requests (ping) received by a TUN inbound; other inbounds do not produce ICMP connections.
 
-ICMP skips rules that contain `port`, `override` or `action: hijack-dns`. A rule whose only network is `icmp` and that also contains one of these fails to load. `sniff` applies only to TCP and UDP, so a rule whose only network is `icmp` cannot use `sniff` either.
+ICMP skips rules that contain `port`, rules that replace the destination (an `override` action, or `override` in a `route` action) and `hijack-dns` rules. A rule whose only network is `icmp` and that also contains one of these fails to load. Sniffing applies only to TCP and UDP, so a rule whose only network is `icmp` cannot use a `sniff` action either.
 
 ### port
 
@@ -135,14 +135,14 @@ Matches when the destination is in any of the listed [rule sets](/en/config/rule
 
 ```yaml
 - match: { inbound: socks-in, network: tcp, port: [80, 443], domain: +.example.com }
-  outbound: proxy
+  action: { type: route, outbound: proxy }
 ```
 
 ### Block QUIC
 
 ```yaml
 - match: { network: udp, port: 443 }
-  action: reject
+  action: { type: reject }
 ```
 
 With only `port: 443`, TCP port 443 would be rejected as well.
@@ -153,9 +153,9 @@ Different conditions are always combined with AND. For "this domain or this rang
 
 ```yaml
 - match: { domain: +.example.com }
-  outbound: proxy
+  action: { type: route, outbound: proxy }
 - match: { ip-cidr: 192.0.2.0/24 }
-  outbound: proxy
+  action: { type: route, outbound: proxy }
 ```
 
 ### Internationalized domain names
@@ -164,7 +164,7 @@ Write internationalized domain names in their Punycode form, which starts with `
 
 ```yaml
 - match: { domain: +.xn--fiqs8s }
-  outbound: direct
+  action: { type: route, outbound: direct }
 ```
 
 ## Notes
@@ -193,6 +193,7 @@ The `match` of [DNS rules](/en/config/dns/rules) also has `inbound`, the four do
 
 | Config | Error | Meaning |
 |---|---|---|
+| `port: []` | `不能是空列表（不限制就不写这个字段）` | Cannot be an empty list; omit the field for no restriction |
 | `domain: ''` | `不能是空的` | Must not be empty |
 | `domain: 'a b.com'` | `不能有空白或控制字符` | Must not contain whitespace or control characters |
 | `domain: '*.example.com'` | `domain 里不能有 * 和 ?：通配符写在 domain-wildcard 里；要匹配字面的 *，用 domain-regex（比如 '^\*\.a\.com$'）` | `domain` cannot contain `*` or `?`; put wildcards in `domain-wildcard`, or use `domain-regex` to match a literal `*` |
@@ -203,7 +204,7 @@ The `match` of [DNS rules](/en/config/dns/rules) also has `inbound`, the four do
 | `inbound: tun-in`, `tun-in` not declared | ``规则引用了不存在的入站 `tun-in` `` | The rule refers to a nonexistent inbound `tun-in` |
 | `rule-set: cn`, `cn` not declared | under `match.rule-set`: ``第 1 项：规则集 `cn` 不存在`` | Item 1: rule set `cn` does not exist |
 | `match: { network: icmp, port: 80 }` | `network: icmp 不能和 port 一起写：ICMP 没有端口` | `network: icmp` cannot be combined with `port`; ICMP has no port |
-| `match: { network: icmp }` with `sniff` | `sniff 的 protocol 和规则的 network 对不上：tls、http 只对 tcp，quic 只对 udp` | The sniff protocols do not fit the rule's network: `tls` and `http` are TCP only, `quic` is UDP only |
+| `match: { network: icmp }` with a `sniff` action | `sniff 的 protocol 和规则的 network 对不上：tls、http 只对 tcp，quic 只对 udp` | The sniff protocols do not fit the rule's network: `tls` and `http` are TCP only, `quic` is UDP only |
 
 The error names the rule number, the field and the item:
 

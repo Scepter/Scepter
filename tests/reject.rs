@@ -23,9 +23,9 @@ inbounds:
 outbounds: [{{ tag: direct, type: direct }}]
 route:
   rules:
-    - {{ match: {{ inbound: direct-in }}, override: '127.0.0.1:9' }}
-    - {{ match: {{ port: 9 }}, action: reject }}
-    - {{ match: {{ port: 10 }}, action: reject, reject: drop }}
+    - {{ match: {{ inbound: direct-in }}, action: {{ type: override, target: '127.0.0.1:9' }} }}
+    - {{ match: {{ port: 9 }}, action: {{ type: reject }} }}
+    - {{ match: {{ port: 10 }}, action: {{ type: reject, method: drop }} }}
   final: direct"
     ))
     .await

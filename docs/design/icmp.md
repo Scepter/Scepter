@@ -16,7 +16,7 @@ ICMP 只会从 TUN 进来：socks5 只有 CONNECT 和 UDP ASSOCIATE，direct 入
 | ICMP 不走路由规则：fake-ip、TUN 自己的网段本地假回答，其他直接从本机 ping | ping 结果和流量实际走哪里无关 |
 | 包级出口遇到 fake-ip 时，没有预先解析好的同族地址就直接拒绝 | 要用户另配 `resolve` 动作。scepter 改成自动补查目标再转发 |
 
-**scepter 的承诺：转发的 Echo，只有收到远端真实的回复才告诉客户端成功。** 不在本地假回答（以后真要，作为一个显式的动作加，比如 `reject: reply`）。
+**scepter 的承诺：转发的 Echo，只有收到远端真实的回复才告诉客户端成功。** 不在本地假回答（以后真要，作为一个显式的动作加，比如 `reject` 的 `method: reply`）。
 
 ## 2. 写法
 
@@ -24,21 +24,20 @@ ICMP 只会从 TUN 进来：socks5 只有 CONNECT 和 UDP ASSOCIATE，direct 入
 route:
   rules:
     - match: { network: icmp, domain: "+.quiet.example" }
-      action: reject
-      reject: drop
+      action: { type: reject, method: drop }
     - match: { network: icmp, ip-cidr: 192.0.2.0/24 }
-      action: reject
+      action: { type: reject }
     - match: { network: icmp }
-      outbound: direct
+      action: { type: route, outbound: direct }
     - match: { network: udp, port: 443 }     # 顺便：禁 QUIC 让浏览器回落到 TCP
-      action: reject
+      action: { type: reject }
   final: select
 ```
 
 - **新的匹配条件 `network`**：`tcp`、`udp`、`icmp`，可以写列表。所有入站的 TCP、UDP 都能用，不只是 ICMP。先判 `network`，再判可能触发 DNS 的 `ip-cidr`。
 - **`icmp` 第一版只指 Echo Request**（IPv4 type 8、IPv6 type 128，code 0）。Echo Reply 只交给已有的 flow；ND、RA、ICMP 错误报文都不当成新会话。A1 里客户端发来的、没有归属的错误报文可以丢掉；B1a 起，回程方向的错误报文（尤其 Fragmentation Needed、Packet Too Big）要按引用的原包查 flow 并换回地址（[endpoint.md](endpoint.md) 第 5 节）。
-- **TUN 默认就路由 Echo，不加开关。** 今天是"没处理"，不是一个被依赖的行为；加开关的话，用户写的 `network: icmp` 规则可能根本没机会生效。升级后可见的变化：命中能用的 direct 时真能 ping 通；final 是代理时更快得到"不可达"而不是超时。想恢复静默，在规则模式下写 `{ match: { network: icmp }, action: reject, reject: drop }`。
-- **ICMP 没有端口。** 路由给它的目标没有端口；写了 `port` 的规则不会命中 ICMP。`override: host:port`、`hijack-dns` 只作用于 TCP、UDP：没写 `network` 的这类规则遇到 ICMP 跳过整条；明确写了 `network: icmp` 再配它们，加载时报错。以后真有用例再设计只改地址的改写。
+- **TUN 默认就路由 Echo，不加开关。** 今天是"没处理"，不是一个被依赖的行为；加开关的话，用户写的 `network: icmp` 规则可能根本没机会生效。升级后可见的变化：命中能用的 direct 时真能 ping 通；final 是代理时更快得到"不可达"而不是超时。想恢复静默，在规则模式下写 `{ match: { network: icmp }, action: { type: reject, method: drop } }`。
+- **ICMP 没有端口。** 路由给它的目标没有端口；写了 `port` 的规则不会命中 ICMP。改写目标（`override` 动作、带 `override` 的 `route`，改写的都是 `host:port`）和 `hijack-dns` 只作用于 TCP、UDP：没写 `network` 的这类规则遇到 ICMP 跳过整条；明确写了 `network: icmp` 再配它们，加载时报错。以后真有用例再设计只改地址的改写。
 
 ## 3. 结果
 
@@ -46,8 +45,8 @@ route:
 |---|---|---|
 | 交给能承载 Echo 的出口（direct、以后的 WireGuard），远端回复 | 真实的 Echo Reply（源地址、ID、序号都换回客户端发出时的样子） | 连接表一条，流量计 Echo 的数据 |
 | 远端不回 | 超时（不编造不可达） | 空闲到期关闭 |
-| `action: reject` | IPv4 type 3 code 1（主机不可达），IPv6 type 1 code 3（地址不可达） | `reason: rejected`，计入 `route_rejects` |
-| `reject: drop` | 没有回应 | 同上，计入 `route_drops` |
+| `type: reject` | IPv4 type 3 code 1（主机不可达），IPv6 type 1 code 3（地址不可达） | `reason: rejected`，计入 `route_rejects` |
+| `method: drop` | 没有回应 | 同上，计入 `route_drops` |
 | 选中的节点不支持 Echo（socks、trojan…） | 同 `reject`（主机/地址不可达） | `reason: error`，日志写出实际节点和"不支持 ICMP"，**不算**策略拒绝 |
 | 平台不让发（没有权限、后端不可用） | 同上 | `reason: error`，写明原因 |
 

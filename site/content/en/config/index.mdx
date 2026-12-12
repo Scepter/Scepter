@@ -32,19 +32,20 @@ Point an application's SOCKS5 proxy at `127.0.0.1:1080` and its traffic goes thr
 
 ## File structure
 
-The config file has seven top-level keys. The first four are required:
+The config file has eight top-level keys. The first three are required:
 
 | Key | Required | Purpose |
 |---|---|---|
 | `dns` | Yes | Which DNS servers exist and which one answers each name. See [DNS](/en/config/dns) |
 | `inbounds` | Yes | Where traffic enters: SOCKS5 ports, a TUN interface. See [Inbounds](/en/config/inbounds) |
-| `outbounds` | Yes | Where traffic leaves: direct, proxy nodes, and groups that pick one of several nodes. See [Outbounds](/en/config/outbounds) |
 | `route` | Yes | Which outbound each connection uses. See [Routing](/en/config/route) |
+| `outbounds` | No | Nodes, where traffic leaves: direct and proxy nodes. See [Outbounds](/en/config/outbounds) |
+| `groups` | No | Groups that pick one of several nodes. See [Groups](/en/config/groups) |
 | `endpoints` | No | Endpoints that both send and receive traffic, such as WireGuard. See [Endpoints](/en/config/endpoints) |
 | `rule-sets` | No | Named lists of domains and IP ranges, referenced by route rules and DNS rules. See [Rule sets](/en/config/rule-sets) |
 | `limits` | No | Resource limits such as connection counts and cache sizes. Defaults apply when omitted. See [Limits](/en/config/limits) |
 
-None of the four required keys can be omitted. At least one entry point for traffic must exist: an inbound in `inbounds`, or a WireGuard endpoint that accepts peer-initiated traffic. Otherwise startup fails with `没有配置任何入站` ("no inbound configured"). `route.final` must reference an outbound or an endpoint.
+None of the three required keys can be omitted. At least one entry point for traffic must exist: an inbound in `inbounds`, or a WireGuard endpoint that accepts peer-initiated traffic. Otherwise startup fails with `没有配置任何入站` ("no inbound configured"). `route.final` must reference a node, a group or an endpoint.
 
 ## Path of a connection
 
@@ -58,8 +59,8 @@ None of the four required keys can be omitted. At least one entry point for traf
  routing (route.rules) ── rules are tried top to bottom; the first match
    │                      decides; route.final applies when none match
    ▼
- outbound (outbounds) ─── a group picks one member node; the node
-   │                      connects to the target
+ outbound ─────────────── a group (groups) picks one member; the node
+   │                      (outbounds) or endpoint connects to the target
    ▼
   network
 
@@ -71,12 +72,12 @@ None of the four required keys can be omitted. At least one entry point for traf
 Key points:
 
 - **Only route rules decide where a connection goes.** The outbound a connection uses depends on the rule it matches.
-- **DNS is not an inbound.** A DNS query sent by an application is an ordinary connection (usually to port 53). A route rule hands it to the DNS module. See [Rule actions · action](/en/config/route/actions#action).
+- **DNS is not an inbound.** A DNS query sent by an application is an ordinary connection (usually to port 53). A route rule hands it to the DNS module. See [Rule actions · hijack-dns](/en/config/route/actions#hijack-dns).
 - **Names are resolved only when needed.** Connections whose destination can be decided from the domain alone are not resolved locally. Connections handed to a proxy node are sent by domain name and resolved by the remote side.
 
 ## Components refer to each other by tag
 
-Inbounds, outbounds, DNS servers and rule sets each have a `tag`. Other parts of the config refer to them by tag:
+Inbounds, nodes, groups, endpoints, DNS servers and rule sets each have a `tag`. Other parts of the config refer to them by tag:
 
 ```yaml
 dns:
@@ -90,20 +91,20 @@ rule-sets:
     inline: { ip-cidr: [10.0.0.0/8, 192.168.0.0/16] }
 
 outbounds:
-  - tag: direct                 # ← tag of an outbound
+  - tag: direct                 # ← tag of a node
     type: direct
 
 route:
   rules:
     - match: { rule-set: private }   # refers to the rule set
-      outbound: direct               # refers to the outbound
+      action: { type: route, outbound: direct }   # refers to the node
   final: direct
 ```
 
 | Field | Refers to |
 |---|---|
-| `route.rules[].outbound`, `route.final`, `route.global`, group `members`, every `detour` | Tag of an outbound or endpoint |
-| `route.direct` | Tag of a `type: direct` outbound |
+| `outbound` in a rule's `route` action, `route.final`, `route.global`, group `members`, every `detour` | Tag of a node, group or endpoint (they share one namespace) |
+| `route.direct` | Tag of a `type: direct` node |
 | `match.inbound` | Tag of an inbound (an endpoint tag also works and matches peer-initiated traffic) |
 | `match.rule-set` | Tag of a rule set |
 | `dns.rules[].server`, `dns.final`, `server-resolver`, `resolve.server`, `tls.ech.resolver` | Tag of a DNS server |

@@ -530,11 +530,12 @@ mod tests {
         let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
 inbounds: []
 outbounds:
-  - { tag: proxy, type: selector, members: [inner, c] }
-  - { tag: inner, type: selector, members: [a, b] }
   - { tag: a, type: direct }
   - { tag: b, type: direct }
   - { tag: c, type: direct }
+groups:
+  - { tag: proxy, type: selector, members: [inner, c] }
+  - { tag: inner, type: selector, members: [a, b] }
 route: { final: proxy }";
         let tunnel = build(&Config::parse(text).unwrap(), &Default::default()).unwrap();
         let [inner, proxy] = tunnel.groups() else {
@@ -562,9 +563,10 @@ route: { final: proxy }";
         let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
 inbounds: []
 outbounds:
-  - { tag: auto, type: url-test, members: [a, b] }
   - { tag: a, type: direct }
   - { tag: b, type: direct }
+groups:
+  - { tag: auto, type: url-test, members: [a, b] }
 route: { final: auto }";
         let tunnel = build(&Config::parse(text).unwrap(), &Default::default()).unwrap();
         let auto = tunnel.groups()[0].clone();
@@ -597,10 +599,11 @@ route: { final: auto }";
         let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
 inbounds: []
 outbounds:
-  - { tag: lb, type: load-balance, members: [a, b, c] }
   - { tag: a, type: direct }
   - { tag: b, type: direct }
   - { tag: c, type: direct }
+groups:
+  - { tag: lb, type: load-balance, members: [a, b, c] }
 route: { final: lb }";
         let tunnel = build(&Config::parse(text).unwrap(), &Default::default()).unwrap();
         let lb = tunnel.groups()[0].clone();

@@ -102,17 +102,28 @@ route: {{ final: direct }}"
     (port, instance)
 }
 
-/// 起一个客户端内核：socks 入站，路由全部交给 `final_tag`。`outbounds` 是出站列表（YAML 流式映射，逗号分隔）。
-async fn client(outbounds: &str, final_tag: &str) -> (u16, Instance) {
+/// 起一个客户端内核：socks 入站，路由全部交给 `final_tag`。`outbounds` 是节点列表，
+/// `groups` 是分组列表（都是 YAML 流式映射，逗号分隔；没有分组时为空）。
+async fn client_with_groups(outbounds: &str, groups: &str, final_tag: &str) -> (u16, Instance) {
     let port = free_port().await;
+    let groups = if groups.is_empty() {
+        String::new()
+    } else {
+        format!("\ngroups: [{groups}]")
+    };
     let instance = start(&format!(
         "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:9' }}], final: d }}
 inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
-outbounds: [{outbounds}]
+outbounds: [{outbounds}]{groups}
 route: {{ final: {final_tag} }}"
     ))
     .await;
     (port, instance)
+}
+
+/// 同 [`client_with_groups`]，没有分组。
+async fn client(outbounds: &str, final_tag: &str) -> (u16, Instance) {
+    client_with_groups(outbounds, "", final_tag).await
 }
 
 /// 转发到 `target` 的 TCP 中转，数一数接受了几条连接。abort 返回的任务就停止监听。
@@ -176,7 +187,8 @@ async fn wrapped(target: SocketAddr, tls: bool, ws: bool) -> (SocketAddr, String
     (addr, ca.replace('\n', "\\n"))
 }
 
-/// trojan 出站的 YAML：`tls` 是否套 TLS（信任 `server` 的 CA），`extra` 是额外的字段。
+/// trojan 出站的 YAML：`tls` 是否套 TLS（信任 `server` 的 CA；不套时写 `enabled: false`），
+/// `extra` 是额外的字段。
 fn trojan_outbound(tag: &str, server: &TrojanServer, tls: bool, extra: &str) -> String {
     let tls = if tls {
         format!(
@@ -184,7 +196,7 @@ fn trojan_outbound(tag: &str, server: &TrojanServer, tls: bool, extra: &str) -> 
             server.ca.replace('\n', "\\n")
         )
     } else {
-        String::new()
+        ", tls: { enabled: false }".to_owned()
     };
     format!(
         "{{ tag: {tag}, type: trojan, server: '{}', password: {PASSWORD}{tls}{extra} }}",
@@ -192,7 +204,7 @@ fn trojan_outbound(tag: &str, server: &TrojanServer, tls: bool, extra: &str) -> 
     )
 }
 
-/// 不写 tls 就是明文 trojan，也可以只套 ws（不套 TLS）。
+/// `tls: { enabled: false }` 就是明文 trojan，也可以只套 ws（不套 TLS）。
 #[tokio::test]
 async fn plain_trojan() {
     let echo = echo_server().await;
@@ -225,7 +237,7 @@ async fn plain_trojan() {
     }
 }
 
-/// 明文的 trojan 客户端连不上要求 TLS 的服务端：不写 tls 时确实不发 ClientHello。
+/// 明文的 trojan 客户端连不上要求 TLS 的服务端：关掉 tls 时确实不发 ClientHello。
 #[tokio::test]
 async fn plain_client_is_not_tls() {
     let echo = echo_server().await;
@@ -381,12 +393,16 @@ async fn three_hops_through_group() {
     let (mid, mid_count, _f2) = counting_forwarder(([127, 0, 0, 1], b).into()).await;
     let server = trojan::start_plain(false).await;
     let outbounds = format!(
-        "{}, {{ tag: g, type: selector, members: [mid] }}, \
-         {{ tag: mid, type: socks, server: '{mid}', detour: hop }}, \
+        "{}, {{ tag: mid, type: socks, server: '{mid}', detour: hop }}, \
          {{ tag: hop, type: socks, server: '{hop}' }}",
         trojan_outbound("exit", &server, false, ", detour: g")
     );
-    let (port, client_instance) = client(&outbounds, "exit").await;
+    let (port, client_instance) = client_with_groups(
+        &outbounds,
+        "{ tag: g, type: selector, members: [mid] }",
+        "exit",
+    )
+    .await;
     roundtrip(port, echo).await;
     udp_roundtrip(port, udp_echo).await;
     assert!(hop_count.load(Ordering::SeqCst) >= 1);

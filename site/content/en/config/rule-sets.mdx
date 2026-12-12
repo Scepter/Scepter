@@ -12,10 +12,10 @@ rule-sets:
     # exactly one source:
     inline:                        # map. A list written in the config
       domain: [+.cn]               #   string, one or a list
-      domain-keyword: []           #   string, one or a list
-      domain-wildcard: []          #   string, one or a list
-      domain-regex: []             #   string, one or a list
-      ip-cidr: []                  #   network, one or a list
+      domain-keyword: cdn          #   string, one or a list
+      domain-wildcard: '*.cn.example'   #   string, one or a list
+      domain-regex: '^cn\d+\.'     #   string, one or a list
+      ip-cidr: 10.0.0.0/8          #   network, one or a list
     path: rules/cn.yaml            # relative path. A list file in the resource directory
     url: https://example.com/cn.yaml   # https URL. A remote list
     interval: 24h                  # duration, default 24h, minimum 1h. url only
@@ -161,7 +161,7 @@ rule-sets:
 route:
   rules:
     - match: { rule-set: private }
-      outbound: direct
+      action: { type: route, outbound: direct }
   final: proxy
 ```
 
@@ -185,7 +185,7 @@ rule-sets:
 route:
   rules:
     - match: { rule-set: cn }
-      outbound: direct
+      action: { type: route, outbound: direct }
 dns:
   rules:
     - match: { rule-set: cn }
