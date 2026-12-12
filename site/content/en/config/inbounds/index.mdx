@@ -69,7 +69,7 @@ The `socks` inbound has no authentication. With `listen` set to `0.0.0.0` or a L
 An inbound with `type: direct` performs no handshake and passes received TCP connections and UDP packets to routing unchanged. The destination is the listening address itself, so a route rule has to decide what to do with the traffic: answer it as DNS with a `hijack-dns` action, or rewrite the destination to the real service with `override` (in a `route` action, or as an `override` action).
 
 <Callout type="warning">
-If no rule handles the traffic of a `direct` inbound, it is dialed directly to its destination, which is the inbound itself, and loops back to the same port. The same happens in the direct and global [outbound modes](/en/config/route/mode), so port forwarding must rewrite the destination with `override`; a `route` action with only `outbound` is not enough.
+If no rule handles the traffic of a `direct` inbound, its destination is the inbound itself. Dialing it directly would loop back to the same port, so the direct outbound refuses such a destination: the TCP connection is closed and UDP packets are dropped, with the reason shown in the connection list. A config with a `direct` inbound, no route rules at all, a direct `route.final` and `default-mode: rule` fails to load. The direct and global [outbound modes](/en/config/route/mode) cannot reach the destination either, so port forwarding must rewrite the destination with `override`; a `route` action with only `outbound` is not enough.
 </Callout>
 
 ## Examples
@@ -125,3 +125,4 @@ Traffic to local port 10080 is rewritten to `192.0.2.10:80` and handed to the `d
 | `listen: localhost:1080` | `invalid socket address syntax` | `listen` must be an IP address |
 | `users: []` on a `socks` inbound | ``unknown field `users`, expected `tag` or `listen` `` | The inbound has no authentication fields |
 | `match: { inbound: x }` (`x` does not exist) | ``规则引用了不存在的入站 `x` `` | A rule refers to an unknown inbound |
+| A `direct` inbound `dns-in`, no route rules, a direct `final` | `入站 dns-in 是 direct，目标就是它自己的监听地址：……` | Its traffic could only dial the inbound itself |

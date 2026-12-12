@@ -187,7 +187,7 @@ route:
   final: proxy
 ```
 
-Every `direct` inbound needs a hijack rule or a rule that replaces the destination; otherwise its connections loop back to the inbound itself. See [Inbounds](/en/config/inbounds).
+Every `direct` inbound needs a hijack rule or a rule that replaces the destination; otherwise its destination is the inbound itself, and a direct dial to it is refused. See [Inbounds](/en/config/inbounds).
 
 ### Block ads and telemetry
 
