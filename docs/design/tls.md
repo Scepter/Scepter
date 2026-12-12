@@ -106,7 +106,7 @@ tls:
 
 DNS 查询在 `Dns` 里加 `lookup_ech(server, name)`：复用 `Server::exchange`、`dns-inflight`、超时和在途合并；查询带 EDNS（1232 字节）。应答：
 
-- 校验 ID、问题、opcode；读附加部分 OPT 里的扩展错误码（BADVERS 的低 4 位是 0，只看低 4 位会当成成功）；NXDOMAIN 只走"没有记录"。跟着应答里的 CNAME 走（最多 8 跳，同一个名字有两个 CNAME 是错误）。
+- 校验 ID、问题、opcode；读附加部分 OPT 里的扩展错误码（BADVERS 的低 4 位是 0，只看低 4 位会当成成功）；NXDOMAIN 只走"没有记录"。跟着应答里的 CNAME 走（最多 8 跳，同一个名字有两个指向不同的 CNAME 是错误，完全一样的重复当一条）。这套规则和 A / AAAA 的解析共用（`dns/message.rs` 的 `chain`）。
 - 同一个名字有 AliasMode（优先级 0）的记录：整组不用，报错（第一版不跟别名；RFC 9460 要求这时忽略 ServiceMode）。
 - ServiceMode 的记录要和要连的端点相容才用：目标名是 `.` 或者就是这个名字（写成自己的完整名字也算）；带了 port 要等于节点端口（不带不管，按裸名字查）；mandatory 严格升序、不含 0、每个 key 都在这条记录里、都是我们认识的；ALPN：记录支持 `alpn` 里的，加上默认的 http/1.1（除非 `no-default-alpn`，它必须为空且有 `alpn`），去掉 h3（我们走 TCP），要和节点 TLS 实际发的 ALPN 对上（ws 是 http/1.1；节点不发 ALPN 时剩下的不空就行）；ipv4hint / ipv6hint 不用但长度要对；ech 的外形对、不超过 4 KiB。SvcParam 的格式（升序、长度）、目标名超长不对是协议错误。
 - 应答本地最长 4 KiB（查询里声明 1232，收包缓冲能收 64 KiB），超了报错。OPT 最多一个、名字是根、数据和选项的边界都要完整。

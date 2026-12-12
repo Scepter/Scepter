@@ -753,8 +753,7 @@ pub struct Answer {
 /// 报文本身不对（问题对不上、格式错）时返回 [`io::ErrorKind::InvalidData`]：多半是伪造或者损坏的包，
 /// 收包的一方丢掉它继续等。服务器明确报错（错误码、截断）时是别的错误。
 ///
-/// 回答部分从问的域名出发沿着 CNAME 链走，只收链末端的名字的记录，防止应答顺带塞进别的域名的地址。
-/// 记录的先后顺序不要求；链绕成环的应答不对，返回 [`io::ErrorKind::InvalidData`]。
+/// 回答部分从问的域名出发沿着 CNAME 链走，只收链末端的名字的记录，防止应答顺带塞进别的域名的地址（规则见 [`chain`]）。
 pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Result<Answer> {
     let question = Question {
         name: Name::encode(domain)?,
@@ -771,103 +770,145 @@ pub fn decode_answer(buf: &[u8], question: &Question) -> io::Result<Answer> {
     let rtype = question
         .record_type()
         .ok_or_else(|| invalid("问的不是 A 或 AAAA 记录"))?;
-    let mut r = Reader { buf, pos: 0 };
-    let header = r.header()?;
-    let flags = header.flags;
-    let (answers, authorities) = (header.answers, header.authorities);
-
-    if flags & FLAG_RESPONSE == 0 {
-        return Err(invalid("不是应答报文"));
+    let chain = chain(buf, question)?;
+    if chain.records.is_empty() {
+        return Ok(Answer {
+            ips: Vec::new(),
+            ttl: chain.negative_ttl,
+        });
     }
-    // 问题部分：必须正好是我们问的那一个
-    if r.question(header.questions)? != *question {
-        return Err(invalid(format!("应答对应的问题不是 {}", question.domain())));
-    }
-    if flags & FLAG_TRUNCATED != 0 {
-        // UDP 上游的截断在传输层就换 TCP 重查了，到这里的是 TCP、DoT、DoH 也放不下的，报错，不缓存
-        return Err(io::Error::other("应答被截断"));
-    }
-    match flags & 0x000f {
-        // 3 = NXDOMAIN：域名不存在。不算错误，只是没有记录
-        0 | 3 => {}
-        code => return Err(io::Error::other(format!("服务器返回错误码 {code}"))),
-    }
-    // 带 OPT 的查询（发给加密上游的）可能收到扩展错误码，不能把 BADVERS 读成空结果
-    if header.additionals > 0 {
-        let extended = extended_rcode(buf)?;
-        if extended != 0 {
-            return Err(io::Error::other(format!(
-                "服务器返回扩展错误码 {}",
-                extended << 4 | (flags & 0x000f)
-            )));
-        }
-    }
-
-    // 回答部分：先收下 CNAME 和要查的那种记录，再从问的域名出发沿着 CNAME 走到链的末端
-    let mut cnames = Vec::new();
-    let mut records = Vec::new();
-    for _ in 0..answers {
-        let record = r.record()?;
-        if record.class != CLASS_IN {
-            continue;
-        }
-        if record.rtype == TYPE_CNAME {
-            cnames.push((r.cname(&record)?, record));
-        } else if record.rtype == rtype.code() {
-            records.push(record);
-        }
-    }
-    // TTL 取链上所有记录（包括 CNAME）里最小的：别名过期了，结果也就不能再用。
-    // 有 CNAME 的名字不该再有别的记录（RFC 1034 3.6.2），有也不认
-    let mut name = &question.name;
-    let mut min_ttl = u32::MAX;
-    let mut hops = 0;
-    while let Some((target, record)) = cnames.iter().find(|(_, c)| c.owner == *name) {
-        hops += 1;
-        if hops > cnames.len() {
-            return Err(invalid("CNAME 链绕成了环"));
-        }
-        min_ttl = min_ttl.min(record.ttl);
-        name = target;
-    }
-    let mut ips = Vec::new();
-    for record in records.iter().filter(|r| r.owner == *name) {
-        let ip = match (rtype, record.data.len()) {
+    let mut ips = Vec::with_capacity(chain.records.len());
+    let mut ttl = chain.alias_ttl;
+    for record in &chain.records {
+        ips.push(match (rtype, record.data.len()) {
             (RecordType::A, 4) => IpAddr::from(<[u8; 4]>::try_from(record.data).unwrap()),
             (RecordType::Aaaa, 16) => IpAddr::from(<[u8; 16]>::try_from(record.data).unwrap()),
             _ => return Err(invalid("记录长度不对")),
-        };
-        min_ttl = min_ttl.min(record.ttl);
-        ips.push(ip);
-    }
-    if !ips.is_empty() {
-        return Ok(Answer {
-            ips,
-            ttl: Some(min_ttl),
         });
+        ttl = ttl.min(record.ttl);
     }
-
-    // 没有记录：能缓存多久由授权部分的 SOA 记录决定（RFC 2308），
-    // 取 SOA 记录本身的 TTL 和它数据里最后一个字段 MINIMUM 中较小的。没有 SOA 就不缓存。
-    // SOA 必须是链末端的名字所在的区的，别的区的不认。
-    // 回答部分可能有 CNAME 链（别名指向的域名没有这种记录），同样不能超过它们的 TTL
-    let mut ttl = None;
-    for _ in 0..authorities {
-        let record = r.record()?;
-        if record.class == CLASS_IN && record.rtype == TYPE_SOA && name.is_under(&record.owner) {
-            let minimum = r.soa_minimum(&record)?;
-            ttl = Some(record.ttl.min(sanitize_ttl(minimum)).min(min_ttl));
-            break;
-        }
-    }
-    Ok(Answer { ips, ttl })
+    Ok(Answer {
+        ips,
+        ttl: Some(ttl),
+    })
 }
 
-/// 应答里 OPT 的扩展错误码（高 8 位），没有 OPT 时是 0。OPT 不对时返回 [`io::ErrorKind::InvalidData`]。
-fn extended_rcode(buf: &[u8]) -> io::Result<u16> {
-    Ok(additional(buf)?
+/// CNAME 链最多几跳。
+const MAX_CNAME_HOPS: usize = 8;
+
+/// 应答里从问的名字沿 CNAME 链走到末端的结果，见 [`chain`]。
+struct Chain<'a> {
+    /// 链末端的名字。
+    name: Name,
+    /// 末端名字上问的那种记录（IN 类）。NXDOMAIN 时是空的：名字不存在，带着记录也不认。
+    records: Vec<Record<'a>>,
+    /// 链上 CNAME 的 TTL 里最小的（没有 CNAME 时是 `u32::MAX`）：别名过期了，结果也就不能再用。
+    alias_ttl: u32,
+    /// 没有记录时能缓存多久（RFC 2308）：链末端所在区的 SOA，取它的 TTL 和 MINIMUM 中小的，也不超过别名的 TTL。
+    /// 授权部分没有这样的 SOA 时是 None（不缓存），别的区的 SOA 不认。
+    negative_ttl: Option<u32>,
+}
+
+/// 读上游给 `question` 的应答，从问的名字出发沿 CNAME 链走到末端。A/AAAA（[`decode_answer`]）和
+/// HTTPS（[`decode_https`]）都用它，规则只有这一份。
+///
+/// 报文本身不对时返回 [`io::ErrorKind::InvalidData`]（收包的一方丢掉它继续等）：
+/// - 不是应答、opcode 不是标准查询、问题不是 `question`；
+/// - 整个报文读不下去：每条记录的边界、授权部分 SOA 的数据、附加部分的 OPT（见 [`additional`]）；
+/// - CNAME 链超过 [`MAX_CNAME_HOPS`] 跳（绕成环的也算）；同一个名字有两个指向不同的 CNAME（RFC 2181 10.1）。
+///   完全一样的重复记录当一条（RFC 2181 5），TTL 取小的。
+///
+/// 服务器明确回答了失败时是别的错误：截断（TC），NOERROR、NXDOMAIN 以外的错误码（连 OPT 里的扩展错误码一起看）。
+/// 记录的先后顺序不要求；有 CNAME 的名字不该再有别的记录（RFC 1034 3.6.2），有也不认。
+fn chain<'a>(buf: &'a [u8], question: &Question) -> io::Result<Chain<'a>> {
+    let mut r = Reader { buf, pos: 0 };
+    let header = r.header()?;
+    if header.flags & FLAG_RESPONSE == 0 {
+        return Err(invalid("不是应答报文"));
+    }
+    if header.flags & FLAG_OPCODE != 0 {
+        return Err(invalid("应答的 opcode 不对"));
+    }
+    if r.question(header.questions)? != *question {
+        return Err(invalid(format!("应答对应的问题不是 {}", question.domain())));
+    }
+    if header.flags & FLAG_TRUNCATED != 0 {
+        // 不是 InvalidData：服务器明确回答了，只是放不下，要马上报出来，不能当成坏包接着等到超时。
+        // UDP 上游的截断在传输层就换 TCP 重查了，到这里的是 TCP、DoT、DoH 也放不下的
+        return Err(io::Error::other("应答被截断"));
+    }
+    // 先把三个部分都读完：EDNS 的扩展错误码在附加部分的 OPT 里
+    let mut answers = Vec::new();
+    for _ in 0..header.answers {
+        answers.push(r.record()?);
+    }
+    let mut soas = Vec::new();
+    for _ in 0..header.authorities {
+        let record = r.record()?;
+        if record.class == CLASS_IN && record.rtype == TYPE_SOA {
+            let minimum = sanitize_ttl(r.soa_minimum(&record)?);
+            soas.push((record.owner, record.ttl.min(minimum)));
+        }
+    }
+    let extended = r
+        .additional(header.additionals)?
         .opt
-        .map_or(0, |opt| (opt.flags >> 24) as u16))
+        .map_or(0, |opt| (opt.flags >> 24) as u16);
+    let nxdomain = match (extended << 4) | (header.flags & 0x000f) {
+        0 => false,
+        // NXDOMAIN：域名不存在。不算错误，只是没有记录
+        3 => true,
+        RCODE_BADVERS => {
+            return Err(io::Error::other("服务器不支持这个 EDNS 版本（错误码 16）"));
+        }
+        code => return Err(io::Error::other(format!("服务器返回错误码 {code}"))),
+    };
+    let mut cnames: Vec<(Name, &Record)> = Vec::new();
+    for record in &answers {
+        if record.class != CLASS_IN || record.rtype != TYPE_CNAME {
+            continue;
+        }
+        let target = r.cname(record)?;
+        match cnames.iter_mut().find(|(_, c)| c.owner == record.owner) {
+            None => cnames.push((target, record)),
+            Some((same, kept)) if *same == target => {
+                if record.ttl < kept.ttl {
+                    *kept = record;
+                }
+            }
+            Some(_) => return Err(invalid("同一个名字有多个 CNAME")),
+        }
+    }
+    let mut name = &question.name;
+    let mut alias_ttl = u32::MAX;
+    let mut hops = 0;
+    while let Some((target, record)) = cnames.iter().find(|(_, c)| c.owner == *name) {
+        hops += 1;
+        if hops > MAX_CNAME_HOPS {
+            return Err(invalid("CNAME 链太长或者绕成了环"));
+        }
+        alias_ttl = alias_ttl.min(record.ttl);
+        name = target;
+    }
+    let name = name.clone();
+    let records = if nxdomain {
+        Vec::new()
+    } else {
+        answers
+            .into_iter()
+            .filter(|r| r.class == CLASS_IN && r.rtype == question.qtype && r.owner == name)
+            .collect()
+    };
+    let negative_ttl = soas
+        .into_iter()
+        .find(|(owner, _)| name.is_under(owner))
+        .map(|(_, ttl)| ttl.min(alias_ttl));
+    Ok(Chain {
+        name,
+        records,
+        alias_ttl,
+        negative_ttl,
+    })
 }
 
 /// 应答在 HTTP 缓存里放了 `age` 秒（DoH 应答的 `Age` 头，RFC 8484 5.1）：每条记录的 TTL 原地减去它，不低于 0。
@@ -1184,8 +1225,6 @@ const MAX_ECH_LIST: usize = 4096;
 /// HTTPS 记录的应答最长多少字节。查询里声明的是 1232，收包缓冲却能收 64 KiB；
 /// 超过的直接报错，不让一个超大的应答在缓存里留下一堆候选。
 const MAX_HTTPS_RESPONSE: usize = 4096;
-/// CNAME 链最多几跳。
-const MAX_CNAME_HOPS: usize = 8;
 /// SvcParam：alpn、no-default-alpn、ipv4hint、ipv6hint。
 const SVC_ALPN: u16 = 1;
 const SVC_NO_DEFAULT_ALPN: u16 = 2;
@@ -1195,129 +1234,49 @@ const SVC_IPV6HINT: u16 = 6;
 /// 从 HTTPS 记录的应答里取 ECH 配置（docs/design/tls.md 3.1）。`domain` 是查的名字，`port` 是要连的端口，
 /// `alpn`：节点 TLS 里发的 ALPN（空 = 不发），记录要能在 TCP 上和它对上。
 ///
-/// - 校验同 [`decode_response`]：问题、opcode 对上；截断、错误码（含 EDNS 扩展错误码）报错；
-///   沿 CNAME 链走到末端（最多 8 跳），只看末端名字的记录；应答最长 4 KiB；
+/// - 应答最长 4 KiB；别的校验和 A/AAAA 同一套（[`chain`]）：只看 CNAME 链末端名字的记录；
 /// - 有 AliasMode（优先级 0）的记录就整组不用（报错，第一版不跟别名）；
 /// - ServiceMode 的记录要和我们要连的端点相容：目标名是 `.` 或者就是这个名字、port 对得上、
 ///   mandatory 里的 key 都认识且都在、TCP 上支持的 ALPN 和节点的对得上；ech 的外形对、不超过 4 KiB；
 /// - 能用的按优先级（数值小的在前）返回全部，不把几条拼起来。由调用方挑第一个 TLS 库认的。
 pub fn decode_https(buf: &[u8], domain: &str, port: u16, alpn: &[&[u8]]) -> io::Result<EchAnswer> {
-    let mut r = Reader { buf, pos: 0 };
-    let header = r.header()?;
-    if header.flags & FLAG_RESPONSE == 0 {
-        return Err(invalid("不是应答报文"));
-    }
-    // opcode 要是标准查询（0）
-    if (header.flags >> 11) & 0xf != 0 {
-        return Err(invalid("应答的 opcode 不对"));
-    }
-    let expected = Question {
-        name: Name::encode(domain)?,
-        qtype: TYPE_HTTPS,
-        qclass: CLASS_IN,
-    };
-    if r.question(header.questions)? != expected {
-        return Err(invalid(format!("应答对应的问题不是 {domain}")));
-    }
-    if header.flags & FLAG_TRUNCATED != 0 {
-        // 不是 InvalidData：服务器明确回答了，只是放不下。要马上报出来，不能当成坏包接着等到超时
-        return Err(io::Error::other(
-            "HTTPS 记录的应答被截断（暂不支持用 TCP 重查）",
-        ));
-    }
+    // 传输层已经核对过 ID 和问题，这里的就是上游的回答：太大是明确的失败，不当坏包
     if buf.len() > MAX_HTTPS_RESPONSE {
         return Err(io::Error::other(format!(
             "HTTPS 记录的应答太大（{} 字节）",
             buf.len()
         )));
     }
-    // 先把三个部分都读完：EDNS 的扩展错误码在附加部分的 OPT 里
-    let mut answers = Vec::new();
-    for _ in 0..header.answers {
-        answers.push(r.record()?);
-    }
-    let mut soas = Vec::new();
-    for _ in 0..header.authorities {
-        let record = r.record()?;
-        if record.class == CLASS_IN && record.rtype == TYPE_SOA {
-            let minimum = r.soa_minimum(&record)?;
-            soas.push((record.owner.clone(), record.ttl, minimum));
-        }
-    }
-    // OPT：最多一个，名字是根，数据要完整、选项的边界要对（RFC 6891 6.1.1）
-    let extended = r
-        .additional(header.additionals)?
-        .opt
-        .map_or(0, |opt| (opt.flags >> 24) as u16);
-    let rcode = (extended << 4) | (header.flags & 0x000f);
-    let nxdomain = match rcode {
-        0 => false,
-        3 => true,
-        RCODE_BADVERS => return Err(io::Error::other("服务器不支持这个 EDNS 版本")),
-        code => return Err(io::Error::other(format!("服务器返回错误码 {code}"))),
+    let question = Question {
+        name: Name::encode(domain)?,
+        qtype: TYPE_HTTPS,
+        qclass: CLASS_IN,
     };
-
-    let mut cnames: Vec<(Name, &Record)> = Vec::new();
-    let mut records = Vec::new();
-    for record in &answers {
-        if record.class != CLASS_IN {
-            continue;
-        }
-        if record.rtype == TYPE_CNAME {
-            let target = r.cname(record)?;
-            // 一个名字只能有一个 CNAME
-            if cnames.iter().any(|(_, c)| c.owner == record.owner) {
-                return Err(invalid("同一个名字有多个 CNAME"));
-            }
-            cnames.push((target, record));
-        } else if record.rtype == TYPE_HTTPS {
-            records.push(record);
-        }
-    }
-    let mut name = expected.name;
-    let mut min_ttl = u32::MAX;
-    let mut hops = 0;
-    while let Some((target, record)) = cnames.iter().find(|(_, c)| c.owner == name) {
-        hops += 1;
-        if hops > MAX_CNAME_HOPS {
-            return Err(invalid("CNAME 链太长或者绕成了环"));
-        }
-        min_ttl = min_ttl.min(record.ttl);
-        name = target.clone();
-    }
-    let rrset: Vec<_> = if nxdomain {
-        Vec::new()
-    } else {
-        records.into_iter().filter(|r| r.owner == name).collect()
-    };
-    if !rrset.is_empty() {
-        let mut candidates = Vec::new();
-        for record in &rrset {
-            match service_ech(record.data, &name, port, alpn)? {
-                Service::Alias => {
-                    return Err(io::Error::other(
-                        "HTTPS 记录是 AliasMode（指向别的名字），暂不支持",
-                    ));
-                }
-                Service::Unusable => {}
-                Service::Ech(priority, ech) => candidates.push((priority, ech.to_vec())),
-            }
-        }
-        candidates.sort_by_key(|(priority, _)| *priority);
-        let ttl = rrset.iter().map(|r| r.ttl).min().unwrap_or(0);
+    let chain = chain(buf, &question)?;
+    if chain.records.is_empty() {
         return Ok(EchAnswer {
-            candidates: candidates.into_iter().map(|(_, ech)| ech).collect(),
-            ttl: Some(min_ttl.min(ttl)),
+            candidates: Vec::new(),
+            ttl: chain.negative_ttl,
         });
     }
-    // 没有记录（NXDOMAIN 或者 NODATA）：按链末端所在区的 SOA 缓存，也不能超过别名的 TTL；没有 SOA 不缓存
-    let ttl = soas
-        .iter()
-        .find(|(owner, _, _)| name.is_under(owner))
-        .map(|(_, ttl, minimum)| (*ttl).min(sanitize_ttl(*minimum)).min(min_ttl));
+    let mut candidates = Vec::new();
+    let mut ttl = chain.alias_ttl;
+    for record in &chain.records {
+        match service_ech(record.data, &chain.name, port, alpn)? {
+            Service::Alias => {
+                return Err(io::Error::other(
+                    "HTTPS 记录是 AliasMode（指向别的名字），暂不支持",
+                ));
+            }
+            Service::Unusable => {}
+            Service::Ech(priority, ech) => candidates.push((priority, ech.to_vec())),
+        }
+        ttl = ttl.min(record.ttl);
+    }
+    candidates.sort_by_key(|(priority, _)| *priority);
     Ok(EchAnswer {
-        candidates: Vec::new(),
-        ttl,
+        candidates: candidates.into_iter().map(|(_, ech)| ech).collect(),
+        ttl: Some(ttl),
     })
 }
 
@@ -1696,6 +1655,104 @@ mod tests {
         resp.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 10, 0, 2, 0xc0, 12]);
         let e = decode_response(&resp, "a.bc", RecordType::A).err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// 一条 IN 类的记录，名字不压缩。
+    fn rr(owner: &str, rtype: u16, ttl: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Name::encode(owner).unwrap().0;
+        out.extend_from_slice(&rtype.to_be_bytes());
+        out.extend_from_slice(&CLASS_IN.to_be_bytes());
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn cname(owner: &str, target: &str, ttl: u32) -> Vec<u8> {
+        rr(owner, TYPE_CNAME, ttl, &Name::encode(target).unwrap().0)
+    }
+
+    /// `a.bc` 的 A 查询的应答，回答部分是 `answers`，授权部分是 `authorities`。
+    fn reply_with(answers: &[Vec<u8>], authorities: &[Vec<u8>]) -> Vec<u8> {
+        let mut resp = response(answers.len() as u8, authorities.len() as u8);
+        for record in answers.iter().chain(authorities) {
+            resp.extend_from_slice(record);
+        }
+        resp
+    }
+
+    /// A/AAAA 和 HTTPS 共用的链规则（见 chain）。
+    #[test]
+    fn chain_rules() {
+        let a = |ip: [u8; 4], name: &str| rr(name, 1, 60, &ip);
+        let decode = |resp: &[u8]| decode_response(resp, "a.bc", RecordType::A);
+        let kind = |resp: &[u8]| decode(resp).err().map(|e| e.kind());
+
+        // 同一个名字两个指向不同的 CNAME：坏包；完全一样的重复当一条，TTL 取小的
+        let two = reply_with(
+            &[
+                cname("a.bc", "x.bc", 30),
+                cname("a.bc", "y.bc", 30),
+                a([1, 2, 3, 4], "x.bc"),
+            ],
+            &[],
+        );
+        assert_eq!(kind(&two), Some(io::ErrorKind::InvalidData));
+        let same = reply_with(
+            &[
+                cname("a.bc", "x.bc", 30),
+                cname("a.bc", "x.bc", 10),
+                a([1, 2, 3, 4], "x.bc"),
+            ],
+            &[],
+        );
+        let answer = decode(&same).unwrap();
+        assert_eq!((answer.ips.len(), answer.ttl), (1, Some(10)));
+
+        // 最多 8 跳
+        let hops = |n: usize| {
+            let names: Vec<String> = (0..=n)
+                .map(|i| {
+                    if i == 0 {
+                        "a.bc".into()
+                    } else {
+                        format!("c{i}.bc")
+                    }
+                })
+                .collect();
+            let mut records: Vec<_> = names.windows(2).map(|w| cname(&w[0], &w[1], 60)).collect();
+            records.push(a([1, 2, 3, 4], &names[n]));
+            reply_with(&records, &[])
+        };
+        assert_eq!(decode(&hops(8)).unwrap().ips.len(), 1);
+        assert_eq!(kind(&hops(9)), Some(io::ErrorKind::InvalidData));
+
+        // NXDOMAIN：名字不存在，带着地址也不认
+        let mut nx = reply_with(&[a([1, 2, 3, 4], "a.bc")], &[]);
+        nx[3] |= 3;
+        assert!(decode(&nx).unwrap().ips.is_empty());
+
+        // opcode 不对：坏包
+        let mut status = reply_with(&[a([1, 2, 3, 4], "a.bc")], &[]);
+        status[2] |= 2 << 3;
+        assert_eq!(kind(&status), Some(io::ErrorKind::InvalidData));
+
+        // 有地址时授权部分也要读得下去（SOA 的数据少一个字段）
+        let mut soa = Name::encode("bc").unwrap().0;
+        soa.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4]);
+        let broken = reply_with(&[a([1, 2, 3, 4], "a.bc")], &[rr("bc", TYPE_SOA, 60, &soa)]);
+        assert_eq!(kind(&broken), Some(io::ErrorKind::InvalidData));
+
+        // HTTPS 走同一条链：记录在别名的末端
+        let ech: &[u8] = &[0, 5, 0xfe, 0x0d, 0, 1, 0xaa];
+        let mut data = vec![0, 1, 0];
+        data.extend_from_slice(&[0, 5, 0, ech.len() as u8]);
+        data.extend_from_slice(ech);
+        let mut resp = https_response(&[cname("a.bc", "x.bc", 20)], 0);
+        resp[7] = 2;
+        resp.extend_from_slice(&rr("x.bc", TYPE_HTTPS, 300, &data));
+        let got = decode_https(&resp, "a.bc", 443, WS).unwrap();
+        assert_eq!((got.candidates, got.ttl), (vec![ech.to_vec()], Some(20)));
     }
 
     /// 写成文本时不同的名字不会变成同一个。
