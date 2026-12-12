@@ -50,5 +50,5 @@ pub use crate::instance::Prepared;
 pub use crate::instance::{HostedPrepared, Instance};
 pub use crate::mode::{Mode, ModeInfo};
 #[cfg(target_vendor = "apple")]
-pub use crate::platform::{Packets, TunHost, TunInput, TunPort, TunStatus};
+pub use crate::platform::{PacketFlowStats, Packets, TunHost, TunInput, TunPort, TunStatus};
 pub use crate::resource::{ItemResult, SetStatus, UpdateReport, UpdateRequest, VersionStatus};

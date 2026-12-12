@@ -812,7 +812,8 @@ mod instance {
         }));
     }
 
-    /// 内核各项资源此刻的用量，JSON（[`scepter::Stats`]），见 include/scepter.h。
+    /// 内核各项资源此刻的用量，JSON（[`scepter::Stats`]），加上包流的计数（`packet_flow`，
+    /// [`scepter::PacketFlowStats`]），见 include/scepter.h。
     ///
     /// # Safety
     /// 同 [`scepter_groups`]。
@@ -824,8 +825,9 @@ mod instance {
         let result = guard(|| {
             // SAFETY: 调用方保证
             let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
-            let json = serde_json::to_vec(&instance.control.stats())?;
-            Ok(to_cstring(json).into_raw())
+            let mut json = serde_json::to_value(instance.control.stats())?;
+            json["packet_flow"] = serde_json::to_value(instance.port.stats())?;
+            Ok(to_cstring(serde_json::to_vec(&json)?).into_raw())
         });
         // SAFETY: 调用方保证
         unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
@@ -1160,7 +1162,8 @@ inbounds: [{ tag: t, type: tun, address: [192.0.2.1/30] }]
 outbounds: [{ tag: direct, type: direct }]
 route: { final: direct }";
 
-        /// 参数不对时启动失败、不给数据面句柄；启动失败也取走了准备好的实例。找不到隧道的网卡时明确失败。
+        /// 参数不对时启动失败、不给数据面句柄；启动失败也取走了准备好的实例，网卡设置照样能读。找不到隧道的网卡时
+        /// 明确失败。NULL 的句柄停止、释放时什么都不做。
         #[test]
         fn start_bad_arguments() {
             let recorder = Recorder::default();
@@ -1179,6 +1182,9 @@ route: { final: direct }";
             assert!(port.is_null(), "失败时置成 NULL");
             assert!(start(prepared, &flow, &mut port, &mut err).is_null());
             assert!(take(err).contains("已经启动过"));
+            // 启动失败也取走了内容：网卡设置照样能读（没写 mtu，是 NE 的默认值）
+            let settings = take(unsafe { super::super::scepter_prepared_settings(prepared) });
+            assert!(settings.contains("\"mtu\":4064"), "{settings}");
             unsafe { super::super::scepter_prepared_free(prepared) };
 
             let prepared = prepare(CONFIG);
@@ -1206,6 +1212,7 @@ route: { final: direct }";
             assert!(start(ptr::null_mut(), &flow, &mut port, &mut err).is_null());
             assert!(take(err).contains("NULL"));
             unsafe { scepter_stop(ptr::null_mut()) };
+            unsafe { super::super::scepter_prepared_free(ptr::null_mut()) };
         }
 
         /// 描述不对的包算接受了、丢掉；参数不对返回 INVALID；关闭后返回 CLOSED。
@@ -1243,7 +1250,7 @@ route: { final: direct }";
                     status: TUN_READY
                 }
             );
-            assert_eq!(unsafe { &*port }.0.invalid(), 3);
+            assert_eq!(unsafe { &*port }.0.stats().invalid, 3);
             assert_eq!(
                 input(ptr::null_mut(), packets.as_ptr(), 1).status,
                 TUN_INVALID
@@ -1322,7 +1329,8 @@ route: { final: direct }";
         }
 
         /// 经 C 接口走一遍：交一大批包过了高水位、暂停，内核排空后带着同一个 id 通知继续；system-dns 的查询
-        /// 经写回调答回来；停止后输入返回 CLOSED，不再回调。要一个真的网卡地址给系统协议栈的监听，没有时跳过。
+        /// 经写回调答回来；scepter_stats 里有包流的计数；停止后输入返回 CLOSED，不再回调。要一个真的网卡地址给
+        /// 系统协议栈的监听，没有时跳过。
         #[test]
         fn packet_flow_end_to_end() {
             let Some(ip) = lan_ipv4().filter(|ip| u32::from(*ip) & 0xffff != 0xfffe) else {
@@ -1390,6 +1398,22 @@ route: {{ final: direct }}"
                 (&peer.octets()[..], &ip.octets()[..])
             );
             assert!(answer.ends_with(&[127, 0, 0, 1]));
+
+            let mut err = ptr::null_mut();
+            let stats: serde_json::Value =
+                serde_json::from_str(&take(unsafe { scepter_stats(instance, &mut err) })).unwrap();
+            let flow = &stats["packet_flow"];
+            assert_eq!(
+                (&flow["inputs"], &flow["input_packets"], &flow["pauses"]),
+                (&2.into(), &257.into(), &1.into()),
+                "{stats}"
+            );
+            assert_eq!(flow["queue_peak_packets"], 256);
+            assert_eq!(
+                (&flow["writes"], &flow["write_packets"]),
+                (&1.into(), &1.into())
+            );
+            assert!(stats["udp_mappings"].is_u64(), "内核的计数还在");
 
             unsafe { scepter_stop(instance) };
             let calls = recorder.calls();

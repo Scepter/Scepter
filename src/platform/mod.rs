@@ -35,6 +35,8 @@ use ipnet::IpNet;
 
 #[cfg(target_vendor = "apple")]
 pub use self::apple::tunnel_interface;
+#[cfg(target_vendor = "apple")]
+pub use self::hosted::PacketFlowStats;
 #[cfg(any(target_vendor = "apple", test))]
 pub use self::hosted::{Packets, PortDevice, TunHost, TunInput, TunPort, TunStatus};
 #[cfg(target_os = "linux")]
@@ -52,12 +54,15 @@ pub use self::windows::Takeover;
 /// 以后换成用户态的实现也不用动网卡这一层。
 ///
 /// 收包分两步：[`readable`](Self::readable) 等到可能有包，[`try_recv`](Self::try_recv) 不等待地一个个取，
-/// 取到 WouldBlock 再等。收包循环一轮能连着处理好几个包，等待用的 future 也不用每个包重建一次。
+/// 取到 WouldBlock 才再等。收包循环一轮能连着处理好几个包，等待用的 future 也不用每个包重建一次。
+/// 两步都不用记 tokio 的协作额度，收包循环按处理的事件自己记。
 /// 发包逐个 [`send`](Self::send)，一轮处理完调一次 [`flush`](Self::flush)：逐包直接写的网卡（tun-rs）
 /// 什么都不用做，攒成一批交给宿主的网卡这时整批交出去。
 pub trait TunDevice: Send + Sync + 'static {
-    /// 等到可能有包可收（可能误报，之后的 `try_recv` 还是 WouldBlock）。可以放在 `select!` 里取消，
-    /// 但取消可能有代价（Windows 上要等后台的等待线程退出），收包循环一直挂着它，不中途丢掉。
+    /// 等到可能有包可收（可能误报，之后的 `try_recv` 还是 WouldBlock）。只在 `try_recv` 取到 WouldBlock 之后等：
+    /// 可读的通知可以是边沿触发的（Windows 上 wintun 的读事件自动复位，等待本身就把通知消耗掉），没收空就等的话，
+    /// 剩下的包要等到下一个新包来才收得到。可以放在 `select!` 里取消，但取消可能有代价（Windows 上要等后台的
+    /// 等待线程退出），收包循环一直挂着它，不中途丢掉。
     fn readable(&self) -> impl Future<Output = io::Result<()>> + Send;
     /// 不等待地收一个包，返回长度；现在没有包时返回 WouldBlock。`buf` 要放得下最大的 IP 包（64 KiB）。
     fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize>;

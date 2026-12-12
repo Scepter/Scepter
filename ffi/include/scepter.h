@@ -27,8 +27,10 @@ extern "C" {
 #define SCEPTER_LOG_DEBUG 4
 #define SCEPTER_LOG_TRACE 5
 
-// 日志回调。会在内核的多个线程上并发调用；`msg` 只在回调期间有效，要用就复制。
-// 回调里不要做慢的事（比如同步写盘），会拖住内核的工作线程；也不要在回调里调用 scepter_set_logger（会死锁）。
+// 日志回调。在记日志的那个线程上同步调用：通常是内核的工作线程，也可能是正在调用本库函数的线程（函数出错时记的错误、
+// scepter_prepare 的警告、scepter_tun_input 遇到描述不对的包时的告警等），所以会并发调用。`msg` 只在回调期间有效，要用就复制。
+// 回调里不要做慢的事（比如同步写盘），会拖住内核的工作线程和调用方；不要同步等别的线程或队列（比如 dispatch_sync 到
+// 交包的输入队列：它可能正在 scepter_tun_input 里等这个回调返回，会死锁）；也不要在回调里调用 scepter_set_logger（会死锁）。
 typedef void (*scepter_log_fn)(void *ctx, int32_t level, const char *msg);
 
 // 内核运行中因为出错而自己停下时调用，最多一次，在内核的线程上调用。`msg` 只在回调期间有效。
@@ -211,7 +213,8 @@ typedef struct scepter_tun_port scepter_tun_port;
 // 描述不对的包（data 是 NULL、len 是 0 或超过 65535、family 和 IP 头对不上）算接受了、直接丢掉（内核计数），不会让输入卡住。
 // 约定：只从扩展的一个串行队列上调用；任何时刻最多一个 readPackets 在途；返回 PAUSED 后不再发起新的读，
 // 等 resume 带着同一个 id 回来，先把没接受的尾部交完（又暂停就再等），READY 之后才发起下一次读。
-// 不会调用回调，不阻塞（只拿一把很短的锁）。
+// 不调用包流的回调（write、resume），也不等内核（只拿一把很短的锁）；交来描述不对的包时会记告警，日志回调可能就在
+// 这个线程上同步调用（见 scepter_log_fn）。
 scepter_tun_result scepter_tun_input(scepter_tun_port *port, const scepter_packet *packets, size_t count);
 
 // 释放数据面句柄。NULL 时什么都不做。在这个 instance 的 scepter_stop 返回之后、确认没有正在执行的 scepter_tun_input 时调用。
@@ -281,11 +284,18 @@ void scepter_network_changed(const scepter_instance *instance);
 //  "dns_inflight":..,"dns_cache":..,"fake_ip":..,"reverse_mapping":..,
 //  "udp_mapping_rejects":..,"udp_flow_rejects":..,"udp_channel_rejects":..,"tcp_connection_rejects":..,
 //  "system_dns_rejects":..,"udp_buffer_rejects":..,"udp_reply_queue_rejects":..,"tcp_drop_wait_rejects":..,
-//  "route_rejects":..,"route_drops":..}
+//  "route_rejects":..,"route_drops":..,
+//  "packet_flow":{"inputs":..,"input_packets":..,"invalid":..,"pauses":..,"paused_ms":..,"queue_peak_packets":..,
+//                 "queue_peak_bytes":..,"writes":..,"write_packets":..,"write_failures":..}}
 // upload、download 是这次运行一共的上行、下行字节（客户端这一侧，含已经关闭的连接），uptime_ms 是读的时候这次运行
 // 开始多久了（单调时钟，毫秒）：隔一段时间读一次，字节差除以 uptime_ms 的差就是速度。
 // *_rejects 是启动以来名额满了被拒绝的累计次数；route_rejects、route_drops 是被路由规则拒绝的累计次数和其中 drop 的
-// 次数（docs/design/reject.md 第 7 节），不是名额满。其余是计数（udp_buffer 是字节）。各项分别读取，不是同一瞬间的快照。
+// 次数（docs/design/reject.md 第 7 节），不是名额满。其余是计数（udp_buffer 是字节）。
+// packet_flow 是包流的计数，真机上看输入暂停多频繁、每批多少个包：inputs、input_packets 是交进来的批数（带着包的
+// scepter_tun_input，包括恢复后重交的尾部）和进了输入队列的包数，invalid 是丢掉的描述不对的包；pauses 是让扩展暂停读的
+// 次数（发出的 pause_id），paused_ms 是一共暂停了多久（正在暂停的算到现在）；queue_peak_packets、queue_peak_bytes 是
+// 输入队列最深的时候；writes、write_packets 是 write 回调的次数和交出的包数，write_failures 是回调返回 false 的那些批里的
+// 包数。除了两个峰值都是启动以来的累计。各项分别读取，不是同一瞬间的快照。
 // 和 scepter_groups 一样要和同一个 instance 上的其他调用串行。
 char *scepter_stats(const scepter_instance *instance, char **err);
 

@@ -65,6 +65,10 @@ App 只负责装（iOS 上是 `includedRoutes`、`excludedRoutes`）；`strict-r
   用它的 `bytes`，调用期间保活；写回调里用 `Data(bytes:count:)` 复制，整批一次 `writePackets`，用 `autoreleasepool` 包住。
   读用 `readPackets`（写回时协议号是 `AF_INET`、`AF_INET6` 这样的小整数，NSNumber 不用分配；`writePacketObjects`
   每个包要多建一个 `NEPacket`），和 `readPacketObjects` 的实际差别要真机比较。
+- 计数：交进来的批数和包数、非法包，暂停的次数和总时长，输入队列的峰值，写回的批数、包数和没写成的包数
+  （`TunPort::stats`，C 接口经 `scepter_stats` 的 `packet_flow` 读）。上面的水位和批的大小是估的初值，
+  真机上按这些数再调（Bench 构建的 `stats.jsonl` 会记下来，见 `apple/bench/README.md`）。只在已经拿着的锁里加，
+  或者每批一次原子加，不给每个包添开销。
 - **停止顺序**：扩展先停止发起新的读，在输入队列上同步走一次，确认没有正在执行的 `scepter_tun_input`（还没回来的
   `readPackets` 不等，回来时发现已经停了就丢掉）；`scepter_stop` 先关掉包流（之后输入返回 CLOSED，等在途的回调返回，
   之后不再回调），再停内核（最多等几秒，停不干净也返回），最后不再调用 `on_exit`；返回之后扩展才释放数据面句柄和回调的上下文。
