@@ -263,6 +263,11 @@ impl Held {
         }
     }
 
+    /// 数据已经复制到了别处、还没发出去：丢掉这份数据，只留着它的预算，发完再还。
+    pub fn into_permit(self) -> Permit {
+        self.permit
+    }
+
     /// 在数据前面加上 `head`。空位不够时挪一次数据。会覆盖 [`set_quote`](Self::set_quote) 存的包头。
     pub fn prepend(&mut self, head: &[u8]) {
         self.quote = 0;

@@ -85,9 +85,11 @@ impl Trojan {
         let recv = UdpRecv {
             stream,
             queue: queue_rx,
-            writing: None,
+            writing: Writing::Idle,
+            next: None,
             unflushed: false,
             rbuf: Vec::new(),
+            rpos: 0,
             head: None,
             permit: None,
             skip: 0,
@@ -118,6 +120,9 @@ const READ_CHUNK: usize = 2 * 1024;
 const KEEP_READ_CAPACITY: usize = 4 * 1024;
 /// 一次 `ready` 里最多写几个帧、处理几个丢掉的帧，到了就让出（先唤醒自己），读写两个方向谁也饿不着谁。
 const BATCH: usize = 32;
+/// 队列里排着好几个帧时，拼在一起一次写进流，最多拼到这么多字节：一条 TLS 记录装得下（16 KiB），
+/// 套 ws 时加上 8 字节的帧头也装得下（transport/ws.rs）。这样一批帧只封一条记录、只发一次。
+const COALESCE: usize = 16 * 1024 - 8;
 
 /// UDP 通道的发送端：加上帧头放进队列就返回，由接收端写进流（docs/design/trojan.md 3.3「谁来写」）。
 struct UdpSend {
@@ -147,19 +152,37 @@ impl PacketSend for UdpSend {
 struct UdpRecv {
     stream: Stream,
     queue: mpsc::Receiver<Held>,
-    /// 正在写的帧，和写到了哪里。写完才丢掉，预算才还回去。
-    writing: Option<(Held, usize)>,
+    /// 正在写的一块，和写到了哪里。
+    writing: Writing,
+    /// 从队列里取出来、上一批拼不下的帧，下一块从它开始。
+    next: Option<Held>,
     /// 写过帧还没 flush。TLS、ws 不 flush 可能不发出去。
     unflushed: bool,
-    /// 读上来、还没交出去的字节。`head` 是 Some 时从当前帧的数据开始。
+    /// 读上来的字节，`rbuf[rpos..]` 是还没处理的（`head` 是 Some 时从当前帧的数据开始）。
+    /// 处理过的部分不马上挪走：一次读进来好几个帧时，每交出一个帧都把后面的往前挪一遍不划算，
+    /// 处理完了从头用，要再读时才把剩下的半个帧挪到前面。
     rbuf: Vec<u8>,
-    /// 当前帧的帧头（已经从 `rbuf` 去掉）。
+    rpos: usize,
+    /// 当前帧的帧头（已经处理过了）。
     head: Option<UdpHead>,
     /// 当前帧向 `udp-buffer` 申请的额度，交出去时还回去（映射交给会话时会再按回包申请）。
     permit: Option<Permit>,
     /// 申请不到额度的帧还有多少字节没读完，读到就扔掉，下一帧照样对齐。
     skip: usize,
     budget: Budget,
+}
+
+/// 正在写进流的一块。写完才丢掉，帧的预算才还回去。
+enum Writing {
+    Idle,
+    /// 一个帧，和写到了哪里。
+    One(Held, usize),
+    /// 好几个帧拼成的一块（不超过 [`COALESCE`]）、写到了哪里，和这些帧的预算。
+    Batch {
+        buf: Vec<u8>,
+        pos: usize,
+        _permit: Permit,
+    },
 }
 
 impl UdpRecv {
@@ -170,34 +193,41 @@ impl UdpRecv {
 
     /// 把队列里的帧写进流，写完 flush。底层写满（Pending）时停下，不影响读：
     /// 两边发送缓冲都满时，收包还得继续，对方才能腾出地方。
+    ///
+    /// 队列里只有一个帧时直接写它，不复制、不等凑批；排着好几个时拼成一块（[`COALESCE`]）一次写：
+    /// TLS 每次写封一条记录、马上发出去，一个帧一次写就是一个包一条记录、一次系统调用。
     fn poll_write(&mut self, cx: &mut TaskContext<'_>) -> io::Result<()> {
         let mut frames = 0;
         loop {
-            if let Some((packet, offset)) = &mut self.writing {
-                let data = &packet.data()[*offset..];
-                match Pin::new(&mut self.stream).poll_write(cx, data) {
-                    Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
-                    Poll::Ready(Ok(n)) => {
-                        *offset += n;
-                        if *offset == packet.data().len() {
-                            self.writing = None;
-                            self.unflushed = true;
-                            frames += 1;
-                        }
+            let (data, pos) = match &mut self.writing {
+                Writing::One(packet, pos) => (packet.data(), pos),
+                Writing::Batch { buf, pos, .. } => (&buf[..], pos),
+                Writing::Idle => {
+                    if frames >= BATCH {
+                        // 队列里可能还有，让出一次再写
+                        cx.waker().wake_by_ref();
+                        break;
                     }
-                    Poll::Ready(Err(e)) => return Err(e),
-                    Poll::Pending => return Ok(()),
+                    match self.take_block(cx, &mut frames) {
+                        Some(block) => self.writing = block,
+                        // 没有包了（Pending 已经登记了唤醒），或者发送端没了
+                        None => break,
+                    }
+                    continue;
                 }
-            } else if frames >= BATCH {
-                // 队列里可能还有，让出一次再写
-                cx.waker().wake_by_ref();
-                break;
-            } else {
-                match self.queue.poll_recv(cx) {
-                    Poll::Ready(Some(packet)) => self.writing = Some((packet, 0)),
-                    // 没有包了（Pending 已经登记了唤醒），或者发送端没了
-                    Poll::Ready(None) | Poll::Pending => break,
+            };
+            match Pin::new(&mut self.stream).poll_write(cx, &data[*pos..]) {
+                Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                Poll::Ready(Ok(n)) => {
+                    *pos += n;
+                    self.unflushed = true;
+                    if *pos == data.len() {
+                        self.writing = Writing::Idle;
+                    }
                 }
+                Poll::Ready(Err(e)) => return Err(e),
+                // 底层写满了：前面写进去的可能还在缓冲里，照样去 flush，不能就此返回
+                Poll::Pending => break,
             }
         }
         if self.unflushed {
@@ -210,28 +240,87 @@ impl UdpRecv {
         Ok(())
     }
 
+    /// 从队列取下一块要写的（`frames` 加上取了几个帧）：后面没有排着的就是这一个帧；
+    /// 排着的就接着取，拼进一块，拼不下的留到下一块。没有帧时返回 None。
+    fn take_block(&mut self, cx: &mut TaskContext<'_>, frames: &mut usize) -> Option<Writing> {
+        let first = match self.next.take() {
+            Some(packet) => packet,
+            None => match self.queue.poll_recv(cx) {
+                Poll::Ready(Some(packet)) => packet,
+                Poll::Ready(None) | Poll::Pending => return None,
+            },
+        };
+        *frames += 1;
+        let second = match self.queue.poll_recv(cx) {
+            Poll::Ready(Some(packet)) => packet,
+            Poll::Ready(None) | Poll::Pending => return Some(Writing::One(first, 0)),
+        };
+        if first.data().len() + second.data().len() > COALESCE {
+            self.next = Some(second);
+            return Some(Writing::One(first, 0));
+        }
+        let mut buf = Vec::with_capacity(COALESCE);
+        buf.extend_from_slice(first.data());
+        let mut permit = first.into_permit();
+        let mut more = Some(second);
+        while let Some(packet) = more.take() {
+            if buf.len() + packet.data().len() > COALESCE {
+                self.next = Some(packet);
+                break;
+            }
+            buf.extend_from_slice(packet.data());
+            permit.merge(packet.into_permit());
+            *frames += 1;
+            if *frames < BATCH
+                && let Poll::Ready(Some(packet)) = self.queue.poll_recv(cx)
+            {
+                more = Some(packet);
+            }
+        }
+        Some(Writing::Batch {
+            buf,
+            pos: 0,
+            _permit: permit,
+        })
+    }
+
+    /// 读缓冲里还没处理的字节。
+    fn unread(&self) -> &[u8] {
+        &self.rbuf[self.rpos..]
+    }
+
+    /// 处理掉 `n` 个字节。都处理完了就从头用缓冲。
+    fn consume(&mut self, n: usize) {
+        self.rpos += n;
+        if self.rpos == self.rbuf.len() {
+            self.rbuf.clear();
+            self.rpos = 0;
+        }
+    }
+
     /// 读到有一个完整的帧为止。
     fn poll_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let mut skipped = 0;
         loop {
             // 先处理缓冲里已有的：扔掉要跳过的、解析帧头
             if self.skip > 0 {
-                let n = self.skip.min(self.rbuf.len());
-                self.rbuf.drain(..n);
+                let n = self.skip.min(self.unread().len());
+                self.consume(n);
                 self.skip -= n;
             }
             let need = if self.skip > 0 {
                 self.skip
             } else if let Some(head) = &self.head {
-                if self.rbuf.len() >= head.len {
+                let have = self.unread().len();
+                if have >= head.len {
                     return Poll::Ready(Ok(()));
                 }
-                head.len - self.rbuf.len()
+                head.len - have
             } else {
-                match trojan::decode_udp_head(&self.rbuf)? {
+                match trojan::decode_udp_head(self.unread())? {
                     Ok(head) => {
-                        self.rbuf.drain(..head.size);
-                        if head.len > SMALL_FRAME && self.rbuf.len() < head.len {
+                        self.consume(head.size);
+                        if head.len > SMALL_FRAME && self.unread().len() < head.len {
                             match self.budget.try_acquire(head.len) {
                                 Some(permit) => self.permit = Some(permit),
                                 None => {
@@ -252,10 +341,15 @@ impl UdpRecv {
                         self.head = Some(head);
                         continue;
                     }
-                    Err(needed) => needed - self.rbuf.len(),
+                    Err(needed) => needed - self.unread().len(),
                 }
             };
-            // 不够，从流里再读。跳过的数据也读进缓冲再扔，最多读 READ_CHUNK
+            // 不够，从流里再读。先把没处理完的（最多一个帧）挪到最前面，一次读最多挪一次
+            if self.rpos > 0 {
+                self.rbuf.drain(..self.rpos);
+                self.rpos = 0;
+            }
+            // 跳过的数据也读进缓冲再扔，最多读 READ_CHUNK
             let want = if self.skip > 0 {
                 need.min(READ_CHUNK)
             } else {
@@ -268,7 +362,7 @@ impl UdpRecv {
             let result = poll_read_buf(Pin::new(&mut self.stream), cx, &mut spare);
             match result {
                 Poll::Ready(Ok(0)) => {
-                    let clean = self.rbuf.is_empty() && self.head.is_none() && self.skip == 0;
+                    let clean = self.unread().is_empty() && self.head.is_none() && self.skip == 0;
                     return Poll::Ready(Err(if clean {
                         io::Error::new(
                             io::ErrorKind::ConnectionAborted,
@@ -292,10 +386,10 @@ impl UdpRecv {
     /// `Ok(None)` 是丢掉了一个包，没有完整的帧时返回 `WouldBlock`。
     fn take(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, Address)>> {
         if self.head.is_none() && self.skip == 0 {
-            match trojan::decode_udp_head(&self.rbuf)? {
+            match trojan::decode_udp_head(self.unread())? {
                 // 只有整个帧都在缓冲里才拿出来：没收完的交给 ready 去收（申请额度也在那里）
-                Ok(head) if self.rbuf.len() >= head.size + head.len => {
-                    self.rbuf.drain(..head.size);
+                Ok(head) if self.unread().len() >= head.size + head.len => {
+                    self.consume(head.size);
                     self.head = Some(head);
                 }
                 _ => return Err(io::ErrorKind::WouldBlock.into()),
@@ -304,18 +398,20 @@ impl UdpRecv {
         let Some(head) = &self.head else {
             return Err(io::ErrorKind::WouldBlock.into());
         };
-        if self.rbuf.len() < head.len {
+        if self.unread().len() < head.len {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let len = head.len;
         let head = self.head.take().expect("刚看过");
         let fits = buf.len() >= len;
         if fits {
-            buf[..len].copy_from_slice(&self.rbuf[..len]);
+            buf[..len].copy_from_slice(&self.unread()[..len]);
         }
-        self.rbuf.drain(..len);
+        self.consume(len);
         self.permit = None;
-        if self.rbuf.capacity() > KEEP_READ_CAPACITY && self.rbuf.len() <= KEEP_READ_CAPACITY {
+        if self.rbuf.capacity() > KEEP_READ_CAPACITY && self.unread().len() <= KEEP_READ_CAPACITY {
+            self.rbuf.drain(..self.rpos);
+            self.rpos = 0;
             self.rbuf.shrink_to(KEEP_READ_CAPACITY);
         }
         if !fits {
@@ -363,9 +459,11 @@ mod tests {
         let recv = UdpRecv {
             stream: Box::new(mine),
             queue: rx,
-            writing: None,
+            writing: Writing::Idle,
+            next: None,
             unflushed: false,
             rbuf: Vec::new(),
+            rpos: 0,
             head: None,
             permit: None,
             skip: 0,
@@ -644,6 +742,124 @@ mod tests {
         assert!(recv.try_recv(&mut small).unwrap().is_none());
         let (range, _) = recv.try_recv(&mut small).unwrap().unwrap();
         assert_eq!(&small[range], b"ok");
+    }
+
+    /// 记下每次写了多少的流：前 `accept` 次写照收，之后的写都 Pending（像写满了的 socket）；
+    /// 写进去的要 flush 了才算发出去。读一直 Pending。
+    struct Recorder {
+        accept: usize,
+        writes: Arc<std::sync::Mutex<Vec<usize>>>,
+        sent: Arc<std::sync::Mutex<Vec<u8>>>,
+        buffered: Vec<u8>,
+    }
+
+    impl AsyncRead for Recorder {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Recorder {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut writes = self.writes.lock().unwrap();
+            if writes.len() >= self.accept {
+                return Poll::Pending;
+            }
+            writes.push(buf.len());
+            drop(writes);
+            self.buffered.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            let buffered = std::mem::take(&mut self.buffered);
+            self.sent.lock().unwrap().extend(buffered);
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 把通道的流换成 [`Recorder`]，返回它记下的每次写的长度和 flush 出去的字节。
+    #[allow(clippy::type_complexity)]
+    fn record(
+        recv: &mut UdpRecv,
+        accept: usize,
+    ) -> (
+        Arc<std::sync::Mutex<Vec<usize>>>,
+        Arc<std::sync::Mutex<Vec<u8>>>,
+    ) {
+        let (writes, sent) = (Arc::default(), Arc::default());
+        recv.stream = Box::new(Recorder {
+            accept,
+            writes: Arc::clone(&writes),
+            sent: Arc::clone(&sent),
+            buffered: Vec::new(),
+        });
+        (writes, sent)
+    }
+
+    /// 只 poll 一次 `ready`（写、读各推进一次）。
+    async fn poll_once(recv: &mut UdpRecv) {
+        let mut ready = recv.ready();
+        poll_fn(|cx| {
+            let _ = ready.as_mut().poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    /// 队列里排着的帧拼起来一次写（不超过 COALESCE，拼不下的下一次写），顺序不变；
+    /// 只有一个帧时直接写它。帧的预算写完才还。
+    #[tokio::test]
+    async fn queued_frames_are_coalesced() {
+        let to = Address::parse("1.2.3.4:53").unwrap();
+        let one = frame("1.2.3.4:53", &[7; 1000]).len();
+        for (count, expected) in [
+            (1, vec![one]),
+            (10, vec![10 * one]),
+            (20, vec![COALESCE / one * one, (20 - COALESCE / one) * one]),
+        ] {
+            let (mut send, mut recv, _server, budget) = channel(4096, 1 << 20);
+            let (writes, sent) = record(&mut recv, usize::MAX);
+            for i in 0..count {
+                send.send_to(held(&budget, &[i as u8; 1000]), &to).unwrap();
+            }
+            assert!(budget.available() < 1 << 20);
+            poll_once(&mut recv).await;
+            assert_eq!(*writes.lock().unwrap(), expected, "{count} 个帧");
+            let all: Vec<u8> = (0..count)
+                .flat_map(|i| frame("1.2.3.4:53", &[i as u8; 1000]))
+                .collect();
+            assert!(*sent.lock().unwrap() == all, "{count} 个帧的内容和顺序");
+            assert_eq!(budget.available(), 1 << 20, "写完了预算都还回来");
+        }
+    }
+
+    /// 写到一半底层写满了：之前写进去的帧照样 flush 出去，不会卡在缓冲里等下一次唤醒。
+    #[tokio::test]
+    async fn pending_write_still_flushes() {
+        let (mut send, mut recv, _server, budget) = channel(4096, 1 << 20);
+        let (writes, sent) = record(&mut recv, 1);
+        let to = Address::parse("1.2.3.4:53").unwrap();
+        // 每个帧都超过 COALESCE 的一半，拼不到一起，一个帧写一次
+        for i in 0..3 {
+            send.send_to(held(&budget, &[i; 10_000]), &to).unwrap();
+        }
+        poll_once(&mut recv).await;
+        assert_eq!(writes.lock().unwrap().len(), 1);
+        assert!(
+            *sent.lock().unwrap() == frame("1.2.3.4:53", &[0; 10_000]),
+            "第一个帧 flush 出去了"
+        );
     }
 
     /// 太大的包、队列满了：只丢这个包。
