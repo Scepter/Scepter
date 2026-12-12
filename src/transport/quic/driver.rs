@@ -19,7 +19,8 @@
 //! 8. 设下一次的计时器；还有活没干完（收发到了上限）就马上再来一轮，否则等事件。
 //!
 //! 关连接（应用要关、对方关了、空闲超时）以后马上拒绝新的提交、叫醒所有等着的，接着把关闭发完
-//! （quinn-proto 的 closing/draining，约三个 PTO），最多 [`DRAIN_LIMIT`]，然后退出、放掉 socket。
+//! （quinn-proto 的 closing/draining：RFC 9000 10.2 的约三个 PTO，迟到的包照样回 CONNECTION_CLOSE），
+//! 然后退出、放掉 socket。实例停止、换网时（[`Task::close_soon`]）最多再跑 [`DRAIN_LIMIT`]。
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -27,7 +28,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -52,8 +53,8 @@ const SEND_BATCH: usize = 32;
 const DATAGRAM_BATCH: usize = 64;
 /// 应用交来、驱动还没取走的 datagram 最多占多少字节，满了丢新的（同 UDP）。
 const DATAGRAM_QUEUE: usize = 256 * 1024;
-/// 连接关了（不管谁关的）以后最多再跑多久把关闭发完：RFC 9000 10.2 建议 closing/draining 维持约三个 PTO，
-/// 但实例停止、换网时不能被断了网的连接拖住。
+/// 实例停止、换网时（[`Task::close_soon`]）连接最多再跑多久把关闭发完。平时按 RFC 9000 10.2 排空约三个 PTO
+/// （quinn-proto 的计时器），路径的 RTT 大时要好几秒；停止、换网时不能被断了网的连接拖住。
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 /// 跳端口时开新外层的时限（经 detour 时下一跳可能要握手）。超时就接着用现在的。
 const HOP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -185,6 +186,8 @@ struct Inbox {
     datagram_bytes: usize,
     /// 要关连接（错误码）。
     close: Option<VarInt>,
+    /// 关了以后最多再跑 [`DRAIN_LIMIT`]（[`Task::close_soon`]）。
+    hurry: bool,
     /// 连接断了：不再接受提交。
     error: Option<ConnectionError>,
     /// 驱动在等（每轮取走待办时登记）。
@@ -274,10 +277,7 @@ impl Drop for Connection {
 
 impl Connection {
     /// 开始建连：起驱动的任务（在里面握手），返回句柄和任务（关了、排空了它就结束）。
-    pub fn connect(
-        config: Config,
-        handler: Box<dyn Handler>,
-    ) -> io::Result<(Connection, JoinHandle<()>)> {
+    pub fn connect(config: Config, handler: Box<dyn Handler>) -> io::Result<(Connection, Task)> {
         let peer = config.sockets.peer();
         let mut endpoint = Endpoint::new(
             Arc::new(config.endpoint),
@@ -335,7 +335,10 @@ impl Connection {
             dead: false,
             max_datagram: 0,
         };
-        let task = tokio::spawn(driver.run());
+        let task = Task {
+            join: tokio::spawn(driver.run()),
+            shared: Arc::downgrade(&shared),
+        };
         Ok((Connection { shared }, task))
     }
 
@@ -492,6 +495,37 @@ impl Drop for Opening<'_> {
     }
 }
 
+/// 一条连接的驱动任务：等它退出；实例停止、换网时让它限时退出（[`close_soon`](Self::close_soon)）。
+/// 它不算连接的句柄，拿着它不拦着没人用的连接关掉。
+pub struct Task {
+    join: JoinHandle<()>,
+    shared: Weak<Shared>,
+}
+
+impl Task {
+    /// 关掉连接（还没关的话），之后最多再跑 [`DRAIN_LIMIT`] 把关闭发完就退出；已经在正常关、正在排空的也一样。
+    /// 实例停止、换网时用：不能被断了网（或者 RTT 很大）的连接拖住。
+    pub fn close_soon(&self, code: VarInt) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.submit(|inbox| {
+                if inbox.error.is_none() {
+                    inbox.close.get_or_insert(code);
+                }
+                inbox.hurry = true;
+            });
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.join.is_finished()
+    }
+
+    /// 等它退出。
+    pub fn join(self) -> JoinHandle<()> {
+        self.join
+    }
+}
+
 // ---- 驱动 ----
 
 struct Driver {
@@ -538,7 +572,7 @@ struct Driver {
     goaway: bool,
     /// quinn-proto 里还有收到的 datagram 没交给 handler。
     datagrams_pending: bool,
-    /// 连接关了以后最晚什么时候退出。
+    /// 最晚什么时候退出（[`Task::close_soon`] 设的）。
     deadline: Option<Instant>,
     /// 外层坏了：没法再收发，马上退出。
     dead: bool,
@@ -880,7 +914,7 @@ impl Driver {
 
     /// 取走应用提交的东西（先登记 waker 再取：取完之后的提交一定会叫醒驱动）。
     fn take_inbox(&mut self, cx: &mut Context<'_>) {
-        let (opens, close) = {
+        let (opens, close, hurry) = {
             let mut inbox = self.shared.inbox();
             match &inbox.waker {
                 Some(w) if w.will_wake(cx.waker()) => {}
@@ -889,10 +923,18 @@ impl Driver {
             std::mem::swap(&mut inbox.streams, &mut self.notified);
             std::mem::swap(&mut inbox.datagrams, &mut self.datagrams);
             inbox.datagram_bytes = 0;
-            (std::mem::take(&mut inbox.opens), inbox.close.take())
+            (
+                std::mem::take(&mut inbox.opens),
+                inbox.close.take(),
+                std::mem::take(&mut inbox.hurry),
+            )
         };
         if let Some(code) = close {
             self.close(code);
+        }
+        if hurry {
+            let limit = now() + DRAIN_LIMIT;
+            self.deadline = Some(self.deadline.map_or(limit, |d| d.min(limit)));
         }
         for open in opens {
             let queue = &mut self.opens[open.dir as usize];
@@ -1331,7 +1373,7 @@ impl Driver {
         false
     }
 
-    /// 关连接：发 CONNECTION_CLOSE，等着的都失败，最多再跑 [`DRAIN_LIMIT`] 把关闭发完。
+    /// 关连接：发 CONNECTION_CLOSE，等着的都失败，接着把关闭发完（见模块说明）。
     fn close(&mut self, code: VarInt) {
         if self.error.is_some() {
             return;
@@ -1358,7 +1400,6 @@ impl Driver {
         }
         tracing::debug!("QUIC 连接结束: {error}");
         self.error = Some(error.clone());
-        self.deadline = Some(now() + DRAIN_LIMIT);
         let (opens, datagrams, notified) = {
             let mut inbox = self.shared.inbox();
             inbox.error = Some(error.clone());

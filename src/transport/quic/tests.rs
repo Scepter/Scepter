@@ -14,10 +14,9 @@ use quinn_proto::{ClientConfig, EndpointConfig, StreamId, TransportConfig, VarIn
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::task::JoinHandle;
 
 use super::crypto;
-use super::driver::{Action, Config, Connection, DRAIN_LIMIT, Handler, OpenError};
+use super::driver::{Action, Config, Connection, DRAIN_LIMIT, Handler, OpenError, Task};
 use super::socket::{Outer, Sockets};
 use super::stream::{self, Limits, RecvEnd, Stream, StreamError};
 use crate::transport::tls::{Connector, Trust};
@@ -108,7 +107,7 @@ async fn client(
     server: &Server,
     limits: Limits,
     transport: TransportConfig,
-) -> (Connection, JoinHandle<()>, Recorder) {
+) -> (Connection, Task, Recorder) {
     client_to(server.addr, &server.cert, limits, transport).await
 }
 
@@ -117,7 +116,7 @@ async fn client_to(
     cert: &str,
     limits: Limits,
     mut transport: TransportConfig,
-) -> (Connection, JoinHandle<()>, Recorder) {
+) -> (Connection, Task, Recorder) {
     // 没有证书时（不会回话的对方）不校验
     let trust = match cert {
         "" => Trust::Insecure,
@@ -148,7 +147,7 @@ async fn connected(
     server: &Server,
     limits: Limits,
     transport: TransportConfig,
-) -> (Connection, JoinHandle<()>, Recorder) {
+) -> (Connection, Task, Recorder) {
     let (conn, task, recorder) = client(server, limits, transport).await;
     tokio::time::timeout(WAIT, conn.handshake())
         .await
@@ -672,8 +671,9 @@ async fn fin_with_data() {
     assert_eq!(got, b"abc");
 }
 
-/// 握手中取消（对方一直不回）：句柄都放掉以后连接关掉，驱动任务在关闭排空的上限内退出。
-#[tokio::test]
+/// 握手中取消（对方一直不回）：句柄都放掉以后连接关掉，等着的马上失败。正常关要排空约三个 PTO（RFC 9000 10.2）：
+/// 还没有 RTT 样本时一个 PTO 约 1 秒，驱动跑到约 3 秒才退出，不在 [`DRAIN_LIMIT`] 就停（那是实例停止、换网用的）。
+#[tokio::test(start_paused = true)]
 async fn cancel_during_handshake() {
     let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = silent.local_addr().unwrap();
@@ -685,10 +685,46 @@ async fn cancel_during_handshake() {
             .is_err()
     );
     drop(conn);
-    tokio::time::timeout(DRAIN_LIMIT + Duration::from_secs(2), task)
+    tokio::time::sleep(DRAIN_LIMIT + Duration::from_millis(500)).await;
+    assert!(recorder.closed.load(Ordering::SeqCst));
+    assert!(!task.is_finished(), "正常关在 DRAIN_LIMIT 就不排空了");
+    tokio::time::timeout(Duration::from_secs(5), task.join())
         .await
         .expect("驱动没有退出")
         .unwrap();
+}
+
+/// 实例停止、换网时（`close_soon`）：还开着的连接马上关掉，已经在正常关、要排空好几秒的连接也一样，
+/// 都最多再跑 [`DRAIN_LIMIT`] 就退出，不被断了网（或者 RTT 很大）的连接拖住。
+#[tokio::test(start_paused = true)]
+async fn close_soon_bounds_draining() {
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    let limits = Limits::new(4 << 20);
+    // 正在正常关：握手中放掉了句柄，要排空约 3 秒
+    let (conn, draining, _) = client_to(addr, "", limits, TransportConfig::default()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(conn);
+    // 还开着的（还在握手）
+    let (open, task, recorder) = client_to(addr, "", limits, TransportConfig::default()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!draining.is_finished() && !task.is_finished());
+    let started = tokio::time::Instant::now();
+    draining.close_soon(VarInt::from_u32(0));
+    task.close_soon(VarInt::from_u32(0));
+    assert!(open.handshake().await.is_err(), "开着的连接没有马上关");
+    let both = async {
+        draining.join().await.unwrap();
+        task.join().await.unwrap();
+    };
+    tokio::time::timeout(DRAIN_LIMIT * 2, both)
+        .await
+        .expect("驱动没有退出");
+    assert!(
+        started.elapsed() <= DRAIN_LIMIT + Duration::from_millis(100),
+        "{:?}",
+        started.elapsed()
+    );
     assert!(recorder.closed.load(Ordering::SeqCst));
 }
 
@@ -766,7 +802,7 @@ async fn close_fails_everything_and_releases() {
             Err(OpenError::Lost(_))
         ));
         assert!(conn.close_reason().is_some());
-        tokio::time::timeout(DRAIN_LIMIT + Duration::from_secs(1), task)
+        tokio::time::timeout(DRAIN_LIMIT + Duration::from_secs(1), task.join())
             .await
             .expect("驱动没有退出")
             .unwrap();

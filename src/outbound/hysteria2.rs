@@ -110,37 +110,29 @@ struct State {
     current: Option<Arc<Conn>>,
     /// 建过的所有还活着的连接（换了新连接后，旧的还有流、会话在用）：换网、停止时都要关掉。
     all: Vec<Weak<Conn>>,
-    /// 正在握手、认证的连接（编号，句柄）：换网、停止时也要关掉。
-    dialing: Vec<(u64, driver::Connection)>,
-    next_dial: u64,
-    /// 所有连接的驱动任务（建连中的、在用的、关了正在把关闭发完的）：停止时等它们退出。
-    /// 连接关了以后驱动最多再跑一小会儿（[`driver::DRAIN_LIMIT`]），不会拖住停止。
-    drivers: Vec<JoinHandle<()>>,
+    /// 所有连接的驱动任务（建连中的、在用的、关了正在把关闭发完的）：换网、停止时都让它们限时退出
+    /// （[`driver::Task::close_soon`]：正常关要排空约三个 PTO，RTT 大时要好几秒），停止时等它们退出。
+    drivers: Vec<driver::Task>,
 }
 
-/// 拨号期间把连接登记在 [`State::dialing`]，拨号结束（成功、失败、被取消）时摘掉；没建成就关掉它。
+/// 拨号期间拿着连接：拨号失败或被取消（没建成）时关掉它。
 struct Dialing {
-    state: Arc<Mutex<State>>,
-    id: u64,
+    quic: driver::Connection,
     /// 建成了（连接归 [`Conn`] 管）。
     done: bool,
 }
 
 impl Dialing {
-    fn new(state: &Arc<Mutex<State>>, quic: &driver::Connection, task: JoinHandle<()>) -> Self {
+    /// 登记驱动任务（换网、停止时要让它限时退出）。停止之后才开始的拨号马上关。
+    fn new(state: &Mutex<State>, quic: &driver::Connection, task: driver::Task) -> Self {
         let mut s = state.lock().unwrap();
         s.drivers.retain(|t| !t.is_finished());
-        s.drivers.push(task);
-        let id = s.next_dial;
-        s.next_dial += 1;
         if s.stopped {
-            // 停止之后才开始的拨号：马上关（停止时等的任务里有它）
-            quic.close(VarInt::from_u32(H3_NO_ERROR));
+            task.close_soon(VarInt::from_u32(H3_NO_ERROR));
         }
-        s.dialing.push((id, quic.clone()));
+        s.drivers.push(task);
         Dialing {
-            state: state.clone(),
-            id,
+            quic: quic.clone(),
             done: false,
         }
     }
@@ -148,15 +140,9 @@ impl Dialing {
 
 impl Drop for Dialing {
     fn drop(&mut self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(at) = s.dialing.iter().position(|(id, _)| *id == self.id) else {
-            return;
-        };
-        let (_, quic) = s.dialing.swap_remove(at);
-        drop(s);
         if !self.done {
             // 失败或被取消（比如停止时取消了拨号的任务）：关掉，驱动把关闭发完就退出
-            quic.close(VarInt::from_u32(H3_NO_ERROR));
+            self.quic.close(VarInt::from_u32(H3_NO_ERROR));
         }
     }
 }
@@ -1528,9 +1514,9 @@ impl Drop for UdpRecv {
 // ---- 运行时 ----
 
 impl Hysteria2 {
-    /// 换网、停止：正在建的连接放弃，所有还活着的连接（包括换下来、还有流在用的旧连接）都关掉。
-    /// `stop`：之后也不再建新连接，返回要等它们退出的驱动任务。
-    fn close_all(&self, stop: bool) -> (Vec<Arc<Conn>>, Vec<JoinHandle<()>>) {
+    /// 换网、停止：正在建的连接放弃，所有还活着的连接（包括换下来、还有流在用的旧连接）都关掉，
+    /// 所有驱动（包括已经在正常关的）都限时退出。`stop`：之后也不再建新连接，返回要等它们退出的驱动任务。
+    fn close_all(&self, stop: bool) -> (Vec<Arc<Conn>>, Vec<driver::Task>) {
         let mut state = self.state.lock().unwrap();
         state.generation += 1;
         state.stopped |= stop;
@@ -1545,8 +1531,8 @@ impl Hysteria2 {
         }
         // 在锁里发通知：订阅方读到的代次和 State 里的一致
         self.changed.send_replace(state.generation);
-        for (_, quic) in &state.dialing {
-            quic.close(VarInt::from_u32(H3_NO_ERROR));
+        for task in &state.drivers {
+            task.close_soon(VarInt::from_u32(H3_NO_ERROR));
         }
         let drivers = if stop {
             std::mem::take(&mut state.drivers)
@@ -1571,8 +1557,9 @@ impl Runtime for Hysteria2 {
     }
 
     fn shutdown(&self) -> Vec<JoinHandle<()>> {
-        let (conns, mut tasks) = self.close_all(true);
-        // 看守任务；驱动任务在 close_all 里取了（关了以后最多再跑一小会儿把关闭发完）
+        let (conns, drivers) = self.close_all(true);
+        // 驱动任务（最多再跑 DRAIN_LIMIT 把关闭发完）和看守任务
+        let mut tasks: Vec<_> = drivers.into_iter().map(driver::Task::join).collect();
         tasks.extend(conns.iter().flat_map(|conn| conn.shutdown()));
         tasks
     }
