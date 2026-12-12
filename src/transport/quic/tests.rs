@@ -1061,6 +1061,34 @@ async fn goaway_abandons_unsent_request() {
     assert!(stream.write_all(b"more").await.is_err());
 }
 
+/// GOAWAY 和连接的流控信用一起到（请求一直被流控挡着）：GOAWAY 优先，请求放弃（报 GOAWAY，调用方换连接），
+/// 不趁着同时到的信用交出去。
+#[tokio::test]
+async fn goaway_wins_over_new_flow_credit() {
+    let mut transport = quinn::TransportConfig::default();
+    transport.receive_window(quinn::VarInt::from_u32(0));
+    let server = server(transport);
+    let accept = server.accept();
+    let client = connected(&server, Limits::new(4 << 20), TransportConfig::default());
+    let (server_conn, (conn, _task, _)) = tokio::join!(accept, client);
+    let mut stream = conn
+        .open_bi(Bytes::from_static(b"request"), false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!stream.submitted());
+    // 先写 GOAWAY 再给信用：两个一起发出去
+    let mut control = server_conn.open_uni().await.unwrap();
+    control.write_all(b"GOAWAY").await.unwrap();
+    server_conn.set_receive_window(quinn::VarInt::from_u32(1 << 20));
+    let error = tokio::time::timeout(Duration::from_secs(3), read_all(&mut stream))
+        .await
+        .expect("没有放弃")
+        .expect_err("放弃的流读到了结尾");
+    assert!(matches!(error, StreamError::Goaway), "{error:?}");
+    assert!(!stream.submitted());
+}
+
 /// GOAWAY 时本地开的单向流（HTTP/3 的控制流）一个字节都还没交出去：它不是请求，不放弃，
 /// 驱动照常（以前对它调停止接收，quinn-proto 断言失败、驱动任务 panic、整条连接没了）。同时被挡着的请求照样放弃。
 #[tokio::test]

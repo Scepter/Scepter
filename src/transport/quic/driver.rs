@@ -9,8 +9,8 @@
 //! 1. 处理到期的计时器；
 //! 2. 收包（现在的外层和跳端口前的外层轮流，一轮最多 [`RECV_BATCH`] 个），直接交给 `Endpoint` 和 `Connection`；
 //! 3. 处理协议事件（流可读、可写、被对方停止、开流名额、连接断了……）和 `Endpoint` 的事件；
-//!    对方单向流上的数据交给 [`Handler`]（HTTP/3 的控制流里有没有 GOAWAY）。可写了的流事件处理完再交，
-//!    最久没交过数据的先交：连接的发送窗口满着时，腾出的空间轮流给各条流；
+//!    对方单向流上的数据交给 [`Handler`]（HTTP/3 的控制流里有没有 GOAWAY）。可写了的流在这之后再交
+//!    （同时到的 GOAWAY 优先），最久没交过数据的先交：连接的发送窗口满着时，腾出的空间轮流给各条流；
 //! 4. 处理应用提交的：关连接、流上写的数据和结束、放弃、停止接收、datagram、开流（有名额才开；GOAWAY 先于名额）；
 //! 5. 把收到的流数据搬进各流的接收队列（有界预读，见 [`stream`]），收到的 datagram 交给 [`Handler`]；
 //! 6. 发包：上次没发出去的先发，再一个个取 `poll_transmit` 发出（一轮最多 [`SEND_BATCH`] 个）。
@@ -650,9 +650,10 @@ impl Driver {
             }
         }
         self.handle_events();
+        // 对方单向流（GOAWAY）先于交数据：同一轮里到的 GOAWAY 和新的信用，GOAWAY 优先（没交出去的请求放弃）
+        self.read_uni();
         // 先于应用新交来的：被挡着的流先轮到
         self.service_writable();
-        self.read_uni();
         self.take_inbox(cx);
         self.open_pending();
         self.move_readable();
