@@ -313,11 +313,16 @@ fn parse_head(response: &httparse::Response) -> Result<Head, Failure> {
     };
     let mut transfer_encoding = false;
     for h in response.headers.iter() {
-        let value = std::str::from_utf8(h.value)
-            .map_err(|_| invalid(format!("{} 头不是 ASCII", h.name)))?
-            .trim();
         let name = h.name;
+        // 只有用到的头才按文本读：别的头可以有不是 UTF-8 的字节（HTTP 允许 obs-text，比如 CDN、WAF 加的
+        // Set-Cookie、Server 里的 Latin-1），不能因为它们让整个应答失败
+        let text = || {
+            std::str::from_utf8(h.value)
+                .map(str::trim)
+                .map_err(|_| invalid(format!("{name} 头不是 ASCII")))
+        };
         if name.eq_ignore_ascii_case("content-length") {
+            let value = text()?;
             let len: usize = value
                 .parse()
                 .ok()
@@ -328,6 +333,7 @@ fn parse_head(response: &httparse::Response) -> Result<Head, Failure> {
             }
             head.content_length = Some(len);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            let value = text()?;
             // 只认单独的 chunked（再套别的编码我们解不了）
             if transfer_encoding || !value.eq_ignore_ascii_case("chunked") {
                 return Err(invalid(format!("不支持 Transfer-Encoding: {value}")).into());
@@ -335,11 +341,12 @@ fn parse_head(response: &httparse::Response) -> Result<Head, Failure> {
             transfer_encoding = true;
             head.chunked = true;
         } else if name.eq_ignore_ascii_case("content-encoding") {
+            let value = text()?;
             if !value.eq_ignore_ascii_case("identity") {
                 return Err(invalid(format!("不支持 Content-Encoding: {value}")).into());
             }
         } else if name.eq_ignore_ascii_case("connection") {
-            for token in value.split(',').map(str::trim) {
+            for token in text()?.split(',').map(str::trim) {
                 if token.eq_ignore_ascii_case("close") {
                     head.keep_alive = false;
                 } else if token.eq_ignore_ascii_case("keep-alive") && response.version == Some(0) {
@@ -348,11 +355,12 @@ fn parse_head(response: &httparse::Response) -> Result<Head, Failure> {
             }
         } else if name.eq_ignore_ascii_case("age") {
             // 不是非负整数的忽略；太大的按上限算（TTL 最后都减到 0）
+            let value = text()?;
             if value.bytes().all(|b| b.is_ascii_digit()) && !value.is_empty() {
                 head.age = value.parse().unwrap_or(u32::MAX);
             }
         } else if name.eq_ignore_ascii_case("content-type") {
-            let media = value.split(';').next().unwrap_or_default().trim();
+            let media = text()?.split(';').next().unwrap_or_default().trim();
             head.media_ok = media.eq_ignore_ascii_case(MEDIA_TYPE);
         }
     }
@@ -411,6 +419,21 @@ mod tests {
         assert_eq!(reply.body, DNS);
         assert_eq!(reply.age, 30);
         assert!(reply.reusable);
+    }
+
+    /// 不关心的头可以有不是 UTF-8 的字节（HTTP 允许 obs-text，比如 CDN、WAF 加的 Set-Cookie、Server 里的 Latin-1）。
+    #[tokio::test]
+    async fn non_utf8_header_ignored() {
+        let mut v = b"HTTP/1.1 200 OK\r\nServer: caf\xe9\r\nSet-Cookie: n=\xff\xfe\r\n".to_vec();
+        v.extend_from_slice(b"Content-Type: application/dns-message\r\nContent-Length: 12\r\n\r\n");
+        v.extend_from_slice(&DNS);
+        let reply = read(&v).await.ok().unwrap();
+        assert_eq!(reply.body, DNS);
+        assert!(reply.reusable);
+        // 关心的头还是要能读
+        let mut v = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n".to_vec();
+        v.extend_from_slice(b"Content-Length: 1\xff\r\n\r\n");
+        assert!(error(read(&v).await).contains("Content-Length"));
     }
 
     #[tokio::test]

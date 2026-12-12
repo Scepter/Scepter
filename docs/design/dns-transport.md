@@ -169,6 +169,8 @@ Content-Length: N
   `Content-Length` 冲突、有 `Content-Encoding`（不是 identity）是错误。都没有时读到 EOF，连接不回池。正文 12 到 65535 字节，
   按累计长度检查，不 `read_to_end`。
 - 应答带 `Connection: close`、读完后还有多余字节（服务器提前发了别的）时连接不回池。
+- 只有用到的头（`Content-Length`、`Transfer-Encoding`、`Content-Encoding`、`Connection`、`Age`、`Content-Type`）按文本读，
+  别的头里不是 UTF-8 的字节（HTTP 允许 obs-text）不影响应答。
 - chunk 的长度行（含扩展）单行最多 1 KiB，所有 chunk 的长度行和 trailer 一共算在 8 KiB 的头部额度里，扩缓冲前检查。
 - 每条连接串行，keep-alive。
 - **`Age`**：应答有 `Age` 头（非负整数）时，所有 TTL 减去它（不低于 0）：内核的地址缓存、否定缓存、ECH 缓存、反查用的是减过的；
