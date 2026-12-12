@@ -397,7 +397,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
     }
 
     /// 把写缓冲里的帧发完；缓冲空了就编要回的控制帧接着发。发过控制帧的话最后 flush 底层。
+    /// 出错时记进 `write_error`：不管是写、flush 还是读的时候顺带发（pong、close）出的错，
+    /// 之后的写和 flush 都报它，读的时候也不再往底层写。
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = self.poll_drain_inner(cx);
+        if let Poll::Ready(Err(e)) = &result {
+            self.write_error = Some((e.kind(), e.to_string()));
+        }
+        result
+    }
+
+    fn poll_drain_inner(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             if self.wpos == self.wbuf.len() {
                 self.wbuf.clear();
@@ -522,7 +532,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         let this = self;
         loop {
             // 顺手发出要回的 pong、close。发不出去（底层写满）不影响读，等下次；
-            // 出错的话写方向坏了，读也没必要继续
+            // 出错的话写方向坏了（记进 write_error，之后的写也报它），读也没必要继续
             // 写方向已经报过错（write_error），就不再往下写了，只读
             if this.write_error.is_none()
                 && (this.pong.is_some()
@@ -664,10 +674,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
             }
         }
         // 先试着发一下，发不完留在缓冲里，下次写或 flush 时接着发。这 n 个字节已经接受了，
-        // 这里出错也返回 Ok(n)，错误留给下一次 write / flush，免得调用方重试时发两遍
-        if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
-            this.write_error = Some((e.kind(), e.to_string()));
-        }
+        // 这里出错也返回 Ok(n)，错误（已经记在 write_error 里）留给下一次 write / flush，免得调用方重试时发两遍
+        let _ = this.poll_drain(cx);
         Poll::Ready(Ok(n))
     }
 
@@ -1215,6 +1223,93 @@ mod tests {
             .expect("对方在等 pong，没 flush 就卡住了")
             .unwrap();
         assert_eq!(server.await.unwrap(), (OP_PONG, b"hi".to_vec()));
+    }
+
+    /// 读的时候回 pong 写失败：读报这个错；之后的写、flush 报同一个错，不再去写坏掉的底层。
+    #[tokio::test]
+    async fn pong_failure_is_remembered() {
+        let (client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let (_, mut s) = accept(server).await;
+            s.get_mut()
+                .write_all(&frame(true, OP_PING, b"p"))
+                .await
+                .unwrap();
+            // 开着，错误要来自写失败，不是 EOF
+            std::future::pending::<()>().await;
+        });
+        let breakable = Breakable::new(client);
+        let failed = breakable.failed.clone();
+        let mut ws = connect(breakable, &request()).await.unwrap();
+        ws.inner.broken = true;
+        let e = ws.read(&mut [0u8; 8]).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+        let tried = failed.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(tried > 0);
+        assert_eq!(
+            ws.write(b"x").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            ws.flush().await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            failed.load(std::sync::atomic::Ordering::Relaxed),
+            tried,
+            "写方向坏了之后又去写底层"
+        );
+        server.abort();
+    }
+
+    /// `broken` 之后写都失败（数一下失败了几次）。
+    struct Breakable {
+        inner: DuplexStream,
+        broken: bool,
+        failed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Breakable {
+        fn new(inner: DuplexStream) -> Self {
+            Breakable {
+                inner,
+                broken: false,
+                failed: Default::default(),
+            }
+        }
+    }
+
+    impl AsyncRead for Breakable {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Breakable {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.broken {
+                self.failed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
     }
 
     /// 帧中间、分片消息中间断开是错误，不能当成正常结束。
