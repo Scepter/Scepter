@@ -751,7 +751,7 @@ pub struct Answer {
 /// 从应答里取出 `rtype` 类型的 IP。`domain` 是查询时的域名（已 normalize）。
 ///
 /// 报文本身不对（问题对不上、格式错）时返回 [`io::ErrorKind::InvalidData`]：多半是伪造或者损坏的包，
-/// 收包的一方丢掉它继续等。服务器明确报错（错误码、截断）时是别的错误。
+/// 收包的一方丢掉它继续等。服务器明确报错（错误码、截断）、CNAME 链用不了时是别的错误（见 [`chain`]）。
 ///
 /// 回答部分从问的域名出发沿着 CNAME 链走，只收链末端的名字的记录，防止应答顺带塞进别的域名的地址（规则见 [`chain`]）。
 pub fn decode_response(buf: &[u8], domain: &str, rtype: RecordType) -> io::Result<Answer> {
@@ -793,8 +793,9 @@ pub fn decode_answer(buf: &[u8], question: &Question) -> io::Result<Answer> {
     })
 }
 
-/// CNAME 链最多几跳。
-const MAX_CNAME_HOPS: usize = 8;
+/// CNAME 链最多几跳。正常的链只有一两跳；递归服务器自己一般最多跟十来跳，它交来的长链也要能用，
+/// 绕成环的也很快停下。
+const MAX_CNAME_HOPS: usize = 16;
 
 /// 应答里从问的名字沿 CNAME 链走到末端的结果，见 [`chain`]。
 struct Chain<'a> {
@@ -812,14 +813,18 @@ struct Chain<'a> {
 /// 读上游给 `question` 的应答，从问的名字出发沿 CNAME 链走到末端。A/AAAA（[`decode_answer`]）和
 /// HTTPS（[`decode_https`]）都用它，规则只有这一份。
 ///
-/// 报文本身不对时返回 [`io::ErrorKind::InvalidData`]（收包的一方丢掉它继续等）：
+/// 报文本身不对时返回 [`io::ErrorKind::InvalidData`]（UDP 上丢掉它接着等，连接不再用）：
 /// - 不是应答、opcode 不是标准查询、问题不是 `question`；
-/// - 整个报文读不下去：每条记录的边界、授权部分 SOA 的数据、附加部分的 OPT（见 [`additional`]）；
-/// - CNAME 链超过 [`MAX_CNAME_HOPS`] 跳（绕成环的也算）；同一个名字有两个指向不同的 CNAME（RFC 2181 10.1）。
-///   完全一样的重复记录当一条（RFC 2181 5），TTL 取小的。
+/// - 整个报文读不下去：每条记录的边界、CNAME 和授权部分 SOA 的数据、附加部分的 OPT（见 [`additional`]）。
 ///
-/// 服务器明确回答了失败时是别的错误：截断（TC），NOERROR、NXDOMAIN 以外的错误码（连 OPT 里的扩展错误码一起看）。
-/// 记录的先后顺序不要求；有 CNAME 的名字不该再有别的记录（RFC 1034 3.6.2），有也不认。
+/// 服务器明确回答了、只是用不了时是别的错误（UDP 上马上失败，连接照样还回池里）：
+/// - 截断（TC），NOERROR、NXDOMAIN 以外的错误码（连 OPT 里的扩展错误码一起看）；
+/// - CNAME 链超过 [`MAX_CNAME_HOPS`] 跳（绕成环的也算），同一个名字有两个指向不同的 CNAME（RFC 2181 10.1）。
+///   报文本身没毛病，是服务器（或者域名的主人）这样回答的：当成坏包的话，UDP 上要白等到超时，
+///   每查一个这样的名字还要拆一条连接，谁都能发布这样的域名。
+///
+/// 完全一样的重复 CNAME 当一条（RFC 2181 5），TTL 取小的。记录的先后顺序不要求；
+/// 有 CNAME 的名字不该再有别的记录（RFC 1034 3.6.2），有也不认。
 fn chain<'a>(buf: &'a [u8], question: &Question) -> io::Result<Chain<'a>> {
     let mut r = Reader { buf, pos: 0 };
     let header = r.header()?;
@@ -876,7 +881,9 @@ fn chain<'a>(buf: &'a [u8], question: &Question) -> io::Result<Chain<'a>> {
                     *kept = record;
                 }
             }
-            Some(_) => return Err(invalid("同一个名字有多个 CNAME")),
+            Some(_) => {
+                return Err(io::Error::other("应答里同一个名字有多个指向不同的 CNAME"));
+            }
         }
     }
     let mut name = &question.name;
@@ -885,7 +892,9 @@ fn chain<'a>(buf: &'a [u8], question: &Question) -> io::Result<Chain<'a>> {
     while let Some((target, record)) = cnames.iter().find(|(_, c)| c.owner == *name) {
         hops += 1;
         if hops > MAX_CNAME_HOPS {
-            return Err(invalid("CNAME 链太长或者绕成了环"));
+            return Err(io::Error::other(format!(
+                "应答里的 CNAME 链超过 {MAX_CNAME_HOPS} 跳，或者绕成了环"
+            )));
         }
         alias_ttl = alias_ttl.min(record.ttl);
         name = target;
@@ -1650,11 +1659,11 @@ mod tests {
         assert_eq!(answer.ips, vec![IpAddr::from([1, 2, 3, 4])]);
         assert_eq!(answer.ttl, Some(10));
 
-        // 自己指向自己：成环，不能当成"没有记录"去缓存
+        // 自己指向自己：成环，不能当成"没有记录"去缓存。报文本身没毛病，不当坏包
         let mut resp = response(1, 0);
         resp.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 10, 0, 2, 0xc0, 12]);
         let e = decode_response(&resp, "a.bc", RecordType::A).err().unwrap();
-        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(e.kind(), io::ErrorKind::Other);
     }
 
     /// 一条 IN 类的记录，名字不压缩。
@@ -1688,7 +1697,7 @@ mod tests {
         let decode = |resp: &[u8]| decode_response(resp, "a.bc", RecordType::A);
         let kind = |resp: &[u8]| decode(resp).err().map(|e| e.kind());
 
-        // 同一个名字两个指向不同的 CNAME：坏包；完全一样的重复当一条，TTL 取小的
+        // 同一个名字两个指向不同的 CNAME：用不了，但这是服务器的回答，不是坏包；完全一样的重复当一条，TTL 取小的
         let two = reply_with(
             &[
                 cname("a.bc", "x.bc", 30),
@@ -1697,7 +1706,7 @@ mod tests {
             ],
             &[],
         );
-        assert_eq!(kind(&two), Some(io::ErrorKind::InvalidData));
+        assert_eq!(kind(&two), Some(io::ErrorKind::Other));
         let same = reply_with(
             &[
                 cname("a.bc", "x.bc", 30),
@@ -1709,7 +1718,7 @@ mod tests {
         let answer = decode(&same).unwrap();
         assert_eq!((answer.ips.len(), answer.ttl), (1, Some(10)));
 
-        // 最多 8 跳
+        // 最多 16 跳，再长的同样是用不了的回答
         let hops = |n: usize| {
             let names: Vec<String> = (0..=n)
                 .map(|i| {
@@ -1724,8 +1733,8 @@ mod tests {
             records.push(a([1, 2, 3, 4], &names[n]));
             reply_with(&records, &[])
         };
-        assert_eq!(decode(&hops(8)).unwrap().ips.len(), 1);
-        assert_eq!(kind(&hops(9)), Some(io::ErrorKind::InvalidData));
+        assert_eq!(decode(&hops(16)).unwrap().ips.len(), 1);
+        assert_eq!(kind(&hops(17)), Some(io::ErrorKind::Other));
 
         // NXDOMAIN：名字不存在，带着地址也不认
         let mut nx = reply_with(&[a([1, 2, 3, 4], "a.bc")], &[]);

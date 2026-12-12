@@ -878,6 +878,46 @@ async fn abandoned_mid_answer_yields() {
     );
 }
 
+/// A 查询的应答：问的名字有两个指向不同名字的 CNAME（RFC 2181 10.1 不允许）。报文本身完全正确。
+fn conflicting_cname(query: &[u8]) -> Vec<u8> {
+    let end = question_end(query);
+    let mut a = query[..end].to_vec();
+    a[2] |= 0x80;
+    a[3] = 0x80;
+    a[7] = 2;
+    for target in [b"\x01x\x00", b"\x01y\x00"] {
+        a.extend_from_slice(&[0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 60, 0, 3]);
+        a.extend_from_slice(target);
+    }
+    a
+}
+
+/// 格式正确、只是不合 CNAME 规则的应答是服务器的回答，不是坏包：UDP 上马上失败，不丢掉它接着等到超时；
+/// 连接上的照样还回池里，不会每查一个这样的名字就拆一条连接。
+#[tokio::test]
+async fn cname_rule_violation_is_an_answer() {
+    let addr = scripted_udp(|q| Some(conflicting_cname(q))).await;
+    let udp = dns(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'udp://{addr}' }}], final: d }}"
+    ));
+    let started = std::time::Instant::now();
+    assert!(resolve_a(&udp, "a.test").await.is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "当成坏包等到了超时: {:?}",
+        started.elapsed()
+    );
+
+    let (addr, connections) = scripted(|_, q| Some(framed(&conflicting_cname(q)))).await;
+    let tcp = dns(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'tcp://{addr}' }}], final: d }}"
+    ));
+    for name in ["a.test", "b.test", "c.test"] {
+        assert!(resolve_a(&tcp, name).await.is_empty());
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 1, "连接还回了池里");
+}
+
 /// 换网：旧网上没回答的查询马上放弃，让出全局名额（`dns-inflight: 1`），新网上的查询不用等它超时。
 #[tokio::test]
 async fn network_change_releases_inflight() {
