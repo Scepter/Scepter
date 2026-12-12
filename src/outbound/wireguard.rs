@@ -184,8 +184,8 @@ enum Inbox {
 }
 
 struct Peer {
-    /// 会话，加密用的缓冲，补齐长度用的缓冲（每个包复用，不每次分配）。
-    session: Mutex<(Tunn, Vec<u8>, Vec<u8>)>,
+    /// 会话。只在加解密、推计时器时拿着，发包（系统调用）的时候不拿：加密进线程自己的缓冲（[`SEAL`]）再发。
+    session: Mutex<Tunn>,
     /// 对端的外层地址：启动时解析好的，认证通过的包从别的地址来时跟过去（对端换了网络）。
     /// 没写 `server` 的对端连过来之前是 None。
     addr: Mutex<Option<SocketAddr>>,
@@ -203,6 +203,21 @@ impl Peer {
     fn set_addr(&self, addr: SocketAddr) {
         *self.addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr);
     }
+}
+
+thread_local! {
+    /// 加密用的缓冲，每个线程一份：在对端会话的锁里补零、加密进来，放了锁再发。用时整个取出来、用完放回去：
+    /// 外层经另一个 WireGuard 端点 detour 时发送会嵌套，嵌套的那一层拿到的是空的，自己分配。
+    static SEAL: std::cell::RefCell<Seal> = std::cell::RefCell::default();
+}
+
+/// 见 [`SEAL`]。
+#[derive(Default)]
+struct Seal {
+    /// 补零后的明文（短包补到 16 字节的倍数）。
+    pad: Vec<u8>,
+    /// 加密后的外层包。
+    out: Vec<u8>,
 }
 
 /// TUN 直通的 TCP 回包交给谁（inbound/tun/through.rs）：TUN 的收包循环。消息是（端点编号，本地端口，内层包）。
@@ -644,7 +659,7 @@ impl WireGuard {
             );
             by_key.insert(*spec.public.as_bytes(), index);
             peers.push(Peer {
-                session: Mutex::new((tunn, vec![0u8; self.mtu + OVERHEAD + 128], Vec::new())),
+                session: Mutex::new(tunn),
                 addr: Mutex::new(addr),
                 allowed: spec.allowed.clone(),
             });
@@ -1126,8 +1141,21 @@ impl Running {
         let peer = &self.peers[peer];
         // 先看有没有地址：没写 server、还没连过来的对端，包不要排进会话（发不出去还报成功）
         let to = peer.addr()?;
-        let mut session = peer.session.lock().unwrap_or_else(|e| e.into_inner());
-        let (tunn, buf, pad) = &mut *session;
+        let mut seal = SEAL.take();
+        let sent = self.seal_and_send(peer, packet, to, &mut seal);
+        SEAL.set(seal);
+        sent
+    }
+
+    /// 补零、加密进 `seal`，放了会话的锁再发出去。
+    fn seal_and_send(
+        &self,
+        peer: &Peer,
+        packet: &[u8],
+        to: SocketAddr,
+        seal: &mut Seal,
+    ) -> io::Result<()> {
+        let Seal { pad, out } = seal;
         // 明文补零到 16 字节的倍数（WireGuard 白皮书 5.4.6），不暴露内层包长。
         // 不超过 MTU；接收方按 IP 头里的长度截掉。超过 MTU 的（调用方该拦住的）原样发
         let n = packet.len();
@@ -1144,11 +1172,17 @@ impl Running {
         } else {
             packet
         };
-        if buf.len() < input.len() + OVERHEAD + 128 {
-            buf.resize(input.len() + OVERHEAD + 128, 0);
+        if out.len() < input.len() + OVERHEAD + 128 {
+            out.resize(input.len() + OVERHEAD + 128, 0);
         }
-        match tunn.encapsulate(input, buf) {
-            TunnResult::WriteToNetwork(out) => self.send_outer(out, to),
+        // 只在加密时拿着会话的锁（结果借用的是 out）：发出去的时候收包任务能接着解这个对端的包
+        let sealed = peer
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .encapsulate(input, out);
+        match sealed {
+            TunnResult::WriteToNetwork(data) => self.send_outer(data, to),
             // 还在握手：包已经排进 Tunn 自己的队列，握手完成后发
             TunnResult::Done => Ok(()),
             TunnResult::Err(e) => Err(io::Error::other(format!("WireGuard 加密失败: {e:?}"))),
@@ -1275,9 +1309,13 @@ async fn receive(
         let Some((i, peer)) = index.and_then(|i| Some((i, running.peers.get(i)?))) else {
             continue;
         };
-        let mut session = peer.session.lock().unwrap_or_else(|e| e.into_inner());
-        let (tunn, ..) = &mut *session;
-        let (packet, local) = match tunn.decapsulate(Some(from.ip()), datagram, &mut out) {
+        // 只在解密时拿着会话的锁（结果借用的是 out）：回包、分派的时候不拿
+        let opened = peer
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .decapsulate(Some(from.ip()), datagram, &mut out);
+        let (packet, local) = match opened {
             TunnResult::Err(_) => continue,
             TunnResult::Done => {
                 // 认证过的空包（保活）：对端换了地址也跟过去
@@ -1296,9 +1334,16 @@ async fn receive(
                 if cookie {
                     continue;
                 }
-                // 握手完成后排着的包要接着发
-                while let TunnResult::WriteToNetwork(queued) = tunn.decapsulate(None, &[], &mut out)
-                {
+                // 握手完成后排着的包要接着发：一次取一个，取的时候拿锁，发的时候不拿
+                loop {
+                    let queued = peer
+                        .session
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .decapsulate(None, &[], &mut out);
+                    let TunnResult::WriteToNetwork(queued) = queued else {
+                        break;
+                    };
                     let _ = running.send_outer(queued, from);
                 }
                 peer.set_addr(from);
@@ -1311,8 +1356,7 @@ async fn receive(
                 (packet, (IpAddr::V6(src), local_v6.map(IpAddr::V6)))
             }
         };
-        // 认证通过：对端换了地址就跟过去。分派时不拿着会话的锁
-        drop(session);
+        // 认证通过：对端换了地址就跟过去
         peer.set_addr(from);
         let (src, local) = local;
         // 内层源地址要属于认证了这个包的对端；超过 MTU 的不收
@@ -1335,9 +1379,13 @@ async fn timers(running: Arc<Running>) {
         // 共用的限速器不归哪个 Tunn 管，自己清零（满 1 秒才真清）
         running.limiter.reset_count();
         for peer in &running.peers {
-            let mut session = peer.session.lock().unwrap_or_else(|e| e.into_inner());
-            // 会话过期（很久没有新的密钥交换）不用管：下一个包会重新握手
-            if let TunnResult::WriteToNetwork(packet) = session.0.update_timers(&mut out)
+            // 会话过期（很久没有新的密钥交换）不用管：下一个包会重新握手。发的时候不拿着会话的锁
+            let due = peer
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_timers(&mut out);
+            if let TunnResult::WriteToNetwork(packet) = due
                 && let Ok(addr) = peer.addr()
             {
                 let _ = running.send_outer(packet, addr);
