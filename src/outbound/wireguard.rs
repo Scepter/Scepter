@@ -523,7 +523,8 @@ impl WireGuard {
 
     /// 用户态 TCP 在关的连接（已经 drop、还在等对端关完）最多几条：`limits.tcp-connections` 的四分之一，
     /// 至少 [`MIN_TCP_CLOSING`]（桌面 256，受限环境 48）。它们不再占 TCP 名额，但还占着收发缓冲，
-    /// 要另有硬上限，满了最早的那条直接删掉。
+    /// 要另有硬上限，满了最早的那条直接删掉。每个用户态栈（每次运行一个）各算一份，几个端点不共用
+    /// （docs/design/endpoint.md 第 5 节的「最坏内存」）。
     pub fn tcp_closing(&self) -> usize {
         self.tcp_closing
     }

@@ -410,7 +410,7 @@ impl Drop for Creating<'_> {
 /// 缓冲就是窗口，单条连接的吞吐不超过 窗口 / RTT，可 smoltcp 的缓冲建好就不能再变：给大了，并发多时内存跟着连接数涨
 /// （下载过的连接整个接收环都会被写到）；给小了，单条连接在真实链路上很慢。按建连时的连接数定，同时只有几条连接时
 /// 每条都有大窗口，并发多时所有连接的缓冲加起来比每条都给 [`MIN_BUFFER`] 时多不了多少
-/// （`max` 是 1 MiB 时每个方向多约 10 MiB，见 docs/design/endpoint.md 第 5 节）。
+/// （`max` 是 1 MiB 时每个栈每个方向多约 10 MiB，见 docs/design/endpoint.md 第 5 节）。
 fn buffer_size(sockets: usize, max: usize) -> usize {
     let halvings = match sockets / FULL_SIZE_SOCKETS {
         0 => 0,
