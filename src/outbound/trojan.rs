@@ -43,7 +43,7 @@ impl Trojan {
     }
 
     pub fn new(config: &TrojanOutboundConfig, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
-        if config.password.is_empty() {
+        if config.password.expose().is_empty() {
             bail!("password 不能为空");
         }
         let server = Server::new(
@@ -65,7 +65,7 @@ impl Trojan {
         )?;
         Ok(Trojan {
             server,
-            key: trojan::key(&config.password),
+            key: trojan::key(config.password.expose()),
             udp: config.udp,
             stack,
         })

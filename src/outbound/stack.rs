@@ -421,16 +421,20 @@ fn ws_request(config: &WsConfig, server_name: &str) -> anyhow::Result<ws::Reques
         if name.is_empty() || !name.bytes().all(is_token) {
             bail!("请求头的名字 `{name}` 不合法");
         }
-        if !header_value_ok(value) {
+        if !header_value_ok(value.expose()) {
             // 不带值：可能是令牌
             bail!("请求头 `{name}` 的值里不能有换行等控制字符");
         }
     }
     let early = early_data(config, path, &host)?;
     Ok(ws::Request {
-        path: path.clone(),
+        path: path.to_string(),
         host,
-        headers: config.headers.clone(),
+        headers: config
+            .headers
+            .iter()
+            .map(|(n, v)| (n.clone(), v.expose().to_string()))
+            .collect(),
         early,
     })
 }
@@ -486,7 +490,7 @@ fn early_data(config: &WsConfig, path: &str, host: &str) -> anyhow::Result<Optio
     let headers: usize = config
         .headers
         .iter()
-        .map(|(n, v)| n.len() + v.len() + 4)
+        .map(|(n, v)| n.len() + v.expose().len() + 4)
         .sum();
     let early_header = header.as_ref().map_or(0, |n| n.len() + 4);
     let total = fixed + path.len() + host.len() + headers + early_header + encoded;
@@ -555,7 +559,7 @@ mod tests {
             host: host.map(Into::into),
             headers: headers
                 .iter()
-                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .map(|(n, v)| (n.to_string(), (*v).into()))
                 .collect(),
             max_early_data: 0,
             early_data_header_name: None,

@@ -29,7 +29,7 @@ use tokio::time::Instant;
 
 use super::server::{Server, Via, outer_path, packet_picked, target_error};
 use super::{Picked, Runtime};
-use crate::config::{Hysteria2OutboundConfig, LimitsConfig, ObfsConfig, TlsConfig};
+use crate::config::{Hysteria2OutboundConfig, LimitsConfig, ObfsConfig, Secret, TlsConfig};
 use crate::dial::{
     self, Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Stream,
 };
@@ -73,7 +73,7 @@ pub struct Hysteria2 {
     dialer: Dialer,
     /// 端口跳跃：可以用的端口（含 server 的端口），和间隔。
     hop: Option<(Vec<u16>, Duration)>,
-    password: String,
+    password: Secret,
     /// 带宽（字节/秒），0 是没写。
     up: u64,
     down: u64,
@@ -169,11 +169,12 @@ impl Hysteria2 {
         limits: &LimitsConfig,
         budget: &Budget,
     ) -> anyhow::Result<Self> {
-        if config.password.is_empty() {
+        let password = config.password.expose();
+        if password.is_empty() {
             bail!("password 不能为空");
         }
         // 放进 HTTP 头：不能有换行等控制字符
-        if config.password.bytes().any(|b| b.is_ascii_control()) {
+        if password.bytes().any(|b| b.is_ascii_control()) {
             bail!("password 不能有控制字符");
         }
         let server = Server::new(
@@ -201,6 +202,7 @@ impl Hysteria2 {
         let obfs = match &config.obfs {
             None => None,
             Some(ObfsConfig::Salamander { password }) => {
+                let password = password.expose();
                 if password.len() < SALAMANDER_MIN_KEY {
                     bail!("obfs 的 password 至少 {SALAMANDER_MIN_KEY} 个字节");
                 }
@@ -706,7 +708,7 @@ impl Hysteria2 {
             (":scheme", "https"),
             (":authority", proto::AUTH_HOST),
             (":path", proto::AUTH_PATH),
-            ("hysteria-auth", &self.password),
+            ("hysteria-auth", self.password.expose()),
             ("hysteria-cc-rx", &rx),
             ("hysteria-padding", &padding),
         ]);

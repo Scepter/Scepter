@@ -9,7 +9,7 @@ use tokio::net::UdpSocket;
 
 use super::server::{Server, Via, packet_picked, target_error};
 use super::stack::{Stack, StackConfig};
-use crate::config::SocksOutboundConfig;
+use crate::config::{Secret, SocksOutboundConfig};
 use crate::dial::{
     self, Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Stream,
 };
@@ -28,7 +28,7 @@ pub struct Socks {
 /// 用户名密码认证（RFC 1929）。两个都是 1 到 255 字节。
 struct Auth {
     username: String,
-    password: String,
+    password: Secret,
 }
 
 impl Socks {
@@ -36,7 +36,10 @@ impl Socks {
         let auth = match (&config.username, &config.password) {
             (None, None) => None,
             (Some(username), Some(password)) => {
-                for (name, value) in [("username", username), ("password", password)] {
+                for (name, value) in [
+                    ("username", username.as_str()),
+                    ("password", password.expose()),
+                ] {
                     if value.is_empty() || value.len() > 255 {
                         bail!("{name} 要在 1 到 255 字节之间");
                     }
@@ -342,7 +345,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     let mut req = vec![socks5::PASSWORD_VERSION];
     // 长度在 Socks::new 里检查过，不超过 255
-    for field in [&auth.username, &auth.password] {
+    for field in [auth.username.as_str(), auth.password.expose()] {
         req.push(field.len() as u8);
         req.extend_from_slice(field.as_bytes());
     }

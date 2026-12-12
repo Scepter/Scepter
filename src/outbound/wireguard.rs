@@ -254,7 +254,7 @@ impl WireGuard {
         if usize::from(mtu) > 65507 - OVERHEAD {
             bail!("mtu 最大 {}", 65507 - OVERHEAD);
         }
-        let private = StaticSecret::from(key(&config.private_key).context("private-key")?);
+        let private = StaticSecret::from(key(config.private_key.expose()).context("private-key")?);
         if config.peers.is_empty() {
             bail!("peers 至少要有一个");
         }
@@ -303,8 +303,8 @@ impl WireGuard {
                 ),
                 psk: p
                     .pre_shared_key
-                    .as_deref()
-                    .map(key)
+                    .as_ref()
+                    .map(|k| key(k.expose()))
                     .transpose()
                     .with_context(|| format!("peers[{i}] 的 pre-shared-key"))?,
                 keepalive,

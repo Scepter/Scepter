@@ -4,8 +4,10 @@
 
 pub(crate) mod build;
 mod plan;
+mod secret;
 
 pub use plan::{GroupPreview, MemberPreview};
+pub use secret::{Secret, Url};
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -406,7 +408,7 @@ pub enum EndpointConfig {
 }
 
 /// WireGuard 端点，docs/design/endpoint.md 第 3 节。
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WireGuardConfig {
     pub tag: String,
@@ -414,8 +416,7 @@ pub struct WireGuardConfig {
     #[serde(deserialize_with = "one_or_many")]
     pub address: Vec<IpNet>,
     /// 本端私钥（base64）。
-    #[serde(deserialize_with = "secret")]
-    pub private_key: String,
+    pub private_key: Secret,
     /// 内层 IP 包最大多大，不写是 1420（WireGuard 的常用值）。
     pub mtu: Option<u16>,
     /// 对端的 `server` 是域名时用哪个 DNS 服务器解析，不写时按分流表选（purpose=node）。
@@ -447,15 +448,15 @@ pub struct AcceptConfig {
     pub source: Vec<IpNet>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WireGuardPeerConfig {
     /// 握手的外层 UDP 地址 `host:port`。只等对端连过来（端点写了 `listen-port`）时可以不写。
     pub server: Option<String>,
     /// 对端公钥（base64）。
     pub public_key: String,
-    #[serde(default, deserialize_with = "optional_secret")]
-    pub pre_shared_key: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub pre_shared_key: Option<Secret>,
     /// 这个对端承载哪些内层地址（也是从它收到的包允许的内层源地址），至少一个。
     #[serde(deserialize_with = "one_or_many")]
     pub allowed_ips: Vec<IpNet>,
@@ -540,7 +541,7 @@ pub struct AutoGroupConfig {
     pub members: Vec<String>,
     /// 测试地址，`http://` 或 `https://`。
     #[serde(default = "default_test_url")]
-    pub url: String,
+    pub url: Url,
     /// 测试地址正常返回的状态码。
     #[serde(default = "default_expect")]
     pub expect: u16,
@@ -559,7 +560,7 @@ pub struct AutoGroupConfig {
     pub ui: Option<GroupUi>,
 }
 
-pub fn default_test_url() -> String {
+pub fn default_test_url() -> Url {
     "http://www.gstatic.com/generate_204".into()
 }
 
@@ -589,7 +590,8 @@ pub struct SocksOutboundConfig {
     pub server_resolver: Option<String>,
     /// 用户名密码认证（RFC 1929），两个要么都写，要么都不写。
     pub username: Option<String>,
-    pub password: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub password: Option<Secret>,
     /// 经过哪个出站连到 `server`，不写是本机直接连。见 docs/design/layers.md。
     /// 写成 `null` 报错：不能悄悄变成直连。
     #[serde(default, deserialize_with = "present")]
@@ -603,7 +605,7 @@ pub struct SocksOutboundConfig {
 }
 
 /// trojan 出站，见 docs/design/trojan.md 第 1 节。
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct TrojanOutboundConfig {
     pub tag: String,
@@ -611,8 +613,7 @@ pub struct TrojanOutboundConfig {
     /// 同 socks：`server` 是域名时用哪个 DNS 服务器解析它，不写时按分流表选。
     /// 动态 ECH 没写 `tls.ech.resolver` 时只继承这里写出来的；两个都没写时按 ECH 的查询名另外查分流表。
     pub server_resolver: Option<String>,
-    #[serde(deserialize_with = "secret")]
-    pub password: String,
+    pub password: Secret,
     /// 是否经过它转发 UDP。
     #[serde(default = "yes")]
     pub udp: bool,
@@ -629,7 +630,7 @@ pub struct TrojanOutboundConfig {
 }
 
 /// hysteria2 出站，见 docs/design/hysteria2.md 第 1 节。
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Hysteria2OutboundConfig {
     pub tag: String,
@@ -638,8 +639,7 @@ pub struct Hysteria2OutboundConfig {
     /// 同 trojan：`server` 是域名时用哪个 DNS 服务器解析它，不写时按分流表选。
     pub server_resolver: Option<String>,
     /// 认证用的密码（`Hysteria-Auth` 头）。
-    #[serde(deserialize_with = "secret")]
-    pub password: String,
+    pub password: Secret,
     /// 是否经过它转发 UDP。服务器不支持时也不能转发（认证时它会说）。
     #[serde(default = "yes")]
     pub udp: bool,
@@ -668,83 +668,15 @@ pub struct Hysteria2OutboundConfig {
 }
 
 /// UDP 包的混淆。
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ObfsConfig {
     /// 每个包加盐、异或（docs/design/hysteria2.md 第 1 节）。
-    Salamander {
-        #[serde(deserialize_with = "secret")]
-        password: String,
-    },
-}
-
-/// 不打印密码。
-impl fmt::Debug for Hysteria2OutboundConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Hysteria2OutboundConfig")
-            .field("tag", &self.tag)
-            .field("server", &self.server)
-            .field("server_resolver", &self.server_resolver)
-            .field("udp", &self.udp)
-            .field("up", &self.up)
-            .field("down", &self.down)
-            .field("hop_ports", &self.hop_ports)
-            .field("hop_interval", &self.hop_interval)
-            .field("obfs", &self.obfs.is_some())
-            .field("tls", &self.tls)
-            .finish_non_exhaustive()
-    }
-}
-
-/// 不打印密码。
-impl fmt::Debug for WireGuardConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WireGuardConfig")
-            .field("tag", &self.tag)
-            .field("address", &self.address)
-            .field("mtu", &self.mtu)
-            .field("peers", &self.peers.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl fmt::Debug for TrojanOutboundConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TrojanOutboundConfig")
-            .field("tag", &self.tag)
-            .field("server", &self.server)
-            .field("server_resolver", &self.server_resolver)
-            .field("udp", &self.udp)
-            .field("detour", &self.detour)
-            .field("tls", &self.tls)
-            .field("transport", &self.transport)
-            .finish_non_exhaustive()
-    }
+    Salamander { password: Secret },
 }
 
 fn yes() -> bool {
     true
-}
-
-/// 读密码这类机密：只接受字符串。写成了别的类型（不加引号的数字）时，错误里不带原值：
-/// serde 默认的类型错误会把值写进去，加载失败的错误会进日志。
-fn secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    struct Visitor;
-    impl serde::de::Visitor<'_> for Visitor {
-        type Value = String;
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("字符串（数字等要加引号）")
-        }
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
-            Ok(v.to_string())
-        }
-        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
-            Ok(v)
-        }
-    }
-    // 其余类型走 Visitor 默认的 invalid_type，会带上值；换成固定的错误
-    d.deserialize_str(Visitor)
-        .map_err(|_| serde::de::Error::custom("要写成字符串（数字等要加引号），这里不显示它的值"))
 }
 
 /// TLS 客户端设置：TCP 上的节点、QUIC 上的节点、DNS 的加密上游共用这一个块，字段含义处处相同；
@@ -808,19 +740,18 @@ pub enum TransportConfig {
     Ws(WsConfig),
 }
 
-/// Debug 不打印头的值和查询串（可能有令牌）。
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WsConfig {
     /// 请求路径，可以带查询串。
     #[serde(default = "root_path")]
-    pub path: String,
+    pub path: Url,
     /// `Host` 头，不写用 TLS 的名字。
     #[serde(default, deserialize_with = "present")]
     pub host: Option<String>,
     /// 其他请求头，按书写顺序发出。
     #[serde(default, deserialize_with = "ordered_map")]
-    pub headers: Vec<(String, String)>,
+    pub headers: Vec<(String, Secret)>,
     /// early data 最多放多少字节，0 是不用（docs/design/tls.md 第 4 节）。
     #[serde(default)]
     pub max_early_data: usize,
@@ -829,10 +760,10 @@ pub struct WsConfig {
 }
 
 /// 把 YAML 的映射按书写顺序读成列表。
-fn ordered_map<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(String, String)>, D::Error> {
+fn ordered_map<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(String, Secret)>, D::Error> {
     struct Visitor;
     impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = Vec<(String, String)>;
+        type Value = Vec<(String, Secret)>;
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("名字到值的映射")
         }
@@ -840,16 +771,10 @@ fn ordered_map<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(String, St
             self,
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
-            // 值可能是令牌（Authorization、Cookie）：类型不对时错误里不带值，同 `secret`
-            struct Value(String);
-            impl<'de> Deserialize<'de> for Value {
-                fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                    secret(d).map(Value)
-                }
-            }
+            // 值可能是令牌（Authorization、Cookie），读成 Secret
             let mut out = Vec::new();
-            while let Some((name, Value(value))) = map.next_entry::<String, Value>()? {
-                out.push((name, value));
+            while let Some(entry) = map.next_entry()? {
+                out.push(entry);
             }
             Ok(out)
         }
@@ -857,24 +782,7 @@ fn ordered_map<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(String, St
     d.deserialize_map(Visitor)
 }
 
-impl fmt::Debug for WsConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let names: Vec<&str> = self.headers.iter().map(|(n, _)| n.as_str()).collect();
-        let path = match self.path.split_once('?') {
-            Some((path, _)) => format!("{path}?…"),
-            None => self.path.clone(),
-        };
-        f.debug_struct("WsConfig")
-            .field("path", &path)
-            .field("host", &self.host)
-            .field("headers", &names)
-            .field("max_early_data", &self.max_early_data)
-            .field("early_data_header_name", &self.early_data_header_name)
-            .finish()
-    }
-}
-
-fn root_path() -> String {
+fn root_path() -> Url {
     "/".into()
 }
 
@@ -941,7 +849,7 @@ pub struct DnsServerConfig {
     #[serde(rename = "type")]
     pub kind: Option<DnsServerKind>,
     /// 普通上游的地址：`udp://`、`tcp://`、`tls://`、`https://` 加 IP（docs/design/dns-transport.md 第 2 节）。
-    pub address: Option<String>,
+    pub address: Option<Url>,
     /// `tls://`、`https://` 的 TLS 设置（和节点同一个块，docs/design/tls.md 第 6 节）。
     #[serde(default, deserialize_with = "present_map")]
     pub tls: Option<TlsConfig>,
@@ -1172,7 +1080,7 @@ pub struct RuleSetConfig {
     /// 资源目录下的相对路径（文件格式见 docs/design/rule-set.md 第 3 节）。
     pub path: Option<String>,
     /// 远程名单（https），下载到缓存目录，下载下来的新版本下次启动生效（docs/design/rule-set.md 7.4）。
-    pub url: Option<String>,
+    pub url: Option<Url>,
     /// `url` 多久刷新一次，默认 24h，最少 1h。
     #[serde(default, deserialize_with = "opt_duration_ms")]
     pub interval: Option<Duration>,
@@ -1422,10 +1330,6 @@ fn optional_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>
     duration(d).map(Some)
 }
 
-fn optional_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    secret(d).map(Some)
-}
-
 fn present_bandwidth<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     // 不加单位的数字也读进来，报出和写错单位一样的错误（而不是"要字符串"）
     let text = match serde_yaml_ng::Value::deserialize(d)? {
@@ -1576,6 +1480,37 @@ mod tests {
     use super::*;
 
     /// 密码写成了不加引号的数字：加载失败，但错误里没有密码（错误会进日志）。
+    /// 整份配置的调试输出不带机密和地址里可能的令牌（加载失败、调试日志都会格式化它）。
+    #[test]
+    fn secrets_not_in_debug() {
+        let text = "dns:
+  servers:
+    - { tag: d, address: 'https://1.1.1.1/dns-query?key=S-DNS' }
+  final: d
+inbounds: []
+outbounds:
+  - { tag: s, type: socks, server: '1.2.3.4:1080', username: u, password: S-SOCKS }
+  - tag: t
+    type: trojan
+    server: '1.2.3.4:443'
+    password: S-TROJAN
+    transport: { type: ws, path: '/ws?token=S-PATH', headers: { X-Key: S-HEADER } }
+  - { tag: h, type: hysteria2, server: '1.2.3.4:443', password: S-HY2,
+      obfs: { type: salamander, password: S-OBFS } }
+  - { tag: g, type: url-test, members: [s], url: 'https://u:S-USER@check.example/?k=S-PROBE' }
+endpoints:
+  - tag: w
+    type: wireguard
+    address: 10.0.0.2/32
+    private-key: S-WG
+    peers: [{ server: '1.2.3.4:51820', public-key: k, pre-shared-key: S-PSK, allowed-ips: 0.0.0.0/0 }]
+rule-sets:
+  - { tag: r, url: 'https://lists.example/r.yaml?sig=S-LIST' }
+route: { final: s }";
+        let debug = format!("{:?}", Config::parse(text).unwrap());
+        assert!(!debug.contains("S-"), "{debug}");
+    }
+
     #[test]
     fn secret_not_in_error() {
         let text = "dns: { servers: [], final: x }
