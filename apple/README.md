@@ -86,6 +86,7 @@ App 查 AAAA 拿到真实的 IPv6 地址，系统发现 IPv6 不走 VPN，直接
 - IPv4 的 TCP（改写后经 `writePackets` 回注系统协议栈，由按地址找到的 utun 序号绑定的监听接受）、UDP、system-dns、ping、WireGuard 直通。
 - 换网、停止后马上再启动；停止时还有没回来的 `readPackets`、正在执行的写回调。
 - 大流量下的暂停、恢复（日志里没有"不合法"的包）、每批包数、峰值内存；`readPackets` 和 `readPacketObjects` 的 CPU 对比。
+  暂停的次数和时长、输入队列的峰值、每批包数看 `scepter_stats` 的 `packet_flow`（Bench 构建记在 `stats.jsonl` 里）。
 
 现在没有 IPv6 测试环境，IPv6 只有单元测试（解包、扩展头、分片重组、地址过滤），真机一项都没测过：
 

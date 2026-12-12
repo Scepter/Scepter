@@ -10,7 +10,7 @@
 
 | 部分 | 作用 |
 |---|---|
-| `scepter_stats`（ffi，平时也有） | 内核计数：任务、TCP 连接、UDP 映射/flow/通道/缓冲、DNS 并发/缓存、fake-ip、反查，和各项名额满了被拒绝的累计次数 |
+| `scepter_stats`（ffi，平时也有） | 内核计数：任务、TCP 连接、UDP 映射/flow/通道/缓冲、DNS 并发/缓存、fake-ip、反查，和各项名额满了被拒绝的累计次数；`packet_flow` 是包流的计数（输入暂停的次数和时长、输入队列峰值、交进来和写回的批数、包数） |
 | `PacketTunnel/Bench/StatsSampler.swift` | 共享目录有 `perf.json` 时，按间隔把 `scepter_stats` 和进程指标追加到 `stats.jsonl`。`perf.json` 还可以用 `log` 改日志过滤规则 |
 | `PacketTunnel/Bench/ProcessMetrics.swift` | 扩展进程的指标：`phys_footprint` 及峰值、离 jetsam 上限还剩多少、malloc 用量、CPU 时间（user/sys）、`task_energy`（系统估计的耗电，纳焦）、唤醒次数、线程数 |
 | `Scepter/Bench/` | App 按 `bench.json` 依次产生流量（经过隧道），把每步的起止和结果写进 `bench-events.jsonl`；主界面上有手动开始的入口 |

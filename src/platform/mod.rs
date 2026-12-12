@@ -35,6 +35,8 @@ use ipnet::IpNet;
 
 #[cfg(target_vendor = "apple")]
 pub use self::apple::tunnel_interface;
+#[cfg(target_vendor = "apple")]
+pub use self::hosted::PacketFlowStats;
 #[cfg(any(target_vendor = "apple", test))]
 pub use self::hosted::{Packets, PortDevice, TunHost, TunInput, TunPort, TunStatus};
 #[cfg(target_os = "linux")]

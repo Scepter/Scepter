@@ -16,11 +16,15 @@
 //!
 //! **关闭**（[`TunPort::close`]）：之后的输入返回 [`TunStatus::Closed`]，排着的包丢掉；它等正在执行的回调返回，
 //! 返回后保证不再回调宿主，宿主就可以释放回调用的上下文了。
+//!
+//! **计数**（[`TunPort::stats`]）：上面这些水位、批的大小是估的初值，真机上要看暂停多频繁、每批多少个包再调。
+//! 计数只在已经拿着的锁里加，或者每批一次原子加，不给每个包添开销。
 
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
@@ -85,6 +89,26 @@ pub struct TunInput {
     pub status: TunStatus,
 }
 
+/// 包流的计数（[`TunPort::stats`]），除了队列的峰值都是启动以来的累计。宿主经 `scepter_stats` 读到。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PacketFlowStats {
+    /// 宿主交进来的批数（带着包的 [`TunPort::input`]，包括恢复后重交的尾部）和其中进了队列的包数（不含非法包）。
+    pub inputs: u64,
+    pub input_packets: u64,
+    /// 丢掉的非法包。
+    pub invalid: u64,
+    /// 让宿主暂停读的次数（发出的 pause_id），和一共暂停了多久（毫秒，正在暂停的算到现在）。
+    pub pauses: u64,
+    pub paused_ms: u64,
+    /// 输入队列最深的时候：包数、字节数（各自的最大值，不一定是同一时刻）。
+    pub queue_peak_packets: usize,
+    pub queue_peak_bytes: usize,
+    /// 交给宿主写回的批数、包数，和宿主说没写成的包数。
+    pub writes: u64,
+    pub write_packets: u64,
+    pub write_failures: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TunStatus {
     /// 都接受了，宿主可以接着读。
@@ -106,6 +130,10 @@ pub struct TunPort {
     host: Mutex<Option<Box<dyn TunHost>>>,
     /// 丢掉的非法包。
     invalid: AtomicU64,
+    /// 交给宿主写回的批数、包数，宿主说没写成的包数（[`PacketFlowStats`]）。只有收包循环加，每批一次。
+    writes: AtomicU64,
+    write_packets: AtomicU64,
+    write_failures: AtomicU64,
 }
 
 #[derive(Default)]
@@ -114,9 +142,16 @@ struct Ingress {
     bytes: usize,
     /// 告诉了宿主暂停、还没通知它继续的 pause_id。
     paused: Option<u64>,
-    /// 上一个发出去的 pause_id，从 1 开始。
+    /// 上一个发出去的 pause_id，从 1 开始，也就是暂停过几次。
     last_pause: u64,
     closed: bool,
+    /// 计数（[`PacketFlowStats`]）。这次暂停从什么时候开始，恢复（或者关闭）时把时长加进 `paused_time`。
+    inputs: u64,
+    input_packets: u64,
+    peak_packets: usize,
+    peak_bytes: usize,
+    paused_since: Option<Instant>,
+    paused_time: Duration,
 }
 
 impl Ingress {
@@ -131,6 +166,15 @@ impl Ingress {
     fn below_low(&self) -> bool {
         self.queue.len() <= LOW_PACKETS && self.bytes <= LOW_BYTES
     }
+
+    /// 暂停结束（恢复、关闭），返回结束的 pause_id。
+    fn unpause(&mut self) -> Option<u64> {
+        let id = self.paused.take()?;
+        if let Some(since) = self.paused_since.take() {
+            self.paused_time += since.elapsed();
+        }
+        Some(id)
+    }
 }
 
 impl TunPort {
@@ -140,6 +184,9 @@ impl TunPort {
             readable: Notify::new(),
             host: Mutex::new(Some(Box::new(host))),
             invalid: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            write_packets: AtomicU64::new(0),
+            write_failures: AtomicU64::new(0),
         })
     }
 
@@ -188,12 +235,19 @@ impl TunPort {
                 }
                 accepted += 1;
             }
+            if !copies.is_empty() {
+                ingress.inputs += 1;
+                ingress.input_packets += queued;
+                ingress.peak_packets = ingress.peak_packets.max(ingress.queue.len());
+                ingress.peak_bytes = ingress.peak_bytes.max(ingress.bytes);
+            }
             if ingress.above_high() {
                 let id = match ingress.paused {
                     Some(id) => id,
                     None => {
                         ingress.last_pause += 1;
                         ingress.paused = Some(ingress.last_pause);
+                        ingress.paused_since = Some(Instant::now());
                         ingress.last_pause
                     }
                 };
@@ -221,7 +275,7 @@ impl TunPort {
         let dropped = {
             let mut ingress = self.lock();
             ingress.closed = true;
-            ingress.paused = None;
+            ingress.unpause();
             ingress.bytes = 0;
             std::mem::take(&mut ingress.queue)
         };
@@ -234,9 +288,25 @@ impl TunPort {
         drop(host);
     }
 
-    /// 丢掉的非法包一共多少个。
-    pub fn invalid(&self) -> u64 {
-        self.invalid.load(Ordering::Relaxed)
+    /// 包流到现在的计数。
+    pub fn stats(&self) -> PacketFlowStats {
+        let ingress = self.lock();
+        let paused = ingress.paused_time
+            + ingress
+                .paused_since
+                .map_or(Duration::ZERO, |at| at.elapsed());
+        PacketFlowStats {
+            inputs: ingress.inputs,
+            input_packets: ingress.input_packets,
+            invalid: self.invalid.load(Ordering::Relaxed),
+            pauses: ingress.last_pause,
+            paused_ms: u64::try_from(paused.as_millis()).unwrap_or(u64::MAX),
+            queue_peak_packets: ingress.peak_packets,
+            queue_peak_bytes: ingress.peak_bytes,
+            writes: self.writes.load(Ordering::Relaxed),
+            write_packets: self.write_packets.load(Ordering::Relaxed),
+            write_failures: self.write_failures.load(Ordering::Relaxed),
+        }
     }
 
     /// 非法包是宿主的问题：第 1、2、4、8……个时告警，一直有也不会刷屏。
@@ -268,7 +338,7 @@ impl TunPort {
             let packet = ingress.queue.pop_front().ok_or(io::ErrorKind::WouldBlock)?;
             ingress.bytes -= packet.len();
             let resume = match ingress.below_low() {
-                true => ingress.paused.take(),
+                true => ingress.unpause(),
                 false => None,
             };
             (packet, resume)
@@ -336,17 +406,26 @@ impl PortDevice {
         Ok(packet.len())
     }
 
-    /// 把攒着的包整批交给宿主。宿主说没写成的按丢包算；已经关闭了的（正在停止）直接丢掉，不算出错。
+    /// 把攒着的包整批交给宿主。宿主说没写成的按丢包算；已经关闭了的（正在停止）直接丢掉，不算出错，也不计数。
     fn submit(&self, out: &mut Outbox) {
-        if out.ends.is_empty() {
+        let n = out.ends.len();
+        if n == 0 {
             return;
         }
         let packets = Packets {
             data: &out.data,
             ends: &out.ends,
         };
-        if self.port.with_host(|host| host.write(&packets)) == Some(false) {
-            out.failed += out.ends.len();
+        let port = &self.port;
+        let written = port.with_host(|host| {
+            // 交出去之前就计上：宿主在回调里看到这批包时，计数里已经有它
+            port.writes.fetch_add(1, Ordering::Relaxed);
+            port.write_packets.fetch_add(n as u64, Ordering::Relaxed);
+            host.write(&packets)
+        });
+        if written == Some(false) {
+            out.failed += n;
+            port.write_failures.fetch_add(n as u64, Ordering::Relaxed);
         }
         out.data.clear();
         out.ends.clear();
@@ -499,7 +578,7 @@ mod tests {
                 status: TunStatus::Ready
             }
         );
-        assert_eq!(port.invalid(), 3);
+        assert_eq!(port.stats().invalid, 3);
         let mut buf = [0; 16];
         assert_eq!(device.try_recv(&mut buf).unwrap(), 1);
         assert_eq!(buf[0], 0x45);
@@ -542,6 +621,66 @@ mod tests {
         }
         assert_eq!(device.flush(), 2);
         assert_eq!(device.flush(), 0);
+    }
+
+    /// 计数：交进来的批数、进了队列的包数、非法包，暂停的次数和时长，队列的峰值，写回的批数、包数和没写成的包数。
+    #[test]
+    fn stats() {
+        let host = Recorder::new();
+        let port = TunPort::new(host.clone());
+        let device = PortDevice::new(port.clone());
+        input(&port, &packets(100, 100));
+        assert_eq!(input(&port, &packets(100, 50)).status, TunStatus::Paused(1));
+        port.input([None]);
+        port.input([]);
+        std::thread::sleep(Duration::from_millis(20));
+        drain(&device, 200);
+        for p in packets(BATCH_PACKETS + 1, 10) {
+            block_on(device.send(&p)).unwrap();
+        }
+        device.flush();
+        let stats = port.stats();
+        assert!(stats.paused_ms >= 20, "{stats:?}");
+        assert_eq!(
+            stats,
+            PacketFlowStats {
+                inputs: 3,
+                input_packets: 200,
+                invalid: 1,
+                pauses: 1,
+                paused_ms: stats.paused_ms,
+                queue_peak_packets: 200,
+                queue_peak_bytes: 15_000,
+                writes: 2,
+                write_packets: BATCH_PACKETS as u64 + 1,
+                write_failures: 0,
+            }
+        );
+        // 恢复之后不再算暂停的时间
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(port.stats().paused_ms, stats.paused_ms);
+
+        let failing = Arc::new(Recorder {
+            batches: Mutex::default(),
+            resumes: Mutex::default(),
+            write_ok: false,
+        });
+        let port = TunPort::new(failing);
+        let device = PortDevice::new(port.clone());
+        for p in packets(2, 10) {
+            block_on(device.send(&p)).unwrap();
+        }
+        assert_eq!(device.flush(), 2);
+        let stats = port.stats();
+        assert_eq!(
+            (stats.writes, stats.write_packets, stats.write_failures),
+            (1, 2, 2)
+        );
+        // 关闭之后丢掉的不算
+        block_on(device.send(&[0x45; 20])).unwrap();
+        port.close();
+        device.flush();
+        assert_eq!(port.stats().writes, 1);
     }
 
     /// 关闭后：输入返回 Closed，排着的包丢掉，写出的包不再交给宿主（直接丢掉，正在停止不算出错），也不再通知恢复。
