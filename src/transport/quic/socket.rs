@@ -525,6 +525,7 @@ mod tests {
     }
 
     /// 连到一个没人听的端口：ICMP 端口不可达只当丢了一个包，socket 照样能收后面的包。
+    /// 这里只造得出端口不可达；别的错误码怎么分见 [`transient_error_codes`]。
     #[tokio::test]
     async fn icmp_errors_are_transient() {
         let closed = {
@@ -541,5 +542,28 @@ mod tests {
         // 没有包可收，也不报错
         let got = tokio::time::timeout(Duration::from_millis(100), recv(&mut sockets)).await;
         assert!(got.is_err(), "{got:?}");
+    }
+
+    /// 已经 connect 的 socket 收包时报的 ICMP 一类错误（端口、主机、网络不可达，网络断了，包太大）
+    /// 只算之前某个包没送到；socket 本身的错误才算外层坏了。
+    #[cfg(unix)]
+    #[test]
+    fn transient_error_codes() {
+        for code in [
+            libc::ECONNREFUSED,
+            libc::ECONNRESET,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::ENETDOWN,
+            libc::EHOSTDOWN,
+            libc::EMSGSIZE,
+        ] {
+            let e = io::Error::from_raw_os_error(code);
+            assert!(transient(&e), "{e} 应当只算丢了一个包");
+        }
+        for code in [libc::EBADF, libc::ENOTSOCK, libc::EINVAL, libc::ENOTCONN] {
+            let e = io::Error::from_raw_os_error(code);
+            assert!(!transient(&e), "{e} 是 socket 坏了");
+        }
     }
 }

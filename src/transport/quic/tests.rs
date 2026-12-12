@@ -611,7 +611,8 @@ async fn reset_after_partial_data() {
     );
 }
 
-/// 发送队列满着（对方的窗口很小）时对方 STOP_SENDING：等着写的一方被叫醒、报错，之后写也报错。
+/// 发送队列满着（对方的窗口很小）时对方 STOP_SENDING：等着写的一方被叫醒、报错，之后写也报错；
+/// 按 RFC 9000 3.5 回了 RESET_STREAM（quinn-proto 自己不回，驱动回）。
 #[tokio::test]
 async fn peer_stop_wakes_blocked_writer() {
     let mut transport = quinn::TransportConfig::default();
@@ -628,6 +629,10 @@ async fn peer_stop_wakes_blocked_writer() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         recv.stop(quinn::VarInt::from_u32(9)).unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            conn.stats().frame_rx.reset_stream >= 1,
+            "对方 STOP_SENDING 之后没收到 RESET_STREAM"
+        );
         conn
     };
     let run = async {
@@ -645,6 +650,53 @@ async fn peer_stop_wakes_blocked_writer() {
     let e = result.expect_err("对方停了还写成了");
     assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}");
     assert!(after.is_err());
+}
+
+/// 对方只给一个流名额：它 STOP_SENDING 第一条流（自己那半已经 FIN）以后，名额要能收回来，第二条流照样开得成。
+/// 驱动不回 RESET_STREAM 的话，对方那条流的接收方向一直不知道最终长度，名额永远收不回来。
+#[tokio::test]
+async fn peer_stop_returns_stream_credit() {
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
+    let server = server(transport);
+    let endpoint = server.endpoint.clone();
+    tokio::spawn(async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            let mut first = [0u8; 1];
+            recv.read_exact(&mut first).await.unwrap();
+            recv.stop(quinn::VarInt::from_u32(9)).unwrap();
+            send.finish().unwrap();
+        }
+    });
+    let (conn, _task, _) =
+        connected(&server, Limits::new(4 << 20), TransportConfig::default()).await;
+    let mut first = conn.open_bi(Bytes::from_static(b"x"), false).await.unwrap();
+    let chunk = vec![0u8; 16 * 1024];
+    let written = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Err(e) = first.write_all(&chunk).await {
+                break e;
+            }
+        }
+    })
+    .await
+    .expect("对方停了还一直写得进去");
+    assert_eq!(
+        written.kind(),
+        std::io::ErrorKind::ConnectionReset,
+        "{written}"
+    );
+    assert_eq!(read_all(&mut first).await.unwrap(), b"");
+    drop(first);
+    let second = tokio::time::timeout(
+        Duration::from_secs(3),
+        conn.open_bi(Bytes::from_static(b"y"), false),
+    )
+    .await
+    .expect("名额没有还回来")
+    .unwrap();
+    drop(second);
 }
 
 /// 数据和 FIN 一起到：读完数据再读到结尾。
