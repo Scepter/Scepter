@@ -2,7 +2,7 @@ import Link from 'next/link'
 import { Logo } from '../logo'
 import styles from './home.module.css'
 
-const REPO = 'https://github.com/Scepter/Core'
+const REPO = 'https://github.com/Scepter/Scepter'
 
 const COPY = {
   zh: {

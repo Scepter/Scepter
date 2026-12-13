@@ -5,7 +5,7 @@ import 'nextra-theme-docs/style.css'
 import { Logo } from '../../components/logo'
 import logoStyles from '../../components/logo.module.css'
 
-const REPO = 'https://github.com/Scepter/Core'
+const REPO = 'https://github.com/Scepter/Scepter'
 
 const SITE = {
   zh: {
