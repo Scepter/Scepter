@@ -27,6 +27,8 @@ pub(crate) struct UdpCounters {
     pub socks_received: Counter,
     pub socks_invalid: Counter,
     pub direct_received: Counter,
+    pub tproxy_received: Counter,
+    pub tproxy_invalid: Counter,
     pub tun_received: Counter,
     pub tun_filtered: Counter,
     pub mapping_queue_rejects: Counter,

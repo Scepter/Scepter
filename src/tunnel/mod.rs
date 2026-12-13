@@ -438,6 +438,8 @@ impl Tunnel {
             udp_socks_received: udp.socks_received.get(),
             udp_socks_invalid: udp.socks_invalid.get(),
             udp_direct_received: udp.direct_received.get(),
+            udp_tproxy_received: udp.tproxy_received.get(),
+            udp_tproxy_invalid: udp.tproxy_invalid.get(),
             udp_tun_received: udp.tun_received.get(),
             udp_tun_filtered: udp.tun_filtered.get(),
             udp_mapping_queue_rejects: udp.mapping_queue_rejects.get(),

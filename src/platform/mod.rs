@@ -24,6 +24,9 @@ mod macos;
 mod monitor;
 #[cfg(desktop)]
 mod net;
+// 配置检查在各个系统上都要用到（网卡名、网段重叠），规则只在 Linux 上加载
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod nft;
 #[cfg(windows)]
 mod windows;
 
@@ -40,7 +43,7 @@ pub use self::hosted::PacketFlowStats;
 #[cfg(any(target_vendor = "apple", test))]
 pub use self::hosted::{Packets, PortDevice, TunHost, TunInput, TunPort, TunStatus};
 #[cfg(target_os = "linux")]
-pub use self::linux::{Network, Takeover};
+pub use self::linux::{Marker, Network, SOCKET_MARK, TPROXY_MARK, Takeover};
 #[cfg(target_os = "macos")]
 pub use self::macos::Takeover;
 #[cfg(any(windows, target_os = "macos"))]

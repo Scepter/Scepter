@@ -96,6 +96,10 @@ pub struct Stats {
     pub udp_socks_invalid: u64,
     /// direct 入站从 socket 读到的包。
     pub udp_direct_received: u64,
+    /// tproxy 入站从 socket 读到的包。
+    pub udp_tproxy_received: u64,
+    /// tproxy 入站丢掉的包：没有原目标、被截断、直接发到监听端口，或者回包的源地址不能伪造（本机、组播……）。
+    pub udp_tproxy_invalid: u64,
     /// TUN 解析出的 UDP 包，分片重组后算一个，含 system-dns。
     pub udp_tun_received: u64,
     /// TUN 目标地址不可转发。

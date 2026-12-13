@@ -43,12 +43,9 @@ impl Prepared {
     /// 不联网：远程规则集用已经下载好的（docs/design/rule-set.md 7.5，CLI 在这之前调
     /// [`Config::update_resources`] 下载缺的）。必须在 tokio 运行时里调用（auto-route 时要监听网卡）。
     pub fn new(config: Config) -> anyhow::Result<Self> {
-        // 开了 auto-route，系统的默认路由会指向 TUN，内核自己的 socket 要绑定物理网卡才不会绕回来
-        let auto_route = config
-            .inbounds
-            .iter()
-            .any(|i| matches!(i, InboundConfig::Tun(tun) if tun.auto_route));
-        let (network, dialer) = if auto_route {
+        // 开了 auto-route，系统的默认路由会指向 TUN，内核自己的 socket 要绑定物理网卡才不会绕回来；
+        // 有 tproxy 入站时内核自己的 socket 打标记，防火墙按它放过（docs/design/tproxy.md 3.3）
+        let (network, dialer) = if config.inbounds.iter().any(protects_sockets) {
             let network = Arc::new(platform::Network::new()?);
             (Some(network.clone()), Dialer::new(network))
         } else {
@@ -135,6 +132,10 @@ impl Instance {
         // 对系统的修改随 takeovers 一起撤销
         let mut servers = Vec::new();
         let mut takeovers = Vec::new();
+        // 开了 auto-rules 的 tproxy 最后监听：它一加上防火墙规则就开始接管流量，这时别的入站都已经监听好了
+        // （配置检查保证最多一个）
+        let mut inbounds = inbounds;
+        inbounds.sort_by_key(|i| matches!(i, InboundConfig::Tproxy(t) if t.auto_rules));
         for inbound in inbounds {
             let (server, takeover) =
                 inbound::bind(inbound, tunnel.clone(), network.as_deref()).await?;
@@ -232,14 +233,30 @@ impl Instance {
 impl Drop for Instance {
     /// 直接 drop 时任务随 JoinSet 中止；有自己连接的出站（hysteria2）另外关掉，见 [`Tunnel::close_runtimes`]。
     fn drop(&mut self) {
+        // 先撤销对系统的修改（同 stop），再随字段的 drop 中止任务：规则还在、监听已经没了的话，
+        // 该接管的流量会被丢掉
+        #[cfg(desktop)]
+        self.takeovers.clear();
         self.tunnel.close_runtimes();
     }
 }
 
-/// 监听端口的入站（socks、direct）在配置里写的地址：direct 出站不连它们，见 [`Dialer::own_listener`]。
+/// 这个入站要不要内核自己的 socket 防回环（[`platform::Network`]）：开了 auto-route 的 TUN，tproxy。
+#[cfg(desktop)]
+pub(crate) fn protects_sockets(inbound: &InboundConfig) -> bool {
+    match inbound {
+        InboundConfig::Tun(tun) => tun.auto_route,
+        InboundConfig::Tproxy(_) => cfg!(target_os = "linux"),
+        _ => false,
+    }
+}
+
+/// 监听端口的入站（socks、direct、tproxy）在配置里写的地址：direct 出站不连它们，见 [`Dialer::own_listener`]。
 fn listens(inbounds: &[InboundConfig]) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
     inbounds.iter().filter_map(|inbound| match inbound {
-        InboundConfig::Socks { listen, .. } | InboundConfig::Direct { listen, .. } => Some(*listen),
+        InboundConfig::Socks { listen, .. }
+        | InboundConfig::Direct { listen, .. }
+        | InboundConfig::Tproxy(crate::config::TproxyConfig { listen, .. }) => Some(*listen),
         InboundConfig::Tun(_) => None,
     })
 }

@@ -783,7 +783,23 @@ pub(super) const CANCELLED: &str = "已取消";
 /// 更新（docs/design/rule-set.md 7.5）：不需要实例，联网下载选中的名单，只写成候选；
 /// 最后做一次只读的整份检查，告诉调用方下次启动能不能用。
 pub async fn update(config: &Config, req: UpdateRequest<'_>) -> anyhow::Result<UpdateReport> {
-    update_with(config, &Dialer::default(), req, &Net).await
+    update_with(config, &bootstrap_dialer(config), req, &Net).await
+}
+
+/// 实例还没启动时下载用的 [`Dialer`]。Linux 上配置要接管流量（tproxy、TUN 的自动路由）时打上内核自己 socket
+/// 的标记：上次 tproxy 被强杀留下的防火墙规则还在时，不打标记的连接会被接管进已经不存在的监听，下载失败、
+/// 实例启动不了，也就没机会清掉那些规则（docs/design/tproxy.md 3.4）。上次是 tproxy、这次换成 TUN 也一样。
+fn bootstrap_dialer(config: &Config) -> Dialer {
+    #[cfg(target_os = "linux")]
+    if config
+        .inbounds
+        .iter()
+        .any(crate::instance::protects_sockets)
+    {
+        return Dialer::new(std::sync::Arc::new(crate::platform::Marker));
+    }
+    let _ = config;
+    Dialer::default()
 }
 
 async fn update_with(

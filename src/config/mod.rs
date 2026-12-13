@@ -456,6 +456,36 @@ pub enum InboundConfig {
     },
     /// TUN 网卡：接管路由到这块网卡上的所有 TCP/UDP 流量。
     Tun(TunConfig),
+    /// 透明代理（只有 Linux）：防火墙用 TPROXY 交来的 TCP/UDP，目标是客户端原来要去的地址。
+    Tproxy(TproxyConfig),
+}
+
+/// 透明代理入站，见 docs/design/tproxy.md。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TproxyConfig {
+    pub tag: String,
+    /// TCP 和 UDP 同一个地址。`[::]` 同时收 IPv4 和 IPv6；开了 `auto-rules` 时要是未指定地址。
+    pub listen: SocketAddr,
+    /// 自动加防火墙规则（nftables 的 `inet scepter_tproxy` 表）和策略路由，退出时撤销。不开时由用户自己写。
+    #[serde(default)]
+    pub auto_rules: bool,
+    /// 也接管本机发出的流量（要 `auto-rules`），没写时接管。
+    #[serde(default)]
+    pub local: Option<bool>,
+    /// 接管从这些网卡进来的转发流量（要 `auto-rules`），空的时候不接管转发流量。
+    #[serde(default, deserialize_with = "one_or_more")]
+    pub interfaces: Vec<String>,
+    /// 不接管的目标网段（要 `auto-rules`），在内置的保留网段（局域网、回环、组播……）之外。
+    #[serde(default, deserialize_with = "one_or_more")]
+    pub route_exclude: Vec<IpNet>,
+}
+
+impl TproxyConfig {
+    /// 接不接管本机发出的流量。
+    pub fn local(&self) -> bool {
+        self.auto_rules && self.local.unwrap_or(true)
+    }
 }
 
 /// 哪些流量进网卡由系统路由表决定。默认内核不改路由表（只有网卡自己的网段），
@@ -524,7 +554,8 @@ impl InboundConfig {
         match self {
             InboundConfig::Socks { tag, .. }
             | InboundConfig::Direct { tag, .. }
-            | InboundConfig::Tun(TunConfig { tag, .. }) => tag,
+            | InboundConfig::Tun(TunConfig { tag, .. })
+            | InboundConfig::Tproxy(TproxyConfig { tag, .. }) => tag,
         }
     }
 }

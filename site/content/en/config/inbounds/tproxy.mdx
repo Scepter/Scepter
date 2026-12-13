@@ -1,0 +1,185 @@
+import { Callout } from 'nextra/components'
+
+# tproxy
+
+An inbound with `type: tproxy` is a transparent proxy on Linux. The firewall (nftables) uses the kernel's TPROXY to hand TCP connections and UDP packets to the listening port without rewriting their headers, so Scepter sees the address the client originally wanted. It is listed under `inbounds`.
+
+Unlike [TUN](/en/config/inbounds/tun), it does not go through a virtual interface, so it costs no more than an ordinary proxy. It can capture only the traffic that arrives on chosen interfaces, which suits Linux gateways, side routers and servers. It captures TCP and UDP only; ICMP and other protocols are forwarded as usual.
+
+<Callout type="info">
+Linux only. It needs root, or `CAP_NET_ADMIN` plus `CAP_NET_BIND_SERVICE`. `auto-rules` also needs nftables (the `nft` command) and Linux 5.2 or later. Without root, the `nft` child process needs the capabilities too: `setcap` on the Scepter binary is not enough. Use systemd's `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE`.
+</Callout>
+
+## Structure
+
+```yaml
+inbounds:
+  - tag: tp                  # string, required
+    type: tproxy             # required
+    listen: '[::]:7893'      # IP:port, required
+    auto-rules: true         # boolean; default false
+    local: true              # boolean; default true, needs auto-rules
+    interfaces: [br-lan]     # interface name, one or a list; default none, needs auto-rules
+    route-exclude: 203.0.113.0/24   # prefix, one or a list; default none, needs auto-rules
+```
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+Name of the inbound; see [Inbounds · tag](/en/config/inbounds#tag).
+
+### listen
+
+**Type**: `IP:port` · **Default**: none · **Required**: yes
+
+TCP and UDP listen on the same address. The port must not be `0`. `[::]` accepts both IPv4 and IPv6; `0.0.0.0` accepts IPv4 only. With `auto-rules` only these two forms are allowed.
+
+### auto-rules
+
+**Type**: boolean · **Default**: `false` · **Required**: no
+
+Adds firewall rules and policy routing on start and removes them on exit:
+
+- the nftables table `inet scepter_tproxy`;
+- packets marked `0x2023` look up routing table `2023`, which holds one route, `local default dev lo`.
+
+Without it Scepter only opens the listener and you write the rules yourself; see [Notes · Manual rules](#manual-rules).
+
+At most one `tproxy` inbound may enable `auto-rules`, and it cannot be combined with a TUN inbound that enables `auto-route`.
+
+### local
+
+**Type**: boolean · **Default**: `true` · **Required**: no
+
+Capture traffic sent by programs on this machine. Must be written together with `auto-rules: true`.
+
+### interfaces
+
+**Type**: interface name, one or a list · **Default**: empty · **Required**: no
+
+Capture traffic that arrives on these interfaces and is forwarded by this machine, that is, traffic from LAN devices when this machine is their gateway. Must be written together with `auto-rules: true`. When empty, no forwarded traffic is captured.
+
+An interface name has at most 15 characters, using only letters, digits and `-_.:@`. `lo` is not allowed. An interface that does not exist yet may be listed.
+
+| `local` | `interfaces` | Captured |
+|---|---|---|
+| unset or `true` | unset | traffic from this machine only |
+| `false` | set | forwarded traffic from these interfaces only |
+| unset or `true` | set | both |
+| `false` | unset | rejected at load time |
+
+### route-exclude
+
+**Type**: prefix, one or a list · **Default**: empty · **Required**: no
+
+Destinations that are not captured. Must be written together with `auto-rules: true`, and must not overlap a [fake-ip](/en/config/dns/fake-ip) pool.
+
+These destinations are never captured, so you need not list them:
+
+- addresses of this machine, broadcast and multicast;
+- private and reserved IPv4 prefixes: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `224.0.0.0/3`;
+- private and reserved IPv6 prefixes: `::/127`, `::ffff:0:0/96`, `fc00::/7`, `fe80::/10`, `ff00::/8`.
+
+fake-ip pools take precedence over these prefixes, so a pool such as `fc00::/18` is still captured.
+
+## Notes
+
+### UDP replies
+
+A UDP reply to the client carries the address the client originally sent to as its source, also for DNS hijacking and fake IPs, so clients that check the source still accept it. Scepter sends the reply from a socket bound to that address. The reply is dropped when:
+
+- the address belongs to this machine, or is a loopback or multicast address;
+- binding a low port fails because `CAP_NET_BIND_SERVICE` is missing;
+- another program holds the port exclusively.
+
+### DNS
+
+Queries to port 53 are captured like any other traffic. Hand them to the DNS module with a `hijack-dns` route rule:
+
+```yaml
+route:
+  rules:
+    - match: { inbound: tp, port: 53 }
+      action: { type: hijack-dns }
+```
+
+Queries to a LAN resolver (such as `192.168.1.1`) or a local one (such as `127.0.0.53`) fall into the excluded prefixes and never reach Scepter. To capture them, point devices at a public DNS address, or add a `direct` inbound as a DNS server (see [Inbounds · DNS service for the LAN](/en/config/inbounds#dns-service-for-the-lan)).
+
+### As a gateway
+
+List the LAN-side interface in `interfaces` and set this machine as the LAN devices' gateway. Traffic that is not captured (inside the LAN, or in `route-exclude`) is forwarded by the system. That needs `net.ipv4.ip_forward`, and `net.ipv6.conf.all.forwarding` for IPv6. Scepter does not change these settings; it warns at start if they are off.
+
+### Exit and crashes
+
+On a normal exit all rules are removed. If the process is killed (`kill -9`) while the system keeps running, the rules stay and the traffic they capture is dropped rather than sent out around the proxy. The next start of a tproxy inbound with `auto-rules`, or a TUN inbound with `auto-route`, replaces them. After a reboot the rules are normally gone. If you stop using Scepter, remove them by hand:
+
+```sh
+nft delete table inet scepter_tproxy
+ip rule del fwmark 0x2023 lookup 2023
+ip -6 rule del fwmark 0x2023 lookup 2023
+ip route del local default dev lo table 2023
+ip -6 route del local default dev lo table 2023
+```
+
+### Existing firewalls
+
+Captured packets pass through this machine's INPUT chain, and their destination is still the original remote address. A firewall that drops INPUT by default and only opens certain ports must also accept packets marked `0x2023`, or captured connections are refused. Other programs that use fwmarks (multi-WAN, VPNs) may conflict.
+
+### Manual rules
+
+Without `auto-rules`, write the rules yourself:
+
+- Every connection Scepter makes, and the tproxy inbound's listener and reply sockets, carry mark `0x2022`. Both OUTPUT and PREROUTING must let that mark through first, or Scepter's own connections are captured back into Scepter.
+- Keep `ct direction reply return`: replies from other inbounds (`socks`, `direct`) to their clients carry no mark and rely on it.
+- Point the `tproxy` statement at a loopback address (`127.0.0.1`, `[::1]`), and set `listen` to `0.0.0.0` or `[::]`.
+
+The design document `docs/design/tproxy.md` contains the full rule set that `auto-rules` generates, for reference.
+
+## Examples
+
+### Proxy this machine only
+
+```yaml
+inbounds:
+  - tag: tp
+    type: tproxy
+    listen: '[::]:7893'
+    auto-rules: true
+```
+
+### Linux gateway
+
+```yaml
+inbounds:
+  - tag: tp
+    type: tproxy
+    listen: '[::]:7893'
+    auto-rules: true
+    local: false
+    interfaces: [br-lan]
+
+route:
+  rules:
+    - match: { inbound: tp, port: 53 }
+      action: { type: hijack-dns }
+  final: proxy
+```
+
+This captures traffic from LAN devices arriving on `br-lan`, but not the machine's own traffic. Queries that LAN devices send to public DNS servers are answered by the DNS module.
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| On macOS or Windows | `tproxy 入站只支持 Linux` | tproxy is Linux only |
+| `listen: '[::]:0'` | `listen 要写端口……` | The firewall needs a fixed port |
+| `interfaces` without `auto-rules: true` | `local、interfaces、route-exclude 只在开了 auto-rules 时有用` | These fields only shape the generated rules |
+| `auto-rules: true` with `listen: 127.0.0.1:7893` | `开了 auto-rules 时 listen 要是 0.0.0.0（只接管 IPv4）或 [::]……` | The rules look the listener up on loopback |
+| `auto-rules: true`, `local: false`, no `interfaces` | `local 是 false、又没写 interfaces：什么流量都不接管` | Nothing would be captured |
+| `interfaces: [lo]` | `interfaces 不能写 lo：本机流量用 local 接管` | Use `local` for this machine's traffic |
+| `route-exclude` overlapping a fake-ip pool | `route-exclude …… 和 fake-ip 地址池 …… 重叠：发往假 IP 的流量必须接管` | Fake IPs must always be captured |
+| Two `tproxy` inbounds with `auto-rules` | `最多一个 tproxy 入站开 auto-rules` | There is one rule table |
+| Also a TUN inbound with `auto-route` | `tproxy 的 auto-rules 和 TUN 的 auto-route 不能同时开……` | Both capture this machine's traffic |

@@ -15,6 +15,7 @@ import { Callout } from 'nextra/components'
 | `socks` | 应用按 SOCKS5 协议把连接交给监听端口 | 支持代理设置的程序 |
 | `direct` | 应用直接连接监听端口，不握手 | 局域网 DNS 服务、端口转发 |
 | `tun` | 系统把流量路由进虚拟网卡 | 接管整台设备的流量。见 [TUN](/zh/config/inbounds/tun) |
+| `tproxy` | 防火墙把流量透明地交给监听端口（只有 Linux） | Linux 网关、旁路由、服务器。见 [tproxy](/zh/config/inbounds/tproxy) |
 
 一份配置可以同时有多个入站。路由规则和 DNS 分流表用 `match.inbound` 按入站区分流量。
 
@@ -39,9 +40,9 @@ inbounds:
 
 ### type
 
-**类型**：`socks`、`direct` 或 `tun`　**默认**：无　**必填**：是
+**类型**：`socks`、`direct`、`tun` 或 `tproxy`　**默认**：无　**必填**：是
 
-入站类型。`tun` 的字段见 [TUN](/zh/config/inbounds/tun)。
+入站类型。`tun` 的字段见 [TUN](/zh/config/inbounds/tun)，`tproxy` 的字段见 [tproxy](/zh/config/inbounds/tproxy)。
 
 ### listen
 

@@ -58,6 +58,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let mut instance = scepter::Instance::start(scepter::Prepared::new(config)?).await?;
+    // 入站都监听好、对系统的修改都做完了（脚本等这一行判断启动完成）
+    tracing::info!("已启动");
 
     // 内核出错或收到退出信号，都先停干净再退出：开了 auto-route 时要把路由、DNS 改回来
     let result = tokio::select! {

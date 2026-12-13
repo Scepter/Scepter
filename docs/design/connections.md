@@ -240,7 +240,7 @@ iOS 默认上限（TCP 192、UDP flow 2048）下最多约 56 KiB；日志一页�
 ```json
 {
   "udp_socks_received": 1000, "udp_socks_invalid": 0,
-  "udp_direct_received": 0, "udp_tun_received": 0, "udp_tun_filtered": 0,
+  "udp_direct_received": 0, "udp_tproxy_received": 0, "udp_tproxy_invalid": 0, "udp_tun_received": 0, "udp_tun_filtered": 0,
   "udp_mapping_rejects": 0, "udp_flow_rejects": 0, "udp_channel_rejects": 0,
   "udp_mapping_queue_rejects": 120, "udp_mapping_limit_rejects": 0,
   "udp_pending_rejects": 3, "udp_route_denied": 0, "udp_setup_drops": 0,
@@ -259,7 +259,7 @@ iOS 默认上限（TCP 192、UDP flow 2048）下最多约 56 KiB；日志一页�
 
 | 环节 | 字段和口径 |
 |---|---|
-| 入站 | `udp_socks_received`、`udp_direct_received` 在 socket 读到包时记。前者含来源不符或包头错误的 `udp_socks_invalid`。`udp_tun_received` 在重组、解析出 UDP 后记，含 system-dns 和因目标不可转发而丢的 `udp_tun_filtered` |
+| 入站 | `udp_socks_received`、`udp_direct_received`、`udp_tproxy_received` 在 socket 读到包时记。`udp_socks_received` 含来源不符或包头错误的 `udp_socks_invalid`；`udp_tproxy_invalid` 是 tproxy 入站丢掉的包：没有原目标、被截断、直接发到监听端口，或者回包的源地址不能伪造。`udp_tun_received` 在重组、解析出 UDP 后记，含 system-dns 和因目标不可转发而丢的 `udp_tun_filtered` |
 | 映射 | `udp_mapping_rejects` 是新来源拿不到名额，`udp_mapping_queue_rejects` 是已有映射的队列满。`udp_mapping_limit_rejects` 是单个映射的路由并发、flow 数、独占通道数或 DNS 并发达到上限时丢掉的包。`udp_flow_rejects` 是全局 flow 名额满 |
 | 路由和建通道 | `udp_pending_rejects` 是 flow 等路由、嗅探或建通道时暂存已满。`udp_route_denied` 按策略拒绝的包数记，含命中已记住的判决，`route_rejects` 仍按判决记。`udp_setup_drops` 是路由或建通道出错丢掉的暂存包，含全局通道满时丢的包。`udp_channel_rejects` 仍按建通道请求记 |
 | 预算 | `udp_buffer_rejects` 在 `ByteBudget` 申请失败时记一次，两个方向共用。包含 DNS、ping、嗅探、分片和 detour 的申请。一次失败未必对应一个业务包。`udp_buffer` 是当前占用的字节数 |

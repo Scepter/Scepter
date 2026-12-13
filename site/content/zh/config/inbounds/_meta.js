@@ -1,3 +1,4 @@
 export default {
-  tun: 'TUN'
+  tun: 'TUN',
+  tproxy: 'tproxy'
 }

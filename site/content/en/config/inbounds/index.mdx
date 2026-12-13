@@ -15,6 +15,7 @@ An inbound accepts connections and UDP packets entering Scepter, determines the 
 | `socks` | Applications hand connections to the listening port over SOCKS5 | Programs with proxy settings |
 | `direct` | Applications connect to the listening port directly, with no handshake | DNS service for the LAN, port forwarding |
 | `tun` | The system routes traffic into a virtual network interface | Capturing all traffic on the device. See [TUN](/en/config/inbounds/tun) |
+| `tproxy` | The firewall hands traffic transparently to the listening port (Linux only) | Linux gateways, side routers and servers. See [tproxy](/en/config/inbounds/tproxy) |
 
 A config can contain several inbounds. Route rules and DNS rules tell them apart with `match.inbound`.
 
@@ -39,9 +40,9 @@ Name of the inbound. Route rules and DNS rules refer to it with `match.inbound`.
 
 ### type
 
-**Type**: `socks`, `direct` or `tun` · **Default**: none · **Required**: yes
+**Type**: `socks`, `direct`, `tun` or `tproxy` · **Default**: none · **Required**: yes
 
-Inbound type. The fields of `tun` are described in [TUN](/en/config/inbounds/tun).
+Inbound type. The fields of `tun` are described in [TUN](/en/config/inbounds/tun), those of `tproxy` in [tproxy](/en/config/inbounds/tproxy).
 
 ### listen
 
