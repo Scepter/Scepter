@@ -187,7 +187,7 @@ route:
   final: proxy
 ```
 
-每个 `direct` 入站都需要一条劫持规则或替换目标的规则，否则目标就是入站自身，直连时内核拒绝连接，见[入站](/zh/config/inbounds)。
+每个 `direct` 入站都需要一条劫持规则或替换目标的规则，否则目标就是入站自身，交给直连时会被直连出站拒绝，见[direct 入站](/zh/config/inbounds/direct)。
 
 ### 拦截广告与上报
 

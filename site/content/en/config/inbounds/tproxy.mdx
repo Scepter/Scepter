@@ -106,7 +106,7 @@ route:
       action: { type: hijack-dns }
 ```
 
-Queries to a LAN resolver (such as `192.168.1.1`) or a local one (such as `127.0.0.53`) fall into the excluded prefixes and never reach Scepter. To capture them, point devices at a public DNS address, or add a `direct` inbound as a DNS server (see [Inbounds · DNS service for the LAN](/en/config/inbounds#dns-service-for-the-lan)).
+Queries to a LAN resolver (such as `192.168.1.1`) or a local one (such as `127.0.0.53`) fall into the excluded prefixes and never reach Scepter. To capture them, point devices at a public DNS address, or add a `direct` inbound as a DNS server (see [direct inbound · DNS service for the LAN](/en/config/inbounds/direct#dns-service-for-the-lan)).
 
 ### As a gateway
 

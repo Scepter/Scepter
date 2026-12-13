@@ -1,0 +1,79 @@
+import { Callout } from 'nextra/components'
+
+# direct
+
+An inbound with `type: direct` performs no handshake and passes received TCP connections and UDP packets to routing unchanged. Use it as a DNS service for the LAN or for port forwarding. It is listed under `inbounds`.
+
+The destination is the listening address itself, so a route rule has to decide what to do with the traffic: answer it as DNS with a `hijack-dns` action, or rewrite the destination to the real service with `override` (in a `route` action, or as an `override` action).
+
+<Callout type="warning">
+If no rule handles the traffic of a `direct` inbound, its destination is the inbound itself. Dialing it directly would loop back to the same port, so the direct outbound refuses such a destination: the TCP connection is closed and UDP packets are dropped, with the reason shown in the connection list. A config with a `direct` inbound, no route rules at all, a direct `route.final` and `default-mode: rule` fails to load. The direct and global [outbound modes](/en/config/route/mode) cannot reach the destination either, so port forwarding must rewrite the destination with `override`; a `route` action with only `outbound` is not enough.
+</Callout>
+
+## Structure
+
+```yaml
+inbounds:
+  - tag: dns-in              # string, required
+    type: direct             # required
+    listen: 0.0.0.0:53       # IP:port, required
+```
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+Name of the inbound. See [Inbounds · tag](/en/config/inbounds#tag).
+
+### listen
+
+**Type**: `IP:port` · **Default**: none · **Required**: yes
+
+Listening address; TCP and UDP are both served on it. Only an IP address is accepted, not a domain name; write IPv6 as `'[::1]:1080'`. Port `0` lets the system choose a port.
+
+When listening on `0.0.0.0`, the destination of a TCP connection is the local IP the client actually connected to, while the destination of a UDP packet is `0.0.0.0:port` and replies leave from an address chosen by the system. Listen on a specific IP if you need to route by destination IP, or if the host has several addresses and clients check the source of replies.
+
+## Examples
+
+### DNS service for the LAN
+
+```yaml
+inbounds:
+  - tag: dns-in
+    type: direct
+    listen: 0.0.0.0:53
+
+route:
+  rules:
+    - match: { inbound: dns-in }
+      action: { type: hijack-dns }
+  final: proxy
+```
+
+DNS queries sent to this port go to the DNS module and are answered according to the [DNS rules](/en/config/dns/rules). The DNS rules can select a separate upstream for them with `inbound: dns-in`.
+
+### Port forwarding
+
+```yaml
+inbounds:
+  - tag: forward-in
+    type: direct
+    listen: 127.0.0.1:10080
+
+route:
+  rules:
+    - match: { inbound: forward-in }
+      action: { type: route, outbound: direct, override: 192.0.2.10:80 }
+  final: proxy
+```
+
+Traffic to local port 10080 is rewritten to `192.0.2.10:80` and handed to the `direct` outbound. See [rule actions](/en/config/route/actions) for `override`.
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `listen: localhost:53` | `invalid socket address syntax` | `listen` must be an IP address |
+| A `direct` inbound `dns-in`, no route rules, a direct `final` | `入站 dns-in 是 direct，目标就是它自己的监听地址：……` | Its traffic could only dial the inbound itself |

@@ -2,8 +2,6 @@
 asIndexPage: true
 ---
 
-import { Callout } from 'nextra/components'
-
 # Inbounds
 
 An inbound accepts connections and UDP packets entering Scepter, determines the destination of each, and hands it to the [route rules](/en/config/route). Inbounds are listed under `inbounds`. An inbound does not split traffic and does not decide which outbound the traffic leaves through.
@@ -12,25 +10,16 @@ An inbound accepts connections and UDP packets entering Scepter, determines the 
 
 | `type` | How traffic arrives | Use |
 |---|---|---|
-| `socks` | Applications hand connections to the listening port over SOCKS5 | Programs with proxy settings |
-| `direct` | Applications connect to the listening port directly, with no handshake | DNS service for the LAN, port forwarding |
-| `tun` | The system routes traffic into a virtual network interface | Capturing all traffic on the device. See [TUN](/en/config/inbounds/tun) |
-| `tproxy` | The firewall hands traffic transparently to the listening port (Linux only) | Linux gateways, side routers and servers. See [tproxy](/en/config/inbounds/tproxy) |
+| [`socks`](/en/config/inbounds/socks) | Applications hand connections to the listening port over SOCKS5 | Programs with proxy settings |
+| [`direct`](/en/config/inbounds/direct) | Applications connect to the listening port directly, with no handshake | DNS service for the LAN, port forwarding |
+| [`tun`](/en/config/inbounds/tun) | The system routes traffic into a virtual network interface | Capturing all traffic on the device |
+| [`tproxy`](/en/config/inbounds/tproxy) | The firewall hands traffic transparently to the listening port (Linux only) | Linux gateways, side routers and servers |
 
 A config can contain several inbounds. Route rules and DNS rules tell them apart with `match.inbound`.
 
-## Structure
+## Common fields
 
-`socks` and `direct` inbounds have the same fields:
-
-```yaml
-inbounds:
-  - tag: socks-in            # string, required
-    type: socks              # socks or direct, required
-    listen: 127.0.0.1:1080   # IP:port, required
-```
-
-## Fields
+Every inbound has the two fields below. The other fields are described on the page of each type.
 
 ### tag
 
@@ -42,88 +31,11 @@ Name of the inbound. Route rules and DNS rules refer to it with `match.inbound`.
 
 **Type**: `socks`, `direct`, `tun` or `tproxy` · **Default**: none · **Required**: yes
 
-Inbound type. The fields of `tun` are described in [TUN](/en/config/inbounds/tun), those of `tproxy` in [tproxy](/en/config/inbounds/tproxy).
-
-### listen
-
-**Type**: `IP:port` · **Default**: none · **Required**: yes
-
-Listening address. Only an IP address is accepted, not a domain name; write IPv6 as `'[::1]:1080'`. Port `0` lets the system choose a port. A `direct` inbound listens for both TCP and UDP on the same address.
-
-When a `direct` inbound listens on `0.0.0.0`, the destination of a TCP connection is the local IP the client actually connected to, while the destination of a UDP packet is `0.0.0.0:port` and replies leave from an address chosen by the system. Listen on a specific IP if you need to route by destination IP, or if the host has several addresses and clients check the source of replies.
-
-## socks inbound
-
-An inbound with `type: socks` is a SOCKS5 server:
-
-- `CONNECT` (TCP) and `UDP ASSOCIATE` (UDP) are supported; `BIND` is not.
-- Only the "no authentication" method is supported. There are no username or password settings.
-- When the client sends a domain name as the destination, route rules match the domain directly and nothing is resolved locally.
-- A UDP association ends when its TCP control connection closes, or when the client sends no UDP packet for `limits.udp-timeout` (default `5m`).
-
-<Callout type="warning">
-The `socks` inbound has no authentication. With `listen` set to `0.0.0.0` or a LAN address, any host on the same network can use it. For local use only, listen on `127.0.0.1`.
-</Callout>
-
-## direct inbound
-
-An inbound with `type: direct` performs no handshake and passes received TCP connections and UDP packets to routing unchanged. The destination is the listening address itself, so a route rule has to decide what to do with the traffic: answer it as DNS with a `hijack-dns` action, or rewrite the destination to the real service with `override` (in a `route` action, or as an `override` action).
-
-<Callout type="warning">
-If no rule handles the traffic of a `direct` inbound, its destination is the inbound itself. Dialing it directly would loop back to the same port, so the direct outbound refuses such a destination: the TCP connection is closed and UDP packets are dropped, with the reason shown in the connection list. A config with a `direct` inbound, no route rules at all, a direct `route.final` and `default-mode: rule` fails to load. The direct and global [outbound modes](/en/config/route/mode) cannot reach the destination either, so port forwarding must rewrite the destination with `override`; a `route` action with only `outbound` is not enough.
-</Callout>
-
-## Examples
-
-### Local SOCKS5 proxy
-
-```yaml
-inbounds:
-  - tag: socks-in
-    type: socks
-    listen: 127.0.0.1:1080
-```
-
-### DNS service for the LAN
-
-```yaml
-inbounds:
-  - tag: dns-in
-    type: direct
-    listen: 0.0.0.0:53
-
-route:
-  rules:
-    - match: { inbound: dns-in }
-      action: { type: hijack-dns }
-  final: proxy
-```
-
-DNS queries sent to this port go to the DNS module and are answered according to the [DNS rules](/en/config/dns/rules). The DNS rules can select a separate upstream for them with `inbound: dns-in`.
-
-### Port forwarding
-
-```yaml
-inbounds:
-  - tag: forward-in
-    type: direct
-    listen: 127.0.0.1:10080
-
-route:
-  rules:
-    - match: { inbound: forward-in }
-      action: { type: route, outbound: direct, override: 192.0.2.10:80 }
-  final: proxy
-```
-
-Traffic to local port 10080 is rewritten to `192.0.2.10:80` and handed to the `direct` outbound. See [rule actions](/en/config/route/actions) for `override`.
+Inbound type.
 
 ## Load errors
 
 | Config | Error | Meaning |
 |---|---|---|
 | Two inbounds with `tag: socks-in` | ``入站 tag `socks-in` 重复`` | Duplicate inbound tag |
-| `listen: localhost:1080` | `invalid socket address syntax` | `listen` must be an IP address |
-| `users: []` on a `socks` inbound | ``unknown field `users`, expected `tag` or `listen` `` | The inbound has no authentication fields |
 | `match: { inbound: x }` (`x` does not exist) | ``规则引用了不存在的入站 `x` `` | A rule refers to an unknown inbound |
-| A `direct` inbound `dns-in`, no route rules, a direct `final` | `入站 dns-in 是 direct，目标就是它自己的监听地址：……` | Its traffic could only dial the inbound itself |

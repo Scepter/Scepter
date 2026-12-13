@@ -103,7 +103,7 @@ route:
       action: { type: hijack-dns }
 ```
 
-发往局域网 DNS（比如 `192.168.1.1`）和本机 DNS（比如 `127.0.0.53`）的查询在不接管的网段里，不经过 Scepter。要接管这些查询，可以把设备的 DNS 改成一个公网地址，或者另开一个 `direct` 入站当 DNS 服务器（见[入站 · 局域网 DNS 服务](/zh/config/inbounds#局域网-dns-服务)）。
+发往局域网 DNS（比如 `192.168.1.1`）和本机 DNS（比如 `127.0.0.53`）的查询在不接管的网段里，不经过 Scepter。要接管这些查询，可以把设备的 DNS 改成一个公网地址，或者另开一个 `direct` 入站当 DNS 服务器（见[direct 入站 · 局域网 DNS 服务](/zh/config/inbounds/direct#局域网-dns-服务)）。
 
 ### 当网关
 

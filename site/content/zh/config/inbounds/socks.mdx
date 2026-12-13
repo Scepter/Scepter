@@ -1,0 +1,55 @@
+import { Callout } from 'nextra/components'
+
+# SOCKS
+
+`type: socks` 的入站是 SOCKS5 服务端，供支持代理设置的程序使用。写在 `inbounds` 里。
+
+- 支持 `CONNECT`（TCP）和 `UDP ASSOCIATE`（UDP），不支持 `BIND`。
+- 只支持“无认证”方式，没有用户名密码设置。
+- 客户端给出的目标是域名时，路由规则直接按域名匹配，本地不解析。
+- UDP 关联在其 TCP 控制连接断开时结束；客户端连续 `limits.udp-timeout`（默认 `5m`）没有发出 UDP 包时也结束。
+
+<Callout type="warning">
+`socks` 入站没有认证。`listen` 为 `0.0.0.0` 或局域网地址时，同一网络中的任何主机都能使用它。仅供本机使用时写 `127.0.0.1`。
+</Callout>
+
+## 结构
+
+```yaml
+inbounds:
+  - tag: socks-in            # 字符串，必填
+    type: socks              # 必填
+    listen: 127.0.0.1:1080   # IP:端口，必填
+```
+
+## 字段
+
+### tag
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+入站的名字，见[入站 · tag](/zh/config/inbounds#tag)。
+
+### listen
+
+**类型**：`IP:端口`　**默认**：无　**必填**：是
+
+监听地址。只能写 IP，不能写域名；IPv6 写成 `'[::1]:1080'`。端口为 `0` 时由系统分配。
+
+## 示例
+
+### 本机 SOCKS5 代理
+
+```yaml
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+```
+
+## 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| `listen: localhost:1080` | `invalid socket address syntax` |
+| `socks` 入站写 `users: []` | ``unknown field `users`, expected `tag` or `listen` `` |

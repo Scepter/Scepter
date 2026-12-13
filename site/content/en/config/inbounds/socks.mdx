@@ -1,0 +1,55 @@
+import { Callout } from 'nextra/components'
+
+# SOCKS
+
+An inbound with `type: socks` is a SOCKS5 server for programs with proxy settings. It is listed under `inbounds`.
+
+- `CONNECT` (TCP) and `UDP ASSOCIATE` (UDP) are supported; `BIND` is not.
+- Only the "no authentication" method is supported. There are no username or password settings.
+- When the client sends a domain name as the destination, route rules match the domain directly and nothing is resolved locally.
+- A UDP association ends when its TCP control connection closes, or when the client sends no UDP packet for `limits.udp-timeout` (default `5m`).
+
+<Callout type="warning">
+The `socks` inbound has no authentication. With `listen` set to `0.0.0.0` or a LAN address, any host on the same network can use it. For local use only, listen on `127.0.0.1`.
+</Callout>
+
+## Structure
+
+```yaml
+inbounds:
+  - tag: socks-in            # string, required
+    type: socks              # required
+    listen: 127.0.0.1:1080   # IP:port, required
+```
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+Name of the inbound. See [Inbounds · tag](/en/config/inbounds#tag).
+
+### listen
+
+**Type**: `IP:port` · **Default**: none · **Required**: yes
+
+Listening address. Only an IP address is accepted, not a domain name; write IPv6 as `'[::1]:1080'`. Port `0` lets the system choose a port.
+
+## Examples
+
+### Local SOCKS5 proxy
+
+```yaml
+inbounds:
+  - tag: socks-in
+    type: socks
+    listen: 127.0.0.1:1080
+```
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `listen: localhost:1080` | `invalid socket address syntax` | `listen` must be an IP address |
+| `users: []` on a `socks` inbound | ``unknown field `users`, expected `tag` or `listen` `` | The inbound has no authentication fields |
