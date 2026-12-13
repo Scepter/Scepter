@@ -93,6 +93,13 @@ impl ByteBudget {
         Held::with_headroom(self, data, HEADROOM)
     }
 
+    /// 复制入站的 UDP 或 Echo 请求，原包头能放进预留的空位时留给 ICMP 不可达引用。
+    pub fn hold_quoted(self: &Arc<Self>, header: &[u8], data: &[u8]) -> Option<Held> {
+        let mut held = self.hold(data)?;
+        held.set_quote(header);
+        Some(held)
+    }
+
     /// 在这里统一记预算拒绝。CAS 重试不算，调用方也不用再记。
     pub fn try_take(self: &Arc<Self>, bytes: usize) -> Option<Permit> {
         let mut left = self.available.load(Ordering::Relaxed);
@@ -217,9 +224,9 @@ impl Held {
         &self.buf[self.start..]
     }
 
-    /// 把收到这个包时的原始包头（TUN 的 IP 头到 UDP 头末尾）存进数据前面的空位，拒绝时回 ICMP 引用它
+    /// 把收到这个包时的原始包头（TUN 的 IP 头到 UDP 或 ICMP 头末尾）存进数据前面的空位，拒绝时回 ICMP 引用它
     /// （docs/design/reject.md 第 5 节）。空位放不下就不存，返回 false。不算预算：空位本来就在。
-    pub fn set_quote(&mut self, header: &[u8]) -> bool {
+    fn set_quote(&mut self, header: &[u8]) -> bool {
         let Ok(len) = u8::try_from(header.len()) else {
             return false;
         };

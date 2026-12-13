@@ -30,6 +30,7 @@ pub enum Outer {
     Channel {
         send: OuterSend,
         recv: OuterRecv,
+        /// 只收来自这个服务器的回包。
         peer: SocketAddr,
     },
 }
@@ -60,9 +61,9 @@ pub struct Sockets {
     /// 本机 socket 设上了"不分片"：quinn-proto 只在这时探测路径 MTU，否则一直用 1200 字节的包。
     dont_fragment: bool,
     obfs: Option<Salamander>,
-    current: Lower,
+    current: Outer,
     /// 上一次跳端口前的外层：还在途的回包从它收。
-    previous: Option<Lower>,
+    previous: Option<Outer>,
     /// 下一个包先从旧的外层收（两个都有包时轮流）。
     previous_first: bool,
     /// 收包缓冲：上一次没用上的留着下次用。
@@ -71,25 +72,6 @@ pub struct Sockets {
     sealed: Vec<u8>,
     #[cfg(target_os = "macos")]
     batch_send: bool,
-}
-
-enum Lower {
-    Udp(UdpSocket),
-    Channel {
-        send: OuterSend,
-        recv: OuterRecv,
-        /// 这个通道发往的服务器地址：收到的包来源要是它。
-        peer: SocketAddr,
-    },
-}
-
-impl From<Outer> for Lower {
-    fn from(outer: Outer) -> Self {
-        match outer {
-            Outer::Udp(socket) => Lower::Udp(socket),
-            Outer::Channel { send, recv, peer } => Lower::Channel { send, recv, peer },
-        }
-    }
 }
 
 /// 一个外层这次收包的结果。
@@ -119,7 +101,7 @@ impl Sockets {
             peer,
             dont_fragment,
             obfs,
-            current: outer.into(),
+            current: outer,
             previous: None,
             previous_first: false,
             spare: None,
@@ -146,7 +128,7 @@ impl Sockets {
         {
             set_dont_fragment(socket, self.peer.is_ipv6());
         }
-        let old = std::mem::replace(&mut self.current, outer.into());
+        let old = std::mem::replace(&mut self.current, outer);
         self.previous = Some(old);
         self.previous_first = true;
     }
@@ -155,15 +137,15 @@ impl Sockets {
     #[cfg(test)]
     pub fn target(&self) -> io::Result<SocketAddr> {
         match &self.current {
-            Lower::Udp(socket) => socket.peer_addr(),
-            Lower::Channel { peer, .. } => Ok(*peer),
+            Outer::Udp(socket) => socket.peer_addr(),
+            Outer::Channel { peer, .. } => Ok(*peer),
         }
     }
 
     /// 只合并已有的包，不等下一段。混淆按包处理，detour 没有批量发送接口。
     pub fn max_segments(&self) -> usize {
         #[cfg(target_os = "macos")]
-        if self.batch_send && self.obfs.is_none() && matches!(self.current, Lower::Udp(_)) {
+        if self.batch_send && self.obfs.is_none() && matches!(self.current, Outer::Udp(_)) {
             return batch::MAX;
         }
         1
@@ -209,7 +191,7 @@ impl Sockets {
         if !self.batch_send || self.obfs.is_some() {
             return Poll::Ready(None);
         }
-        let Lower::Udp(socket) = &self.current else {
+        let Outer::Udp(socket) = &self.current else {
             return Poll::Ready(None);
         };
         loop {
@@ -234,11 +216,11 @@ impl Sockets {
         }
     }
 
-    /// 收一个数据报（已经解开混淆）和它里面每个包的长度（批量收的时候是几个同样大小的包，现在总是一个）。
+    /// 收一个数据报，返回前解开混淆。
     /// 两个外层都有包时轮流收。都没有包时返回 `Pending`，两个都登记了可读的唤醒；
     /// 连着丢了很多包时也返回 `Pending`，但已经安排了马上再来。
     /// 现在的外层坏了返回错误（连接跟着结束）；旧的坏了只是不再收它。
-    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<(BytesMut, usize)>> {
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<BytesMut>> {
         let mut busy = false;
         for previous in [self.previous_first, !self.previous_first] {
             if previous && self.previous.is_none() {
@@ -248,8 +230,7 @@ impl Sockets {
                 Ok(Received::Packet(packet)) => {
                     // 下一个包先看另一个外层
                     self.previous_first = !previous && self.previous.is_some();
-                    let stride = packet.len().max(1);
-                    return Poll::Ready(Ok((packet, stride)));
+                    return Poll::Ready(Ok(packet));
                 }
                 Ok(Received::Empty) => {}
                 Ok(Received::Busy) => busy = true,
@@ -267,15 +248,15 @@ impl Sockets {
     }
 
     fn recv_from(&mut self, cx: &mut Context<'_>, previous: bool) -> io::Result<Received> {
-        let lower = if previous {
+        let outer = if previous {
             self.previous.as_mut().expect("调用方看过")
         } else {
             &mut self.current
         };
         let obfs = self.obfs.as_ref();
         for _ in 0..MAX_DISCARDS {
-            let packet = match lower {
-                Lower::Udp(socket) => {
+            let packet = match outer {
+                Outer::Udp(socket) => {
                     let buf = self
                         .spare
                         .get_or_insert_with(|| BytesMut::with_capacity(RECV_BUFFER));
@@ -290,7 +271,7 @@ impl Sockets {
                         None => return Ok(Received::Empty),
                     }
                 }
-                Lower::Channel { recv, peer, .. } => match recv_channel(recv, *peer, cx)? {
+                Outer::Channel { recv, peer, .. } => match recv_channel(recv, *peer, cx)? {
                     Some(Some(packet)) => packet,
                     Some(None) => {
                         self.counters.outer_received.inc();
@@ -313,7 +294,7 @@ impl Sockets {
     /// detour 的通道没有"可写"的通知，交给下一跳就算发出去了（下一跳的队列满了、预算不够都当作丢了）。
     pub fn poll_send(&mut self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<()> {
         let sent = match &mut self.current {
-            Lower::Udp(socket) => loop {
+            Outer::Udp(socket) => loop {
                 match socket.poll_send_ready(cx) {
                     Poll::Pending => return Poll::Pending,
                     // 只在运行时要关时才会出错：这个包就丢了
@@ -330,7 +311,7 @@ impl Sockets {
                     Err(e) => break Err(e),
                 }
             },
-            Lower::Channel { send, peer, .. } => {
+            Outer::Channel { send, peer, .. } => {
                 let data = seal(self.obfs.as_ref(), packet, &mut self.sealed);
                 send.send(data, *peer)
             }
@@ -346,8 +327,8 @@ impl Sockets {
     pub fn send_now(&mut self, packet: &[u8]) {
         let data = seal(self.obfs.as_ref(), packet, &mut self.sealed);
         let sent = match &mut self.current {
-            Lower::Udp(socket) => dial::udp_send_now(socket, data, None),
-            Lower::Channel { send, peer, .. } => send.send(data, *peer),
+            Outer::Udp(socket) => dial::udp_send_now(socket, data, None),
+            Outer::Channel { send, peer, .. } => send.send(data, *peer),
         };
         self.counters.outer_send(sent.is_ok());
         if let Err(e) = sent {
@@ -520,9 +501,7 @@ mod tests {
     }
 
     async fn recv(sockets: &mut Sockets) -> io::Result<BytesMut> {
-        poll_fn(|cx| sockets.poll_recv(cx))
-            .await
-            .map(|(packet, _)| packet)
+        poll_fn(|cx| sockets.poll_recv(cx)).await
     }
 
     /// 一次提交放不下所有段，续发从准确的字节位置开始，短尾段不补齐。

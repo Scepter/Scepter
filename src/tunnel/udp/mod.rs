@@ -129,7 +129,7 @@ impl UdpSession {
         if let Some(queue) = self.mappings.get(&source) {
             match queue.try_reserve() {
                 Ok(slot) => {
-                    if let Some(payload) = hold(&self.tunnel, header, payload) {
+                    if let Some(payload) = self.tunnel.udp_buffer.hold_quoted(header, payload) {
                         slot.send((dst, payload));
                     }
                     return;
@@ -148,7 +148,7 @@ impl UdpSession {
             self.tunnel.reject(Reject::UdpMapping);
             return;
         };
-        let Some(payload) = hold(&self.tunnel, header, payload) else {
+        let Some(payload) = self.tunnel.udp_buffer.hold_quoted(header, payload) else {
             return;
         };
         let packet = (dst, payload);
@@ -184,7 +184,7 @@ impl UdpSession {
                 return;
             }
         }
-        let Some(query) = hold(&self.tunnel, &[], query) else {
+        let Some(query) = self.tunnel.udp_buffer.hold(query) else {
             return;
         };
         self.tunnel.connections.count_upload(query.data().len());
@@ -251,17 +251,9 @@ fn dns_done(done: Result<(), tokio::task::JoinError>) {
     }
 }
 
-/// 客户端发来的包先拿预算再复制，预算不够时丢掉（记一次拒绝）。
-/// 发往出站的包前面留出包头的位置（[`crate::dial::HEADROOM`]），代理协议加包头时不用再挪数据。
-fn hold(tunnel: &Tunnel, header: &[u8], payload: &[u8]) -> Option<Held> {
-    let mut held = tunnel.udp_buffer.hold(payload)?;
-    held.set_quote(header);
-    Some(held)
-}
-
-/// ICMP 端口不可达最多引用多少字节载荷：IPv6 的错误包总长 1280 减去 IPv6 头、ICMPv6 头、被引用的 IPv6 和 UDP 头。
+/// ICMP 端口不可达最多引用多少字节载荷：IPv6 的错误包总长 1280 减去 IPv6 头、ICMPv6 头、被引用的 IPv6 和 UDP 或 ICMP Echo 头。
 /// 多的不留着：排队时只占用得上的预算。
-const UNREACHABLE_PAYLOAD: usize = 1280 - 40 - 8 - 40 - 8;
+pub(super) const UNREACHABLE_PAYLOAD: usize = 1280 - 40 - 8 - 40 - 8;
 
 /// 能不能为发往 `from` 的包给 `to` 回 ICMP 错误（RFC 1122 3.2.2）：两边都得是普通的单播地址，
 /// 不是未指定、组播、广播、环回、IPv4 映射的 IPv6 地址。TUN 构包时还会排除网卡网段的定向广播。
@@ -504,7 +496,7 @@ route: {{ final: direct }}
         let client = "172.19.0.1:5000".parse().unwrap();
         let from = Address::Ip("192.0.2.1:443".parse().unwrap());
         let send = || {
-            let data = hold(&tunnel, &[0x45; 28], b"x").unwrap();
+            let data = tunnel.udp_buffer.hold_quoted(&[0x45; 28], b"x").unwrap();
             unreachable(&tunnel, &replies, client, from.clone(), data)
         };
         assert!(send());
@@ -525,7 +517,10 @@ route: {{ final: direct }}
         let replies = Replies::new(tx);
         let client: SocketAddr = "172.19.0.1:5000".parse().unwrap();
         let from = Address::Ip("192.0.2.1:443".parse().unwrap());
-        let mut held = hold(&tunnel, &[0x45; 28], &[7; 64 * 1024]).unwrap();
+        let mut held = tunnel
+            .udp_buffer
+            .hold_quoted(&[0x45; 28], &[7; 64 * 1024])
+            .unwrap();
         assert!(held.quote().is_some());
         assert_eq!(tunnel.stats().udp_buffer, 64 * 1024, "预算用完了");
         assert!(unreachable(&tunnel, &replies, client, from.clone(), held));
@@ -538,9 +533,9 @@ route: {{ final: direct }}
         drop(reply);
 
         // 没有原包包头（不是 TUN 交来的）、地址不该回应的不发
-        held = hold(&tunnel, &[], b"x").unwrap();
+        held = tunnel.udp_buffer.hold_quoted(&[], b"x").unwrap();
         assert!(!unreachable(&tunnel, &replies, client, from.clone(), held));
-        held = hold(&tunnel, &[0x45; 28], b"x").unwrap();
+        held = tunnel.udp_buffer.hold_quoted(&[0x45; 28], b"x").unwrap();
         let loopback = "127.0.0.1:5000".parse().unwrap();
         assert!(!unreachable(
             &tunnel,
@@ -552,10 +547,10 @@ route: {{ final: direct }}
 
         // 总限频：这一秒里已经发了 1 个，再发 63 个就到顶
         for _ in 0..63 {
-            let held = hold(&tunnel, &[0x45; 28], b"x").unwrap();
+            let held = tunnel.udp_buffer.hold_quoted(&[0x45; 28], b"x").unwrap();
             assert!(unreachable(&tunnel, &replies, client, from.clone(), held));
         }
-        let held = hold(&tunnel, &[0x45; 28], b"x").unwrap();
+        let held = tunnel.udp_buffer.hold_quoted(&[0x45; 28], b"x").unwrap();
         assert!(!unreachable(&tunnel, &replies, client, from, held));
     }
 

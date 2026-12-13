@@ -766,23 +766,16 @@ impl Driver {
 
     /// 收包，直接交给 quinn-proto。返回 true 是到了一轮的上限（可能还有）。外层坏了返回错误。
     fn recv(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
-        // 这一批收到的包用同一个时间（批量收的包本来就是一起到的，取早一点不会让 RTT 样本偏大）
+        // 一轮只取一次时间，避免把处理前几个包的时间算进 RTT。
         let now = now();
         let peer = self.sockets.peer();
         let mut received = 0;
         while received < RECV_BATCH {
-            let (mut data, stride) = match self.sockets.poll_recv(cx) {
-                Poll::Ready(Ok(datagram)) => datagram,
-                Poll::Ready(Err(e)) => return Err(e),
-                Poll::Pending => return Ok(false),
+            let Poll::Ready(packet) = self.sockets.poll_recv(cx) else {
+                return Ok(false);
             };
-            // 批量收到的是几个同样大小的包（最后一个可以短）：拆开一个个交
-            while !data.is_empty() {
-                let packet = if data.len() > stride {
-                    data.split_to(stride)
-                } else {
-                    std::mem::take(&mut data)
-                };
+            let packet = packet?;
+            if !packet.is_empty() {
                 received += 1;
                 self.handle(now, peer, packet);
             }

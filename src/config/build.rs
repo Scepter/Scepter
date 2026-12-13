@@ -64,12 +64,6 @@ pub(crate) fn build_with(
             bail!("端点 `{}` 和入站重名", c.tag());
         }
     }
-    let check_inbound = |tag: &str| {
-        if !inbounds.contains(tag) {
-            bail!("规则引用了不存在的入站 `{tag}`");
-        }
-        Ok(())
-    };
 
     // 规则集先加载：DNS 分流表和路由规则都引用它们（docs/design/rule-set.md）
     let rule_sets = RuleSets::load(
@@ -99,31 +93,116 @@ pub(crate) fn build_with(
         &budget,
         &checker,
     )?;
-    let endpoints: Vec<Arc<crate::outbound::WireGuard>> = outbounds
-        .values()
-        .filter_map(|o| match o {
-            Outbound::Node(node) => node.wireguard().cloned(),
-            Outbound::Group(_) => None,
+    let (detours, carried) = bind_detours(config, &dns, &outbounds, &inbounds)?;
+
+    let mut rules = tun_rules(config, &dns, hosted)?;
+    for (i, c) in config.route.rules.iter().enumerate() {
+        let rule = build_rule(c, i + 1, &outbounds, &inbounds, &rule_sets)
+            .with_context(|| format!("第 {} 条路由规则", i + 1))?;
+        if let ActionConfig::Route { outbound, .. } = &c.action
+            && rule.only_udp()
+        {
+            carried.check_udp_target(&format!("第 {} 条路由规则", i + 1), outbound)?;
+        }
+        rules.push(rule);
+    }
+    let final_outbound =
+        lookup_outbound(&outbounds, &config.route.final_outbound).context("route.final")?;
+    // direct 入站的目标就是它自己的监听地址：一条路由规则都没有、final 又是直连节点时，规则模式下
+    // 它的流量全都会直连回它自己（运行时 direct 出站会拒绝，见 Dialer::own_listener），这样的配置直接报错
+    if config.route.rules.is_empty()
+        && config.route.default_mode == crate::mode::Mode::Rule
+        && matches!(&final_outbound, Outbound::Node(node) if node.is_direct())
+        && let Some(tag) = config.inbounds.iter().find_map(|i| match i {
+            InboundConfig::Direct { tag, .. } => Some(tag),
+            _ => None,
         })
-        .collect();
-    let runtimes: Vec<Arc<dyn crate::outbound::Runtime>> = outbounds
-        .values()
-        .filter_map(|o| match o {
-            Outbound::Node(node) => node.runtime(),
-            Outbound::Group(_) => None,
-        })
-        .collect();
-    let outbound = |tag: &str| {
-        outbounds
-            .get(tag)
-            .cloned()
-            .with_context(|| format!("出站 `{tag}` 不存在"))
+    {
+        bail!(
+            "入站 {tag} 是 direct，目标就是它自己的监听地址：没有路由规则、route.final 又是直连时，\
+             它的流量都会连回它自己。要用规则劫持（hijack-dns）或者 override 改写目标"
+        );
+    }
+    let targets = plan::mode_targets(&index)?;
+    let direct = match targets.direct {
+        Some(tag) => lookup_outbound(&outbounds, tag)?,
+        None => {
+            let implicit = NodeConfig::Direct(DirectConfig {
+                tag: plan::IMPLICIT_DIRECT.to_string(),
+                resolve: Default::default(),
+            });
+            Outbound::Node(Arc::new(Node::new(
+                &implicit,
+                &dns,
+                dialer,
+                &config.limits,
+                &budget,
+            )?))
+        }
     };
+    let remotes = build_remotes(config, &outbounds, &direct)?;
+    let modes = Modes {
+        initial: config.route.default_mode,
+        global: lookup_outbound(&outbounds, targets.global)?,
+        direct,
+    };
+    let router = Router::new(rules, final_outbound, modes);
+
+    let mut tunnel = Tunnel::new(
+        router,
+        dns,
+        detours,
+        groups,
+        checker,
+        &config.limits,
+        buffer,
+    );
+    if let Some(remotes) = remotes {
+        tunnel.set_remotes(remotes);
+    }
+    // 所有端点和有运行状态的出站都随换网 reset、随停止回收。
+    for outbound in outbounds.values() {
+        let Outbound::Node(node) = outbound else {
+            continue;
+        };
+        if let Some(endpoint) = node.wireguard() {
+            tunnel.register_endpoint(endpoint.clone());
+        }
+        if let Some(runtime) = node.runtime() {
+            tunnel.register_outbound_runtime(runtime);
+        }
+    }
+    Ok(tunnel)
+}
+
+type Outbounds = HashMap<String, Outbound>;
+
+fn lookup_outbound(outbounds: &Outbounds, tag: &str) -> anyhow::Result<Outbound> {
+    outbounds
+        .get(tag)
+        .cloned()
+        .with_context(|| format!("出站 `{tag}` 不存在"))
+}
+
+fn check_inbound(inbounds: &HashSet<&str>, tag: &str) -> anyhow::Result<()> {
+    if !inbounds.contains(tag) {
+        bail!("规则引用了不存在的入站 `{tag}`");
+    }
+    Ok(())
+}
+
+/// 先检查 DNS 规则引用，再检查拨号依赖和承载能力，最后把 detour 绑定到对应的出站。
+fn bind_detours(
+    config: &Config,
+    dns: &Arc<Dns>,
+    outbounds: &Outbounds,
+    inbounds: &HashSet<&str>,
+) -> anyhow::Result<(Vec<Outbound>, graph::Carried)> {
     // DNS 分流表里的出站、入站只是用来比较的名字，但写错了同样要报出来。
     // 出站条件比较的是实际拨号的节点，写分组永远不会命中（docs/design/groups.md 第 5 节）。
     // 要在检查环之前：没写 server-resolver 的节点按分流表选服务器，规则写错时先报规则，不报由它引出的环
     for tag in dns.outbound_tags() {
-        match outbound(tag).context("DNS 规则引用了不存在的出站")? {
+        match lookup_outbound(outbounds, tag).context("DNS 规则引用了不存在的出站")? {
             Outbound::Node(_) => {}
             Outbound::Group(_) => {
                 bail!("DNS 规则的 outbound 要写实际拨号的节点，`{tag}` 是分组")
@@ -131,7 +210,7 @@ pub(crate) fn build_with(
         }
     }
     for tag in dns.inbound_tags() {
-        check_inbound(tag)?;
+        check_inbound(inbounds, tag)?;
     }
     // 节点的 detour 引用的目标要存在（可以写在后面，可以是分组）
     let order: Vec<&str> = config.targets().map(|c| c.tag()).collect();
@@ -139,26 +218,30 @@ pub(crate) fn build_with(
         if let Some(Outbound::Node(node)) = outbounds.get(tag)
             && let Some(detour) = node.detour()
         {
-            outbound(detour).with_context(|| format!("{tag} 的 detour"))?;
+            lookup_outbound(outbounds, detour).with_context(|| format!("{tag} 的 detour"))?;
         }
     }
     // DNS 服务器和节点的 detour 指向出站：出站建好以后再绑上，并检查 DNS 和出站之间的拨号依赖有没有环
-    graph::check_cycles(&dns, &outbounds, &order)?;
-    let mut detours = dns.bind(&outbounds)?;
-    let carried = graph::check_carriage(&dns, &outbounds, &order)?;
+    graph::check_cycles(dns, outbounds, &order)?;
+    let mut detours = dns.bind(outbounds)?;
+    let carried = graph::check_carriage(dns, outbounds, &order)?;
     // 节点只弱引用 detour，被引用的出站由实例强持有（只被 detour 引用的节点也要活着）
     for o in outbounds.values() {
         if let Outbound::Node(node) = o
             && let Some(tag) = node.detour()
         {
-            let target = outbound(tag)?;
+            let target = lookup_outbound(outbounds, tag)?;
             node.bind_detour(&target);
             if !detours.iter().any(|d| d.tag() == target.tag()) {
                 detours.push(target);
             }
         }
     }
+    Ok((detours, carried))
+}
 
+/// 检查所有 TUN 入站，系统 DNS 的劫持规则排在用户规则前面。
+fn tun_rules(config: &Config, dns: &Dns, hosted: bool) -> anyhow::Result<Vec<Rule>> {
     let mut rules = Vec::new();
     let tuns: Vec<_> = config
         .inbounds
@@ -185,100 +268,39 @@ pub(crate) fn build_with(
         bail!("最多一个 TUN 入站开 system-dns");
     }
     check_fake_ip(&dns.fake_nets(), &tuns, hosted)?;
-    for (i, c) in config.route.rules.iter().enumerate() {
-        let rule = build_rule(c, i + 1, &outbound, &check_inbound, &rule_sets)
-            .with_context(|| format!("第 {} 条路由规则", i + 1))?;
-        if let ActionConfig::Route { outbound, .. } = &c.action
-            && rule.only_udp()
-        {
-            carried.check_udp_target(&format!("第 {} 条路由规则", i + 1), outbound)?;
-        }
-        rules.push(rule);
-    }
-    let final_outbound = outbound(&config.route.final_outbound).context("route.final")?;
-    // direct 入站的目标就是它自己的监听地址：一条路由规则都没有、final 又是直连节点时，规则模式下
-    // 它的流量全都会直连回它自己（运行时 direct 出站会拒绝，见 Dialer::own_listener），这样的配置直接报错
-    if config.route.rules.is_empty()
-        && config.route.default_mode == crate::mode::Mode::Rule
-        && matches!(&final_outbound, Outbound::Node(node) if node.is_direct())
-        && let Some(tag) = config.inbounds.iter().find_map(|i| match i {
-            InboundConfig::Direct { tag, .. } => Some(tag),
-            _ => None,
-        })
-    {
-        bail!(
-            "入站 {tag} 是 direct，目标就是它自己的监听地址：没有路由规则、route.final 又是直连时，\
-             它的流量都会连回它自己。要用规则劫持（hijack-dns）或者 override 改写目标"
-        );
-    }
-    let targets = plan::mode_targets(&index)?;
-    let direct = match targets.direct {
-        Some(tag) => outbound(tag)?,
-        None => {
-            let implicit = NodeConfig::Direct(DirectConfig {
-                tag: plan::IMPLICIT_DIRECT.to_string(),
-                resolve: Default::default(),
-            });
-            Outbound::Node(Arc::new(Node::new(
-                &implicit,
-                &dns,
-                dialer,
-                &config.limits,
-                &budget,
-            )?))
-        }
-    };
+    Ok(rules)
+}
+
+fn build_remotes(
+    config: &Config,
+    outbounds: &Outbounds,
+    direct: &Outbound,
+) -> anyhow::Result<Option<Remotes>> {
     // 远程名单的下载出站：detour，没写就是直连模式的目标（包括隐式的直连）
-    let mut remote_sets = Vec::new();
+    let mut sets = Vec::new();
     for c in &config.rule_sets {
         let Some(url) = c.url.as_deref() else {
             continue;
         };
         let via = match &c.detour {
-            Some(tag) => outbound(tag).with_context(|| format!("规则集 {} 的 detour", c.tag))?,
+            Some(tag) => lookup_outbound(outbounds, tag)
+                .with_context(|| format!("规则集 {} 的 detour", c.tag))?,
             None => direct.clone(),
         };
-        remote_sets.push(RemoteSet::new(c, url, via).with_context(|| format!("规则集 {}", c.tag))?);
+        sets.push(RemoteSet::new(c, url, via).with_context(|| format!("规则集 {}", c.tag))?);
     }
-    let modes = Modes {
-        initial: config.route.default_mode,
-        global: outbound(targets.global)?,
-        direct,
-    };
-    let router = Router::new(rules, final_outbound, modes);
-
-    let mut tunnel = Tunnel::new(
-        router,
-        dns,
-        detours,
-        groups,
-        checker,
-        &config.limits,
-        buffer,
-    );
-    if let (false, Some(dir), Some(lock)) = (
-        remote_sets.is_empty(),
-        &config.cache_dir,
-        crate::resource::lock_path(config),
-    ) {
-        tunnel.set_remotes(Remotes {
-            sets: remote_sets,
+    if !sets.is_empty()
+        && let Some(dir) = &config.cache_dir
+        && let Some(lock) = crate::resource::lock_path(config)
+    {
+        return Ok(Some(Remotes {
+            sets,
             cache_dir: dir.clone(),
             lock,
-        });
+        }));
     }
-    // 端点的运行时（socket、会话、任务）随换网 reset、随停止回收，不管有没有被 ping 过
-    for endpoint in endpoints {
-        tunnel.register_endpoint(endpoint);
-    }
-    for runtime in runtimes {
-        tunnel.register_outbound_runtime(runtime);
-    }
-    Ok(tunnel)
+    Ok(None)
 }
-
-/// 所有出站（按 tag），和其中的分组。
-type Outbounds = (HashMap<String, Outbound>, Groups);
 
 /// 建出所有出站。分组的成员、顺序、初始选择和参数都来自 [`plan`]（和 App 的离线预览共用），
 /// 这里只把成员 tag 换成对象。
@@ -289,7 +311,7 @@ fn build_outbounds(
     dialer: &Dialer,
     budget: &Budget,
     checker: &Arc<Checker>,
-) -> anyhow::Result<Outbounds> {
+) -> anyhow::Result<(Outbounds, Groups)> {
     let mut built = HashMap::new();
     for c in &config.outbounds {
         let node = Node::new(c, dns, dialer, &config.limits, budget)?;
@@ -526,12 +548,12 @@ fn check_tun_address(address: &[IpNet]) -> anyhow::Result<()> {
 fn build_rule(
     c: &RuleConfig,
     number: usize,
-    outbound: &impl Fn(&str) -> anyhow::Result<Outbound>,
-    check_inbound: &impl Fn(&str) -> anyhow::Result<()>,
+    outbounds: &Outbounds,
+    inbounds: &HashSet<&str>,
     rule_sets: &RuleSets,
 ) -> anyhow::Result<Rule> {
     for tag in &c.matcher.inbound {
-        check_inbound(tag)?;
+        check_inbound(inbounds, tag)?;
     }
     let sets = rule_sets
         .get(&c.matcher.rule_set)
@@ -543,7 +565,7 @@ fn build_rule(
             override_dst,
         } => (
             override_dst.as_deref().map(target).transpose()?,
-            Some(Action::Forward(outbound(tag)?)),
+            Some(Action::Forward(lookup_outbound(outbounds, tag)?)),
             None,
         ),
         ActionConfig::Override { target: dst } => (Some(target(dst)?), None, None),

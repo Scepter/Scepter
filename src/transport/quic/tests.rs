@@ -543,28 +543,23 @@ async fn goaway_fails_waiting_open() {
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(0));
     let server = server(transport);
-    let (conn, _task, recorder) = {
-        let accept = server.accept();
-        let client = connected(&server, Limits::new(4 << 20), TransportConfig::default());
-        let (server_conn, client) = tokio::join!(accept, client);
-        let waiting = tokio::spawn({
-            let conn = client.0.clone();
-            async move {
-                conn.open_bi(Bytes::from_static(b"req"), false)
-                    .await
-                    .map(drop)
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!waiting.is_finished());
-        let mut control = server_conn.open_uni().await.unwrap();
-        control.write_all(b"GOAWAY").await.unwrap();
-        let result = tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
-        assert!(matches!(result, Err(OpenError::Goaway)), "{result:?}");
-        // 留着服务端的连接到测试结束
-        std::mem::forget(server_conn);
-        client
-    };
+    let accept = server.accept();
+    let client = connected(&server, Limits::new(4 << 20), TransportConfig::default());
+    let (server_conn, (conn, _task, recorder)) = tokio::join!(accept, client);
+    let waiting = tokio::spawn({
+        let conn = conn.clone();
+        async move {
+            conn.open_bi(Bytes::from_static(b"req"), false)
+                .await
+                .map(drop)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished());
+    let mut control = server_conn.open_uni().await.unwrap();
+    control.write_all(b"GOAWAY").await.unwrap();
+    let result = tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+    assert!(matches!(result, Err(OpenError::Goaway)), "{result:?}");
     assert!(recorder.goaway.load(Ordering::SeqCst));
     assert!(conn.goaway());
     let later = conn.open_bi(Bytes::new(), false).await;
@@ -989,49 +984,44 @@ async fn goaway_wins_over_new_credit() {
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
     let server = server(transport);
     let accepted = Arc::new(AtomicUsize::new(0));
-    let (conn, _task, _) = {
-        let accept = server.accept();
-        let client = connected(&server, Limits::new(4 << 20), TransportConfig::default());
-        let (server_conn, client) = tokio::join!(accept, client);
-        let first = client
-            .0
-            .open_bi(Bytes::from_static(b"one"), false)
-            .await
-            .unwrap();
-        tokio::spawn({
-            let server_conn = server_conn.clone();
-            let accepted = accepted.clone();
-            async move {
-                // 拿着流不放：放掉就是结束，名额会还回来
-                let mut held = Vec::new();
-                while let Ok(stream) = server_conn.accept_bi().await {
-                    accepted.fetch_add(1, Ordering::SeqCst);
-                    held.push(stream);
-                }
+    let accept = server.accept();
+    let client = connected(&server, Limits::new(4 << 20), TransportConfig::default());
+    let (server_conn, (conn, _task, _)) = tokio::join!(accept, client);
+    let first = conn
+        .open_bi(Bytes::from_static(b"one"), false)
+        .await
+        .unwrap();
+    tokio::spawn({
+        let server_conn = server_conn.clone();
+        let accepted = accepted.clone();
+        async move {
+            // 拿着流不放：放掉就是结束，名额会还回来
+            let mut held = Vec::new();
+            while let Ok(stream) = server_conn.accept_bi().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
             }
-        });
-        let waiting = tokio::spawn({
-            let conn = client.0.clone();
-            async move {
-                conn.open_bi(Bytes::from_static(b"two"), false)
-                    .await
-                    .map(drop)
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!waiting.is_finished());
-        // 先写 GOAWAY 再给名额：两个一起发出去
-        let mut control = server_conn.open_uni().await.unwrap();
-        control.write_all(b"GOAWAY").await.unwrap();
-        server_conn.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(4));
-        let result = tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
-        assert!(matches!(result, Err(OpenError::Goaway)), "{result:?}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(accepted.load(Ordering::SeqCst), 1, "GOAWAY 以后还开了流");
-        drop(first);
-        std::mem::forget(server_conn);
-        client
-    };
+        }
+    });
+    let waiting = tokio::spawn({
+        let conn = conn.clone();
+        async move {
+            conn.open_bi(Bytes::from_static(b"two"), false)
+                .await
+                .map(drop)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished());
+    // 先写 GOAWAY 再给名额：两个一起发出去
+    let mut control = server_conn.open_uni().await.unwrap();
+    control.write_all(b"GOAWAY").await.unwrap();
+    server_conn.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(4));
+    let result = tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+    assert!(matches!(result, Err(OpenError::Goaway)), "{result:?}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 1, "GOAWAY 以后还开了流");
+    drop(first);
     assert!(conn.goaway());
 }
 

@@ -24,9 +24,9 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, Sleep};
 
 use super::connections::{Reason, Registration};
-use super::udp::{UnreachableLimit, unreachable_allowed};
+use super::udp::{UNREACHABLE_PAYLOAD, UnreachableLimit, unreachable_allowed};
 use super::{CONNECT_TIMEOUT, Target, Tunnel};
-use crate::dial::{Budget, Held};
+use crate::dial::Held;
 use crate::dns::Lease;
 use crate::mode::Mode;
 use crate::outbound::EchoBackend;
@@ -52,8 +52,6 @@ const MAX_INFLIGHT: usize = 16;
 const REPLY_QUEUE: usize = 64;
 /// 有 flow 时多久扫一次表（清空闲的 flow、过期的结果）。
 const SWEEP: Duration = Duration::from_secs(1);
-/// 不可达报文最多引用多少字节的 Echo 数据（IPv6 的 1280 减去两层头）。
-const UNREACHABLE_DATA: usize = 1280 - 40 - 8 - 40 - 8;
 
 /// TUN 交来的一个 Echo Request。
 pub struct EchoRequest<'a> {
@@ -170,7 +168,6 @@ pub struct EchoSession {
     /// 有 flow 被宿主请求关闭时唤醒（所有 flow 的记录共用）。
     wake: Arc<Notify>,
     unreachable: Arc<UnreachableLimit>,
-    budget: Budget,
     forwardable: Forwardable,
 }
 
@@ -184,7 +181,6 @@ impl Tunnel {
         forwardable: Forwardable,
     ) -> EchoSession {
         let (replies_tx, replies_rx) = mpsc::channel(REPLY_QUEUE);
-        let budget = self.udp_buffer.clone();
         EchoSession {
             tunnel: self.clone(),
             inbound,
@@ -201,7 +197,6 @@ impl Tunnel {
             resets: self.reset_receiver(),
             wake: Arc::new(Notify::new()),
             unreachable,
-            budget,
             forwardable,
         }
     }
@@ -245,7 +240,11 @@ impl EchoSession {
             dst: request.dst,
             id: request.id,
         };
-        let Some(data) = self.hold(request.header, request.data) else {
+        let Some(data) = self
+            .tunnel
+            .udp_buffer
+            .hold_quoted(request.header, request.data)
+        else {
             return;
         };
         let now = Instant::now();
@@ -344,13 +343,6 @@ impl EchoSession {
             self.resets.mark_unchanged();
             self.reset();
         }
-    }
-
-    /// 复制请求的数据（计 `udp-buffer` 预算），原包的头存进前面的空位，拒绝时引用。
-    fn hold(&self, header: &[u8], data: &[u8]) -> Option<Held> {
-        let mut held = self.budget.hold(data)?;
-        held.set_quote(header);
-        Some(held)
     }
 
     /// `key` 最近被拒绝 / 不支持、还算数：丢掉这个请求（按限频回不可达），返回 None；不算数就把请求还回去。
@@ -601,7 +593,7 @@ impl EchoSession {
             flow: flow.id,
             request,
             deadline: now + ECHO_TIMEOUT,
-            budget: self.budget.clone(),
+            budget: self.tunnel.udp_buffer.clone(),
         };
         match backend.send(*target, data.data(), reply) {
             Ok(()) => {
@@ -681,7 +673,7 @@ impl EchoSession {
         {
             return false;
         }
-        data.truncate(UNREACHABLE_DATA);
+        data.truncate(UNREACHABLE_PAYLOAD);
         self.out.push_back((
             None,
             EchoEvent::Unreachable {

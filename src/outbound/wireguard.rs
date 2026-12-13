@@ -2343,13 +2343,35 @@ route: {{ final: wg }}",
         assert!(format!("{e:#}").contains("listen-port"), "{e:#}");
     }
 
-    /// 对端主动访问（B2）：对端握手进来，准入里的端口上先后两条连接都能拿到 SYN-ACK（每条新连接各开一个监听），
-    /// 不在准入里的端口没有任何回应。
-    #[tokio::test]
-    async fn accept_from_peer() {
-        let port = {
-            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            probe.local_addr().unwrap().port()
+    struct Listener {
+        wg: Arc<WireGuard>,
+        tunnel: Arc<crate::tunnel::Tunnel>,
+        serving: JoinHandle<anyhow::Result<()>>,
+    }
+
+    impl Listener {
+        async fn stop(self) {
+            self.serving.abort();
+            let _ = self.serving.await;
+            for task in self.wg.shutdown() {
+                let _ = task.await;
+            }
+        }
+    }
+
+    async fn listening_peer(
+        tcp_port: u16,
+        route: &str,
+        extra_peer: bool,
+    ) -> (Listener, fake::Peer) {
+        let prefix = if extra_peer {
+            // 让真正握手的对端排在第二个，验证按公钥识别对端。
+            format!(
+                "      - public-key: '{}'\n        allowed-ips: [10.77.0.10/32]\n",
+                fake::public_b64([3; 32])
+            )
+        } else {
+            String::new()
         };
         let text = format!(
             "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
@@ -2360,36 +2382,60 @@ endpoints:
     type: wireguard
     address: [10.77.0.2/32]
     private-key: '{}'
-    listen-port: {port}
+    listen-port: 0
     peers:
-      - public-key: '{}'
-        allowed-ips: [10.77.0.10/32]
-      - public-key: '{}'
+{prefix}      - public-key: '{}'
         allowed-ips: [10.77.0.9/32]
     accept:
-      - {{ network: tcp, port: 8443 }}
-route: {{ final: direct }}",
+      - {{ network: tcp, port: {tcp_port} }}
+route: {route}",
             fake::private_b64(fake::OURS),
-            // 排在前面的另一个对端：对端主动握手按公钥认人，不是挨个试
-            fake::public_b64([3; 32]),
             fake::public_b64(fake::THEIRS)
         );
         let config = Config::parse(&text).unwrap();
         let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
         let wg = tunnel.endpoints().pop().unwrap();
         let serving = tokio::spawn(super::super::wgaccept::serve(wg.clone(), tunnel.clone()));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // 让系统分配端口，直接读实际监听地址，不先占一个端口再放开。
+        let port = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(running) = wg.current()
+                    && let Outer::Udp { socket, .. } = &running.outer
+                {
+                    break socket.local_addr().unwrap().port();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("WireGuard 监听未就绪");
         let mut peer = fake::Peer::new().await;
         peer.connect_to(SocketAddr::from(([127, 0, 0, 1], port)));
-        let syn = |sport: u16, dport: u16| {
-            let mut packet = Vec::new();
-            PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
-                .tcp(sport, dport, 1000, 65535)
-                .syn()
-                .write(&mut packet, &[])
-                .unwrap();
-            packet
-        };
+        (
+            Listener {
+                wg,
+                tunnel,
+                serving,
+            },
+            peer,
+        )
+    }
+
+    fn syn(sport: u16, dport: u16) -> Vec<u8> {
+        let mut packet = Vec::new();
+        PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
+            .tcp(sport, dport, 1000, 65535)
+            .syn()
+            .write(&mut packet, &[])
+            .unwrap();
+        packet
+    }
+
+    /// 对端主动访问（B2）：对端握手进来，准入里的端口上先后两条连接都能拿到 SYN-ACK（每条新连接各开一个监听），
+    /// 不在准入里的端口没有任何回应。
+    #[tokio::test]
+    async fn accept_from_peer() {
+        let (listener, mut peer) = listening_peer(8443, "{ final: direct }", true).await;
         for sport in [40000, 40001] {
             peer.send(&syn(sport, 8443)).await;
             let reply = tokio::time::timeout(Duration::from_secs(5), peer.recv())
@@ -2409,57 +2455,19 @@ route: {{ final: direct }}",
                 .is_err(),
             "不在准入里的端口没有回应"
         );
-        serving.abort();
-        for task in wg.shutdown() {
-            let _ = task.await;
-        }
+        listener.stop().await;
     }
 
     /// 对端主动连过 TCP 之后换网：旧的协议栈（连同它的缓冲）随旧运行释放，接受任务不拿着它等对端下一个 TCP 包。
     #[tokio::test]
     async fn accept_releases_stopped_stack() {
-        let port = {
-            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            probe.local_addr().unwrap().port()
-        };
-        let text = format!(
-            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
-inbounds: []
-outbounds: [{{ tag: direct, type: direct }}]
-endpoints:
-  - tag: wg
-    type: wireguard
-    address: [10.77.0.2/32]
-    private-key: '{}'
-    listen-port: {port}
-    peers:
-      - public-key: '{}'
-        allowed-ips: [10.77.0.9/32]
-    accept:
-      - {{ network: tcp, port: 8443 }}
-route: {{ final: direct }}",
-            fake::private_b64(fake::OURS),
-            fake::public_b64(fake::THEIRS)
-        );
-        let config = Config::parse(&text).unwrap();
-        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
-        let wg = tunnel.endpoints().pop().unwrap();
-        let serving = tokio::spawn(super::super::wgaccept::serve(wg.clone(), tunnel.clone()));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut peer = fake::Peer::new().await;
-        peer.connect_to(SocketAddr::from(([127, 0, 0, 1], port)));
-        let mut syn = Vec::new();
-        PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
-            .tcp(40000, 8443, 1000, 65535)
-            .syn()
-            .write(&mut syn, &[])
-            .unwrap();
-        peer.send(&syn).await;
+        let (listener, mut peer) = listening_peer(8443, "{ final: direct }", false).await;
+        peer.send(&syn(40000, 8443)).await;
         tokio::time::timeout(Duration::from_secs(5), peer.recv())
             .await
             .expect("SYN-ACK");
-        let stack = Arc::downgrade(&wg.stack().unwrap());
-        wg.reset();
+        let stack = Arc::downgrade(&listener.wg.stack().unwrap());
+        listener.wg.reset();
         let released = tokio::time::timeout(Duration::from_secs(2), async {
             while stack.strong_count() > 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2467,49 +2475,18 @@ route: {{ final: direct }}",
         })
         .await;
         assert!(released.is_ok(), "换网后旧的协议栈没有释放");
-        serving.abort();
-        for task in wg.shutdown() {
-            let _ = task.await;
-        }
+        listener.stop().await;
     }
 
     /// 对端主动的 TCP 嗅探后才被拒绝（`default`）：发 RST，不是 FIN（docs/design/sniff.md 4.1）。
     #[tokio::test]
     async fn accept_reset_after_sniff() {
-        let port = {
-            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            probe.local_addr().unwrap().port()
-        };
-        let text = format!(
-            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
-inbounds: []
-outbounds: [{{ tag: direct, type: direct }}]
-endpoints:
-  - tag: wg
-    type: wireguard
-    address: [10.77.0.2/32]
-    private-key: '{}'
-    listen-port: {port}
-    peers:
-      - public-key: '{}'
-        allowed-ips: [10.77.0.9/32]
-    accept:
-      - {{ network: tcp, port: 8080 }}
-route:
+        let route = "
   rules:
-    - {{ match: {{ network: tcp }}, action: {{ type: sniff, protocol: http }} }}
-    - {{ match: {{ domain: blocked.test }}, action: {{ type: reject }} }}
-  final: direct",
-            fake::private_b64(fake::OURS),
-            fake::public_b64(fake::THEIRS)
-        );
-        let config = Config::parse(&text).unwrap();
-        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
-        let wg = tunnel.endpoints().pop().unwrap();
-        let serving = tokio::spawn(super::super::wgaccept::serve(wg.clone(), tunnel.clone()));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut peer = fake::Peer::new().await;
-        peer.connect_to(SocketAddr::from(([127, 0, 0, 1], port)));
+    - { match: { network: tcp }, action: { type: sniff, protocol: http } }
+    - { match: { domain: blocked.test }, action: { type: reject } }
+  final: direct";
+        let (listener, mut peer) = listening_peer(8080, route, false).await;
         let tcp_of = |packet: &[u8]| {
             let headers = PacketHeaders::from_ip_slice(packet).unwrap();
             match headers.transport {
@@ -2518,13 +2495,7 @@ route:
             }
         };
 
-        let mut syn = Vec::new();
-        PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
-            .tcp(40000, 8080, 1000, 65535)
-            .syn()
-            .write(&mut syn, &[])
-            .unwrap();
-        peer.send(&syn).await;
+        peer.send(&syn(40000, 8080)).await;
         let reply = tokio::time::timeout(Duration::from_secs(5), peer.recv())
             .await
             .unwrap();
@@ -2551,11 +2522,8 @@ route:
         })
         .await;
         assert!(reset.is_ok(), "收到 RST");
-        assert_eq!(tunnel.stats().route_rejects, 1);
-        serving.abort();
-        for task in wg.shutdown() {
-            let _ = task.await;
-        }
+        assert_eq!(listener.tunnel.stats().route_rejects, 1);
+        listener.stop().await;
     }
 
     /// ping：Echo Request 从本端地址发出，ID 由端点分；对端的 Echo Reply 交回去。
