@@ -369,6 +369,7 @@ impl Hysteria2 {
                 id,
                 SessionTx {
                     queue: tx,
+                    source: None,
                     budget: budget.clone(),
                     defrag: Reassembly::default(),
                 },
@@ -377,8 +378,10 @@ impl Hysteria2 {
         };
         let send = UdpSend {
             conn: conn.clone(),
-            session: id,
-            buf: Vec::new(),
+            header: SendHeader {
+                session: id,
+                ..Default::default()
+            },
         };
         let recv = UdpRecv {
             conn,
@@ -929,6 +932,8 @@ type Sessions = Mutex<HashMap<u32, SessionTx>>;
 /// 一个 UDP 会话：收包队列、预算、重组状态。
 struct SessionTx {
     queue: mpsc::Sender<Received>,
+    /// 同一来源的连续回包和分片只解析一次 IP 和端口。
+    source: Option<(Vec<u8>, SocketAddr)>,
     budget: Budget,
     defrag: Reassembly,
 }
@@ -946,7 +951,7 @@ struct Received {
 struct Reassembly {
     defrag: Defrag,
     from: Option<Address>,
-    permits: Vec<Permit>,
+    permit: Option<Permit>,
     /// 第一片到的时间：拼得太久（丢了一片）就丢掉，还回预算。
     started: Option<Instant>,
 }
@@ -984,26 +989,24 @@ impl Reassembly {
             self.clear();
             return None;
         }
-        if self.started.is_none() {
-            self.started = Some(Instant::now());
+        match &mut self.permit {
+            Some(held) => held.merge(permit),
+            None => {
+                self.permit = Some(permit);
+                self.started = Some(Instant::now());
+                self.from = Some(from.clone());
+            }
         }
-        self.from = Some(from.clone());
-        self.permits.push(permit);
         let whole = whole?;
-        let mut permits = std::mem::take(&mut self.permits).into_iter();
-        let mut merged = permits.next().expect("至少一片");
-        for p in permits {
-            merged.merge(p);
-        }
         self.from = None;
         self.started = None;
-        Some((Bytes::from(whole), merged))
+        Some((Bytes::from(whole), self.permit.take().expect("至少一片")))
     }
 
     fn clear(&mut self) {
         self.defrag.clear();
         self.from = None;
-        self.permits.clear();
+        self.permit = None;
         self.started = None;
     }
 
@@ -1175,17 +1178,32 @@ impl driver::Handler for H3 {
     }
 }
 
+impl SessionTx {
+    fn source(&mut self, addr: &[u8]) -> Option<Address> {
+        if let Some((raw, ip)) = &self.source
+            && raw == addr
+        {
+            return Some(Address::Ip(*ip));
+        }
+        let from = Address::parse(std::str::from_utf8(addr).ok()?).ok()?;
+        match &from {
+            // 只记短的 IP 写法，域名仍按入站能编码的长度校验。
+            Address::Ip(ip) if addr.len() <= 64 => {
+                let (raw, cached) = self.source.get_or_insert_with(|| (Vec::new(), *ip));
+                raw.clear();
+                raw.extend_from_slice(addr);
+                *cached = *ip;
+            }
+            Address::Domain(name, _) if name.len() > 255 => return None,
+            _ => {}
+        }
+        Some(from)
+    }
+}
+
 /// 把一个 datagram 交给它的会话。返回这个会话是不是正在重组（要定时清理）。
 fn dispatch(sessions: &mut HashMap<u32, SessionTx>, datagram: &[u8]) -> bool {
     let Some((head, at)) = proto::parse_udp(datagram) else {
-        return false;
-    };
-    // 来源地址要能交给入站（socks5 的域名最长 255 字节）
-    let Some(from) = std::str::from_utf8(head.addr)
-        .ok()
-        .and_then(|a| Address::parse(a).ok())
-        .filter(|a| !matches!(a, Address::Domain(name, _) if name.len() > 255))
-    else {
         return false;
     };
     let Some(tx) = sessions.get_mut(&head.session) else {
@@ -1196,6 +1214,9 @@ fn dispatch(sessions: &mut HashMap<u32, SessionTx>, datagram: &[u8]) -> bool {
         sessions.remove(&head.session);
         return false;
     }
+    let Some(from) = tx.source(head.addr) else {
+        return false;
+    };
     let payload = &datagram[at..];
     let (data, permit) = if head.frags == 1 {
         let Some(permit) = tx.budget.try_take(payload.len()) else {
@@ -1366,9 +1387,35 @@ impl AsyncWrite for TcpStream {
 
 struct UdpSend {
     conn: Arc<Conn>,
+    header: SendHeader,
+}
+
+/// 同一个会话可能发往多个地址，只记上一次的单包头。
+#[derive(Default)]
+struct SendHeader {
     session: u32,
-    /// 编头用的缓冲。
+    target: Option<Address>,
     buf: Vec<u8>,
+}
+
+impl SendHeader {
+    fn encode(&mut self, to: &Address) -> &[u8] {
+        if self.target.as_ref() != Some(to) {
+            self.buf.clear();
+            let addr = to.to_string();
+            let head = UdpHead {
+                session: self.session,
+                packet: 0,
+                frag: 0,
+                frags: 1,
+                addr: addr.as_bytes(),
+            };
+            self.buf.reserve(head.len());
+            head.write(&mut self.buf);
+            self.target = Some(to.clone());
+        }
+        &self.buf
+    }
 }
 
 impl PacketSend for UdpSend {
@@ -1380,14 +1427,7 @@ impl PacketSend for UdpSend {
                 "对方不收 QUIC datagram",
             ));
         };
-        let addr = to.to_string();
-        let mut head = UdpHead {
-            session: self.session,
-            packet: 0,
-            frag: 0,
-            frags: 1,
-            addr: addr.as_bytes(),
-        };
+        let header = self.header.encode(to);
         // 交给 QUIC 的 datagram 带着包的 `udp-buffer` 预算，在发送队列里也算数，发出或被挤掉时才还
         let send = |datagram: Bytes| match quic.send_datagram(datagram) {
             Ok(()) => Ok(()),
@@ -1395,33 +1435,27 @@ impl PacketSend for UdpSend {
                 io::ErrorKind::BrokenPipe,
                 format!("hysteria2 的连接断了: {e}"),
             )),
-            Err(DatagramError::Full) => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "hysteria2 连接的 datagram 发送队列满了",
-            )),
+            Err(DatagramError::Full) => Err(io::ErrorKind::WouldBlock.into()),
         };
-        if head.len() + packet.data().len() <= max {
-            // 头原地加在数据前面（空位够时不挪数据），整个包直接交给 QUIC
-            self.buf.clear();
-            head.write(&mut self.buf);
-            packet.prepend(&self.buf);
+        if header.len() + packet.data().len() <= max {
+            packet.prepend(header);
             return send(Bytes::from_owner(HeldBytes(packet)));
         }
         // 放不下就分片（同一个包 ID），放不进 255 片的丢掉。每片复制一份，共同拿着原包的预算
         let data_len = packet.data().len();
-        let Some(parts) = proto::split(head.len(), data_len, max) else {
+        let Some(parts) = proto::split(header.len(), data_len, max) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "UDP 包太大，hysteria2 分片也放不下",
             ));
         };
-        head.packet = self.conn.packet_id();
-        head.frags = parts.len() as u8;
+        let id = self.conn.packet_id();
+        let frags = parts.len() as u8;
         let packet = Arc::new(packet);
         for (i, range) in parts.into_iter().enumerate() {
-            head.frag = i as u8;
-            let mut buf = Vec::with_capacity(head.len() + range.len());
-            head.write(&mut buf);
+            let mut buf = Vec::with_capacity(header.len() + range.len());
+            buf.extend_from_slice(header);
+            proto::set_fragment(&mut buf, id, i as u8, frags);
             buf.extend_from_slice(&packet.data()[range]);
             send(Bytes::from_owner(Fragment {
                 buf,
@@ -1651,11 +1685,50 @@ mod tests {
         (
             SessionTx {
                 queue: tx,
+                source: None,
                 budget: budget.clone(),
                 defrag: Reassembly::default(),
             },
             rx,
         )
+    }
+
+    #[test]
+    fn cached_addresses_follow_each_packet() {
+        let mut header = SendHeader {
+            session: 7,
+            ..Default::default()
+        };
+        let budget = Arc::new(dial::ByteBudget::new(1024));
+        let (mut tx, _rx) = session(&budget);
+        for addr in [
+            "1.2.3.4:53",
+            "1.2.3.4:53",
+            "1.2.3.4:54",
+            "[::1]:9",
+            "a.test:7",
+            "1.2.3.4:53",
+        ] {
+            let dst = Address::parse(addr).unwrap();
+            let mut part = header.encode(&dst).to_vec();
+            proto::set_fragment(&mut part, 123, 1, 2);
+            let (head, _) = proto::parse_udp(&part).unwrap();
+            assert_eq!(
+                (head.session, head.packet, head.frag, head.frags),
+                (7, 123, 1, 2)
+            );
+            assert_eq!(tx.source(head.addr), Some(dst.clone()));
+            let (whole, _) = proto::parse_udp(header.encode(&dst)).unwrap();
+            assert_eq!((whole.packet, whole.frag, whole.frags), (0, 0, 1));
+            assert_eq!(whole.addr, addr.as_bytes());
+            assert_eq!(tx.source(whole.addr), Some(dst));
+        }
+        assert!(tx.source(b"bad").is_none());
+        assert!(tx.source(&[0xff]).is_none());
+        assert!(
+            tx.source(format!("{}:9", "x".repeat(256)).as_bytes())
+                .is_none()
+        );
     }
 
     #[test]

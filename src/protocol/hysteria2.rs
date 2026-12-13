@@ -183,6 +183,13 @@ impl UdpHead<'_> {
     }
 }
 
+/// 把写好的单包头改成分片头，地址和会话不动。
+pub fn set_fragment(header: &mut [u8], packet: u16, frag: u8, frags: u8) {
+    header[4..6].copy_from_slice(&packet.to_be_bytes());
+    header[6] = frag;
+    header[7] = frags;
+}
+
 /// 解析一个 datagram：返回头和数据从哪里开始。坏包返回 None（调用方丢掉）。
 pub fn parse_udp(datagram: &[u8]) -> Option<(UdpHead<'_>, usize)> {
     let fixed = datagram.get(..UDP_FIXED)?;
@@ -231,7 +238,8 @@ impl Defrag {
     pub fn feed(&mut self, head: &UdpHead<'_>, data: &[u8]) -> Option<Vec<u8>> {
         if head.packet != self.packet || usize::from(head.frags) != self.parts.len() {
             self.packet = head.packet;
-            self.parts = vec![None; usize::from(head.frags)];
+            self.parts.clear();
+            self.parts.resize_with(usize::from(head.frags), || None);
             self.have = 0;
             self.size = 0;
         }
@@ -243,15 +251,16 @@ impl Defrag {
             self.clear();
             return None;
         }
-        *slot = Some(data.to_vec());
         self.have += 1;
         self.size += data.len();
-        if self.have < self.parts.len() {
+        if self.have < usize::from(head.frags) {
+            *slot = Some(data.to_vec());
             return None;
         }
+        // 只剩刚到的这一片没存，直接拼进结果，乱序到达也一样。
         let mut out = Vec::with_capacity(self.size);
-        for part in self.parts.drain(..) {
-            out.extend_from_slice(&part.expect("每一片都到了"));
+        for part in &self.parts {
+            out.extend_from_slice(part.as_deref().unwrap_or(data));
         }
         self.clear();
         Some(out)
@@ -281,7 +290,11 @@ impl Defrag {
     }
 
     pub fn clear(&mut self) {
-        self.parts = Vec::new();
+        // 复用常见的两三片的槽位。偶尔来一个大包，不一直留着整张表。
+        self.parts.clear();
+        if self.parts.capacity() > 4 {
+            self.parts = Vec::new();
+        }
         self.have = 0;
         self.size = 0;
     }
