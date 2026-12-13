@@ -458,6 +458,7 @@ impl Tunnel {
             udp_wg_queue_rejects: udp.wg_queue_rejects.get(),
             udp_hy2_session_queue_rejects: udp.hy2_session_queue_rejects.get(),
             udp_hy2_datagram_queue_rejects: udp.hy2_datagram_queue_rejects.get(),
+            udp_hy2_datagram_pressure_rejects: udp.hy2_datagram_pressure_rejects.get(),
             udp_hy2_datagram_evictions: udp.hy2_datagram_evictions.get(),
             udp_hy2_datagrams_submitted: udp.hy2_datagrams_submitted.get(),
             udp_hy2_datagram_send_failures: udp.hy2_datagram_send_failures.get(),

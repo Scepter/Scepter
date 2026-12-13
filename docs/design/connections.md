@@ -249,7 +249,8 @@ iOS 默认上限（TCP 192、UDP flow 2048）下最多约 56 KiB；日志一页�
   "udp_channel_received": 850, "udp_channel_discarded": 0,
   "udp_outer_sent": 879, "udp_outer_send_failures": 0, "udp_outer_received": 853,
   "udp_wg_decrypt_failures": 0, "udp_wg_filtered": 0, "udp_wg_queue_rejects": 2,
-  "udp_hy2_datagram_queue_rejects": 0, "udp_hy2_datagrams_submitted": 0,
+  "udp_hy2_datagram_queue_rejects": 0, "udp_hy2_datagram_pressure_rejects": 0,
+  "udp_hy2_datagrams_submitted": 0,
   "udp_hy2_datagram_send_failures": 0, "udp_hy2_datagram_evictions": 0,
   "udp_hy2_datagrams_received": 0, "udp_hy2_session_queue_rejects": 0,
   "udp_reply_queue_rejects": 10, "udp_client_sent": 839, "udp_client_send_failures": 1
@@ -265,7 +266,7 @@ iOS 默认上限（TCP 192、UDP flow 2048）下最多约 56 KiB；日志一页�
 | 报文通道 | `udp_channel_sent` 是映射交给通道的包，入队就算。同步失败记 `udp_channel_send_failures`。`udp_channel_queue_rejects` 是流上通道的发送队列满。`udp_channel_received` 是映射收到的有效回包，入回包队列之前记。`udp_channel_discarded` 记通道报告的坏包、可忽略的错误和假 IP 已过期的回包 |
 | 隧道外层 | `udp_outer_sent`、`udp_outer_send_failures`、`udp_outer_received` 分别是 WireGuard 和 QUIC 交给 socket 或下一跳成功、失败、从它收到的包。QUIC 等可写后重试不算丢。收包在解密、去混淆前记。包括握手、保活、ACK 和承载 TCP 的包。直连和普通 socks 出站看报文通道一行 |
 | WireGuard | `udp_wg_decrypt_failures` 是外层验包、识别对端或解密失败。`udp_wg_filtered` 是解密后源地址不属于该对端或超过 MTU。`udp_wg_queue_rejects` 是按 UDP 端口分发时回包队列满 |
-| hysteria2 发送 | 驱动收不下新 datagram 记 `udp_hy2_datagram_queue_rejects`。驱动交给 QUIC 的数量记 `udp_hy2_datagrams_submitted`，其中 QUIC 当场拒收的记 `udp_hy2_datagram_send_failures`。发送缓冲满时挤掉的旧报文逐个记 `udp_hy2_datagram_evictions`。这四项按 datagram 记，一个 UDP 包可能拆成多片 |
+| hysteria2 发送 | 驱动发送队列的字节上限拒绝记 `udp_hy2_datagram_queue_rejects`，[双向过载](hysteria2.md#5-udp)时临时缩短队列的拒绝另记 `udp_hy2_datagram_pressure_rejects`。驱动交给 QUIC 的数量记 `udp_hy2_datagrams_submitted`，其中 QUIC 当场拒收的记 `udp_hy2_datagram_send_failures`。发送缓冲满时挤掉的旧报文逐个记 `udp_hy2_datagram_evictions`。这五项按 datagram 记。一个包拆成多片时，驱动一次拒绝整组，映射只记一次发送失败 |
 | hysteria2 接收 | `udp_hy2_datagrams_received` 是 QUIC 交给协议的 datagram 数，含分片。`udp_hy2_session_queue_rejects` 是重组出完整回包后会话队列满 |
 | 发回客户端 | `udp_reply_queue_rejects` 是入站会话的回包队列满，含 DNS 应答和拒绝时回的 ICMP。`udp_client_sent` 和 `udp_client_send_failures` 只计 socks、direct、TUN 的 UDP 回包。组包失败、发送错误（含 WouldBlock）、短写都算失败。TUN 任一片失败，原包只记一次。托管模式交给设备之后宿主整批写失败另看 `packet_flow.write_failures` |
 

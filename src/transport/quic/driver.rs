@@ -188,6 +188,7 @@ struct Inbox {
     opens: Vec<Arc<Open>>,
     datagrams: VecDeque<Bytes>,
     datagram_bytes: usize,
+    burst: Burst,
     /// 要关连接（错误码）。
     close: Option<VarInt>,
     /// 关了以后最多再跑 [`DRAIN_LIMIT`]（[`Task::close_soon`]）。
@@ -196,6 +197,54 @@ struct Inbox {
     error: Option<ConnectionError>,
     /// 驱动在等（每轮取走待办时登记）。
     waker: Option<Waker>,
+}
+
+impl Inbox {
+    fn take_datagrams(&mut self, batch: &mut VecDeque<Bytes>, receiving: bool) {
+        self.burst.drained(receiving);
+        std::mem::swap(&mut self.datagrams, batch);
+        self.datagram_bytes = 0;
+    }
+}
+
+/// 两次取队列时都有回包要处理，上行又各交来至少一轮的包，才暂时缩短发送队列。
+/// 只看业务 datagram。单向上传收到的 ACK 不会触发，单次突发也照常接收。
+#[derive(Default)]
+struct Burst {
+    offered: usize,
+    full: Option<Instant>,
+    until: Option<Instant>,
+}
+
+impl Burst {
+    // 暂时只排半轮，保留完整分片组。无积压时不读时钟。
+    fn admit(&mut self, queued: usize) -> bool {
+        self.offered = self.offered.saturating_add(1);
+        if queued >= SEND_BATCH / 2
+            && let Some(until) = self.until
+        {
+            if now() < until {
+                return false;
+            }
+            self.until = None;
+        }
+        true
+    }
+
+    fn drained(&mut self, receiving: bool) {
+        let offered = std::mem::take(&mut self.offered);
+        if receiving && offered >= SEND_BATCH {
+            let at = now();
+            // 一毫秒内两次积压，收紧五毫秒。恢复不用定时器。
+            if self
+                .full
+                .is_some_and(|last| at.saturating_duration_since(last) <= Duration::from_millis(1))
+            {
+                self.until = Some(at + Duration::from_millis(5));
+            }
+            self.full = Some(at);
+        }
+    }
 }
 
 impl Shared {
@@ -420,16 +469,36 @@ impl Connection {
 
     /// 发一个 datagram（交给驱动，不等待）。驱动发的时候放不下了（路径 MTU 刚变小）就丢掉。
     pub fn send_datagram(&self, data: Bytes) -> Result<(), DatagramError> {
+        self.send_datagrams([data])
+    }
+
+    /// 一个 UDP 包的所有片一起入队。队列满时不留发不完整的前几片。
+    pub fn send_datagrams(
+        &self,
+        data: impl AsRef<[Bytes]> + IntoIterator<Item = Bytes>,
+    ) -> Result<(), DatagramError> {
+        let bytes: usize = data.as_ref().iter().map(Bytes::len).sum();
         let mut inbox = self.shared.inbox();
         if let Some(e) = &inbox.error {
             return Err(DatagramError::Lost(e.clone()));
         }
-        if inbox.datagram_bytes + data.len() > DATAGRAM_QUEUE {
-            self.shared.counters.hy2_datagram_queue_rejects.inc();
+        let queued = inbox.datagrams.len();
+        if bytes > DATAGRAM_QUEUE - inbox.datagram_bytes {
+            self.shared
+                .counters
+                .hy2_datagram_queue_rejects
+                .add(data.as_ref().len());
             return Err(DatagramError::Full);
         }
-        inbox.datagram_bytes += data.len();
-        inbox.datagrams.push_back(data);
+        if !inbox.burst.admit(queued) {
+            self.shared
+                .counters
+                .hy2_datagram_pressure_rejects
+                .add(data.as_ref().len());
+            return Err(DatagramError::Full);
+        }
+        inbox.datagram_bytes += bytes;
+        inbox.datagrams.extend(data);
         let waker = inbox.waker.take();
         drop(inbox);
         if let Some(waker) = waker {
@@ -940,8 +1009,7 @@ impl Driver {
                 _ => inbox.waker = Some(cx.waker().clone()),
             }
             std::mem::swap(&mut inbox.streams, &mut self.notified);
-            std::mem::swap(&mut inbox.datagrams, &mut self.datagrams);
-            inbox.datagram_bytes = 0;
+            inbox.take_datagrams(&mut self.datagrams, self.datagrams_pending);
             (
                 std::mem::take(&mut inbox.opens),
                 inbox.close.take(),
@@ -1515,5 +1583,66 @@ impl Connection {
     /// 测试用：记一笔预读（扮演驱动搬数据）。
     pub(super) fn prefetch_add(&self, n: usize) {
         self.shared.prefetched.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod datagram_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_repeated_duplex_bursts_reduce_admission() {
+        let conn = Connection::detached(Limits::new(4 << 20));
+        let send = || conn.send_datagram(Bytes::from_static(b"packet"));
+        let full = |receiving| {
+            for _ in 0..SEND_BATCH {
+                send().unwrap();
+            }
+            conn.shared
+                .inbox()
+                .take_datagrams(&mut VecDeque::new(), receiving);
+        };
+        // 单向突发、相隔很久的双向突发都照常接收。
+        full(false);
+        full(false);
+        full(true);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        full(true);
+        full(true);
+        for _ in 0..SEND_BATCH / 2 {
+            send().unwrap();
+        }
+        assert!(matches!(send(), Err(DatagramError::Full)));
+        assert_eq!(conn.counters().hy2_datagram_pressure_rejects.get(), 1);
+        assert_eq!(conn.counters().hy2_datagram_queue_rejects.get(), 0);
+
+        // 不是一片一片地拦。一个大包独占一批时，最后一片也能入队。
+        let mut batch = VecDeque::new();
+        conn.shared.inbox().take_datagrams(&mut batch, true);
+        assert_eq!(batch.len(), SEND_BATCH / 2);
+        let fragments = vec![Bytes::from_static(&[7; 1000]); 64];
+        conn.send_datagrams(fragments).unwrap();
+        assert_eq!(conn.shared.inbox().datagrams.len(), 64);
+        assert!(matches!(send(), Err(DatagramError::Full)));
+        tokio::time::advance(Duration::from_millis(5)).await;
+        send().unwrap();
+        assert_eq!(conn.shared.inbox().datagrams.len(), 65);
+    }
+
+    #[test]
+    fn full_queue_rejects_all_fragments() {
+        let conn = Connection::detached(Limits::new(4 << 20));
+        conn.send_datagram(Bytes::from(vec![0; DATAGRAM_QUEUE - 1]))
+            .unwrap();
+        let parts = [Bytes::from_static(b"a"), Bytes::from_static(b"b")];
+        assert!(matches!(
+            conn.send_datagrams(parts),
+            Err(DatagramError::Full)
+        ));
+        assert_eq!(conn.counters().hy2_datagram_queue_rejects.get(), 2);
+        assert_eq!(conn.counters().hy2_datagram_pressure_rejects.get(), 0);
+        let queue = conn.shared.inbox();
+        assert_eq!(queue.datagrams.len(), 1);
+        assert_eq!(queue.datagram_bytes, DATAGRAM_QUEUE - 1);
     }
 }

@@ -136,6 +136,8 @@ pub struct Stats {
     pub udp_hy2_session_queue_rejects: u64,
     /// QUIC 驱动的 datagram 发送队列满，拒绝的新报文。
     pub udp_hy2_datagram_queue_rejects: u64,
+    /// 双向过载时临时缩短发送队列，拒绝的 datagram 数。
+    pub udp_hy2_datagram_pressure_rejects: u64,
     /// QUIC 发送缓冲满时挤掉的旧 datagram。
     pub udp_hy2_datagram_evictions: u64,
     /// 驱动提交给 QUIC 的 datagram 数，分片分别算。

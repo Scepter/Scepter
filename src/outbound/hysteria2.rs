@@ -1429,7 +1429,7 @@ impl PacketSend for UdpSend {
         };
         let header = self.header.encode(to);
         // 交给 QUIC 的 datagram 带着包的 `udp-buffer` 预算，在发送队列里也算数，发出或被挤掉时才还
-        let send = |datagram: Bytes| match quic.send_datagram(datagram) {
+        let result = |sent| match sent {
             Ok(()) => Ok(()),
             Err(DatagramError::Lost(e)) => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -1439,7 +1439,7 @@ impl PacketSend for UdpSend {
         };
         if header.len() + packet.data().len() <= max {
             packet.prepend(header);
-            return send(Bytes::from_owner(HeldBytes(packet)));
+            return result(quic.send_datagram(Bytes::from_owner(HeldBytes(packet))));
         }
         // 放不下就分片（同一个包 ID），放不进 255 片的丢掉。每片复制一份，共同拿着原包的预算
         let data_len = packet.data().len();
@@ -1452,17 +1452,18 @@ impl PacketSend for UdpSend {
         let id = self.conn.packet_id();
         let frags = parts.len() as u8;
         let packet = Arc::new(packet);
+        let mut fragments = Vec::with_capacity(parts.len());
         for (i, range) in parts.into_iter().enumerate() {
             let mut buf = Vec::with_capacity(header.len() + range.len());
             buf.extend_from_slice(header);
             proto::set_fragment(&mut buf, id, i as u8, frags);
             buf.extend_from_slice(&packet.data()[range]);
-            send(Bytes::from_owner(Fragment {
+            fragments.push(Bytes::from_owner(Fragment {
                 buf,
                 _packet: packet.clone(),
-            }))?;
+            }));
         }
-        Ok(())
+        result(quic.send_datagrams(fragments))
     }
 }
 

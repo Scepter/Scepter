@@ -1408,6 +1408,7 @@ route: {{ final: direct }}"
             assert_eq!(stats["udp_tun_received"], 2);
             assert_eq!(stats["udp_tun_filtered"], 1);
             assert_eq!(stats["udp_socks_received"], 0);
+            assert_eq!(stats["udp_hy2_datagram_pressure_rejects"], 0);
             assert_eq!(stats["udp_client_send_failures"], 0);
             let flow = &stats["packet_flow"];
             assert_eq!(

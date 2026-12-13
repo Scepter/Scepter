@@ -47,6 +47,7 @@ pub(crate) struct UdpCounters {
     pub wg_queue_rejects: Counter,
     pub hy2_session_queue_rejects: Counter,
     pub hy2_datagram_queue_rejects: Counter,
+    pub hy2_datagram_pressure_rejects: Counter,
     pub hy2_datagram_evictions: Counter,
     pub hy2_datagrams_submitted: Counter,
     pub hy2_datagram_send_failures: Counter,

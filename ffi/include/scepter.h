@@ -291,6 +291,7 @@ void scepter_network_changed(const scepter_instance *instance);
 //  "udp_channel_queue_rejects":..,"udp_channel_received":..,"udp_channel_discarded":..,"udp_outer_sent":..,
 //  "udp_outer_send_failures":..,"udp_outer_received":..,"udp_wg_decrypt_failures":..,"udp_wg_filtered":..,
 //  "udp_wg_queue_rejects":..,"udp_hy2_session_queue_rejects":..,"udp_hy2_datagram_queue_rejects":..,
+//  "udp_hy2_datagram_pressure_rejects":..,
 //  "udp_hy2_datagram_evictions":..,"udp_hy2_datagrams_submitted":..,"udp_hy2_datagram_send_failures":..,
 //  "udp_hy2_datagrams_received":..,"udp_client_sent":..,"udp_client_send_failures":..,
 //  "packet_flow":{"inputs":..,"input_packets":..,"invalid":..,"pauses":..,"paused_ms":..,"queue_peak_packets":..,
