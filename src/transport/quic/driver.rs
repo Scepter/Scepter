@@ -50,6 +50,8 @@ use crate::udp_stats::UdpCounters;
 /// 一轮最多收多少个包、发多少个包，之后让出（别的任务、别的连接也有机会跑），马上再来。
 const RECV_BATCH: usize = 32;
 const SEND_BATCH: usize = 32;
+/// 在途数据以外最多再排 512 KiB，够驱动连续发十批。长 RTT 仍可用满配置的窗口。
+const SEND_AHEAD: u64 = 512 * 1024;
 /// 一轮最多交给上层多少个收到的 datagram。
 const DATAGRAM_BATCH: usize = 64;
 /// 应用交来、驱动还没取走的 datagram 最多占多少字节，满了丢新的（同 UDP）。
@@ -653,6 +655,8 @@ impl Driver {
                 return Poll::Ready(());
             }
         }
+        // 收包后在途量可能变了。在取可写事件前调整，原来被挡住的流这一轮就能拿到额度。
+        self.conn.limit_send_ahead(SEND_AHEAD);
         self.handle_events();
         // 对方单向流（GOAWAY）先于交数据：同一轮里到的 GOAWAY 和新的信用，GOAWAY 优先（没交出去的请求放弃）
         self.read_uni();
