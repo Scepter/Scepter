@@ -46,6 +46,7 @@ use crate::dial::{
 };
 use crate::dns::{Dns, Purpose, Query};
 use crate::session::{Address, Dial};
+use crate::udp_stats::UdpCounters;
 
 /// 不写 `mtu` 时内层包最大多大。
 const DEFAULT_MTU: u16 = 1420;
@@ -133,6 +134,7 @@ struct PeerSpec {
 /// 一次运行：外层 socket、各对端的会话、收包和计时器任务。
 struct Running {
     outer: Outer,
+    counters: Arc<UdpCounters>,
     /// 外层经过的 detour 路径（[`Picked::path`]），没写 detour 是空的。业务按它核对自己选出的路径。
     path: Vec<String>,
     peers: Vec<Peer>,
@@ -704,6 +706,7 @@ impl WireGuard {
         }
         let running = Arc::new(Running {
             outer,
+            counters: self.budget.counters.clone(),
             path: path.as_deref().map(Picked::path).unwrap_or_default(),
             peers,
             by_key,
@@ -1220,6 +1223,12 @@ impl Running {
     }
 
     fn send_outer(&self, data: &[u8], to: SocketAddr) -> io::Result<()> {
+        let sent = self.try_send_outer(data, to);
+        self.counters.outer_send(sent.is_ok());
+        sent
+    }
+
+    fn try_send_outer(&self, data: &[u8], to: SocketAddr) -> io::Result<()> {
         let (socket, dual_stack) = match &self.outer {
             Outer::Udp { socket, dual_stack } => (socket, *dual_stack),
             Outer::Channel(send) => {
@@ -1291,6 +1300,7 @@ async fn receive(
                 return;
             }
         };
+        running.counters.outer_received.inc();
         // 双栈 socket 收到的 IPv4 是映射地址，换回来；原生 IPv6 保留整个地址（链路本地的 scope_id）
         let from = match from {
             SocketAddr::V6(v6) if let Some(v4) = v6.ip().to_ipv4_mapped() => {
@@ -1309,7 +1319,10 @@ async fn receive(
                 let _ = running.send_outer(cookie, from);
                 continue;
             }
-            Err(_) => continue,
+            Err(_) => {
+                running.counters.wg_decrypt_failures.inc();
+                continue;
+            }
         };
         let is_data = matches!(parsed, Noise::PacketData(_));
         // 握手回应、cookie、数据包里有接收方的编号：boringtun 用（对端下标 << 8）当基数，直接找到对端；
@@ -1325,6 +1338,7 @@ async fn receive(
             Noise::PacketData(p) => Some((p.receiver_idx >> 8) as usize),
         };
         let Some((i, peer)) = index.and_then(|i| Some((i, running.peers.get(i)?))) else {
+            running.counters.wg_decrypt_failures.inc();
             continue;
         };
         // 只在解密时拿着会话的锁（结果借用的是 out）：回包、分派的时候不拿
@@ -1334,7 +1348,10 @@ async fn receive(
             .unwrap_or_else(|e| e.into_inner())
             .decapsulate(Some(from.ip()), datagram, &mut out);
         let (packet, local) = match opened {
-            TunnResult::Err(_) => continue,
+            TunnResult::Err(_) => {
+                running.counters.wg_decrypt_failures.inc();
+                continue;
+            }
             TunnResult::Done => {
                 // 认证过的空包（保活）：对端换了地址也跟过去
                 if is_data {
@@ -1380,6 +1397,8 @@ async fn receive(
         // 内层源地址要属于认证了这个包的对端；超过 MTU 的不收
         if running.owner(src) == Some(i) && packet.len() <= mtu {
             shared.dispatch(packet, local);
+        } else {
+            running.counters.wg_filtered.inc();
         }
     }
 }
@@ -1520,12 +1539,17 @@ impl Shared {
     /// UDP 回包交给通道：先占队列里的位置、再拿 `udp-buffer` 预算（按载荷算，最少
     /// [`dial::MIN_PACKET_CHARGE`]），都有了才复制载荷。队列满了丢；预算不够也丢，记一次拒绝（`udp_buffer_rejects`）。
     fn deliver_udp(&self, sender: &UdpInbox, from: SocketAddr, payload: &[u8]) {
-        let Ok(slot) = sender.try_reserve() else {
-            return;
+        let slot = match sender.try_reserve() {
+            Ok(slot) => slot,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.budget.counters.wg_queue_rejects.inc();
+                return;
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => return,
         };
         let Some(budget) = self
             .budget
-            .try_acquire(payload.len().max(dial::MIN_PACKET_CHARGE))
+            .try_take(payload.len().max(dial::MIN_PACKET_CHARGE))
         else {
             return;
         };
@@ -1804,6 +1828,19 @@ pub(crate) mod fake {
             self.scepter = Some(addr);
         }
 
+        /// 改掉认证标签的最后一位，外层包头和会话编号仍然有效。
+        pub async fn send_corrupted(&mut self, packet: &[u8]) {
+            let mut out = vec![0; packet.len() + 148];
+            let TunnResult::WriteToNetwork(data) = self.tunn.encapsulate(packet, &mut out) else {
+                panic!("还没握手");
+            };
+            *data.last_mut().unwrap() ^= 1;
+            self.socket
+                .send_to(data, self.scepter.unwrap())
+                .await
+                .unwrap();
+        }
+
         /// 发一个内层包给 scepter（之前要收到过它的包）。
         pub async fn send(&mut self, packet: &[u8]) {
             // 握手发起包 148 字节：小包触发握手时缓冲也要放得下
@@ -1844,17 +1881,6 @@ mod tests {
     use crate::config::Config;
 
     async fn endpoint(peer: SocketAddr) -> (Arc<WireGuard>, Arc<crate::tunnel::Tunnel>) {
-        endpoint_with(
-            peer,
-            &Budget::new(Arc::new(crate::dial::ByteBudget::new(1 << 20)), || {}),
-        )
-    }
-
-    /// 同 [`endpoint`]，UDP 通道排包用 `budget`。
-    fn endpoint_with(
-        peer: SocketAddr,
-        budget: &Budget,
-    ) -> (Arc<WireGuard>, Arc<crate::tunnel::Tunnel>) {
         let text = format!(
             "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
 inbounds: []
@@ -1864,17 +1890,8 @@ outbounds: [{{ tag: direct, type: direct }}]
         );
         let config = Config::parse(&text).unwrap();
         let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
-        let wg = WireGuard::new(
-            match &config.endpoints[0] {
-                crate::config::EndpointConfig::Wireguard(c) => c,
-            },
-            tunnel.dns(),
-            &Dialer::default(),
-            &LimitsConfig::default(),
-            budget,
-        )
-        .unwrap();
-        (Arc::new(wg), tunnel)
+        let wg = tunnel.endpoints().pop().unwrap();
+        (wg, tunnel)
     }
 
     /// UDP 通道：内层包从本端地址 + 分到的端口发出，对端的回包交回通道，发送方是对端的地址。
@@ -1904,12 +1921,16 @@ outbounds: [{{ tag: direct, type: direct }}]
         };
         assert_eq!(udp.destination_port, 53);
         assert_eq!(headers.payload.slice(), b"question");
+        let before = tunnel.stats();
+        assert!(before.udp_outer_sent >= 2);
+        assert_eq!(before.udp_wg_decrypt_failures, 0);
         // 回包
         let mut reply = Vec::new();
         PacketBuilder::ipv4([10, 77, 0, 9], [10, 77, 0, 2], 64)
             .udp(53, udp.source_port)
             .write(&mut reply, b"answer")
             .unwrap();
+        peer.send_corrupted(&reply).await;
         peer.send(&reply).await;
         tokio::time::timeout(Duration::from_secs(5), recv.ready())
             .await
@@ -1919,6 +1940,13 @@ outbounds: [{{ tag: direct, type: direct }}]
         let (range, from) = recv.try_recv(&mut buf).unwrap().unwrap();
         assert_eq!(&buf[range], b"answer");
         assert_eq!(from, to);
+        let after = tunnel.stats();
+        assert_eq!(after.udp_outer_received, before.udp_outer_received + 2);
+        assert_eq!(after.udp_wg_decrypt_failures, 1);
+        assert_eq!(after.udp_outer_send_failures, 0);
+        let run = wg.current().unwrap();
+        assert!(run.send_outer(&vec![0; 65535], peer.addr()).is_err());
+        assert_eq!(tunnel.stats().udp_outer_send_failures, 1);
         // 对端拿别的源地址（不在它的 allowed-ips 里）发来的包不收
         let mut spoofed = Vec::new();
         PacketBuilder::ipv4([10, 99, 0, 9], [10, 77, 0, 2], 64)
@@ -1931,6 +1959,8 @@ outbounds: [{{ tag: direct, type: direct }}]
                 .await
                 .is_err()
         );
+        assert_eq!(tunnel.stats().udp_wg_filtered, 1);
+        assert_eq!(tunnel.stats().udp_wg_decrypt_failures, 1);
         // 没有对端承载的目标：没有路由
         let nowhere = Address::parse("192.0.2.1:53").unwrap();
         assert!(
@@ -1944,19 +1974,30 @@ outbounds: [{{ tag: direct, type: direct }}]
         }
     }
 
+    #[tokio::test]
+    async fn udp_queue_full_is_not_closed_or_out_of_budget() {
+        let addr = "127.0.0.1:9".parse().unwrap();
+        let (wg, tunnel) = endpoint(addr).await;
+        let (tx, rx) = mpsc::channel(1);
+        wg.shared.deliver_udp(&tx, addr, b"first");
+        wg.shared.deliver_udp(&tx, addr, b"full");
+        assert_eq!(tunnel.stats().udp_wg_queue_rejects, 1);
+        assert_eq!(tunnel.stats().udp_buffer_rejects, 0);
+        drop(rx);
+        wg.shared.deliver_udp(&tx, addr, b"closed");
+        assert_eq!(tunnel.stats().udp_wg_queue_rejects, 1);
+        assert_eq!(tunnel.stats().udp_buffer, 0);
+    }
+
     /// UDP 通道里排着的回包占 `udp-buffer` 预算：接收方不取时，预算用完后来的丢掉、记拒绝，不再排；
     /// 取走一个还一个，通道关掉时排着的包占的也都还回来。
     #[tokio::test]
     async fn udp_queue_holds_budget() {
         const BUDGET: usize = 2048;
-        let rejected = Arc::new(AtomicU64::new(0));
-        let counter = rejected.clone();
-        let bytes = Arc::new(crate::dial::ByteBudget::new(BUDGET));
-        let budget = Budget::new(bytes.clone(), move || {
-            counter.fetch_add(1, Ordering::Relaxed);
-        });
         let mut peer = fake::Peer::new().await;
-        let (wg, tunnel) = endpoint_with(peer.addr(), &budget);
+        let (wg, tunnel) = endpoint(peer.addr()).await;
+        let bytes = &wg.budget;
+        let _used = bytes.try_take(bytes.available() - BUDGET).unwrap();
         let (mut send, mut recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
         let to = Address::parse("10.77.0.9:53").unwrap();
         let outgoing = Arc::new(crate::dial::ByteBudget::new(1 << 20));
@@ -1979,12 +2020,14 @@ outbounds: [{{ tag: direct, type: direct }}]
             peer.send(&reply).await;
         }
         tokio::time::timeout(Duration::from_secs(5), async {
-            while rejected.load(Ordering::Relaxed) < 6 {
+            while tunnel.stats().udp_buffer_rejects < 6 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("预算用完后的回包要记拒绝");
+        assert_eq!(tunnel.stats().udp_buffer_rejects, 6);
+        assert_eq!(tunnel.stats().udp_wg_queue_rejects, 0);
         assert_eq!(bytes.available(), BUDGET - 4 * 500);
         let mut buf = [0u8; 600];
         for i in 0..4u8 {
@@ -2244,7 +2287,7 @@ outbounds: [{{ tag: direct, type: direct }}]
         .unwrap();
         let crate::config::EndpointConfig::Wireguard(c) = &config.endpoints[0];
         let tunnel = crate::config::build::build(&config, &Default::default()).unwrap();
-        let budget = Budget::new(Arc::new(crate::dial::ByteBudget::new(1 << 20)), || {});
+        let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
         let with = |limits: &LimitsConfig| {
             WireGuard::new(c, tunnel.dns(), &Dialer::default(), limits, &budget)
                 .unwrap()
@@ -2522,8 +2565,7 @@ route:
         let (wg, tunnel) = endpoint(peer.addr()).await;
         wg.prepare(tunnel.dns()).await.unwrap();
         let (tx, mut rx) = mpsc::channel(4);
-        let budget =
-            crate::dial::Budget::new(Arc::new(crate::dial::ByteBudget::new(1 << 20)), || {});
+        let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
         let reply = EchoReplyTo {
             tx,
             flow: 1,

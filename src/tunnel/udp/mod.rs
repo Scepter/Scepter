@@ -27,7 +27,7 @@ use tokio::task::JoinSet;
 use self::mapping::Mapping;
 use super::connections::Handle;
 use super::{Reject, Tunnel};
-use crate::dial::{self, Held};
+use crate::dial::Held;
 use crate::dns::Via;
 use crate::session::Address;
 
@@ -102,6 +102,10 @@ impl Tunnel {
 }
 
 impl UdpSession {
+    pub(crate) fn counters(&self) -> &crate::udp_stats::UdpCounters {
+        self.tunnel.udp_counters()
+    }
+
     /// 这个会话的 ICMP 不可达总限频，同一块网卡的 ping 会话共用（[`Tunnel::echo_session`](super::Tunnel::echo_session)）。
     pub(crate) fn unreachable_limit(&self) -> Arc<UnreachableLimit> {
         self.replies.unreachable.clone()
@@ -114,7 +118,7 @@ impl UdpSession {
     }
 
     /// 同 [`submit`](Self::submit)，带上收到这个包时的原始包头（IP 头到 UDP 头末尾）：规则拒绝时
-    /// 用它回 ICMP 端口不可达（[`ReplyKind::Unreachable`]）。空的、放不下的（超过 [`dial::HEADROOM`]）就不回。
+    /// 用它回 ICMP 端口不可达（[`ReplyKind::Unreachable`]）。空的、放不下的（超过 [`crate::dial::HEADROOM`]）就不回。
     pub fn submit_quoted(
         &mut self,
         source: SocketAddr,
@@ -131,6 +135,7 @@ impl UdpSession {
                     return;
                 }
                 Err(TrySendError::Full(())) => {
+                    self.counters().mapping_queue_rejects.inc();
                     tracing::trace!("{source} 的 UDP 队列已满，丢包");
                     return;
                 }
@@ -198,7 +203,7 @@ impl UdpSession {
 
     /// 不等待，把已经排着的回包再取最多 `limit` 个交给 `f`，返回取了几个。
     ///
-    /// 入站收客户端的包是一次一批（[`dial::READ_BATCH`]），回包也要按批取：每次唤醒只取一个的话，
+    /// 入站收客户端的包是一次一批（[`crate::dial::READ_BATCH`]），回包也要按批取：每次唤醒只取一个的话，
     /// 两边都忙时回包只分到约 1/批量 的处理机会，回包队列很快排满，过载时几乎全丢。
     pub fn drain_replies(&mut self, limit: usize, mut f: impl FnMut(Reply)) -> usize {
         let mut n = 0;
@@ -247,16 +252,11 @@ fn dns_done(done: Result<(), tokio::task::JoinError>) {
 }
 
 /// 客户端发来的包先拿预算再复制，预算不够时丢掉（记一次拒绝）。
-/// 发往出站的包前面留出包头的位置（[`dial::HEADROOM`]），代理协议加包头时不用再挪数据。
+/// 发往出站的包前面留出包头的位置（[`crate::dial::HEADROOM`]），代理协议加包头时不用再挪数据。
 fn hold(tunnel: &Tunnel, header: &[u8], payload: &[u8]) -> Option<Held> {
-    let mut held = Held::with_headroom(&tunnel.udp_buffer, payload, dial::HEADROOM);
-    match &mut held {
-        Some(held) => {
-            held.set_quote(header);
-        }
-        None => tunnel.reject(Reject::UdpBuffer),
-    }
-    held
+    let mut held = tunnel.udp_buffer.hold(payload)?;
+    held.set_quote(header);
+    Some(held)
 }
 
 /// ICMP 端口不可达最多引用多少字节载荷：IPv6 的错误包总长 1280 减去 IPv6 头、ICMPv6 头、被引用的 IPv6 和 UDP 头。
@@ -402,7 +402,6 @@ fn deliver(
         Err(TrySendError::Closed(())) => return false,
     };
     let Some(data) = Held::new(&tunnel.udp_buffer, data) else {
-        tunnel.reject(Reject::UdpBuffer);
         return false;
     };
     slot.send(Reply {
@@ -419,6 +418,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::dial;
 
     fn addr() -> SocketAddr {
         "127.0.0.1:1".parse().unwrap()
@@ -438,7 +438,7 @@ mod tests {
         assert_eq!(budget.available(), 2 * min + 100);
     }
 
-    fn tunnel(extra: &str) -> Arc<Tunnel> {
+    pub(super) fn tunnel(extra: &str) -> Arc<Tunnel> {
         let text = format!(
             "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
 inbounds: []
@@ -448,6 +448,30 @@ route: {{ final: direct }}
         );
         let config = crate::config::Config::parse(&text).unwrap();
         Arc::new(crate::config::build::build(&config, &Default::default()).unwrap())
+    }
+
+    /// 在同一轮塞满映射队列，任务还没机会取包。先拒绝排队，不再扣预算。
+    #[tokio::test]
+    async fn mapping_queue_full_before_budget() {
+        let tunnel = tunnel("limits: { udp-buffer: 64KiB }");
+        let mut session = tunnel.udp_session("in".into());
+        let dst = Address::Ip(addr());
+        for _ in 0..MAPPING_QUEUE {
+            session.submit(addr(), dst.clone(), b"x");
+        }
+        assert_eq!(tunnel.stats().udp_mapping_queue_rejects, 0);
+        session.submit(addr(), dst.clone(), b"x");
+        assert_eq!(tunnel.stats().udp_mapping_queue_rejects, 1);
+        assert_eq!(tunnel.stats().udp_buffer_rejects, 0);
+
+        // 另一个来源还有队列位置，但预算用完了。
+        session.submit("127.0.0.1:2".parse().unwrap(), dst, b"x");
+        assert_eq!(tunnel.stats().udp_buffer_rejects, 1);
+        assert_eq!(tunnel.stats().udp_mapping_queue_rejects, 1);
+        drop(session);
+        tunnel.reset();
+        assert_eq!(tunnel.stats().udp_mapping_queue_rejects, 1);
+        assert_eq!(tunnel.stats().udp_buffer_rejects, 1);
     }
 
     /// 回包队列满了、预算不够都丢，不等待，丢掉的包不占预算，各记一次拒绝。
@@ -466,6 +490,30 @@ route: {{ final: direct }}
         let (tx, _rx) = mpsc::channel(8);
         deliver(&tx, &tunnel, addr(), from, &[0; 65 * 1024]);
         assert_eq!(tunnel.stats().udp_buffer_rejects, 1);
+        assert_eq!(tunnel.stats().udp_reply_queue_rejects, 1);
+        let fresh = self::tunnel("");
+        assert_eq!(fresh.stats().udp_buffer_rejects, 0);
+        assert_eq!(fresh.stats().udp_reply_queue_rejects, 0);
+    }
+
+    #[test]
+    fn unreachable_counts_full_but_not_closed() {
+        let tunnel = tunnel("");
+        let (tx, rx) = mpsc::channel(1);
+        let replies = Replies::new(tx);
+        let client = "172.19.0.1:5000".parse().unwrap();
+        let from = Address::Ip("192.0.2.1:443".parse().unwrap());
+        let send = || {
+            let data = hold(&tunnel, &[0x45; 28], b"x").unwrap();
+            unreachable(&tunnel, &replies, client, from.clone(), data)
+        };
+        assert!(send());
+        assert!(!send());
+        assert_eq!(tunnel.stats().udp_reply_queue_rejects, 1);
+        drop(rx);
+        assert!(!send());
+        assert_eq!(tunnel.stats().udp_reply_queue_rejects, 1);
+        assert_eq!(tunnel.stats().udp_buffer, 0);
     }
 
     /// 回 ICMP 用被拒绝的原包就地截短：预算已经用完也回得出去，截下来的部分马上还回去；
@@ -584,6 +632,9 @@ route: {{ final: direct }}",
             ("active", 4, None)
         );
         let stats = tunnel.stats();
+        assert_eq!(stats.udp_channel_sent, 1);
+        assert_eq!(stats.udp_channel_received, 1);
+        assert_eq!(stats.udp_channel_send_failures, 0);
         assert_eq!(
             (stats.upload, stats.download),
             (4, 4),

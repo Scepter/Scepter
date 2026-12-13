@@ -25,8 +25,8 @@ use tokio::time::{Instant, Sleep};
 
 use super::connections::{Reason, Registration};
 use super::udp::{UnreachableLimit, unreachable_allowed};
-use super::{CONNECT_TIMEOUT, Reject, Target, Tunnel};
-use crate::dial::{self, Budget, Held};
+use super::{CONNECT_TIMEOUT, Target, Tunnel};
+use crate::dial::{Budget, Held};
 use crate::dns::Lease;
 use crate::mode::Mode;
 use crate::outbound::EchoBackend;
@@ -184,10 +184,7 @@ impl Tunnel {
         forwardable: Forwardable,
     ) -> EchoSession {
         let (replies_tx, replies_rx) = mpsc::channel(REPLY_QUEUE);
-        let budget = Budget::new(self.udp_buffer.clone(), {
-            let rejects = self.rejects.clone();
-            move || rejects.note(Reject::UdpBuffer)
-        });
+        let budget = self.udp_buffer.clone();
         EchoSession {
             tunnel: self.clone(),
             inbound,
@@ -351,14 +348,9 @@ impl EchoSession {
 
     /// 复制请求的数据（计 `udp-buffer` 预算），原包的头存进前面的空位，拒绝时引用。
     fn hold(&self, header: &[u8], data: &[u8]) -> Option<Held> {
-        let mut held = Held::with_headroom(&self.tunnel.udp_buffer, data, dial::HEADROOM);
-        match &mut held {
-            Some(held) => {
-                held.set_quote(header);
-            }
-            None => self.tunnel.reject(Reject::UdpBuffer),
-        }
-        held
+        let mut held = self.budget.hold(data)?;
+        held.set_quote(header);
+        Some(held)
     }
 
     /// `key` 最近被拒绝 / 不支持、还算数：丢掉这个请求（按限频回不可达），返回 None；不算数就把请求还回去。

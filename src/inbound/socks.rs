@@ -13,6 +13,7 @@ use crate::protocol::socks5;
 use crate::route::RejectMethod;
 use crate::session::{Address, Metadata, Network};
 use crate::tunnel::{Reply, ReplyKind, Tunnel};
+use crate::udp_stats::UdpCounters;
 
 /// 从连上来到读出目标地址，最多等多久。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -114,6 +115,7 @@ async fn associate(
 
     let client_ip = peer.ip().to_canonical();
     let mut session = tunnel.udp_session(tag);
+    let counters = tunnel.udp_counters();
     let mut packet = Vec::new();
     let mut control_buf = [0u8; 64];
     let timeout = tunnel.udp_timeout();
@@ -130,7 +132,7 @@ async fn associate(
                 Ok(_) => {}
                 Err(e) => return Err(e.into()),
             },
-            reply = session.recv() => send_reply(&socket, &mut packet, reply),
+            reply = session.recv() => send_reply(&socket, &mut packet, reply, counters),
             ready = socket.readable() => {
                 ready?;
                 readable = true;
@@ -140,15 +142,17 @@ async fn associate(
         // （客户端 1.8 Gbps 时只回了 0.27）；只先发回包时，回包一个个来的协议（trojan）总在被回包唤醒，
         // 客户端的包在内核里溢出
         session.drain_replies(dial::READ_BATCH, |reply| {
-            send_reply(&socket, &mut packet, reply)
+            send_reply(&socket, &mut packet, reply, counters)
         });
         if !readable && !dial::recv_ready(&socket) {
             continue;
         }
         let mut active = false;
         let received = dial::drain_udp(&socket, dial::READ_BATCH, |data, source| {
+            counters.socks_received.inc();
             // 只收这个客户端的包，否则谁都能借这个端口往外发。端口不校验，原因见 Request
             if source.ip().to_canonical() != client_ip {
+                counters.socks_invalid.inc();
                 tracing::debug!("丢掉 {source} 发来的包：不是 {peer}");
                 return;
             }
@@ -157,7 +161,10 @@ async fn associate(
                     session.submit(source, dst, &data[start..]);
                     active = true;
                 }
-                Err(e) => tracing::debug!("丢掉 {source} 发来的坏包: {e}"),
+                Err(e) => {
+                    counters.socks_invalid.inc();
+                    tracing::debug!("丢掉 {source} 发来的坏包: {e}");
+                }
             }
         })?;
         if active {
@@ -175,11 +182,18 @@ async fn associate(
 const KEEP_REPLY_CAPACITY: usize = 4 * 1024;
 
 /// 发回一个回包。socks5 没有逐包的失败回复（也不会收到：这里交的包不带原包包头）。
-fn send_reply(socket: &UdpSocket, packet: &mut Vec<u8>, reply: Reply) {
+fn send_reply(socket: &UdpSocket, packet: &mut Vec<u8>, reply: Reply, counters: &UdpCounters) {
     if reply.kind != ReplyKind::Data {
         return;
     }
-    send_to_client(socket, packet, reply.client, &reply.from, reply.data());
+    send_to_client(
+        socket,
+        packet,
+        reply.client,
+        &reply.from,
+        reply.data(),
+        counters,
+    );
 }
 
 /// 给 `data` 加上 socks5 的 UDP 包头（发送方是 `from`），在 `packet` 里拼好，发给客户端。
@@ -189,16 +203,15 @@ fn send_to_client(
     client: SocketAddr,
     from: &Address,
     data: &[u8],
+    counters: &UdpCounters,
 ) {
     // 编不进 socks5 的回包（来源是超过 255 字节的域名）只丢这一个，关联照常
     if let Err(e) = socks5::encode_udp(packet, from, data) {
+        counters.client_send_failures.inc();
         tracing::debug!("回包编不成 socks5: {e}");
         return;
     }
-    // 不等 socket 可写：发送缓冲满了就丢，免得在这里卡住、处理不了控制连接和客户端的包
-    if let Err(e) = dial::udp_send_now(socket, packet, Some(client)) {
-        tracing::debug!("发回 {client} 失败: {e}");
-    }
+    super::send_udp_reply(socket, client, packet, counters);
     if packet.capacity() > KEEP_REPLY_CAPACITY {
         packet.clear();
         packet.shrink_to(KEEP_REPLY_CAPACITY);
@@ -294,13 +307,24 @@ mod tests {
         let from = Address::Ip("1.2.3.4:53".parse().unwrap());
         let mut packet = Vec::new();
         let mut buf = vec![0u8; dial::MAX_PACKET];
+        let counters = UdpCounters::default();
         for len in [20_000, 100] {
-            send_to_client(&socket, &mut packet, to, &from, &vec![7; len]);
+            send_to_client(&socket, &mut packet, to, &from, &vec![7; len], &counters);
             assert!(packet.capacity() <= KEEP_REPLY_CAPACITY, "{len}");
             let (n, _) = client.recv_from(&mut buf).await.unwrap();
             let (got, start) = socks5::decode_udp(&buf[..n]).unwrap();
             assert_eq!((got, n - start), (from.clone(), len));
         }
         assert!(packet.capacity() > 0, "小包不用每次重新分配");
+        assert_eq!(counters.client_sent.get(), 2);
+        assert_eq!(counters.client_send_failures.get(), 0);
+
+        // 加头后超过 UDP 上限，socket 拒绝；域名过长连包头也编不出来。
+        send_to_client(&socket, &mut packet, to, &from, &[7; 65507], &counters);
+        assert_eq!(counters.client_send_failures.get(), 1);
+        let bad = Address::Domain("x".repeat(256), 53);
+        send_to_client(&socket, &mut packet, to, &bad, b"x", &counters);
+        assert_eq!(counters.client_send_failures.get(), 2);
+        assert_eq!(counters.client_sent.get(), 2);
     }
 }

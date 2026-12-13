@@ -185,7 +185,7 @@ async fn wrong_password() {
 #[tokio::test]
 async fn udp() {
     let hy = hysteria2::start(Options::default()).await;
-    let (port, _instance) = client(&hy, "").await;
+    let (port, instance) = client(&hy, "").await;
     let a = server(echo).await;
     let b = server(echo).await;
     let client = Client::associate(port).await;
@@ -199,6 +199,12 @@ async fn udp() {
     let sessions: std::collections::HashSet<u32> = seen.iter().map(|d| d.0).collect();
     assert_eq!(sessions.len(), 1, "{seen:?}");
     assert!(seen.iter().any(|d| d.2 > 1), "大包要分片：{seen:?}");
+    let stats = instance.control().stats();
+    assert_eq!((stats.udp_channel_sent, stats.udp_channel_received), (2, 2));
+    assert!(stats.udp_outer_sent > 2 && stats.udp_outer_received > 2);
+    assert_eq!(stats.udp_outer_send_failures, 0);
+    assert_eq!(stats.udp_hy2_datagrams_submitted, seen.len() as u64);
+    assert!(stats.udp_hy2_datagrams_received > 2);
 }
 
 /// 服务器不支持 UDP：UDP 不通，TCP 照常。
@@ -209,11 +215,12 @@ async fn udp_disabled_by_server() {
         ..Options::default()
     })
     .await;
-    let (port, _instance) = client(&hy, "").await;
+    let (port, instance) = client(&hy, "").await;
     let a = server(echo).await;
     let client = Client::associate(port).await;
     client.send(&ip_addr(a), b"x").await;
     assert!(client.try_recv(Duration::from_secs(1)).await.is_none());
+    assert_eq!(instance.control().stats().udp_setup_drops, 1);
     roundtrip(port, echo_server().await, 1000).await;
 }
 

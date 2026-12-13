@@ -809,7 +809,7 @@ mod tests {
 
     use super::*;
     use crate::config::Config as ScepterConfig;
-    use crate::dial::{Budget, Dialer};
+    use crate::dial::Dialer;
     use crate::inbound::tun::packet;
     use crate::outbound::ping::EchoBackend;
     use crate::outbound::server::Via;
@@ -1139,7 +1139,7 @@ outbounds: [{{ tag: direct, type: direct }}]
             tunnel.dns(),
             &Dialer::default(),
             limits,
-            &Budget::new(Arc::new(crate::dial::ByteBudget::new(1 << 20)), || {}),
+            &Arc::new(crate::dial::ByteBudget::new(1 << 20)),
         )
         .unwrap();
         (Arc::new(wg), tunnel)

@@ -1388,8 +1388,11 @@ route: {{ final: direct }}"
             recorder.wait(|r| (!r.resumes.is_empty()).then_some(()));
             assert_eq!(recorder.state.lock().unwrap().resumes, [1]);
 
+            // 第一包的目标不可转发。等第二包的应答后，两包的统计都能读到。
+            let filtered = dns_query(ip, Ipv4Addr::LOCALHOST);
             let query = dns_query(ip, peer);
-            let result = unsafe { scepter_tun_input(port, &packet(&query, AF_INET), 1) };
+            let batch = [packet(&filtered, AF_INET), packet(&query, AF_INET)];
+            let result = unsafe { scepter_tun_input(port, batch.as_ptr(), batch.len()) };
             assert_eq!(result.status, TUN_READY);
             let (answer, family) = recorder.wait(|r| r.written.pop());
             assert_eq!(family, AF_INET);
@@ -1402,10 +1405,14 @@ route: {{ final: direct }}"
             let mut err = ptr::null_mut();
             let stats: serde_json::Value =
                 serde_json::from_str(&take(unsafe { scepter_stats(instance, &mut err) })).unwrap();
+            assert_eq!(stats["udp_tun_received"], 2);
+            assert_eq!(stats["udp_tun_filtered"], 1);
+            assert_eq!(stats["udp_socks_received"], 0);
+            assert_eq!(stats["udp_client_send_failures"], 0);
             let flow = &stats["packet_flow"];
             assert_eq!(
                 (&flow["inputs"], &flow["input_packets"], &flow["pauses"]),
-                (&2.into(), &257.into(), &1.into()),
+                (&2.into(), &258.into(), &1.into()),
                 "{stats}"
             );
             assert_eq!(flow["queue_peak_packets"], 256);

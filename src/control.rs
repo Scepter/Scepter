@@ -41,7 +41,7 @@ pub struct TrafficPage {
 }
 
 /// 运行中各项资源用了多少（对照 `limits` 里的上限），和一共传了多少字节。
-/// 除了 `upload`、`download` 和 `*_rejects` 是累计值，都是某一时刻的计数。各项分别读取，不是同一瞬间的快照。
+/// 流量、拒绝和 UDP 分环节计数从启动起累计。各项分别读取，不是同一瞬间的快照。
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct Stats {
     /// 这次运行一共的上行、下行字节（累计值），按客户端这一侧算，包括已经关闭的连接和不属于哪条连接的流量
@@ -89,6 +89,65 @@ pub struct Stats {
     pub route_rejects: u64,
     /// 其中 `method: drop` 的次数（等待名额满、改成立即拒绝的也算）。
     pub route_drops: u64,
+
+    /// socks 入站从 socket 读到的包，含校验没通过的。
+    pub udp_socks_received: u64,
+    /// socks 来源不符或包头错误。
+    pub udp_socks_invalid: u64,
+    /// direct 入站从 socket 读到的包。
+    pub udp_direct_received: u64,
+    /// TUN 解析出的 UDP 包，分片重组后算一个，含 system-dns。
+    pub udp_tun_received: u64,
+    /// TUN 目标地址不可转发。
+    pub udp_tun_filtered: u64,
+    /// 已有映射的收包队列满。
+    pub udp_mapping_queue_rejects: u64,
+    /// 路由、嗅探或建通道时，flow 暂存的包已满。
+    pub udp_pending_rejects: u64,
+    /// 单个映射里的路由、flow、独占通道或 DNS 名额满时丢的包。
+    pub udp_mapping_limit_rejects: u64,
+    /// 路由拒绝的包，含命中已记住的判决。
+    pub udp_route_denied: u64,
+    /// 路由或建通道失败时丢掉的暂存包，含全局通道名额满。
+    pub udp_setup_drops: u64,
+    /// 映射交给通道的包，含进入发送队列的。
+    pub udp_channel_sent: u64,
+    /// 映射交给通道失败，含通道当场报告的队列满和发包错误。
+    pub udp_channel_send_failures: u64,
+    /// 流上报文通道的发送队列满。
+    pub udp_channel_queue_rejects: u64,
+    /// 映射从通道收到的完整回包。
+    pub udp_channel_received: u64,
+    /// 通道丢掉的无效包或可忽略的错误，以及过期地址的回包。
+    pub udp_channel_discarded: u64,
+    /// WireGuard 和 QUIC 交给外层 socket 或下一跳的包，含控制包。
+    pub udp_outer_sent: u64,
+    /// 外层发送失败，等待可写后会重试的不算。
+    pub udp_outer_send_failures: u64,
+    /// WireGuard 和 QUIC 从外层收到的包，含控制包。
+    pub udp_outer_received: u64,
+    /// WireGuard 验证或解密失败。
+    pub udp_wg_decrypt_failures: u64,
+    /// 解密后源地址不在对端允许的范围内，或内层包超过 MTU。
+    pub udp_wg_filtered: u64,
+    /// WireGuard UDP 通道的回包队列满。
+    pub udp_wg_queue_rejects: u64,
+    /// hysteria2 会话的回包队列满。
+    pub udp_hy2_session_queue_rejects: u64,
+    /// QUIC 驱动的 datagram 发送队列满，拒绝的新报文。
+    pub udp_hy2_datagram_queue_rejects: u64,
+    /// QUIC 发送缓冲满时挤掉的旧 datagram。
+    pub udp_hy2_datagram_evictions: u64,
+    /// 驱动提交给 QUIC 的 datagram 数，分片分别算。
+    pub udp_hy2_datagrams_submitted: u64,
+    /// 驱动提交时 QUIC 拒收的报文（如路径 MTU 变小）。
+    pub udp_hy2_datagram_send_failures: u64,
+    /// QUIC 交给 hysteria2 的 datagram 数，重组前计。
+    pub udp_hy2_datagrams_received: u64,
+    /// 成功交给客户端 socket 或网卡的 UDP 回包。
+    pub udp_client_sent: u64,
+    /// UDP 回包组包或发回客户端失败。
+    pub udp_client_send_failures: u64,
 }
 
 #[derive(Clone)]

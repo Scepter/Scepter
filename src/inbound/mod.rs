@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 
 use crate::config::InboundConfig;
@@ -20,6 +20,16 @@ use crate::platform;
 use crate::route::RejectMethod;
 use crate::session::Metadata;
 use crate::tunnel::Tunnel;
+use crate::udp_stats::UdpCounters;
+
+/// 客户端的发送缓冲满了就丢，不阻塞入站收包。
+fn send_udp_reply(socket: &UdpSocket, client: SocketAddr, data: &[u8], counters: &UdpCounters) {
+    let result = dial::udp_send_now(socket, data, Some(client));
+    counters.client_send(result.is_ok());
+    if let Err(e) = result {
+        tracing::debug!("发回 {client} 失败: {e}");
+    }
+}
 
 /// 接受连接出错后等多久再继续。
 const ACCEPT_ERROR_DELAY: Duration = Duration::from_millis(100);

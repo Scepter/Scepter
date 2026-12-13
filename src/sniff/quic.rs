@@ -331,7 +331,7 @@ impl Crypto {
         let capacity = need
             .max(self.charged * 2)
             .clamp(MIN_CRYPTO_CAPACITY, MAX_CRYPTO);
-        let permit = self.budget.try_acquire(capacity - self.charged)?;
+        let permit = self.budget.try_take(capacity - self.charged)?;
         match &mut self.permit {
             Some(held) => held.merge(permit),
             None => self.permit = Some(permit),
@@ -533,14 +533,12 @@ mod tests {
     use super::*;
     use crate::dial::ByteBudget;
 
-    /// `bytes` 字节的预算，和它的计数（看还剩多少）。
-    fn budget(bytes: usize) -> (Arc<ByteBudget>, Budget) {
-        let bytes = Arc::new(ByteBudget::new(bytes));
-        (bytes.clone(), Budget::new(bytes, || {}))
+    fn budget(bytes: usize) -> Budget {
+        Arc::new(ByteBudget::new(bytes))
     }
 
     fn quic() -> Quic {
-        Quic::new(budget(1 << 20).1)
+        Quic::new(budget(1 << 20))
     }
 
     fn unhex(s: &str) -> Vec<u8> {
@@ -774,8 +772,8 @@ mod tests {
     /// 预算按容量先扣再分配，丢掉时全部还回去；扣不到就放弃这次嗅探。
     #[test]
     fn crypto_memory_follows_received_bytes() {
-        let (bytes, b) = budget(1 << 20);
-        let mut q = Quic::new(b);
+        let bytes = budget(1 << 20);
+        let mut q = Quic::new(bytes.clone());
         assert!(
             q.crypto
                 .insert(MAX_CRYPTO as u64 - 300, &[7; 300])
@@ -804,14 +802,13 @@ mod tests {
         assert_eq!(bytes.available(), 1 << 20);
 
         // 预算不够：这一段收不下，喂进来的包当作不是（不再等）
-        let (bytes, b) = budget(100);
-        let mut q = Quic::new(b);
+        let bytes = budget(100);
+        let mut q = Quic::new(bytes.clone());
         assert!(q.crypto.insert(0, &[1; 64]).is_some());
         assert!(q.crypto.insert(64, &[1; 100]).is_none());
         let hello = tls::tests::hello(&tls::tests::sni_extension("poor.quic.test"));
-        let (_, b) = budget(64);
         assert_eq!(
-            Quic::new(b).feed(&seal(&[3; 8], V1, 0, &crypto(0, &hello))),
+            Quic::new(budget(64)).feed(&seal(&[3; 8], V1, 0, &crypto(0, &hello))),
             Sniffed::No
         );
         drop(q);

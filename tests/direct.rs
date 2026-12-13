@@ -54,7 +54,7 @@ route:
   rules: [{{ match: {{ inbound: dns-in }}, action: {{ type: hijack-dns }} }}]
   final: direct"
     );
-    let _instance = start(&text).await;
+    let instance = start(&text).await;
     let query = dns_query();
 
     // UDP：一个包一个查询
@@ -67,6 +67,10 @@ route:
         .unwrap();
     assert_eq!(from.port(), port, "应答从入站端口发回");
     check_answer(&query, &buf[..n]);
+    let stats = instance.control().stats();
+    assert_eq!(stats.udp_direct_received, 1);
+    assert_eq!((stats.udp_socks_received, stats.udp_tun_received), (0, 0));
+    assert_eq!(stats.udp_client_sent, 1);
 
     // TCP：每个报文前面有 2 字节长度，一条连接上问两次
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();

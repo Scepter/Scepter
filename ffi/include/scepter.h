@@ -285,12 +285,21 @@ void scepter_network_changed(const scepter_instance *instance);
 //  "udp_mapping_rejects":..,"udp_flow_rejects":..,"udp_channel_rejects":..,"tcp_connection_rejects":..,
 //  "system_dns_rejects":..,"udp_buffer_rejects":..,"udp_reply_queue_rejects":..,"tcp_drop_wait_rejects":..,
 //  "route_rejects":..,"route_drops":..,
+//  "udp_socks_received":..,"udp_socks_invalid":..,"udp_direct_received":..,"udp_tun_received":..,
+//  "udp_tun_filtered":..,"udp_mapping_queue_rejects":..,"udp_pending_rejects":..,"udp_mapping_limit_rejects":..,
+//  "udp_route_denied":..,"udp_setup_drops":..,"udp_channel_sent":..,"udp_channel_send_failures":..,
+//  "udp_channel_queue_rejects":..,"udp_channel_received":..,"udp_channel_discarded":..,"udp_outer_sent":..,
+//  "udp_outer_send_failures":..,"udp_outer_received":..,"udp_wg_decrypt_failures":..,"udp_wg_filtered":..,
+//  "udp_wg_queue_rejects":..,"udp_hy2_session_queue_rejects":..,"udp_hy2_datagram_queue_rejects":..,
+//  "udp_hy2_datagram_evictions":..,"udp_hy2_datagrams_submitted":..,"udp_hy2_datagram_send_failures":..,
+//  "udp_hy2_datagrams_received":..,"udp_client_sent":..,"udp_client_send_failures":..,
 //  "packet_flow":{"inputs":..,"input_packets":..,"invalid":..,"pauses":..,"paused_ms":..,"queue_peak_packets":..,
 //                 "queue_peak_bytes":..,"writes":..,"write_packets":..,"write_failures":..}}
 // upload、download 是这次运行一共的上行、下行字节（客户端这一侧，含已经关闭的连接），uptime_ms 是读的时候这次运行
 // 开始多久了（单调时钟，毫秒）：隔一段时间读一次，字节差除以 uptime_ms 的差就是速度。
 // *_rejects 是启动以来名额满了被拒绝的累计次数；route_rejects、route_drops 是被路由规则拒绝的累计次数和其中 drop 的
 // 次数（docs/design/reject.md 第 7 节），不是名额满。其余是计数（udp_buffer 是字节）。
+// udp_socks_received 到 udp_client_send_failures 是启动以来的 UDP 分环节累计值。部分计数有重叠，见 docs/design/connections.md 7.1。
 // packet_flow 是包流的计数，真机上看输入暂停多频繁、每批多少个包：inputs、input_packets 是交进来的批数（带着包的
 // scepter_tun_input，包括恢复后重交的尾部）和进了输入队列的包数，invalid 是丢掉的描述不对的包；pauses 是让扩展暂停读的
 // 次数（发出的 pause_id），paused_ms 是一共暂停了多久（正在暂停的算到现在）；queue_peak_packets、queue_peak_bytes 是

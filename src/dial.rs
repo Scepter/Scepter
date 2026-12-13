@@ -23,6 +23,7 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 use crate::dns::Late;
 use crate::session::Address;
+use crate::udp_stats::UdpCounters;
 
 /// 双向字节流。出站返回它而不是 `TcpStream`：经过 TLS、代理协议或 detour 得到的连接都不是 `TcpStream`。
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -64,12 +65,21 @@ pub trait PacketSend: Send {
 /// 它只计数、不用来同步别的数据，所以都用 `Relaxed`。
 pub struct ByteBudget {
     available: AtomicUsize,
+    pub counters: Arc<UdpCounters>,
+    rejected: Box<dyn Fn() + Send + Sync>,
 }
 
 impl ByteBudget {
+    #[cfg(test)]
     pub fn new(bytes: usize) -> Self {
+        Self::with_rejection(bytes, || {})
+    }
+
+    pub fn with_rejection(bytes: usize, rejected: impl Fn() + Send + Sync + 'static) -> Self {
         ByteBudget {
+            rejected: Box::new(rejected),
             available: AtomicUsize::new(bytes),
+            counters: Arc::default(),
         }
     }
 
@@ -78,11 +88,19 @@ impl ByteBudget {
         self.available.load(Ordering::Relaxed)
     }
 
-    /// 拿 `bytes` 字节的额度，不够时返回 None，不等待。
+    /// 给出站的包预留协议头。
+    pub fn hold(self: &Arc<Self>, data: &[u8]) -> Option<Held> {
+        Held::with_headroom(self, data, HEADROOM)
+    }
+
+    /// 在这里统一记预算拒绝。CAS 重试不算，调用方也不用再记。
     pub fn try_take(self: &Arc<Self>, bytes: usize) -> Option<Permit> {
         let mut left = self.available.load(Ordering::Relaxed);
         loop {
-            let rest = left.checked_sub(bytes)?;
+            let Some(rest) = left.checked_sub(bytes) else {
+                (self.rejected)();
+                return None;
+            };
             match self.available.compare_exchange_weak(
                 left,
                 rest,
@@ -142,40 +160,8 @@ impl Drop for Permit {
     }
 }
 
-/// `limits.udp-buffer` 的预算，交给流上的通道（读到大的帧时先申请额度再收）。
-/// 申请不到时调用 `rejected`，记进统计里的 `udp_buffer_rejects`（和别处预算不够丢包一样）。
-#[derive(Clone)]
-pub struct Budget {
-    bytes: Arc<ByteBudget>,
-    rejected: Arc<dyn Fn() + Send + Sync>,
-}
-
-impl Budget {
-    pub fn new(bytes: Arc<ByteBudget>, rejected: impl Fn() + Send + Sync + 'static) -> Self {
-        Budget {
-            bytes,
-            rejected: Arc::new(rejected),
-        }
-    }
-
-    /// 按预算复制一个要发的包（前面留出代理协议包头的空位，[`HEADROOM`]），预算不够时记一次拒绝、返回 None。
-    pub fn hold(&self, data: &[u8]) -> Option<Held> {
-        let held = Held::with_headroom(&self.bytes, data, HEADROOM);
-        if held.is_none() {
-            (self.rejected)();
-        }
-        held
-    }
-
-    /// 申请 `len` 字节的额度，不够时记一次拒绝、返回 None。
-    pub fn try_acquire(&self, len: usize) -> Option<Permit> {
-        let permit = self.bytes.try_take(len);
-        if permit.is_none() {
-            (self.rejected)();
-        }
-        permit
-    }
-}
+/// 各层共用的字节预算和包计数。
+pub type Budget = Arc<ByteBudget>;
 
 /// 发往出站的包前面预留多少字节给代理协议的包头。够放 IP 目标和 56 字节以内的域名目标
 /// （trojan 的帧头是 地址 + 4 字节，socks5 是 3 字节 + 地址）；更长的域名加包头时挪一次数据。
@@ -221,6 +207,10 @@ impl Held {
             quote: 0,
             permit,
         })
+    }
+
+    pub fn counters(&self) -> &UdpCounters {
+        &self.permit.budget.counters
     }
 
     pub fn data(&self) -> &[u8] {
@@ -1091,7 +1081,11 @@ mod tests {
     /// 拿多少还多少：不够时拿不到也不扣；分出去、并回来的额度各自还对数；空的额度也能拿。
     #[test]
     fn byte_budget_accounting() {
-        let budget = Arc::new(ByteBudget::new(100));
+        let rejected = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = rejected.clone();
+        let budget = Arc::new(ByteBudget::with_rejection(100, move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
         let mut a = budget.try_take(60).unwrap();
         assert!(budget.try_take(41).is_none(), "不够");
         assert_eq!(budget.available(), 40);
@@ -1109,6 +1103,9 @@ mod tests {
         assert_eq!(a.bytes(), 75);
         drop((a, empty));
         assert_eq!(budget.available(), 100);
+        assert_eq!(rejected.load(Ordering::Relaxed), 1);
+        assert!(budget.hold(b"x").is_none());
+        assert_eq!(rejected.load(Ordering::Relaxed), 2);
     }
 
     /// 很多线程同时拿、还，最后一个字节不多不少：拿不到的不扣，还的不丢。

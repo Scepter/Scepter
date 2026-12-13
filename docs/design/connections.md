@@ -231,6 +231,51 @@ iOS 默认上限（TCP 192、UDP flow 2048）下最多约 56 KiB；日志一页�
     只有一个点时画成点。
 - 总速度只给首页的实时流量用（所有窗口共用一个 `TrafficFeed`，同一时刻只有一份 `traffic` 请求）；连接页只显示每条连接的速度。
 
+### 7.1 UDP 包走到了哪一步
+
+`Control::stats()` 和 FFI `scepter_stats` 返回同一组字段。下面是 JSON 顶层的 UDP 计数示例，省略了其他字段。
+值是本次运行启动以来的累计数（`u64`），没发生过就写 0。换网、关闭 flow、读统计都不清零。各项独立读取，
+比较同一实例的两次读数时用差值。收发还没停时，队列里和路上的包会让两端的数暂时对不上。
+
+```json
+{
+  "udp_socks_received": 1000, "udp_socks_invalid": 0,
+  "udp_direct_received": 0, "udp_tun_received": 0, "udp_tun_filtered": 0,
+  "udp_mapping_rejects": 0, "udp_flow_rejects": 0, "udp_channel_rejects": 0,
+  "udp_mapping_queue_rejects": 120, "udp_mapping_limit_rejects": 0,
+  "udp_pending_rejects": 3, "udp_route_denied": 0, "udp_setup_drops": 0,
+  "udp_buffer_rejects": 0,
+  "udp_channel_sent": 877, "udp_channel_send_failures": 0, "udp_channel_queue_rejects": 0,
+  "udp_channel_received": 850, "udp_channel_discarded": 0,
+  "udp_outer_sent": 879, "udp_outer_send_failures": 0, "udp_outer_received": 853,
+  "udp_wg_decrypt_failures": 0, "udp_wg_filtered": 0, "udp_wg_queue_rejects": 2,
+  "udp_hy2_datagram_queue_rejects": 0, "udp_hy2_datagrams_submitted": 0,
+  "udp_hy2_datagram_send_failures": 0, "udp_hy2_datagram_evictions": 0,
+  "udp_hy2_datagrams_received": 0, "udp_hy2_session_queue_rejects": 0,
+  "udp_reply_queue_rejects": 10, "udp_client_sent": 839, "udp_client_send_failures": 1
+}
+```
+
+| 环节 | 字段和口径 |
+|---|---|
+| 入站 | `udp_socks_received`、`udp_direct_received` 在 socket 读到包时记。前者含来源不符或包头错误的 `udp_socks_invalid`。`udp_tun_received` 在重组、解析出 UDP 后记，含 system-dns 和因目标不可转发而丢的 `udp_tun_filtered` |
+| 映射 | `udp_mapping_rejects` 是新来源拿不到名额，`udp_mapping_queue_rejects` 是已有映射的队列满。`udp_mapping_limit_rejects` 是单个映射的路由并发、flow 数、独占通道数或 DNS 并发达到上限时丢掉的包。`udp_flow_rejects` 是全局 flow 名额满 |
+| 路由和建通道 | `udp_pending_rejects` 是 flow 等路由、嗅探或建通道时暂存已满。`udp_route_denied` 按策略拒绝的包数记，含命中已记住的判决，`route_rejects` 仍按判决记。`udp_setup_drops` 是路由或建通道出错丢掉的暂存包，含全局通道满时丢的包。`udp_channel_rejects` 仍按建通道请求记 |
+| 预算 | `udp_buffer_rejects` 在 `ByteBudget` 申请失败时记一次，两个方向共用。包含 DNS、ping、嗅探、分片和 detour 的申请。一次失败未必对应一个业务包。`udp_buffer` 是当前占用的字节数 |
+| 报文通道 | `udp_channel_sent` 是映射交给通道的包，入队就算。同步失败记 `udp_channel_send_failures`。`udp_channel_queue_rejects` 是流上通道的发送队列满。`udp_channel_received` 是映射收到的有效回包，入回包队列之前记。`udp_channel_discarded` 记通道报告的坏包、可忽略的错误和假 IP 已过期的回包 |
+| 隧道外层 | `udp_outer_sent`、`udp_outer_send_failures`、`udp_outer_received` 分别是 WireGuard 和 QUIC 交给 socket 或下一跳成功、失败、从它收到的包。QUIC 等可写后重试不算丢。收包在解密、去混淆前记。包括握手、保活、ACK 和承载 TCP 的包。直连和普通 socks 出站看报文通道一行 |
+| WireGuard | `udp_wg_decrypt_failures` 是外层验包、识别对端或解密失败。`udp_wg_filtered` 是解密后源地址不属于该对端或超过 MTU。`udp_wg_queue_rejects` 是按 UDP 端口分发时回包队列满 |
+| hysteria2 发送 | 驱动收不下新 datagram 记 `udp_hy2_datagram_queue_rejects`。驱动交给 QUIC 的数量记 `udp_hy2_datagrams_submitted`，其中 QUIC 当场拒收的记 `udp_hy2_datagram_send_failures`。发送缓冲满时挤掉的旧报文逐个记 `udp_hy2_datagram_evictions`。这四项按 datagram 记，一个 UDP 包可能拆成多片 |
+| hysteria2 接收 | `udp_hy2_datagrams_received` 是 QUIC 交给协议的 datagram 数，含分片。`udp_hy2_session_queue_rejects` 是重组出完整回包后会话队列满 |
+| 发回客户端 | `udp_reply_queue_rejects` 是入站会话的回包队列满，含 DNS 应答和拒绝时回的 ICMP。`udp_client_sent` 和 `udp_client_send_failures` 只计 socks、direct、TUN 的 UDP 回包。组包失败、发送错误（含 WouldBlock）、短写都算失败。TUN 任一片失败，原包只记一次。托管模式交给设备之后宿主整批写失败另看 `packet_flow.write_failures` |
+
+**不能把各列直接相加。** 同一个包可以在两层留下记录。例如驱动拒绝新 datagram 时，映射也会看到发送失败。
+队列关闭和队列满分开处理，正常关连接、换网时清空的包不算队列满。共用通道分不清回包属于哪个 flow，包数按实例汇总，连接表的字节口径仍见第 3 节。
+
+单一来源的 UDP 回显可以这样核对。发送端成功发包数减去入站收包数，是进入用户态之前的差额。
+入站到 `udp_channel_sent` 之间先查映射、暂存、预算和通道失败。再对照回显端实际收发数、隧道计数和 `udp_channel_received`。
+最后对照回包队列、`udp_client_sent` 和客户端实收。外层包数和 UDP 载荷包数单位不同，仅凭两者相减无法定位系统缓冲或对端的丢包。
+
 ## 8. 上限
 
 - 活跃记录跟着连接走，个数受 `limits` 的 TCP 连接数和 UDP flow 数限制，每条几百字节。

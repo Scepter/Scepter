@@ -626,8 +626,12 @@ impl<D: TunDevice> Engine<'_, D> {
             }
             Proto::Tcp => match self.judge.client_packet(stack, &mut buf[..p.len], &p) {
                 judge::Out::Drop => {}
-                judge::Out::Write => write(self.device, &buf[..p.len], &mut self.drops).await,
-                judge::Out::Packet(packet) => write(self.device, &packet, &mut self.drops).await,
+                judge::Out::Write => {
+                    write(self.device, &buf[..p.len], &mut self.drops).await;
+                }
+                judge::Out::Packet(packet) => {
+                    write(self.device, &packet, &mut self.drops).await;
+                }
             },
             // ping 按路由规则处理（docs/design/icmp.md）；不转发的目标（环回、组播、网卡网段）直接丢
             Proto::Echo { id, seq } => {
@@ -648,6 +652,7 @@ impl<D: TunDevice> Engine<'_, D> {
                 });
             }
             Proto::Udp => {
+                self.session.counters().tun_received.inc();
                 // 同 Stack::allowed，只是 system-dns 的判断不做两遍
                 if stack.is_system_dns(p.dst) {
                     self.session.submit_dns(p.src, p.dst, p.payload(buf));
@@ -660,6 +665,8 @@ impl<D: TunDevice> Engine<'_, D> {
                     };
                     self.session
                         .submit_quoted(p.src, dst, header, p.payload(buf));
+                } else {
+                    self.session.counters().tun_filtered.inc();
                 }
             }
         }
@@ -691,6 +698,7 @@ impl<D: TunDevice> Engine<'_, D> {
             Address::Domain(..) => None,
         };
         let Some(packet) = packet else {
+            self.session.counters().client_send_failures.inc();
             tracing::debug!(
                 "回包的发送方 {} 没法写回 {}，丢掉",
                 reply.from,
@@ -698,7 +706,8 @@ impl<D: TunDevice> Engine<'_, D> {
             );
             return;
         };
-        self.write_split(&packet).await;
+        let sent = self.write_split(&packet).await;
+        self.session.counters().client_send(sent);
     }
 
     /// 判决交出来的包（暂存的 SYN 改写好了、RST、直通的回包）。
@@ -735,14 +744,17 @@ impl<D: TunDevice> Engine<'_, D> {
     }
 
     /// 写回一个构造好的包，超过 MTU 就分片写（回包的大小跟着客户端发的包，可能超过）。
-    async fn write_split(&mut self, packet: &[u8]) {
+    async fn write_split(&mut self, packet: &[u8]) -> bool {
         if packet.len() <= self.stack.mtu {
             return write(self.device, packet, &mut self.drops).await;
         }
         self.fragment_id = self.fragment_id.wrapping_add(1);
+        // 继续交出其余分片，原报文只记一次成败。
+        let mut sent = true;
         for fragment in frag::split(packet, self.stack.mtu, self.fragment_id) {
-            write(self.device, &fragment, &mut self.drops).await;
+            sent &= write(self.device, &fragment, &mut self.drops).await;
         }
+        sent
     }
 }
 
@@ -801,9 +813,9 @@ fn ready_now<F: Future>(future: F) -> Option<F::Output> {
 
 /// 写一个包。写失败只丢这一个包，和发 UDP 包失败一样，记进 `drops`，不逐包记日志。
 /// 短写（只写了一部分）也按出错算：剩下的不是一个完整的 IP 包，不能当成新包再写。
-async fn write<D: TunDevice>(device: &D, packet: &[u8], drops: &mut Drops) {
+async fn write<D: TunDevice>(device: &D, packet: &[u8], drops: &mut Drops) -> bool {
     match device.send(packet).await {
-        Ok(n) if n == packet.len() => {}
+        Ok(n) if n == packet.len() => return true,
         Ok(_) => drops.short += 1,
         Err(e) if congested(&e) => drops.congested += 1,
         Err(e) => {
@@ -811,6 +823,7 @@ async fn write<D: TunDevice>(device: &D, packet: &[u8], drops: &mut Drops) {
             drops.error = Some(e.to_string());
         }
     }
+    false
 }
 
 /// 收包时暂时的错误：被信号打断，内存、缓冲暂时不够（内存紧张的手机上会有）。
@@ -1373,6 +1386,7 @@ limits: {limits}"
             (2, 1),
             "记住的目标再来不算"
         );
+        assert_eq!(stats.udp_route_denied, 3);
         let page = host.tunnel.connections().read(0, 16, false);
         let info = page
             .connections
@@ -1399,6 +1413,8 @@ limits: {limits}"
         host.send(sent.clone()).await;
         assert_eq!(host.next_raw().await[20], 3);
         assert_eq!(host.tunnel.stats().route_rejects, 2);
+
+        assert_eq!(host.tunnel.stats().udp_route_denied, 4);
 
         // 全局模式下规则里的拒绝不生效：下一个包就按模式重新路由
         host.tunnel.router().set_mode(crate::mode::Mode::Global);
@@ -2341,6 +2357,10 @@ outbounds: [{{ tag: direct, type: direct }}]
         host.send(udp(client, remote, b"ping")).await;
         let (p, packet) = host.next().await;
         assert_eq!((p.src, p.payload(&packet)), (remote, &b"ping"[..]));
+        let stats = host.tunnel.stats();
+        assert_eq!(stats.udp_tun_received, 3);
+        assert_eq!(stats.udp_tun_filtered, 2);
+        assert_eq!(stats.udp_client_sent, 1);
     }
 
     #[tokio::test]
@@ -2370,6 +2390,8 @@ outbounds: [{{ tag: direct, type: direct }}]
             (p.src, p.dst, p.payload(&packet)),
             (remote, client, &data[..])
         );
+        let stats = host.tunnel.stats();
+        assert_eq!((stats.udp_tun_received, stats.udp_client_sent), (1, 1));
     }
 
     /// 换网时没收齐的分片丢掉：换网前收到的前几片，和换网后到的其余几片拼不成包；之后的包照常。
@@ -2647,14 +2669,44 @@ route:
         let (p, packet) = host.next().await;
         assert_eq!((p.src, p.payload(&packet)), (remote, &b"ping"[..]));
 
-        for result in [Err(os(libc::ENOSPC)), Ok(1), Err(os(libc::EMSGSIZE))] {
+        for result in [
+            Err(os(libc::ENOSPC)),
+            Ok(1),
+            Err(os(libc::EMSGSIZE)),
+            Err(io::ErrorKind::WouldBlock.into()),
+        ] {
+            let before = host.tunnel.stats();
             inbox.fail_next_write(result);
             host.send(udp(client, remote, b"lost")).await;
             host.quiet(Duration::from_millis(100)).await;
             host.send(udp(client, remote, b"ping")).await;
             let (p, packet) = host.next().await;
             assert_eq!(p.payload(&packet), b"ping");
+            let stats = host.tunnel.stats();
+            assert_eq!(
+                stats.udp_client_send_failures,
+                before.udp_client_send_failures + 1
+            );
+            assert_eq!(stats.udp_client_sent, before.udp_client_sent + 1);
         }
+
+        // 两个分片都写失败，仍然只丢了一个 UDP 回包。
+        let before = host.tunnel.stats().udp_client_send_failures;
+        for _ in 0..2 {
+            inbox.fail_next_write(Err(os(libc::ENOSPC)));
+        }
+        for fragment in frag::split(&udp(client, remote, &[0; 2000]), MTU, 2) {
+            host.send(fragment).await;
+        }
+        tokio::time::timeout(TIMEOUT, async {
+            while host.tunnel.stats().udp_client_send_failures == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(inbox.writes.lock().unwrap().is_empty());
+        assert_eq!(host.tunnel.stats().udp_client_send_failures, before + 1);
 
         inbox.push_result(Err(os(libc::EBADF)));
         let result = tokio::time::timeout(TIMEOUT, &mut host.serving)

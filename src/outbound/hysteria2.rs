@@ -515,7 +515,7 @@ impl Hysteria2 {
             endpoint: EndpointConfig::new(Arc::new(crypto::HmacKey::random())),
             client: self.client_config(&cc),
             server_name: AUTH_SNI_PLACEHOLDER.to_owned(),
-            sockets: socket::Sockets::new(outer, peer, obfs),
+            sockets: socket::Sockets::new(outer, peer, obfs, self.budget.counters.clone()),
             limits: quic_stream::Limits::new(self.window),
             hop: self.hop_config(resolved.ip(), detour),
         };
@@ -973,7 +973,7 @@ impl Reassembly {
             // 重复的分片
             return None;
         }
-        let Some(permit) = budget.try_acquire(data.len()) else {
+        let Some(permit) = budget.try_take(data.len()) else {
             // 这一片收不下，整个包也就拼不成了：已经收的也丢掉
             self.clear();
             return None;
@@ -1198,7 +1198,7 @@ fn dispatch(sessions: &mut HashMap<u32, SessionTx>, datagram: &[u8]) -> bool {
     }
     let payload = &datagram[at..];
     let (data, permit) = if head.frags == 1 {
-        let Some(permit) = tx.budget.try_acquire(payload.len()) else {
+        let Some(permit) = tx.budget.try_take(payload.len()) else {
             return false;
         };
         // 复制出来：切片会拿着整个包的缓冲
@@ -1210,11 +1210,13 @@ fn dispatch(sessions: &mut HashMap<u32, SessionTx>, datagram: &[u8]) -> bool {
         }
     };
     // 满了丢包（同 UDP）。一个会话满了不影响别的会话，也不影响连接收包
-    let _ = tx.queue.try_send(Received {
+    if let Err(mpsc::error::TrySendError::Full(_)) = tx.queue.try_send(Received {
         data,
         from,
         _permit: permit,
-    });
+    }) {
+        tx.budget.counters.hy2_session_queue_rejects.inc();
+    }
     false
 }
 
@@ -1583,8 +1585,7 @@ mod tests {
     /// 重组中的分片占着预算；换包、来源不对、重复都不多占，拼完转给整个包。
     #[test]
     fn reassembly_budget() {
-        let sem = Arc::new(dial::ByteBudget::new(10_000));
-        let budget = Budget::new(sem.clone(), || {});
+        let budget = Arc::new(dial::ByteBudget::new(10_000));
         let a = Address::parse("1.1.1.1:53").unwrap();
         let b = Address::parse("2.2.2.2:53").unwrap();
         let head = |packet, frag| UdpHead {
@@ -1596,30 +1597,30 @@ mod tests {
         };
         let mut r = Reassembly::default();
         assert!(r.feed(&head(1, 0), &a, &[0; 1000], &budget).is_none());
-        assert_eq!(sem.available(), 9000);
+        assert_eq!(budget.available(), 9000);
         // 重复的分片
         assert!(r.feed(&head(1, 0), &a, &[0; 1000], &budget).is_none());
-        assert_eq!(sem.available(), 9000);
+        assert_eq!(budget.available(), 9000);
         // 来源不对：丢掉没拼完的，重新开始
         assert!(r.feed(&head(1, 1), &b, &[0; 500], &budget).is_none());
-        assert_eq!(sem.available(), 9500);
+        assert_eq!(budget.available(), 9500);
         // 换了包
         assert!(r.feed(&head(2, 0), &b, &[0; 700], &budget).is_none());
-        assert_eq!(sem.available(), 9300);
+        assert_eq!(budget.available(), 9300);
         let (whole, permit) = r.feed(&head(2, 1), &b, &[1; 300], &budget).unwrap();
         assert_eq!(whole.len(), 1000);
-        assert_eq!(sem.available(), 9000);
+        assert_eq!(budget.available(), 9000);
         drop(permit);
-        assert_eq!(sem.available(), 10_000);
+        assert_eq!(budget.available(), 10_000);
         // 丢了最后一片：过期后还回预算
         assert!(r.feed(&head(3, 0), &a, &[0; 400], &budget).is_none());
-        assert_eq!(sem.available(), 9600);
+        assert_eq!(budget.available(), 9600);
         r.expire(Instant::now());
-        assert_eq!(sem.available(), 9600);
+        assert_eq!(budget.available(), 9600);
         r.expire(Instant::now() + REASSEMBLY_TIMEOUT);
-        assert_eq!(sem.available(), 10_000);
+        assert_eq!(budget.available(), 10_000);
         // 一片收不下：已经收的也丢掉
-        let small = Budget::new(Arc::new(dial::ByteBudget::new(500)), || {});
+        let small = Arc::new(dial::ByteBudget::new(500));
         assert!(r.feed(&head(4, 0), &a, &[0; 400], &small).is_none());
         assert!(r.feed(&head(4, 1), &a, &[0; 400], &small).is_none());
         assert!(!r.defrag.active());
@@ -1657,11 +1658,34 @@ mod tests {
         )
     }
 
+    #[test]
+    fn full_session_drops_complete_packets_only() {
+        let budget = Arc::new(dial::ByteBudget::new(1 << 20));
+        let (tx, rx) = session(&budget);
+        let mut sessions = HashMap::from([(1, tx)]);
+        let packet = datagram(1, 0, 0, 1, b"x");
+        for _ in 0..CHANNEL_QUEUE {
+            dispatch(&mut sessions, &packet);
+        }
+        let count = &budget.counters.hy2_session_queue_rejects;
+        assert_eq!(count.get(), 0);
+        dispatch(&mut sessions, &packet);
+        assert_eq!(count.get(), 1);
+        dispatch(&mut sessions, &datagram(1, 1, 0, 2, b"a"));
+        assert_eq!(count.get(), 1);
+        dispatch(&mut sessions, &datagram(1, 1, 1, 2, b"b"));
+        assert_eq!(count.get(), 2);
+        drop(rx);
+        dispatch(&mut sessions, &packet);
+        assert_eq!(count.get(), 2);
+        assert_eq!(budget.available(), 1 << 20);
+    }
+
     /// 分片乱序、重复到达都能拼对；不认识的会话、已经关了的会话的包丢掉（关了的会话从表里摘掉），
     /// 关了的会话迟到的包不会交给后来的会话（会话 ID 不重用）。
     #[test]
     fn dispatch_datagrams() {
-        let budget = Budget::new(Arc::new(crate::dial::ByteBudget::new(1 << 20)), || {});
+        let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
         let mut sessions = HashMap::new();
         let (tx1, mut rx1) = session(&budget);
         sessions.insert(1, tx1);

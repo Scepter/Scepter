@@ -218,16 +218,19 @@ pub struct UdpBuffer {
 
 impl UdpBuffer {
     pub fn new(limits: &LimitsConfig) -> Self {
+        let rejects = Arc::new(Rejects::default());
+        let counts = rejects.clone();
+        let bytes =
+            ByteBudget::with_rejection(limits.udp_buffer, move || counts.note(Reject::UdpBuffer));
         UdpBuffer {
-            bytes: Arc::new(ByteBudget::new(limits.udp_buffer)),
-            rejects: Arc::new(Rejects::default()),
+            bytes: Arc::new(bytes),
+            rejects,
         }
     }
 
     /// 出站拿着的预算：申请不到时记进 `udp_buffer_rejects`。回调只拿着计数器，不拿着 Tunnel。
     pub fn budget(&self) -> Budget {
-        let rejects = self.rejects.clone();
-        Budget::new(self.bytes.clone(), move || rejects.note(Reject::UdpBuffer))
+        self.bytes.clone()
     }
 }
 
@@ -403,10 +406,15 @@ impl Tunnel {
         self.dns.close();
     }
 
+    pub(crate) fn udp_counters(&self) -> &crate::udp_stats::UdpCounters {
+        &self.udp_buffer.counters
+    }
+
     /// 现在各项资源用了多少，见 [`Stats`](crate::Stats)。只读计数，很快。
     pub fn stats(&self) -> crate::Stats {
         let used = |limit: usize, s: &Semaphore| limit - s.available_permits();
         let (upload, download) = self.connections.totals();
+        let udp = self.udp_counters();
         let mut stats = crate::Stats {
             upload,
             download,
@@ -427,6 +435,35 @@ impl Tunnel {
             tcp_drop_wait_rejects: self.rejects.count(Reject::TcpDropWait),
             route_rejects: self.route_rejects.load(Ordering::Relaxed),
             route_drops: self.route_drops.load(Ordering::Relaxed),
+            udp_socks_received: udp.socks_received.get(),
+            udp_socks_invalid: udp.socks_invalid.get(),
+            udp_direct_received: udp.direct_received.get(),
+            udp_tun_received: udp.tun_received.get(),
+            udp_tun_filtered: udp.tun_filtered.get(),
+            udp_mapping_queue_rejects: udp.mapping_queue_rejects.get(),
+            udp_pending_rejects: udp.pending_rejects.get(),
+            udp_mapping_limit_rejects: udp.mapping_limit_rejects.get(),
+            udp_route_denied: udp.route_denied.get(),
+            udp_setup_drops: udp.setup_drops.get(),
+            udp_channel_sent: udp.channel_sent.get(),
+            udp_channel_send_failures: udp.channel_send_failures.get(),
+            udp_channel_queue_rejects: udp.channel_queue_rejects.get(),
+            udp_channel_received: udp.channel_received.get(),
+            udp_channel_discarded: udp.channel_discarded.get(),
+            udp_outer_sent: udp.outer_sent.get(),
+            udp_outer_send_failures: udp.outer_send_failures.get(),
+            udp_outer_received: udp.outer_received.get(),
+            udp_wg_decrypt_failures: udp.wg_decrypt_failures.get(),
+            udp_wg_filtered: udp.wg_filtered.get(),
+            udp_wg_queue_rejects: udp.wg_queue_rejects.get(),
+            udp_hy2_session_queue_rejects: udp.hy2_session_queue_rejects.get(),
+            udp_hy2_datagram_queue_rejects: udp.hy2_datagram_queue_rejects.get(),
+            udp_hy2_datagram_evictions: udp.hy2_datagram_evictions.get(),
+            udp_hy2_datagrams_submitted: udp.hy2_datagrams_submitted.get(),
+            udp_hy2_datagram_send_failures: udp.hy2_datagram_send_failures.get(),
+            udp_hy2_datagrams_received: udp.hy2_datagrams_received.get(),
+            udp_client_sent: udp.client_sent.get(),
+            udp_client_send_failures: udp.client_send_failures.get(),
             ..Default::default()
         };
         self.dns.fill_stats(&mut stats);

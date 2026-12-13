@@ -24,6 +24,7 @@ use super::ACCEPT_ERROR_DELAY;
 use crate::dial;
 use crate::session::{Address, Metadata, Network};
 use crate::tunnel::{Reply, ReplyKind, Tunnel};
+use crate::udp_stats::UdpCounters;
 
 pub struct Listener {
     tcp: TcpListener,
@@ -73,11 +74,12 @@ async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> a
     let local = socket.local_addr()?;
     let dst = Address::from_ip(local.ip(), local.port());
     let mut session = tunnel.udp_session(tag.clone());
+    let counters = tunnel.udp_counters();
     loop {
         // 两个方向各处理一批，原因同 socks 入站
         let mut readable = false;
         tokio::select! {
-            reply = session.recv() => send_reply(&socket, reply),
+            reply = session.recv() => send_reply(&socket, reply, counters),
             ready = socket.readable() => {
                 if let Err(e) = ready {
                     tracing::warn!("入站 {tag} 收 UDP 包失败: {e}");
@@ -87,11 +89,14 @@ async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> a
                 readable = true;
             }
         }
-        session.drain_replies(dial::READ_BATCH, |reply| send_reply(&socket, reply));
+        session.drain_replies(dial::READ_BATCH, |reply| {
+            send_reply(&socket, reply, counters)
+        });
         if !readable && !dial::recv_ready(&socket) {
             continue;
         }
         let received = dial::drain_udp(&socket, dial::READ_BATCH, |data, source| {
+            counters.direct_received.inc();
             session.submit(source, dst.clone(), data);
         });
         match received {
@@ -108,12 +113,9 @@ async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> a
 }
 
 /// 发回一个回包。普通 socket 上没法回 ICMP（也不会收到：这里交的包不带原包包头）。
-fn send_reply(socket: &UdpSocket, reply: Reply) {
+fn send_reply(socket: &UdpSocket, reply: Reply, counters: &UdpCounters) {
     if reply.kind != ReplyKind::Data {
         return;
     }
-    // 不等 socket 可写：发送缓冲满了就丢，原因同 socks 入站
-    if let Err(e) = dial::udp_send_now(socket, reply.data(), Some(reply.client)) {
-        tracing::debug!("发回 {} 失败: {e}", reply.client);
-    }
+    super::send_udp_reply(socket, reply.client, reply.data(), counters);
 }

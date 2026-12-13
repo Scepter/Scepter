@@ -40,6 +40,7 @@ mod session;
 mod sniff;
 mod transport;
 mod tunnel;
+mod udp_stats;
 
 pub use crate::config::{Config, Defaults, GroupPreview, HostedTun};
 pub use crate::control::{

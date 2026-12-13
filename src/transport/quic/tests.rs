@@ -137,7 +137,7 @@ async fn client_to(
         endpoint: EndpointConfig::new(Arc::new(crypto::HmacKey::random())),
         client,
         server_name: NAME.to_owned(),
-        sockets: Sockets::new(Outer::Udp(socket), addr, None),
+        sockets: Sockets::new(Outer::Udp(socket), addr, None, Arc::default()),
         limits,
         hop: None,
     };
@@ -1149,7 +1149,7 @@ async fn failed_hops_keep_current_socket() {
             endpoint: EndpointConfig::new(Arc::new(crypto::HmacKey::random())),
             client,
             server_name: NAME.to_owned(),
-            sockets: Sockets::new(Outer::Udp(socket), server.addr, None),
+            sockets: Sockets::new(Outer::Udp(socket), server.addr, None, Arc::default()),
             limits: Limits::new(4 << 20),
             hop: Some(super::driver::Hop {
                 ports: vec![server.addr.port(), 1],
@@ -1639,6 +1639,33 @@ fn datagram_queue_full() {
         }
     }
     assert!((200_000..=256 * 1024).contains(&sent), "{sent}");
+    assert_eq!(conn.counters().hy2_datagram_queue_rejects.get(), 1);
+    assert_eq!(conn.counters().hy2_datagram_evictions.get(), 0);
+}
+
+/// 驱动先交一个过大的报文，再交三个正常的，协议发送缓冲只放得下最后一个。
+#[tokio::test]
+async fn datagram_evictions() {
+    let server = server(quinn::TransportConfig::default());
+    let mut transport = TransportConfig::default();
+    transport.datagram_send_buffer_size(256);
+    let (remote, (conn, _task, _)) = tokio::join!(
+        server.accept(),
+        connected(&server, Limits::new(4 << 20), transport)
+    );
+    conn.send_datagram(Bytes::from(vec![0; 300])).unwrap();
+    for i in 0..3 {
+        conn.send_datagram(Bytes::from(vec![i; 200])).unwrap();
+    }
+    let got = tokio::time::timeout(WAIT, remote.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got[..], [2; 200]);
+    assert_eq!(conn.counters().hy2_datagrams_submitted.get(), 4);
+    assert_eq!(conn.counters().hy2_datagram_send_failures.get(), 1);
+    assert_eq!(conn.counters().hy2_datagram_evictions.get(), 2);
+    assert_eq!(conn.counters().hy2_datagram_queue_rejects.get(), 0);
 }
 
 /// 关了写方向（finish）以后不能再写；放掉的流会把 FIN 和停止接收交给驱动。

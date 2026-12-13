@@ -51,15 +51,22 @@ route: {{ final: proxy }}"
 async fn relay_and_hijack() {
     let echo = server(echo).await;
     let dns = server(fake_dns).await;
-    let (port_a, port_b, _a, _b) = start_pair(dns).await;
+    let (port_a, port_b, a, b) = start_pair(dns).await;
 
     // 直连：回包的发送方是 echo 服务器
     let client = Client::associate(port_a).await;
+    client.send(&[0xff], b"bad").await;
     let (from, data) = client.exchange(&ip_addr(echo), b"hello").await;
     assert_eq!(from, ip_addr(echo));
     assert_eq!(data, b"hello");
     let (_, data) = client.exchange(&ip_addr(echo), b"again").await;
     assert_eq!(data, b"again");
+    let stats = a.control().stats();
+    assert_eq!(stats.udp_socks_received, 3);
+    assert_eq!(stats.udp_socks_invalid, 1);
+    assert_eq!(stats.udp_channel_received, 2);
+    assert_eq!(stats.udp_client_sent, 2);
+    assert_eq!(b.control().stats().udp_socks_received, 0);
 
     // 经过上游 socks5
     let client = Client::associate(port_b).await;

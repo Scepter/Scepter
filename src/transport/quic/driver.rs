@@ -45,6 +45,7 @@ use tokio::time::Sleep;
 use super::crypto::HandshakeData;
 use super::socket::{self, Outer, Sockets};
 use super::stream::{self, Limits, RecvEnd, Stream, StreamError};
+use crate::udp_stats::UdpCounters;
 
 /// 一轮最多收多少个包、发多少个包，之后让出（别的任务、别的连接也有机会跑），马上再来。
 const RECV_BATCH: usize = 32;
@@ -165,6 +166,7 @@ fn now() -> Instant {
 
 /// 应用和驱动共享的状态。
 pub(crate) struct Shared {
+    counters: Arc<UdpCounters>,
     inbox: Mutex<Inbox>,
     status: watch::Sender<Status>,
     /// 所有流的接收队列合起来占的额度（字节数加每块的开销，见 [`Limits::prefetch`]）。
@@ -289,6 +291,7 @@ impl Connection {
             .connect(now(), config.client, peer, &config.server_name)
             .map_err(|e| io::Error::other(format!("QUIC 建连失败: {e}")))?;
         let shared = Arc::new(Shared {
+            counters: config.sockets.counters.clone(),
             inbox: Mutex::default(),
             status: watch::Sender::new(Status::default()),
             prefetched: AtomicUsize::new(0),
@@ -420,6 +423,7 @@ impl Connection {
             return Err(DatagramError::Lost(e.clone()));
         }
         if inbox.datagram_bytes + data.len() > DATAGRAM_QUEUE {
+            self.shared.counters.hy2_datagram_queue_rejects.inc();
             return Err(DatagramError::Full);
         }
         inbox.datagram_bytes += data.len();
@@ -956,13 +960,25 @@ impl Driver {
             self.service(stream.id);
         }
         self.notified = notified;
+        if self.error.is_some() {
+            self.datagrams.clear();
+            return;
+        }
+        if !self.datagrams.is_empty() {
+            self.shared
+                .counters
+                .hy2_datagrams_submitted
+                .add(self.datagrams.len());
+        }
         while let Some(data) = self.datagrams.pop_front() {
-            if self.error.is_some() {
-                continue;
-            }
             // 放不下了（路径 MTU 刚变小，应用按旧的上限切的）就丢掉；之后的包应用按新的上限切
-            if let Err(e) = self.conn.datagrams().send(data, true) {
-                tracing::trace!("QUIC datagram 发不了: {e}");
+            match self.conn.datagrams().send_with_evictions(data) {
+                Ok(0) => {}
+                Ok(n) => self.shared.counters.hy2_datagram_evictions.add(n),
+                Err(e) => {
+                    self.shared.counters.hy2_datagram_send_failures.inc();
+                    tracing::trace!("QUIC datagram 发不了: {e}");
+                }
             }
         }
     }
@@ -1242,6 +1258,10 @@ impl Driver {
             }
         }
         if !self.batch.is_empty() {
+            self.shared
+                .counters
+                .hy2_datagrams_received
+                .add(self.batch.len());
             self.handler.datagrams(&mut self.batch);
             self.batch.clear();
         }
@@ -1467,6 +1487,7 @@ impl Connection {
     pub(super) fn detached(limits: Limits) -> Self {
         Connection {
             shared: Arc::new(Shared {
+                counters: Arc::default(),
                 inbox: Mutex::default(),
                 status: watch::Sender::new(Status::default()),
                 prefetched: AtomicUsize::new(0),
@@ -1475,6 +1496,10 @@ impl Connection {
                 limits,
             }),
         }
+    }
+
+    pub(super) fn counters(&self) -> &UdpCounters {
+        &self.shared.counters
     }
 
     /// 测试用：取走待办名单里的流。

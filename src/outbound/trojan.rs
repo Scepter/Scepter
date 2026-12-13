@@ -139,7 +139,10 @@ impl PacketSend for UdpSend {
         packet.prepend(&self.head);
         match self.queue.try_send(packet) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(TrySendError::Full(packet)) => {
+                packet.counters().channel_queue_rejects.inc();
+                Err(io::ErrorKind::WouldBlock.into())
+            }
             // 接收端没了：映射正在删这个通道
             Err(TrySendError::Closed(_)) => Err(io::ErrorKind::BrokenPipe.into()),
         }
@@ -321,7 +324,7 @@ impl UdpRecv {
                     Ok(head) => {
                         self.consume(head.size);
                         if head.len > SMALL_FRAME && self.unread().len() < head.len {
-                            match self.budget.try_acquire(head.len) {
+                            match self.budget.try_take(head.len) {
                                 Some(permit) => self.permit = Some(permit),
                                 None => {
                                     tracing::debug!(
@@ -449,8 +452,10 @@ mod tests {
         budget: usize,
     ) -> (UdpSend, UdpRecv, DuplexStream, Arc<ByteBudget>) {
         let (mine, theirs) = tokio::io::duplex(capacity);
-        let budget = Arc::new(ByteBudget::new(budget));
         let rejected = REJECTED.with(|r| r.clone());
+        let budget = Arc::new(ByteBudget::with_rejection(budget, move || {
+            rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
         let (tx, rx) = mpsc::channel(SEND_QUEUE);
         let send = UdpSend {
             queue: tx,
@@ -467,9 +472,7 @@ mod tests {
             head: None,
             permit: None,
             skip: 0,
-            budget: Budget::new(budget.clone(), move || {
-                rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }),
+            budget: budget.clone(),
         };
         (send, recv, theirs, budget)
     }
@@ -865,7 +868,7 @@ mod tests {
     /// 太大的包、队列满了：只丢这个包。
     #[tokio::test]
     async fn send_limits() {
-        let (mut send, _recv, _server, budget) = channel(4096, 1 << 20);
+        let (mut send, recv, _server, budget) = channel(4096, 1 << 20);
         let to = Address::parse("1.2.3.4:5").unwrap();
         let too_big = Held::new(&budget, &vec![0; 65536]).unwrap();
         assert_eq!(
@@ -879,5 +882,12 @@ mod tests {
             send.send_to(held(&budget, b"x"), &to).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        assert_eq!(budget.counters.channel_queue_rejects.get(), 1);
+        drop(recv);
+        assert_eq!(
+            send.send_to(held(&budget, b"x"), &to).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(budget.counters.channel_queue_rejects.get(), 1);
     }
 }

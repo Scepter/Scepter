@@ -231,6 +231,10 @@ async fn udp_channel_limit() {
         client.try_recv(Duration::from_millis(300)).await.is_none(),
         "到了上限，经过 b 的通道建不起来"
     );
+    let stats = control.stats();
+    assert_eq!(stats.udp_channel_rejects, 1);
+    assert_eq!(stats.udp_setup_drops, 1);
+    assert_eq!(stats.udp_channel_queue_rejects, 0);
     // 经过 a 的还能用
     client.exchange(&ip_addr(w1), b"").await;
     control.select("proxy", "a").unwrap();

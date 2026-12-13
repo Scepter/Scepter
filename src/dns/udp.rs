@@ -232,7 +232,7 @@ mod tests {
     }
 
     fn budget(bytes: usize) -> Budget {
-        Budget::new(Arc::new(crate::dial::ByteBudget::new(bytes)), || {})
+        Arc::new(crate::dial::ByteBudget::new(bytes))
     }
 
     fn reply(query: &[u8]) -> Vec<u8> {
