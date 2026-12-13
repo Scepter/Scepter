@@ -5,7 +5,6 @@
 //! 之后至少隔 [`INTERVAL`] 才再告警一次，报这段时间一共拒绝了多少次。不需要后台定时器：
 //! 汇总在下一次拒绝时报出来，之后不再有拒绝就不报。累计次数也放进 [`Stats`](crate::Stats)。
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -56,8 +55,8 @@ pub struct Rejects {
     /// 每种原因下次可以告警的时间（从 `start` 起的毫秒数）。不到时间的拒绝只计数、不加锁：
     /// 缓冲、回包队列满这几种在压力大时每个包都会发生。
     quiet_until: [AtomicU64; KINDS],
-    /// 每种原因上次告警的时间，和那时的累计次数。
-    warned: Mutex<[Option<(Instant, u64)>; KINDS]>,
+    /// 上次告警时的累计数。只有抢到这次告警的线程更新它。
+    warned: [AtomicU64; KINDS],
     start: Instant,
 }
 
@@ -73,35 +72,38 @@ impl Default for Rejects {
 }
 
 impl Rejects {
-    /// 记一次拒绝，必要时告警。拒绝本来就发生在名额满了的少见情况下，这里加一次锁不在热路径上。
+    /// 计数只做一次原子加。到期了才争取这次告警，不等别的线程。
     pub fn note(&self, kind: Reject) {
         let i = kind as usize;
         self.counts[i].fetch_add(1, Ordering::Relaxed);
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.start).as_millis() as u64;
-        if elapsed < self.quiet_until[i].load(Ordering::Relaxed) {
+        let elapsed = self.start.elapsed().as_millis() as u64;
+        let until = self.quiet_until[i].load(Ordering::Relaxed);
+        if elapsed >= until {
+            self.warn(kind, elapsed, until);
+        }
+    }
+
+    #[cold]
+    fn warn(&self, kind: Reject, elapsed: u64, until: u64) {
+        let i = kind as usize;
+        let next = &self.quiet_until[i];
+        // 更新快照期间其他线程只计数。先发布下一次的期限再调日志回调。
+        if next
+            .compare_exchange(until, u64::MAX, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return;
         }
-        // 总数在锁里读：别的线程可能先加了数、先拿到锁，这样快照只会往前走
-        let previous = {
-            let mut warned = self.warned.lock().unwrap();
-            let previous = warned[i];
-            if previous.is_some_and(|(at, _)| now.duration_since(at) < INTERVAL) {
-                return;
-            }
-            let count = self.counts[i].load(Ordering::Relaxed);
-            warned[i] = Some((now, count));
-            self.quiet_until[i].store(elapsed + INTERVAL.as_millis() as u64, Ordering::Relaxed);
-            previous.map(|(at, before)| (now.duration_since(at), count - before))
-        };
-        // 日志回调可能慢（写到 App 那边），不在锁里调用
-        match previous {
-            None => tracing::warn!("{}", kind.describe()),
-            Some((since, more)) => tracing::warn!(
-                "{}：过去 {} 秒又有 {more} 次",
-                kind.describe(),
-                since.as_secs()
-            ),
+        let count = self.count(kind);
+        let before = self.warned[i].swap(count, Ordering::Relaxed);
+        let interval = INTERVAL.as_millis() as u64;
+        next.store(elapsed + interval, Ordering::Release);
+        if until == 0 {
+            tracing::warn!("{}", kind.describe());
+        } else {
+            let seconds = (elapsed - until + interval) / 1000;
+            let more = count.wrapping_sub(before);
+            tracing::warn!("{}：过去 {seconds} 秒又有 {more} 次", kind.describe());
         }
     }
 
@@ -115,8 +117,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counts_every_reject_and_warns_rarely() {
+    fn concurrent_rejections_share_one_warning_window() {
         let rejects = Rejects::default();
+        let kind = Reject::UdpReplyQueue;
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..1000 {
+                        rejects.note(kind);
+                    }
+                });
+            }
+        });
+        assert_eq!(rejects.count(kind), 4000);
+        let first = rejects.warned[kind as usize].load(Ordering::Relaxed);
+        assert!((1..=4000).contains(&first));
+        // 读到旧期限的线程晚到，不能重复告警。
+        rejects.warn(kind, 0, 0);
+        assert_eq!(rejects.warned[kind as usize].load(Ordering::Relaxed), first);
+    }
+
+    #[test]
+    fn counts_every_reject_and_warns_rarely() {
+        let mut rejects = Rejects::default();
         for _ in 0..1000 {
             rejects.note(Reject::UdpMapping);
         }
@@ -124,20 +147,10 @@ mod tests {
         assert_eq!(rejects.count(Reject::UdpMapping), 1000);
         assert_eq!(rejects.count(Reject::TcpConnection), 1);
         assert_eq!(rejects.count(Reject::UdpFlow), 0);
-        let mut warned = rejects.warned.lock().unwrap();
-        // 1000 次只在第一次告警，记下的是那时的累计次数
-        assert_eq!(warned[Reject::UdpMapping as usize].map(|(_, n)| n), Some(1));
-
-        // 过了告警间隔，下一次拒绝报出这段时间的次数，快照跟上总数
-        let at = warned[Reject::UdpMapping as usize].unwrap().0;
-        warned[Reject::UdpMapping as usize] = Some((at - INTERVAL, 1));
-        rejects.quiet_until[Reject::UdpMapping as usize].store(0, Ordering::Relaxed);
-        drop(warned);
+        let i = Reject::UdpMapping as usize;
+        assert_eq!(rejects.warned[i].load(Ordering::Relaxed), 1);
+        rejects.start -= INTERVAL;
         rejects.note(Reject::UdpMapping);
-        let warned = rejects.warned.lock().unwrap();
-        assert_eq!(
-            warned[Reject::UdpMapping as usize].map(|(_, n)| n),
-            Some(1001)
-        );
+        assert_eq!(rejects.warned[i].load(Ordering::Relaxed), 1001);
     }
 }
