@@ -185,7 +185,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 scepter_network_changed(instance)
             }
             #if BENCH
-            if let perf = PerfSettings.load() {
+            if let perf = pump.perf {
                 sampler = StatsSampler(settings: perf, queue: queue) { [weak self] in
                     guard let self, case .running(_, let instance, _) = self.state else { return nil }
                     var detail: UnsafeMutablePointer<CChar>?
@@ -199,7 +199,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self?.log.write(SCEPTER_LOG_WARN, reason)
                 }
                 if sampler != nil {
-                    log.write(SCEPTER_LOG_INFO, "性能采样已开启，每 \(perf.interval) 秒写一次 \(PerfSettings.output)")
+                    log.write(SCEPTER_LOG_INFO, "性能采样已开启，\(perf.reader)，每 \(perf.interval) 秒写一次 \(PerfSettings.output)")
                 } else {
                     log.write(SCEPTER_LOG_WARN, "性能采样没开起来：打不开 \(PerfSettings.output)")
                 }

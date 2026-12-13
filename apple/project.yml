@@ -57,6 +57,9 @@ targets:
         HEADER_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../ffi/include']
         LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../target/aarch64-apple-ios/release']
         OTHER_LDFLAGS: ['$(inherited)', '-lscepter_ffi', '-lc++']
+      configs:
+        Bench:
+          INFOPLIST_KEY_NSLocalNetworkUsageDescription: 连接局域网内的压测服务器，测试隧道吞吐和 UDP 回显。
     dependencies:
       - target: RustBuild
       - target: PacketTunnel

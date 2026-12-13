@@ -63,8 +63,8 @@ App 只负责装（iOS 上是 `includedRoutes`、`excludedRoutes`）；`strict-r
   处理恢复、停止都在上面，任何时刻最多一个 `readPackets` 在途。`resume` 回调只往这个队列投递：它可能比
   `scepter_tun_input` 的返回还早到，投递之后到了队列上时状态已经是 paused，再核对 id。交给内核的包桥接成 `NSData`
   用它的 `bytes`，调用期间保活；写回调里用 `Data(bytes:count:)` 复制，整批一次 `writePackets`，用 `autoreleasepool` 包住。
-  读用 `readPackets`（写回时协议号是 `AF_INET`、`AF_INET6` 这样的小整数，NSNumber 不用分配；`writePacketObjects`
-  每个包要多建一个 `NEPacket`），和 `readPacketObjects` 的实际差别要真机比较。
+  默认用 `readPackets`。Bench 可以只把读取换成 `readPacketObjects`，仍用 `writePackets` 写回。
+  在手机回环 1 Gbit/s 下两种读法的系统 CPU 接近，用户态 CPU 后者较低，见 [真机对比](../../apple/bench/README.md)。
 - 计数：交进来的批数和包数、非法包，暂停的次数和总时长，输入队列的峰值，写回的批数、包数和没写成的包数
   （`TunPort::stats`，C 接口经 `scepter_stats` 的 `packet_flow` 读）。上面的水位和批的大小是估的初值，
   真机上按这些数再调（Bench 构建的 `stats.jsonl` 会记下来，见 `apple/bench/README.md`）。只在已经拿着的锁里加，

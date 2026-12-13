@@ -21,6 +21,8 @@ Xcode 的 Debug、Release 和 Bench 配置都构建并链接 `target/aarch64-app
 用 Xcode 打开 `apple/Scepter.xcodeproj`，选中 `Scepter` scheme 和这台真机，按 ⌘R 安装并启动。也可以用命令行签名构建并安装。
 
 ```sh
+# 用 Xcode 的编译工具，避免 BoringSSL 误用其他平台的工具。
+export PATH="/usr/bin:$PATH"
 xcodebuild -project apple/Scepter.xcodeproj -scheme Scepter -configuration Debug \
   -derivedDataPath apple/build -destination 'id=<UDID>' -allowProvisioningUpdates build
 xcrun devicectl device install app --device '<UDID>' \
@@ -63,8 +65,8 @@ xcrun devicectl device copy from --device '<UDID>' \
   --source Library/Scepter/scepter.log --destination ./scepter.log
 ```
 
-真机已验证 iOS Network Extension 的 `system` 栈可用，转发用的 TCP 监听必须通过 `IP_BOUND_IF` 绑定到 utun，否则改写后的 SYN 得不到回应。
-（这是以前直接读写 utun fd 时验证的；改成经 `NEPacketTunnelFlow` 收发之后要重新验证，见"待真机验证"。）
+真机已验证 `NEPacketTunnelFlow` 配合 `system` 栈可用。转发用的 TCP 监听通过 `IP_BOUND_IF` 绑定到按地址找到的 utun，
+改写后的 SYN 经 `writePackets` 回注系统协议栈。以前验证过，漏掉绑定时 SYN 得不到回应。
 
 ## 已知缺陷：只配 IPv4 时 IPv6 绕过隧道
 
@@ -79,14 +81,23 @@ App 查 AAAA 拿到真实的 IPv6 地址，系统发现 IPv6 不走 VPN，直接
 
 只在纯 IPv4 网络（比如没有 IPv6 的 Wi-Fi）上验证时不受影响。
 
+## 包流真机验证（2026-12-13）
+
+iPhone 15 Pro，iOS 27.2.1，Bench 构建，MTU 4064。以 `config-ios.yaml` 为基础，WireGuard 和回环测试另加路由。
+
+| 项目 | 观察 |
+|---|---|
+| IPv4 TCP | 扩展按地址找到 utun9。4 条连接都收到 Mac 的确认，四流上传和下载每步各收齐 1 GB。访问 `1.1.1.1:80` 命中 direct，收到 HTTP 301。 |
+| UDP、system-dns | 6 个 socket 的 180 个回显全到。查询 100 个新域名都成功，fake-ip 条目增加 100，UDP 映射保持 0。 |
+| ping | 用非特权 ICMP socket 向 Mac 域名的假 IP 发 Echo，5/5 收到回复，校验了 ID、序号和随机载荷。 |
+| WireGuard | 在 Mac 另起只接收测试端口的对端，手机连对端内层地址。TCP 直通 3/3 收到确认、双向各 8 MB 校验通过，UDP 通道回显 90/90。 |
+| 换网 | 同一扩展进程观察到 Wi-Fi → 无网络 → 蜂窝 → Wi-Fi。公网 HTTP 38/38 收到响应，含蜂窝上的 3 次。默认网络仍为蜂窝时访问 Mac 的局域网地址失败（TCP 0/3、UDP 0/40）。切回 Wi-Fi 后同一轮新域名解析 50/50，另起一轮 TCP 3/3、UDP 60/60、ping 3/3。 |
+| 停止、立即重启 | 在 `reading` 状态停止，连续 3 次断开即重连。两次在写回调内人为延迟返回，日志顺序均为进入 `scepter_stop`、写回调返回、退出 `scepter_stop`。重连后下载 4 MB、ping 5/5。 |
+| 背压、内存和读法 | 包数、字节两种水位都触发过暂停，之后传输完成。批大小、暂停时间、峰值和两种读法的 CPU 见 [压测记录](bench/README.md)。 |
+
+ping、换网和停止时序用了临时诊断代码。常规构建不延迟写回调，也不把连接明细写入文件。
+
 ## 待真机验证
-
-包改成经公开的 `NEPacketTunnelFlow` 收发（docs/design/platform.md「托管模式」）之后，要在真机上重新走一遍：
-
-- IPv4 的 TCP（改写后经 `writePackets` 回注系统协议栈，由按地址找到的 utun 序号绑定的监听接受）、UDP、system-dns、ping、WireGuard 直通。
-- 换网、停止后马上再启动；停止时还有没回来的 `readPackets`、正在执行的写回调。
-- 大流量下的暂停、恢复（日志里没有"不合法"的包）、每批包数、峰值内存；`readPackets` 和 `readPacketObjects` 的 CPU 对比。
-  暂停的次数和时长、输入队列的峰值、每批包数看 `scepter_stats` 的 `packet_flow`（Bench 构建记在 `stats.jsonl` 里）。
 
 现在没有 IPv6 测试环境，IPv6 只有单元测试（解包、扩展头、分片重组、地址过滤），真机一项都没测过：
 

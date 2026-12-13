@@ -8,9 +8,7 @@ import NetworkExtension
 /// 任何时刻最多一个 readPackets 在途。内核的恢复通知可能比 scepter_tun_input 的返回还早到，所以回调里只投递到
 /// `queue`：真正处理时这里已经进了 paused，再核对 id。
 ///
-/// 读用 readPackets，不用 readPacketObjects：写回时 writePackets 只要 Data 和协议号，协议号是 AF_INET、AF_INET6
-/// 这样的小整数，NSNumber 不用分配；writePacketObjects 每个包还要多建一个 NEPacket。读写用同一种形式。
-/// 两者实际差多少 CPU 要在真机上比。
+/// 默认读用 readPackets。Bench 可以单独换读法，两种都用 writePackets 写回。
 final class PacketPump {
     private enum State {
         /// 还没拿到数据面句柄。
@@ -24,6 +22,9 @@ final class PacketPump {
     }
 
     let flow: NEPacketTunnelFlow
+    #if BENCH
+    let perf = PerfSettings.load()
+    #endif
     private let queue = DispatchQueue(label: "com.zayrick.scepter.tunnel.packets", qos: .userInitiated)
     // 以下只在 `queue` 上读写
     private var state = State.idle
@@ -72,6 +73,19 @@ final class PacketPump {
 
     private func read() {
         state = .reading
+        #if BENCH
+        if perf?.readPacketObjects == true {
+            flow.readPacketObjects { [weak self] packets in
+                guard let self else { return }
+                self.queue.async {
+                    guard case .reading = self.state else { return }
+                    self.tail = packets.map { ($0.data as NSData, Int32($0.protocolFamily)) }
+                    self.submit()
+                }
+            }
+            return
+        }
+        #endif
         flow.readPackets { [weak self] packets, protocols in
             guard let self else { return }
             self.queue.async { self.received(packets, protocols) }

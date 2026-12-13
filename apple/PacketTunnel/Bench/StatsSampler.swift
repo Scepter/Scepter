@@ -3,7 +3,7 @@ import Foundation
 
 /// 性能测试用（只在 Bench 构建配置里编译，见 apple/bench/README.md）：共享目录里有 `perf.json`
 /// （`{"interval": 秒数}`）时，隧道运行期间按这个间隔采样一次，每次一行 JSON 追加到 `stats.jsonl`：
-/// `{"t": Unix 毫秒, "pid": 扩展进程, "kernel": scepter_stats 的结果, "process": ProcessMetrics}`。
+/// `{"t": Unix 毫秒, "pid": 扩展进程, "reader": 读取 API, "kernel": scepter_stats 的结果, "process": ProcessMetrics}`。
 /// 分析时只在同一个进程的采样之间做差。`log` 可以改内核的日志过滤规则（比如 `warn`），测日志本身的开销。
 struct PerfSettings: Decodable {
     static let file = "perf.json"
@@ -11,6 +11,10 @@ struct PerfSettings: Decodable {
 
     let interval: Double
     var log: String?
+    /// 只换读取 API，写回仍用 writePackets。
+    var readPacketObjects: Bool?
+
+    var reader: String { readPacketObjects == true ? "readPacketObjects" : "readPackets" }
 
     static func load() -> PerfSettings? {
         guard let url = try? AppGroup.file(file), let data = try? Data(contentsOf: url) else { return nil }
@@ -45,6 +49,7 @@ final class StatsSampler {
             let sample: [String: Any] = [
                 "t": Int64(Date().timeIntervalSince1970 * 1000),
                 "pid": pid,
+                "reader": settings.reader,
                 "kernel": stats,
                 "process": ProcessMetrics.sample().json,
             ]

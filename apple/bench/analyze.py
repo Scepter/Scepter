@@ -8,6 +8,7 @@
   wake/s    把 CPU 从空闲叫醒的次数（idle wakeups）每秒
   fp        这一步期间 phys_footprint 的最大值，和这一步开始前的差
   峰值计数   内核各项名额这一步期间的最大值
+  包流      窗口内的收发、暂停、丢包和每批包数，另列截至这一步的队列峰值
 """
 import json
 import sys
@@ -19,12 +20,21 @@ COUNTERS = ["tasks", "tcp_connections", "udp_mappings", "udp_flows", "udp_channe
 # 累计值，算这一步的增量
 REJECTS = ["udp_mapping_rejects", "udp_flow_rejects", "udp_channel_rejects", "tcp_connection_rejects",
            "system_dns_rejects", "udp_buffer_rejects", "udp_reply_queue_rejects", "tcp_drop_wait_rejects"]
+FLOW_COUNTERS = ("inputs", "input_packets", "invalid", "pauses", "paused_ms",
+                 "writes", "write_packets", "write_failures")
+FLOW_PEAKS = ("queue_peak_packets", "queue_peak_bytes")
 
 
 def load(path):
     if not path.exists():
         sys.exit(f"没有 {path}")
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+
+
+def plan_samples(stats, start):
+    """采样比计划先启动。只留开始前五秒内最近的一条作基线，避免带入前一轮的进程。"""
+    before = next((s for s in reversed(stats) if start - 5000 <= s["t"] <= start), None)
+    return ([before] if before else []) + [s for s in stats if s["t"] > start]
 
 
 def window(stats, start, end):
@@ -48,15 +58,36 @@ def extreme(fn, samples, key):
 
 
 def div(x, y):
-    return None if x is None else x / y
+    return None if x is None or not y else x / y
+
+
+def packet_flow(samples):
+    """按批次加权。峰值是内核启动以来的记录，不能作差得到单步峰值。"""
+    flows = [s["kernel"].get("packet_flow") for s in samples]
+    if not all(flows):
+        return None
+    # 同一进程内重新启动内核也会清零，跨轮的计数不能用。
+    for prev, curr in zip(flows, flows[1:]):
+        if any((d := delta(prev, curr, k)) is not None and d < 0 for k in FLOW_COUNTERS + FLOW_PEAKS):
+            return None
+    result = {k: delta(flows[0], flows[-1], k) for k in FLOW_COUNTERS}
+    result.update({k: flows[-1].get(k) for k in FLOW_PEAKS})
+    result["input_packets_per_batch"] = div(result["input_packets"], result["inputs"])
+    result["write_packets_per_batch"] = div(result["write_packets"], result["writes"])
+    return result
 
 
 def summarize(stats, start, end):
     first, inside, last = window(stats, start, end)
     if first is None or last is None:
         return None
-    # 只在同一个扩展进程的采样之间做差：这一步期间进程换过，这一步就算不了
-    if any(s.get("pid") != first.get("pid") for s in inside + [last]):
+    samples = [first] + inside + [last]
+    # 扩展重启、同一进程重建内核，都不能跨轮计算。
+    if any(s.get("pid") != first.get("pid") or s.get("reader") != first.get("reader")
+           for s in samples):
+        return None
+    if any((d := delta(a["kernel"], b["kernel"], "uptime_ms")) is not None and d < 0
+           for a, b in zip(samples, samples[1:])):
         return None
     p0, p1 = first["process"], last["process"]
     # 累计值倒退说明两头不是同一个进程，这个窗口算不了
@@ -64,11 +95,12 @@ def summarize(stats, start, end):
            for k in ("cpu_user_us", "cpu_system_us", "energy_nj", "idle_wakeups", "interrupt_wakeups")):
         return None
     dt = (last["t"] - first["t"]) / 1000
+    if dt <= 0:
+        return None
     user = div(delta(p0, p1, "cpu_user_us"), 1e6)
     system = div(delta(p0, p1, "cpu_system_us"), 1e6)
     cpu = None if user is None or system is None else user + system
     energy = div(delta(p0, p1, "energy_nj"), 1e6)
-    samples = [first] + inside + [last]
     fp_max = extreme(max, samples, "footprint")
     fp0 = p0.get("footprint")
     # 旧版本的采样没有的字段不算（不当成 0）
@@ -93,6 +125,8 @@ def summarize(stats, start, end):
         "heap_max_mib": div(extreme(max, samples, "heap_in_use"), MiB),
         "limit_left_mib": div(extreme(min, samples, "limit_remaining"), MiB),
         "threads": extreme(max, samples, "threads"),
+        "reader": first.get("reader"),
+        "packet_flow": packet_flow(samples),
         "peak": peak,
         "rejects": {k: v for k, v in rejects.items() if v},
     }
@@ -114,16 +148,15 @@ def main():
     # 不经过隧道的基线（-novpn）没有扩展的采样，只输出 App 测到的结果
     tunnel = events[0].get("tunnel", True)
     if tunnel:
-        stats = [s for s in load(out / "stats.jsonl") if s["t"] >= events[0]["t"] - 5000]
+        stats = plan_samples(load(out / "stats.jsonl"), events[0]["t"])
         if not stats:
             # 照样输出 App 测到的结果，最后以非零状态退出
             print("!! stats.jsonl 里没有这一轮的采样（perf.json 没推送，或者扩展没写出来，看 scepter.log）", file=sys.stderr)
     else:
         stats = []
         print("== 不经过隧道的基线，没有扩展的用量", file=sys.stderr)
-    # 同一轮里扩展进程重启过（比如 VPN 中途断开又连上）时，每一步只用这一步开始时那个进程的采样（见 summarize）
     if len({s.get("pid") for s in stats}) > 1:
-        print("!! 这一轮里扩展进程换过，换了之后的步骤没有采样", file=sys.stderr)
+        print("!! 这一轮里扩展进程换过，跨进程的步骤不算用量", file=sys.stderr)
     aborted = any(e["event"] == "aborted" for e in events)
     if aborted:
         print("!! 这一轮有步骤超时，之后的步骤没有跑（见 bench-events.jsonl）", file=sys.stderr)
@@ -168,6 +201,16 @@ def main():
             gb = bytes_ / 1e9
             print(f"   每 GB：user {fmt(div(u['user_s'], gb), '.2f')} s  sys {fmt(div(u['sys_s'], gb), '.2f')} s  "
                   f"{fmt(div(u['mJ'], gb), '.0f')} mJ")
+        f = u["packet_flow"]
+        if f:
+            print(f"   包流 {u['reader'] or '-'}  "
+                  f"输入 {fmt(f['input_packets'], 'd')} 包/{fmt(f['inputs'], 'd')} 批 "
+                  f"({fmt(f['input_packets_per_batch'], '.2f')} 包/批)  "
+                  f"写回 {fmt(f['write_packets'], 'd')} 包/{fmt(f['writes'], 'd')} 批 "
+                  f"({fmt(f['write_packets_per_batch'], '.2f')} 包/批)")
+            print(f"   暂停 {fmt(f['pauses'], 'd')} 次/{fmt(f['paused_ms'], 'd')} ms  "
+                  f"非法 {fmt(f['invalid'], 'd')} 包  写失败 {fmt(f['write_failures'], 'd')} 包  "
+                  f"累计队列峰值 {fmt(f['queue_peak_packets'], 'd')} 包/{fmt(f['queue_peak_bytes'], 'd')} B")
         print("   peak " + " ".join(f"{k}={v}" for k, v in u["peak"].items()))
         if u["rejects"]:
             print("   拒绝 " + " ".join(f"{k}={v}" for k, v in u["rejects"].items()))
@@ -175,4 +218,5 @@ def main():
         sys.exit(1)
 
 
-main()
+if __name__ == "__main__":
+    main()
