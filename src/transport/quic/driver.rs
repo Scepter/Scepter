@@ -1291,7 +1291,10 @@ impl Driver {
         let mut datagrams = 0;
         while datagrams < SEND_BATCH {
             self.tx.clear();
-            let Some(transmit) = self.conn.poll_transmit(now, segments, &mut self.tx) else {
+            let Some(transmit) =
+                self.conn
+                    .poll_transmit(now, segments.min(SEND_BATCH - datagrams), &mut self.tx)
+            else {
                 return false;
             };
             let segment = transmit.segment_size.unwrap_or(transmit.size);
@@ -1315,15 +1318,8 @@ impl Driver {
     /// 发 `self.tx` 里这一批还没发的段。返回发到了哪里：没发完是 socket 满了，要等可写。
     /// 单个包的错误当作发出去了丢在路上（QUIC 自己会重传）。pacing（包括 Brutal 的速率）在 quinn-proto 里，组包时就卡住了。
     fn send(&mut self, cx: &mut Context<'_>, batch: &Batch) -> usize {
-        let mut sent = batch.sent;
-        while sent < batch.len {
-            let end = (sent + batch.segment).min(batch.len);
-            match self.sockets.poll_send(cx, &self.tx[sent..end]) {
-                Poll::Ready(()) => sent = end,
-                Poll::Pending => break,
-            }
-        }
-        sent
+        let rest = &self.tx[batch.sent..batch.len];
+        batch.sent + self.sockets.send_segments(cx, rest, batch.segment)
     }
 
     /// 跳端口（握手完成后、连接还在时）。返回 true 是要马上再来一轮。

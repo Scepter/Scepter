@@ -7,8 +7,10 @@
 //! - 错误分两种：已经 connect 的 socket 收到 ICMP 报错（对方端口不可达、主机或网络不可达）只说明之前某个包没送到，
 //!   当作丢了一个包；socket 本身失效、detour 的通道断了才是外层坏了（[`Sockets::poll_recv`] 返回错误）。
 //!
-//! 现在每次收发一个包（iOS 只能这样）。批量收发（Linux 的 GSO/GRO、macOS 的 sendmsg_x）以后加在这一层：
-//! 驱动一轮里收一批、发一批，接口不用变。
+//! macOS 可把 quinn-proto 交来的几段一起发，其他平台和混淆、detour 照旧逐包收发。
+
+#[cfg(target_os = "macos")]
+mod batch;
 
 use std::io;
 use std::net::SocketAddr;
@@ -67,6 +69,8 @@ pub struct Sockets {
     spare: Option<BytesMut>,
     /// 混淆后的包（发送用）。
     sealed: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    batch_send: bool,
 }
 
 enum Lower {
@@ -120,6 +124,8 @@ impl Sockets {
             previous_first: false,
             spare: None,
             sealed: Vec::new(),
+            #[cfg(target_os = "macos")]
+            batch_send: batch::available(),
         }
     }
 
@@ -154,10 +160,78 @@ impl Sockets {
         }
     }
 
-    /// 一次最多发几个包（交给 `poll_transmit`，同样大小的几段一起发）。现在每次一个；
-    /// 以后 Linux 的 GSO、macOS 的 sendmsg_x 在这里报更大的数，驱动和 [`poll_send`](Self::poll_send) 的调用方式不变。
+    /// 只合并已有的包，不等下一段。混淆按包处理，detour 没有批量发送接口。
     pub fn max_segments(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        if self.batch_send && self.obfs.is_none() && matches!(self.current, Lower::Udp(_)) {
+            return batch::MAX;
+        }
         1
+    }
+
+    /// 交出尽可能多的完整报文，最后一段可以短。没发完时由驱动保留剩下的段。
+    pub(super) fn send_segments(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut data: &[u8],
+        segment: usize,
+    ) -> usize {
+        let len = data.len();
+        while !data.is_empty() {
+            #[cfg(target_os = "macos")]
+            if data.len() > segment {
+                match self.poll_batch(cx, data, segment) {
+                    Poll::Ready(Some(n)) => {
+                        data = &data[n..];
+                        continue;
+                    }
+                    Poll::Ready(None) => {}
+                    Poll::Pending => break,
+                }
+            }
+            let end = segment.min(data.len());
+            if self.poll_send(cx, &data[..end]).is_pending() {
+                break;
+            }
+            data = &data[end..];
+        }
+        len - data.len()
+    }
+
+    /// 批量提交成功返回发出的字节数。系统不支持、没有进展或报错时交给逐包路径处理。
+    #[cfg(target_os = "macos")]
+    fn poll_batch(
+        &mut self,
+        cx: &mut Context<'_>,
+        data: &[u8],
+        segment: usize,
+    ) -> Poll<Option<usize>> {
+        if !self.batch_send || self.obfs.is_some() {
+            return Poll::Ready(None);
+        }
+        let Lower::Udp(socket) = &self.current else {
+            return Poll::Ready(None);
+        };
+        loop {
+            match socket.poll_send_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(_)) => return Poll::Ready(None),
+                Poll::Ready(Ok(())) => {}
+            }
+            match socket.try_io(tokio::io::Interest::WRITABLE, || {
+                batch::send(socket, data, segment)
+            }) {
+                Ok(n) if n > 0 => {
+                    self.counters.outer_sent.add(n);
+                    return Poll::Ready(Some((n * segment).min(data.len())));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                _ => {
+                    self.batch_send = false;
+                    return Poll::Ready(None);
+                }
+            }
+        }
     }
 
     /// 收一个数据报（已经解开混淆）和它里面每个包的长度（批量收的时候是几个同样大小的包，现在总是一个）。
@@ -449,6 +523,48 @@ mod tests {
         poll_fn(|cx| sockets.poll_recv(cx))
             .await
             .map(|(packet, _)| packet)
+    }
+
+    /// 一次提交放不下所有段，续发从准确的字节位置开始，短尾段不补齐。
+    #[tokio::test]
+    async fn partial_batch_and_short_tail() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(addr).await.unwrap();
+        let mut sockets = Sockets::new(Outer::Udp(socket), addr, None, Arc::default());
+        let data: Vec<u8> = (0..35).collect();
+        let mut offset = 0;
+        #[cfg(target_os = "macos")]
+        if sockets.max_segments() > 1 {
+            offset = poll_fn(|cx| sockets.poll_batch(cx, &data, 3))
+                .await
+                .unwrap_or(0);
+            assert!(offset < data.len());
+            assert_eq!(offset % 3, 0);
+            assert_eq!(sockets.counters.outer_sent.get(), (offset / 3) as u64);
+            // 模拟批量发送不可用，走逐包回退。
+            sockets.batch_send = false;
+        }
+        poll_fn(|cx| {
+            offset += sockets.send_segments(cx, &data[offset..], 3);
+            if offset == data.len() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        assert_eq!(sockets.counters.outer_sent.get(), 12);
+        assert_eq!(sockets.counters.outer_send_failures.get(), 0);
+        for expected in data.chunks(3) {
+            let mut buf = [0; 8];
+            let n = tokio::time::timeout(Duration::from_secs(2), server.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], expected);
+        }
     }
 
     #[tokio::test]
