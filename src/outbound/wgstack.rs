@@ -1,5 +1,5 @@
-//! WireGuard 上的用户态 TCP（docs/design/endpoint.md B1b）：socks、direct 入站这类字节流来源、经它的 TCP DNS、
-//! 健康检查要在隧道里建 TCP 连接，内核得自己当 TCP 的一端。TUN 的 TCP 不走这里（包级直通，inbound/tun/through.rs）。
+//! WireGuard 上的用户态 TCP（docs/design/endpoint.md B1b）。socks、direct 入站、需要先嗅探的 TUN TCP、
+//! TCP DNS 和健康检查用它在隧道里建连接。首包就能判给端点的 TUN TCP 走包级直通（inbound/tun/through.rs）。
 //!
 //! 每个运行中的端点一个 smoltcp 接口（只有 TCP），第一次用时才建：
 //! - 设备是两个队列：隧道交回来的内层包进收包队列，smoltcp 要发的包出发送队列、由驱动任务加密发出去。
@@ -819,6 +819,7 @@ mod tests {
     const LOCAL: [u8; 4] = [10, 0, 0, 2];
     const REMOTE: [u8; 4] = [10, 0, 0, 1];
     const MSS: u16 = 1380;
+    const RTT: smoltcp::time::Duration = smoltcp::time::Duration::from_millis(50);
 
     /// 一个接口上一条连出去的连接，测试自己当远端：不经过隧道，直接读写设备的两个队列。
     struct Remote {
@@ -834,9 +835,15 @@ mod tests {
     }
 
     impl Remote {
-        /// 连上（本端收发缓冲各 `buffer`）：远端回 SYN-ACK，通告 65535 << 8（约 16 MiB）的窗口，远大于本端的发送缓冲。
-        /// 返回时本端的 SYN 也留着（看它带的选项）。
+        /// 连上，保留本端的 SYN 供检查。
         fn connect(buffer: usize) -> (Remote, Vec<u8>) {
+            let (mut remote, syn) = Self::start_connect(buffer);
+            remote.syn_ack(&syn);
+            (remote, syn)
+        }
+
+        /// 本端收发缓冲各 `buffer`，发出 SYN 后等远端应答。
+        fn start_connect(buffer: usize) -> (Remote, Vec<u8>) {
             let mut device = Queues {
                 rx: VecDeque::new(),
                 tx: Outbox::default(),
@@ -872,11 +879,16 @@ mod tests {
             let syn = remote.poll().pop().expect("SYN");
             let p = packet::parse(&syn).unwrap();
             assert!(p.is_pure_syn(&syn));
+            (remote, syn)
+        }
+
+        /// 通告约 16 MiB 的窗口，远大于本端的发送缓冲。
+        fn syn_ack(&mut self, syn: &[u8]) {
             let mut syn_ack = Vec::new();
             PacketBuilder::ipv4(REMOTE, LOCAL, 64)
-                .tcp(80, remote.port, remote.seq, 65535)
+                .tcp(80, self.port, self.seq, 65535)
                 .syn()
-                .ack(p.tcp_next_seq(&syn))
+                .ack(packet::parse(syn).unwrap().tcp_next_seq(syn))
                 .options(&[
                     TcpOptionElement::MaximumSegmentSize(MSS),
                     TcpOptionElement::WindowScale(8),
@@ -884,11 +896,10 @@ mod tests {
                 .unwrap()
                 .write(&mut syn_ack, &[])
                 .unwrap();
-            remote.seq += 1;
-            remote.device.rx.push_back(syn_ack);
-            remote.poll();
-            assert_eq!(remote.socket().state(), tcp::State::Established);
-            (remote, syn)
+            self.seq += 1;
+            self.device.rx.push_back(syn_ack);
+            self.poll();
+            assert_eq!(self.socket().state(), tcp::State::Established);
         }
 
         fn socket(&mut self) -> &mut tcp::Socket<'static> {
@@ -913,6 +924,42 @@ mod tests {
                 .write(&mut packet, &[])
                 .unwrap();
             self.device.rx.push_back(packet);
+        }
+
+        /// 发完窗口允许的所有数据，设备队列满了就接着推。
+        fn flight(&mut self) -> Vec<(u32, usize)> {
+            let mut sent = Vec::new();
+            loop {
+                let more = segments(&self.poll());
+                if more.is_empty() {
+                    assert!(!sent.is_empty(), "这一轮没有发数据");
+                    return sent;
+                }
+                sent.extend(more);
+            }
+        }
+
+        /// 一个 RTT 后确认整轮数据。
+        fn ack_flight(&mut self, sent: &[(u32, usize)]) {
+            let &(seq, len) = sent.last().unwrap();
+            self.now += RTT;
+            self.ack(seq.wrapping_add(u32::try_from(len).unwrap()));
+        }
+
+        /// 一轮只确认一次，记下每轮发出的字节数。
+        fn upload(&mut self, bytes: usize) -> Vec<usize> {
+            assert_eq!(self.socket().send_slice(&vec![7; bytes]).unwrap(), bytes);
+            let mut flights = Vec::new();
+            let mut total = 0;
+            while total < bytes {
+                let sent = self.flight();
+                let flight = sent.iter().map(|s| s.1).sum::<usize>();
+                total += flight;
+                flights.push(flight);
+                self.ack_flight(&sent);
+            }
+            assert_eq!(total, bytes);
+            flights
         }
     }
 
@@ -1054,36 +1101,11 @@ mod tests {
         assert!(segments(&remote.poll()).is_empty(), "没有确认时不能再发");
     }
 
-    /// 对端合并确认（GRO 之类，一轮在途的数据只回一个确认）时上传：慢启动按确认的字节数涨，从十段的初始窗口起
-    /// 每轮翻倍。和以前每条连接固定 32 KiB 的窗口（没有拥塞控制，每轮都发满）比，上传 100 KB 以上用的轮数
-    /// 不比它多，越大快得越多；更小的最多多一轮，因为以前第一轮就把整个窗口灌出去。每个确认最多涨一段的话，
-    /// 这里每轮只多一段，1 MiB 要几十轮。
+    /// 每轮只确认一次时，慢启动从十段起每轮翻倍。和原来的固定 32 KiB 窗口比较上传轮数。
     #[test]
     fn coalesced_acks_double_flight() {
         let (mut remote, _) = Remote::connect(1 << 20);
-        let data = vec![7u8; 1 << 20];
-        assert_eq!(remote.socket().send_slice(&data).unwrap(), data.len());
-        let mut flights = Vec::new();
-        let mut total = 0;
-        while total < data.len() {
-            // 一轮：拥塞窗口允许的都发出去（设备的发送队列满了，驱动会马上接着推）
-            let mut sent = Vec::new();
-            loop {
-                let more = segments(&remote.poll());
-                if more.is_empty() {
-                    break;
-                }
-                sent.extend(more);
-            }
-            let flight: usize = sent.iter().map(|s| s.1).sum();
-            assert!(flight > 0, "第 {} 轮没有发", flights.len() + 1);
-            total += flight;
-            flights.push(flight);
-            // 对端一轮只确认一次，确认到这一轮发出的全部
-            let (seq, len) = sent[sent.len() - 1];
-            remote.now += smoltcp::time::Duration::from_millis(50);
-            remote.ack(seq.wrapping_add(u32::try_from(len).unwrap()));
-        }
+        let flights = remote.upload(1 << 20);
         assert_eq!(flights[0], 10 * usize::from(MSS), "初始窗口十段");
         // 最后一轮发的是剩下的数据；之前每轮翻倍
         for (i, pair) in flights[..flights.len() - 1].windows(2).enumerate() {
@@ -1112,6 +1134,79 @@ mod tests {
             assert!(rounds(size) <= fixed(size) + 1, "{size} 字节");
         }
         assert_eq!((rounds(1 << 20), fixed(1 << 20)), (7, 32));
+    }
+
+    /// 第三轮丢第一段，快速重传后比较逐段确认和整轮确认时的发送量。
+    #[test]
+    fn coalesced_acks_after_loss() {
+        let mss = usize::from(MSS);
+        let recover = |coalesce: bool| {
+            let (mut remote, _) = Remote::connect(2 << 20);
+            let data = vec![7; 2 << 20];
+            assert_eq!(remote.socket().send_slice(&data).unwrap(), data.len());
+            for n in [10, 20] {
+                let sent = remote.flight();
+                assert_eq!(sent.len(), n);
+                remote.ack_flight(&sent);
+            }
+            let sent = remote.flight();
+            assert_eq!(sent.len(), 40);
+            // 其余段到了，远端连回三个重复确认。补齐缺口后一次确认全部。
+            remote.now += RTT;
+            for _ in 0..3 {
+                remote.ack(sent[0].0);
+            }
+            assert_eq!(remote.flight(), [sent[0]], "只重传丢的那一段");
+            remote.ack_flight(&sent);
+
+            // 退出快速恢复时的窗口和随后 23 轮的窗口。
+            let mut flights = [0; 24];
+            for bytes in &mut flights {
+                let sent = remote.flight();
+                *bytes = sent.iter().map(|s| s.1).sum();
+                if coalesce {
+                    remote.ack_flight(&sent);
+                } else {
+                    remote.now += RTT;
+                    for (seq, len) in sent {
+                        remote.ack(seq.wrapping_add(u32::try_from(len).unwrap()));
+                    }
+                }
+            }
+            assert_eq!(flights[0], 28 * mss, "丢包后窗口降到七成");
+            assert!(flights[23] >= 40 * mss, "23 轮内恢复到丢包前的窗口");
+            flights
+        };
+        let per_segment = recover(false);
+        let per_flight = recover(true);
+        for (i, (a, b)) in per_segment.into_iter().zip(per_flight).enumerate() {
+            assert!(
+                a.abs_diff(b) < mss,
+                "第 {i} 轮逐段确认发 {a}，合并确认发 {b}"
+            );
+        }
+    }
+
+    /// 握手等到 SYN 重传才回包，数据从一段起步，合并确认时仍能每轮翻倍。
+    #[test]
+    fn coalesced_acks_after_syn_retransmit() {
+        let (mut remote, syn) = Remote::start_connect(1 << 20);
+        remote.now += smoltcp::time::Duration::from_secs(1);
+        let retry = remote.poll().pop().expect("重传 SYN");
+        let p = packet::parse(&retry).unwrap();
+        assert!(p.is_pure_syn(&retry));
+        assert_eq!(
+            p.tcp_seq(&retry),
+            packet::parse(&syn).unwrap().tcp_seq(&syn)
+        );
+        remote.now += RTT;
+        remote.syn_ack(&retry);
+
+        let flights = remote.upload(1 << 20);
+        assert_eq!(flights.len(), 10, "1 MiB 上传的轮数");
+        for (i, &flight) in flights[..9].iter().enumerate() {
+            assert_eq!(flight, usize::from(MSS) << i, "第 {} 轮", i + 1);
+        }
     }
 
     /// 端点（假的对端在 `peer`）。

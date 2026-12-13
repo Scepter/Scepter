@@ -195,7 +195,7 @@ IP 设备（批量收发；iOS 用公开的包流接口；Linux 以后用带 off
 | TCP 终结 | 现在是系统协议栈 + 本机监听。以后的用户态终结器只服务本机这一段链路：RTT 极小，不需要完整的拥塞控制；在途量固定，段缓冲兼做重传队列。这样每个字节只进出用户态各一次，没有监听和地址转换表，iOS 上 utun 的调用次数约减半 |
 | UDP | 会话级引擎替代"每个来源一个映射任务"。已建好的 flow 在收包的任务里直接发出；通道用数字 id，不用字符串路径；包缓冲按所有权移交，常见路径零到一次复制。预算是原子计数，不加锁（已做：原子预算、按批处理、通道编号；还没做：会话级引擎、所有权移交） |
 | QUIC（hysteria2） | 每条连接一个驱动任务，独占 socket、Endpoint 和 Connection。应用的流经有界队列和驱动交换数据，逐包路径没有锁。状态机用 quinn-proto 的 fork（第 6 节）：接收端 ACK 抽稀、纯 ACK 不受拥塞控制和 pacing 限制、控制器直接指定 pacing 速率（Brutal）。流发送窗口随在途量调整，macOS 支持批量发送 |
-| WireGuard | 原地加解密，锁外发送；TUN 的 TCP、UDP 都走包级直通。用户态 TCP（socks、direct 入站和需要先嗅探的 TUN TCP 用）用 smoltcp 0.14 加 CUBIC，在 `scepter-tcp` 里继续改：按四元组索引、只处理就绪的连接、按需增长的窗口（已做：锁外加密和发送、CUBIC、批量驱动、`scepter-tcp` 的慢启动和初始窗口；还没做：原地加解密、TUN UDP 直通、按四元组索引） |
+| WireGuard | 首包能判给端点的 TUN TCP 走包级直通。socks、direct 入站和需要先嗅探的 TUN TCP 用 smoltcp 0.14 加 CUBIC。已做锁外加密和发送、批量驱动，以及 `scepter-tcp` 的拥塞窗口和握手重传改动（第 6 节）。接下来做原地加解密、TUN UDP 直通、按四元组索引、只处理就绪的连接和按需增长的窗口 |
 | 预算 | 一个实例级的内存预算，按资源种类分子预算。iOS 平时目标 25–32 MiB，紧张时依次缩空闲缓冲、关空闲连接、停后台任务、拒绝新资源 |
 
 ## 5. 平台
@@ -214,7 +214,7 @@ IP 设备（批量收发；iOS 用公开的包流接口；Linux 以后用带 off
 | 子模块 | 上游 | 改了什么 |
 |---|---|---|
 | `scepter-quic` | quinn（`0.11.x` 分支） | 接收端 ACK 抽稀（`TransportConfig::ack_decimation`，每个 RTT 至少 2 × (阈值 + 1) 个包时才抽稀）；拥塞窗口或 pacing 挡住数据时，到期的 ACK 照样单独发出（RFC 9002 第 7 节，不填充、独占一个数据报）；控制器指定 pacing 速率（`Controller::pacing_rate_bytes_per_second`，每次都按经过的时间补充），`Datagrams::send_with_evictions` 返回给新报文腾位置时挤掉的旧报文数，`Connection::limit_send_ahead` 按在途量调整流发送窗口 |
-| `scepter-tcp` | smoltcp（`v0.14.0`） | 慢启动按确认的字节数涨窗口（对端合并确认时也能每个 RTT 翻倍）；初始窗口十个段（RFC 6928）。以后：拥塞避免也按确认的字节数算、SYN 重传后的 ssthresh、按四元组索引、就绪队列、按需增长的窗口 |
+| `scepter-tcp` | smoltcp（`v0.14.0`） | CUBIC 和 Reno 在慢启动和拥塞避免时都按新确认的字节数涨窗口。初始窗口通常为十段（RFC 6928）。SYN 或 SYN-ACK 超时重传后从一段起步，保留慢启动阈值，数据初始 RTO 至少 3 秒（RFC 5681、RFC 6298）。后续做按四元组索引、就绪队列和按需增长的窗口 |
 | `scepter-wireguard`（计划） | BoringTun | 原地封装和解封装、锁外发送、可观察的下一个计时截止时间（空闲时零唤醒） |
 
 ## 7. 路线
@@ -226,5 +226,5 @@ IP 设备（批量收发；iOS 用公开的包流接口；Linux 以后用带 off
 3. QUIC：fork 补丁（ACK 抽稀、纯 ACK 豁免、控制器 pacing），然后换成每连接一个任务的驱动。（已做）
 4. UDP 引擎和包缓冲所有权，再接 Linux 批量收发和 macOS 可选批量。（已做原子预算、按批处理、通道编号和 macOS QUIC 批量发送，其余待做）
 5. iOS 包流接口；之后是用户态的本地链路 TCP 终结器。（包流接口已做，待真机验证；终结器待做）
-6. WireGuard 原地加解密和锁外发送；`scepter-tcp`。（锁外加密和发送、`scepter-tcp` 的慢启动和初始窗口已做；原地加解密待做）
+6. WireGuard 已做锁外加密和发送，`scepter-tcp` 已改拥塞窗口和握手重传（第 6 节）。原地加解密待做。
 7. Linux TUN offload、`splice`。（待做）

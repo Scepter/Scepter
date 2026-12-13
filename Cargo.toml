@@ -44,9 +44,8 @@ brotli-decompressor = "6.4.1"
 httparse = "1.10.1"
 # WireGuard 的 Noise 协议（只用 noise::Tunn：加解密、握手、计时器），socket 和包的转发自己管（docs/design/endpoint.md）
 boringtun = { version = "0.7.1", default-features = false }
-# WireGuard 上非 TUN 来源的 TCP（socks、direct 入站、经它的 DNS、健康检查）用的用户态协议栈，只要 TCP。
-# 拥塞控制用 CUBIC：0.14 起发送才按拥塞窗口扣掉在途量；慢启动按确认的字节数涨、初始窗口十段是 fork 里改的
-# （third_party/scepter-tcp，docs/design/endpoint.md 第 5 节）
+# WireGuard 的用户态 TCP（socks、direct 入站、需嗅探的 TUN TCP、DNS 和健康检查）用 CUBIC。
+# 初始窗口、按确认字节数增长和握手重传的改动见 third_party/scepter-tcp 和 docs/design/endpoint.md 第 5 节。
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "async"] }
 # 规则的 domain-regex：线性时间；同一条规则的正则合成 RegexSet 一次判完。只要惰性 DFA 和字面量预筛，
 # 不要 Unicode 数据（域名是 ASCII），也不要只对捕获组有用的引擎（docs/design/domain-match.md 第 4 节）
