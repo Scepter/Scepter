@@ -319,6 +319,8 @@ impl Scheduler {
                 self.start_round(&group, now);
             }
         }
+        // 先通知再完成手动测试：等测完的宿主回头读分组时，看着变化的宿主也已经被叫醒
+        self.tunnel.touch();
         for d in done {
             d.finish(true);
         }

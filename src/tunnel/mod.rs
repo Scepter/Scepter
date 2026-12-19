@@ -107,6 +107,8 @@ pub struct Tunnel {
     limits: Limits,
     /// [`reset`](Self::reset) 时发一次，正在转发的连接、UDP 映射收到后结束。
     resets: watch::Sender<()>,
+    /// 宿主看得到的策略状态变了（出站模式、分组的选择、成员的健康状态）时发一次，见 [`touch`](Self::touch)。
+    changes: watch::Sender<()>,
     /// 换过几次网（[`reset`](Self::reset) 一次加一）。TCP 连接登记时记下（[`open_record`](Self::open_record)），
     /// 开始转发时对不上就是登记之后换过网，见 [`reset_since`](Self::reset_since)。
     epoch: AtomicU64,
@@ -280,8 +282,9 @@ impl Tunnel {
                 tcp_connections: limits.tcp_connections,
             },
             resets: watch::Sender::new(()),
+            changes: watch::Sender::new(()),
             epoch: AtomicU64::new(0),
-            connections: Arc::default(),
+            connections: Arc::new(Connections::new(limits.connection_history)),
             echo_backends: Default::default(),
             runtimes: Default::default(),
             endpoints: Default::default(),
@@ -490,6 +493,17 @@ impl Tunnel {
         }
     }
 
+    /// 出站模式、分组的选择或成员的健康状态变了：叫醒在等的宿主（[`Control::changes`](crate::Control::changes)）。
+    /// 只在手动切换、调度器发布结果时调用，不在转发路径上。没人在等时只是换一次值。
+    pub fn touch(&self) {
+        self.changes.send_replace(());
+    }
+
+    /// 等 [`touch`](Self::touch) 的一端。
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
     /// 所有分组，依赖顺序（内层在前）。
     pub fn groups(&self) -> &[Arc<Group>] {
         &self.groups.ordered
@@ -515,7 +529,7 @@ impl Tunnel {
     /// 这次运行从现在开始：连接表、流量历史、运行时长从这里算起。建好以后可能放了一阵才启动
     /// （托管模式下要等 App 设置网卡），那段时间不算运行。
     pub fn begin(&mut self) {
-        self.connections = Arc::default();
+        self.connections = Arc::new(self.connections.fresh());
     }
 
     /// 连接表，见 [`connections`]。

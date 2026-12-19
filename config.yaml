@@ -225,3 +225,11 @@ route:
 #   probes: 4                 # 分组的健康检查同时进行几个（2）
 #   fake-ip: 16384            # fake-ip 映射条数，满了回收最久没用的（4096）
 #   reverse-mapping: 4096     # real-ip 反查记多少个 IP（1024）
+
+# Control API：管理运行中的内核的 HTTP 接口（docs/design/control-api.md，接口的契约在 docs/control-api/v1.openapi.yaml）
+# 看状态、切换分组和模式、测延迟、看连接和日志；实时数据是 SSE（GET /v1/events）。不写就不开
+# control-api:
+#   listen: 127.0.0.1:9090            # TCP 地址，或者 unix:/run/scepter/control.sock（只有属主能连）
+#   secret: "<至少 16 个字符的随机串>"   # 每个请求带 Authorization: Bearer <secret>；TCP 监听必须写，回环也是
+#   # allowed-origins: ["http://127.0.0.1:5173"]   # 允许跨域访问的网页来源，精确匹配；不写就只有非浏览器的客户端能用
+#   # allow-plaintext: false          # 接口是明文 HTTP：监听地址不是回环时要写 true（同一个网络里的人能看到令牌）

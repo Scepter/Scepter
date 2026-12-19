@@ -51,7 +51,12 @@ impl Prepared {
         } else {
             (None, Dialer::default())
         };
-        let dialer = dialer.listening(listens(&config.inbounds));
+        // Control API 的监听也算：代理的客户端不能经 direct 出站连到管理接口上
+        let api = config.control_api.as_ref().and_then(|c| match c.listen {
+            crate::config::ControlListen::Tcp(addr) => Some(addr),
+            crate::config::ControlListen::Unix(_) => None,
+        });
+        let dialer = dialer.listening(listens(&config.inbounds).chain(api));
         let tunnel = crate::resource::prepare_local(
             &config,
             &dialer,

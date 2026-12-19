@@ -3,7 +3,7 @@
 //! 转发路径只碰 [`Entry`] 里的原子计数和关闭标志，不查表；表锁只在登记、更新路由信息、结束和读取时拿，
 //! 锁内不等待、不唤醒任务以外的事。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 use super::history::{History, Window};
 use crate::session::{Address, Metadata, Network};
 
-/// 最近关闭的留多少条。
+/// 最近关闭的默认留多少条（测试、没给名额时用；运行时按 `limits` 的 `connection_history`）。
 const HISTORY: usize = 256;
 /// 关闭记录的错误文本最长多少字节。
 const ERROR_LIMIT: usize = 256;
@@ -30,6 +30,8 @@ const RESOLVED_LIMIT: usize = 8;
 pub struct Connections {
     /// 表建好（这次运行开始）的时间。读数带着距它多久（[`uptime_ms`](Self::uptime_ms)），宿主按它算速度。
     born: Instant,
+    /// 最近关闭的留多少条。
+    history_limit: usize,
     state: Mutex<State>,
     /// 内核在停止：之后结束的连接记成 `stopped`（宿主关闭的除外）。
     stopping: AtomicBool,
@@ -42,13 +44,26 @@ pub struct Connections {
 
 impl Default for Connections {
     fn default() -> Self {
+        Connections::new(HISTORY)
+    }
+}
+
+impl Connections {
+    /// `history`：最近关闭的留多少条。读得慢的宿主落后超过这么多条关闭记录就有缺口（`gap`）。
+    pub fn new(history: usize) -> Self {
         Connections {
             born: Instant::now(),
+            history_limit: history.max(1),
             state: Mutex::default(),
             stopping: AtomicBool::default(),
             total: Totals::default(),
             history: History::default(),
         }
+    }
+
+    /// 一张同样上限的空表（这次运行从现在算起，见 `Tunnel::begin`）。
+    pub fn fresh(&self) -> Self {
+        Connections::new(self.history_limit)
     }
 }
 
@@ -63,6 +78,9 @@ struct State {
     /// 打开、更新、关闭共用的序号，最后一个发出的（见 docs/design/connections.md 第 4 节）。
     seq: u64,
     active: HashMap<u64, Row>,
+    /// 活跃记录按 `rev` 排的索引（`rev → id`）：读一页只走 `since` 之后的那几条，不扫整张表
+    /// （桌面上 UDP flow 默认不限量）。和 `active` 一起改。
+    revs: BTreeMap<u64, u64>,
     /// 按关闭的先后。
     closed: VecDeque<Closed>,
     /// 最后一个被挤出 `closed` 的关闭序号。
@@ -223,6 +241,7 @@ impl Connections {
                 info,
             },
         );
+        state.revs.insert(id, id);
         Registration {
             handle: Handle {
                 entry,
@@ -237,9 +256,12 @@ impl Connections {
     /// 改一条活跃记录的信息，发一个新序号。已经结束的不管。
     fn update(&self, id: u64, f: impl FnOnce(&mut Info)) {
         let mut state = self.lock();
+        let state = &mut *state;
         let seq = state.seq + 1;
         if let Some(row) = state.active.get_mut(&id) {
             f(&mut row.info);
+            state.revs.remove(&row.rev);
+            state.revs.insert(seq, id);
             row.rev = seq;
             state.seq = seq;
         }
@@ -264,6 +286,7 @@ impl Connections {
         let Some(row) = state.active.remove(&entry.id) else {
             return;
         };
+        state.revs.remove(&row.rev);
         state.seq += 1;
         let seq = state.seq;
         state.closed.push_back(Closed {
@@ -275,7 +298,7 @@ impl Connections {
             reason,
             error,
         });
-        if state.closed.len() > HISTORY {
+        if state.closed.len() > self.history_limit {
             let old = state.closed.pop_front().expect("不会是空的");
             state.evicted = old.seq;
         }
@@ -329,6 +352,14 @@ impl Connections {
         true
     }
 
+    /// 这些连接现在的计数，按 `ids` 的顺序；不活跃的（已经关了、没有过）是 None。每个 O(1)。
+    pub fn counters(&self, ids: &[u64]) -> Vec<Option<Traffic>> {
+        let state = self.lock();
+        ids.iter()
+            .map(|id| state.active.get(id).map(|row| row.entry.traffic(&row.info)))
+            .collect()
+    }
+
     /// 请求关闭现在所有活跃的连接，返回几条。之后新来的不受影响。
     pub fn close_all(&self) -> usize {
         let state = self.lock();
@@ -343,40 +374,41 @@ impl Connections {
     pub fn read(&self, since: u64, limit: usize, with_active: bool) -> ConnectionPage {
         let state = self.lock();
         let since = if since > state.seq { 0 } else { since };
-        // 先按序号挑出这一页，只给挑中的生成完整的行：首读时变化可能有几千条，一页只要几十条
-        let mut changed: Vec<(u64, Changed)> = state
-            .active
-            .values()
-            .filter(|row| row.rev > since)
-            .map(|row| (row.rev, Changed::Active(row)))
-            .collect();
-        // 关闭记录按序号排着
+        let limit = limit.max(1);
+        // 活跃的（按 rev 的索引）和关闭的（按关闭序号排着）都是有序的，两路归并，只走这一页要的那几条
+        let mut active = state.revs.range(since + 1..).peekable();
         let start = state.closed.partition_point(|c| c.seq <= since);
-        changed.extend(
-            state
-                .closed
-                .range(start..)
-                .map(|c| (c.seq, Changed::Closed(c))),
-        );
-        changed.sort_unstable_by_key(|(seq, _)| *seq);
-        let more = changed.len() > limit.max(1);
-        changed.truncate(limit.max(1));
-        let next = match changed.last() {
-            Some((seq, _)) if more => *seq,
-            _ => state.seq,
+        let mut closed = state.closed.range(start..).peekable();
+        let mut connections = Vec::new();
+        let mut last = since;
+        let more = loop {
+            let take_active = match (active.peek(), closed.peek()) {
+                (None, None) => break false,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (Some((rev, _)), Some(closed)) => **rev < closed.seq,
+            };
+            if connections.len() == limit {
+                break true;
+            }
+            if take_active {
+                let (rev, id) = active.next().expect("刚看过");
+                last = *rev;
+                connections.push(state.active[id].describe());
+            } else {
+                let closed = closed.next().expect("刚看过");
+                last = closed.seq;
+                connections.push(closed.describe());
+            }
         };
-        let connections = changed
-            .into_iter()
-            .map(|(_, changed)| match changed {
-                Changed::Active(row) => row.describe(),
-                Changed::Closed(closed) => closed.describe(),
-            })
-            .collect();
+        let next = if more { last } else { state.seq };
         let active = with_active.then(|| {
             let traffic = |row: &Row| row.entry.traffic(&row.info);
             state.active.values().map(traffic).collect::<Vec<_>>()
         });
         let gap = since < state.evicted;
+        let evicted = state.evicted;
+        let head = state.seq;
         let sampled = self.uptime_ms();
         drop(state);
         ConnectionPage {
@@ -384,6 +416,8 @@ impl Connections {
             next,
             more,
             gap,
+            evicted,
+            head,
             sampled,
             active: active.map(|mut active| {
                 active.sort_unstable_by_key(|t| t.0);
@@ -391,12 +425,6 @@ impl Connections {
             }),
         }
     }
-}
-
-/// 一页里的一项。
-enum Changed<'a> {
-    Active(&'a Row),
-    Closed(&'a Closed),
 }
 
 impl Entry {
@@ -450,6 +478,7 @@ impl Entry {
             upload,
             download,
             start: self.start,
+            rev: 0,
             phase: if info.active { "active" } else { "connecting" },
             end: None,
             reason: None,
@@ -460,14 +489,19 @@ impl Entry {
 
 impl Row {
     fn describe(&self) -> ConnectionInfo {
-        self.entry
-            .describe(&self.info, self.entry.traffic(&self.info))
+        ConnectionInfo {
+            rev: self.rev,
+            ..self
+                .entry
+                .describe(&self.info, self.entry.traffic(&self.info))
+        }
     }
 }
 
 impl Closed {
     fn describe(&self) -> ConnectionInfo {
         ConnectionInfo {
+            rev: self.seq,
             phase: "closed",
             end: Some(self.end),
             reason: Some(self.reason),
@@ -619,6 +653,10 @@ pub struct ConnectionInfo {
     /// None：没法按这条连接算（共用通道的 UDP）。
     pub download: Option<u64>,
     pub start: u64,
+    /// 这一行最后一次变化（打开、更新、关闭）的序号。不序列化：页要裁短的宿主（Control API 按字节截）
+    /// 拿留下的最后一行的它当 `next`。
+    #[serde(skip)]
+    pub rev: u64,
     /// `connecting`、`active` 或 `closed`。
     pub phase: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -650,6 +688,13 @@ pub struct ConnectionPage {
     pub more: bool,
     /// `since` 之后有关闭记录已经被挤掉了。
     pub gap: bool,
+    /// 读的时候最后一个被挤掉的关闭序号（`gap` 就是 `since` 比它小）。不序列化：翻页重建的宿主拿它分辨
+    /// "开始重建之前就挤掉的"（和这一轮拿到的行无关）和"翻页期间新挤掉的"（可能漏了刚拿到的行的关闭）。
+    #[serde(skip)]
+    pub evicted: u64,
+    /// 读的时候表的序号（最后一个发出的）。不序列化：这一页里的行之后再有变化，序号一定比它大。
+    #[serde(skip)]
+    pub head: u64,
     /// 读的时候这次运行开始多久了（毫秒，[`Connections::uptime_ms`]）：`active` 的计数是这时取的。
     pub sampled: u64,
     /// 要了（`with_active`）才有：这时所有活跃连接的计数，按 id 排。不在里面的活跃行已经关了。
@@ -827,6 +872,19 @@ mod tests {
         assert_eq!(page.connections[0].reason, Some(Reason::Error));
         assert_eq!(page.connections[0].error.as_deref(), Some("拨号失败"));
         assert!(page.active.unwrap().is_empty());
+    }
+
+    /// 重建的空表留着原来的历史上限（`Tunnel::begin` 靠它，不然运行时的上限退回默认值）。
+    #[test]
+    fn fresh_keeps_history_limit() {
+        let table = Arc::new(Connections::new(HISTORY + 8).fresh());
+        for port in 0..(HISTORY + 8) as u16 {
+            drop(open(&table, port));
+        }
+        let page = table.read(0, 1000, false);
+        assert!(!page.gap, "还没超过上限，不该挤掉");
+        assert_eq!(page.connections.len(), HISTORY + 8);
+        assert_eq!(page.head, page.next);
     }
 
     /// 关闭记录挤掉之后，读的位置在被挤掉的之前才算缺口。

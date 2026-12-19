@@ -50,6 +50,13 @@ pub(crate) fn build_with(
     overrides: &Overrides,
 ) -> anyhow::Result<Tunnel> {
     check_limits(&config.limits)?;
+    if let Some(api) = &config.control_api {
+        api.check().context("control-api")?;
+        if hosted {
+            // 同一份配置可以在路由器和手机上用：这里不是错误
+            tracing::warn!("托管模式不提供 Control API，配置里的 control-api 被忽略");
+        }
+    }
 
     let mut inbounds = HashSet::new();
     for c in &config.inbounds {
@@ -464,6 +471,8 @@ pub(super) fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
         probes,
         fake_ip,
         reverse_mapping,
+        // 不能在配置里写，两份默认值都不是 0
+        connection_history: _,
         quic_window,
         relay_buffer,
     } = *limits;

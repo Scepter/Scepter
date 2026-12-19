@@ -218,7 +218,9 @@ impl Control {
 
     /// 把 selector 分组 `group` 切换到它的直接成员 `member`。之后的连接用新选择，已有的不受影响。
     pub fn select(&self, group: &str, member: &str) -> anyhow::Result<()> {
-        self.find(group)?.select(member)
+        self.find(group)?.select(member)?;
+        self.tunnel.touch();
+        Ok(())
     }
 
     /// 现在的出站模式和两个强制模式的目标。只读内存。
@@ -230,7 +232,31 @@ impl Control {
     /// 内核不保存模式，宿主自己记下来，下次启动时传入。
     pub fn set_mode(&self, mode: Mode) {
         self.tunnel.router().set_mode(mode);
+        self.tunnel.touch();
         tracing::info!("出站模式切换为 {mode}");
+    }
+
+    /// 出站模式、分组的选择或成员的健康状态变了时收到一次通知（`changed().await`），之后自己重新读
+    /// [`mode`](Self::mode)、[`groups`](Self::groups)。通知会合并，不带内容；成员的状态还会随时间过期
+    /// （过了测试间隔没有新结果变成 `unknown`），那不通知，要看的宿主隔一阵自己再读。
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.tunnel.changes()
+    }
+
+    /// 这些连接现在的 `(上行, 下行)` 字节，按 `ids` 的顺序；已经不活跃的是 None，下行为 None 是没法按这条算。
+    /// 连同读的时候这次运行开始多久了（毫秒，口径同 [`ConnectionPage::sampled`]）。
+    /// 连接多的时候宿主只问看得见的那几条，不用 [`connections`](Self::connections) 的 `with_active` 拿全部。
+    #[allow(clippy::type_complexity)]
+    pub fn connection_counters(&self, ids: &[u64]) -> (u64, Vec<Option<(u64, Option<u64>)>>) {
+        let connections = self.tunnel.connections();
+        let counters = connections.counters(ids);
+        (
+            connections.uptime_ms(),
+            counters
+                .into_iter()
+                .map(|c| c.map(|t| (t.1, t.2)))
+                .collect(),
+        )
     }
 
     /// 连接表里 `since` 之后的变化，最多 `limit` 条；`with_active` 时附上所有活跃连接的计数。

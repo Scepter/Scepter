@@ -56,6 +56,11 @@ pub(crate) fn index(config: &Config) -> anyhow::Result<Index<'_>> {
         if tag.contains('/') {
             bail!("tag `{tag}` 不能包含 `/`");
         }
+        // id 要放进 Control API 的路径里（docs/design/control-api.md 4.1）：空的定位不到，
+        // `.`、`..` 会被客户端和中间的代理当成路径的一部分折叠掉
+        if matches!(tag, "" | "." | "..") {
+            bail!("tag 不能是空的，也不能是 `.`、`..`");
+        }
         // YAML 的转义能写出 NUL。经过 C 字符串（FFI 的 scepter_select）时会被截断，可能切到别的成员
         if tag.contains('\0') {
             bail!("tag `{}` 不能包含 NUL", tag.escape_debug());

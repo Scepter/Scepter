@@ -19,6 +19,7 @@
 //! 其余模块都是内部实现。
 //! C 接口和 staticlib 在单独的 `ffi/` crate 里，不放进内核。
 
+pub mod api;
 pub mod config;
 mod control;
 mod dial;

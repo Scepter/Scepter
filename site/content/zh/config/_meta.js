@@ -14,6 +14,7 @@ export default {
   tls: 'TLS',
   transport: 'WebSocket 传输',
   limits: '资源上限',
+  'control-api': 'Control API',
   '-- examples': { type: 'separator', title: '示例' },
   examples: '完整示例'
 }

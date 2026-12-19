@@ -3,10 +3,12 @@
 //! 字段是 docs/design/config.yaml 的一个最小子集。
 
 pub(crate) mod build;
+mod control;
 mod graph;
 mod plan;
 mod secret;
 
+pub use control::{ControlApiConfig, ControlListen};
 pub use plan::{GroupPreview, MemberPreview};
 pub use secret::{Secret, Url, mask_url};
 
@@ -40,6 +42,9 @@ pub struct Config {
     /// 规则集（docs/design/rule-set.md），路由规则和 DNS 分流表用 `rule-set` 引用。
     pub rule_sets: Vec<RuleSetConfig>,
     pub limits: LimitsConfig,
+    /// Control API（docs/design/control-api.md）。没写就不开。内核只检查；服务由宿主启动（[`crate::api`]），
+    /// 托管模式不起。
+    pub control_api: Option<ControlApiConfig>,
     /// 资源目录：规则集的 `path` 相对它。只能由宿主给（[`Defaults::resource_dir`]），配置里不能写。
     pub resource_dir: Option<PathBuf>,
     /// 缓存目录：远程规则集（`url`）下载下来放在这里。只能由宿主给（[`Defaults::cache_dir`]）。
@@ -63,6 +68,8 @@ struct ConfigInput {
     rule_sets: Vec<RuleSetConfig>,
     #[serde(default)]
     limits: LimitsInput,
+    #[serde(default)]
+    control_api: Option<ControlApiConfig>,
 }
 
 impl ConfigInput {
@@ -81,6 +88,7 @@ impl ConfigInput {
             route: self.route,
             rule_sets: self.rule_sets,
             limits: self.limits.resolve(&defaults.limits),
+            control_api: self.control_api,
             resource_dir: defaults.resource_dir.clone(),
             cache_dir: defaults.cache_dir.clone(),
         }
@@ -127,7 +135,7 @@ struct Strict {
 }
 
 /// 值是机密的字段（[`Secret`]）。
-const SECRET_KEYS: &[&str] = &["password", "private-key", "pre-shared-key"];
+const SECRET_KEYS: &[&str] = &["password", "private-key", "pre-shared-key", "secret"];
 
 impl Strict {
     /// serde_yaml 自己解析内置标签（`!!int x`）出错时，错误里带着原值（可能是口令）：这类错误只留字段路径和位置。
@@ -1423,6 +1431,9 @@ pub struct LimitsConfig {
     pub fake_ip: usize,
     /// real-ip 反查最多记多少个 IP，满了挤掉最早的。
     pub reverse_mapping: usize,
+    /// 连接表里最近关闭的记录留多少条（docs/design/connections.md 第 4 节）。不能在配置里写：
+    /// 桌面上留得多，连接换得快时读得慢的面板也不容易出缺口；内存受限的环境留得少。
+    pub connection_history: usize,
     /// 每条 QUIC 连接（hysteria2）最多缓冲多少收到、应用还没读走的数据，发送方向还没确认的数据同样多；
     /// 单个流是它的四分之一。也是吞吐的上限：窗口 / RTT。
     pub quic_window: usize,
@@ -1446,6 +1457,8 @@ impl Default for LimitsConfig {
             probes: 4,
             fake_ip: 16384,
             reverse_mapping: 4096,
+            // 一条几百字节
+            connection_history: 4096,
             quic_window: 16 << 20,
             // 桌面按 2.5 Gbit/s 算（出口的常见上限）：每 100 微秒攒下约 31 KB，64 KiB 够用；再大只在回环上省 CPU，
             // 真实链路用不到，却抬高最坏情况的内存
@@ -1477,6 +1490,7 @@ impl LimitsConfig {
             // 一条两三百字节；198.18.0.0/15 能放 31 轮，回收的旧地址很久后才会重发
             fake_ip: 4096,
             reverse_mapping: 1024,
+            connection_history: 256,
             // 100ms RTT 下约 300 Mbit/s；连接很少（一个节点一条），这是最坏情况的内存
             quic_window: 4 << 20,
             // 手机的链路用不到更大的；192 条连接都在大量传输时最多约 6 MiB
@@ -1533,6 +1547,7 @@ impl LimitsInput {
             probes: self.probes.unwrap_or(defaults.probes),
             fake_ip: self.fake_ip.unwrap_or(defaults.fake_ip),
             reverse_mapping: self.reverse_mapping.unwrap_or(defaults.reverse_mapping),
+            connection_history: defaults.connection_history,
             quic_window: self.quic_window.unwrap_or(defaults.quic_window),
             relay_buffer: self.relay_buffer.unwrap_or(defaults.relay_buffer),
         }

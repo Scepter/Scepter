@@ -1,0 +1,108 @@
+import { Callout } from 'nextra/components'
+
+# Control API
+
+`control-api` opens an HTTP interface for managing a running kernel: inspect its state, switch groups and the outbound mode, start latency tests, and read connections, traffic and logs. Live data is pushed over SSE. It is a top-level setting; when omitted, the interface is off.
+
+The interface is Scepter's own specification, with every path under `/v1`. The full contract is `docs/control-api/v1.openapi.yaml` in the repository.
+
+<Callout type="info">
+  Only a kernel started from the command line serves this interface. When the kernel runs inside an app (the Packet Tunnel extension on iOS and macOS), the setting is still validated but has no effect.
+</Callout>
+
+## Structure
+
+```yaml
+control-api:
+  listen: 127.0.0.1:9090                      # TCP address or unix:/path, required
+  secret: "<random string, 16+ characters>"   # string, 16–512 bytes; required for TCP
+  allowed-origins: ["http://127.0.0.1:5173"]  # list, default empty
+  allow-plaintext: false                      # boolean, default false
+```
+
+## Fields
+
+### listen
+
+**Type**: string　**Required**: yes
+
+The listen address, in one of two forms:
+
+- `IP:port`, such as `127.0.0.1:9090` or `[::1]:9090`.
+- `unix:/path`, such as `unix:/run/scepter/control.sock`. Only the owner can read and write the socket file (mode `0600`), and it is removed when the kernel stops. Startup fails if the path holds another file or another program is already listening on it.
+
+### secret
+
+**Type**: string　**Required**: for TCP listeners
+
+The access token: 16 to 512 bytes of printable ASCII. Every request must carry `Authorization: Bearer <secret>`; otherwise the response is `401`.
+
+It is required when listening on a TCP address, loopback included: other users and programs on the same machine can reach loopback too. It may be omitted for a Unix socket, where file permissions restrict access instead.
+
+### allowed-origins
+
+**Type**: list of strings　**Default**: empty　**Required**: no
+
+Web origins allowed to call the interface across origins, written as `scheme://host[:port]`. Matching is exact; there are no wildcards. This only affects web panels running in a browser: a page from an origin not listed here cannot read responses. Non-browser clients such as command-line tools and apps are not affected.
+
+### allow-plaintext
+
+**Type**: boolean　**Default**: `false`　**Required**: no
+
+The interface is plain HTTP without TLS. When the listen address is not loopback, this must be `true` for the kernel to start.
+
+<Callout type="warning">
+  On a non-loopback address, anyone on the same network can capture the token, and the token gives full control of the kernel. Use this only on a trusted LAN. For access across networks, put a TLS reverse proxy in front, or forward the loopback port over SSH.
+</Callout>
+
+## Usage
+
+```bash
+curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/v1/groups
+```
+
+```bash
+curl -X PUT -H "Authorization: Bearer $SECRET" -H "Content-Type: application/json" \
+  -d '{"member":"hk"}' http://127.0.0.1:9090/v1/groups/proxy/selection
+```
+
+```bash
+curl -N -H "Authorization: Bearer $SECRET" \
+  "http://127.0.0.1:9090/v1/events?topics=mode,groups,traffic"
+```
+
+### Endpoints
+
+| Method and path | Purpose |
+|---|---|
+| `GET /v1/runtime` | Version, the identity of the current run, optional features |
+| `GET /v1/mode`, `PUT /v1/mode` | Read or switch the outbound mode (`rule`, `global`, `direct`) |
+| `GET /v1/groups`, `GET /v1/groups/{id}` | Groups, their members and health |
+| `PUT /v1/groups/{id}/selection` | Switch a `selector` group to one of its members |
+| `POST /v1/groups/{id}/probe` | Test the group's members now; returns `202`, results appear in the group afterwards |
+| `GET /v1/connections` | Read connection changes by cursor |
+| `GET /v1/connections/counters?ids=` | Current byte counters of the given connections |
+| `DELETE /v1/connections/{id}`, `POST /v1/connections/close-all` | Close one connection, or all of them |
+| `GET /v1/traffic` | Per-second traffic for the last 120 seconds, and totals |
+| `GET /v1/stats` | Resource usage and cumulative counters |
+| `GET /v1/logs` | Read recent logs by cursor |
+| `GET /v1/events?topics=` | Event stream (SSE); topics: `mode`, `groups`, `traffic`, `connections`, `logs` |
+
+### Conventions
+
+- Responses are JSON. A field without a value is `null`, never omitted.
+- Quantities that keep growing, such as cumulative bytes, are decimal strings (to stay within the precision of JSON numbers); instantaneous values and times are numbers.
+- IDs and cursors are opaque strings. Pass them back unchanged and do not parse them.
+- Errors use the `application/problem+json` content type. Branch on the `code` field, such as `unauthorized`, `not_found`, `not_running` or `stale_run`.
+- Changes made through the interface last for the current run only and are not written back to the configuration file.
+- Clients should ignore fields and events they do not recognize: within `/v1`, things are only added, and existing fields are never removed or changed.
+
+### Event stream
+
+`GET /v1/events` pushes the subscribed topics over one connection. After connecting, the client receives `hello`, then the current state of each topic, then only changes. Every frame carries an `id`. To resume after a disconnect, send the `id` of the last fully processed frame in the `Last-Event-ID` request header; connections, traffic and logs continue from where they left off. When a topic's data carries `reset: true`, discard that topic's earlier state and rebuild from that frame.
+
+The browser's `EventSource` cannot set the `Authorization` header, so web pages should read the stream with `fetch`.
+
+### Limits
+
+At most 16 event streams and 48 authenticated connections at a time; request headers up to 8 KiB and request bodies up to 64 KiB. Beyond these, the responses are `429`, `503`, `431` and `413` respectively.

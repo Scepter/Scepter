@@ -1,0 +1,108 @@
+import { Callout } from 'nextra/components'
+
+# Control API
+
+`control-api` 打开一个 HTTP 接口，用来管理运行中的内核：查看状态、切换分组和出站模式、发起延迟测试、查看连接、流量和日志。实时数据经 SSE 推送。写在配置的顶层，不写就不开启。
+
+接口是 Scepter 自己的规范，路径以 `/v1` 开头。完整的契约是仓库里的 `docs/control-api/v1.openapi.yaml`。
+
+<Callout type="info">
+  只有命令行启动的内核提供这个接口。内核运行在 App 里时（iOS、macOS 的 Packet Tunnel 扩展）这一项照常检查，但不生效。
+</Callout>
+
+## 结构
+
+```yaml
+control-api:
+  listen: 127.0.0.1:9090                      # TCP 地址或 unix:/路径，必填
+  secret: "<至少 16 个字符的随机串>"            # 字符串，16–512 字节；TCP 监听必填
+  allowed-origins: ["http://127.0.0.1:5173"]  # 列表，默认空
+  allow-plaintext: false                      # 布尔，默认 false
+```
+
+## 字段
+
+### listen
+
+**类型**：字符串　**必填**：是
+
+监听地址，两种写法：
+
+- `IP:端口`，如 `127.0.0.1:9090`、`[::1]:9090`。
+- `unix:/路径`，如 `unix:/run/scepter/control.sock`。socket 文件只有属主能读写（权限 `0600`），内核停止时删除。路径上已有其他文件、或已有程序在监听时启动失败。
+
+### secret
+
+**类型**：字符串　**必填**：TCP 监听时必填
+
+访问令牌，16 到 512 字节，只能用可见的 ASCII 字符。每个请求都要带 `Authorization: Bearer <secret>`，否则返回 `401`。
+
+监听 TCP 地址时必须填写，回环地址也一样：本机的其他用户和程序同样能连接回环地址。监听 Unix socket 时可以不写，此时靠文件权限限制访问。
+
+### allowed-origins
+
+**类型**：字符串列表　**默认**：空　**必填**：否
+
+允许跨域访问接口的网页来源，写成 `scheme://host[:port]`，精确匹配，不支持通配符。只影响浏览器里的网页面板：不在列表里的来源读不到响应。命令行工具、App 等非浏览器客户端不受此项限制。
+
+### allow-plaintext
+
+**类型**：布尔　**默认**：`false`　**必填**：否
+
+接口是明文 HTTP，没有 TLS。监听地址不是回环地址时，必须写 `true` 才能启动。
+
+<Callout type="warning">
+  在非回环地址上监听时，同一网络里的其他人可以截获令牌，拿到令牌就能完全控制内核。只在可信的局域网里这样用；需要跨网络访问时，在前面加一层带 TLS 的反向代理，或用 SSH 转发回环端口。
+</Callout>
+
+## 使用
+
+```bash
+curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/v1/groups
+```
+
+```bash
+curl -X PUT -H "Authorization: Bearer $SECRET" -H "Content-Type: application/json" \
+  -d '{"member":"hk"}' http://127.0.0.1:9090/v1/groups/proxy/selection
+```
+
+```bash
+curl -N -H "Authorization: Bearer $SECRET" \
+  "http://127.0.0.1:9090/v1/events?topics=mode,groups,traffic"
+```
+
+### 端点
+
+| 方法和路径 | 作用 |
+|---|---|
+| `GET /v1/runtime` | 版本、本次运行的标识、可选能力 |
+| `GET /v1/mode`、`PUT /v1/mode` | 读取、切换出站模式（`rule`、`global`、`direct`） |
+| `GET /v1/groups`、`GET /v1/groups/{id}` | 分组、成员及其健康状态 |
+| `PUT /v1/groups/{id}/selection` | 把 `selector` 分组切换到某个成员 |
+| `POST /v1/groups/{id}/probe` | 立即测试一轮该分组的成员，返回 `202`，结果随后出现在分组里 |
+| `GET /v1/connections` | 按游标读取连接的变化 |
+| `GET /v1/connections/counters?ids=` | 指定连接此刻的字节计数 |
+| `DELETE /v1/connections/{id}`、`POST /v1/connections/close-all` | 关闭一条、全部连接 |
+| `GET /v1/traffic` | 最近 120 秒的每秒流量和累计流量 |
+| `GET /v1/stats` | 资源占用和累计计数 |
+| `GET /v1/logs` | 按游标读取最近的日志 |
+| `GET /v1/events?topics=` | 事件流（SSE），主题：`mode`、`groups`、`traffic`、`connections`、`logs` |
+
+### 约定
+
+- 响应是 JSON。没有值的字段写 `null`，不省略。
+- 累计字节数等持续增长的量是十进制字符串（避免超出 JSON 数字的精度），瞬时量和时间是数字。
+- ID 和游标是不透明字符串，原样传回即可，不要解析。
+- 错误的 `Content-Type` 是 `application/problem+json`，按其中的 `code` 字段判断原因，如 `unauthorized`、`not_found`、`not_running`、`stale_run`。
+- 通过接口做的切换只在本次运行内有效，不写回配置文件。
+- 客户端应忽略不认识的字段和事件：`/v1` 之内只会增加，不会删改已有的字段。
+
+### 事件流
+
+`GET /v1/events` 在一条连接上推送所订阅的主题。连接建立后先收到 `hello`，接着是各主题当前的状态，之后只推送变化。每一帧带有 `id`；断线重连时把最后处理完的那一帧的 `id` 放进 `Last-Event-ID` 请求头，连接、流量、日志会从上次的位置继续。某个主题的数据带 `reset: true` 时，丢弃该主题此前的状态并从这一帧重建。
+
+浏览器的 `EventSource` 不能设置 `Authorization` 头，网页里请用 `fetch` 读取事件流。
+
+### 上限
+
+同时最多 16 条事件流、48 条已认证的连接；请求头最大 8 KiB，请求体最大 64 KiB。超出时分别返回 `429`、`503`、`431`、`413`。

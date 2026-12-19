@@ -1,0 +1,673 @@
+openapi: 3.1.0
+info:
+  title: Scepter Control API
+  version: "1.0"
+  summary: 运行中的 Scepter 内核的管理接口。
+  description: |
+    HTTP/1.1 + JSON，实时数据用 SSE（`GET /v1/events`）。设计和约定见 docs/design/control-api.md。
+
+    通用约定：
+    - 没有的值写 `null`，不省略字段。
+    - 会一直涨的量（累计字节、累计次数、日志序号）是十进制字符串；瞬时量、时间、延迟是数字。
+    - ID 和游标是不透明的字符串，原样带回，不要解析。
+    - `*_at` 是墙钟（Unix 毫秒），`*_ms` 是这次运行开始后的毫秒。
+    - 客户端必须忽略不认识的字段和事件，对不认识的枚举值有兜底。
+servers:
+  - url: http://127.0.0.1:9090
+    description: 配置里 control-api.listen 的地址
+security:
+  - bearer: []
+tags:
+  - name: runtime
+  - name: mode
+  - name: groups
+  - name: connections
+  - name: metrics
+  - name: logs
+  - name: events
+
+paths:
+  /v1/runtime:
+    get:
+      tags: [runtime]
+      operationId: getRuntime
+      summary: 版本、这一次运行的身份、可选的能力
+      description: 没有运行中的内核时也回 200，`run_id` 等是 `null`。
+      responses:
+        "200":
+          description: 运行信息
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Runtime" }
+        "401": { $ref: "#/components/responses/Problem" }
+
+  /v1/mode:
+    get:
+      tags: [mode]
+      operationId: getMode
+      summary: 现在的出站模式和两个强制模式的目标
+      parameters: [{ $ref: "#/components/parameters/Run" }]
+      responses:
+        "200":
+          description: 出站模式
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Mode" }
+        default: { $ref: "#/components/responses/Problem" }
+    put:
+      tags: [mode]
+      operationId: setMode
+      summary: 切换出站模式
+      description: 之后路由的连接用新模式，已有的不受影响。幂等，最后写的赢。
+      parameters: [{ $ref: "#/components/parameters/Run" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mode]
+              properties:
+                mode: { $ref: "#/components/schemas/ModeName" }
+      responses:
+        "200":
+          description: 切换后的出站模式
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Mode" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/groups:
+    get:
+      tags: [groups]
+      operationId: listGroups
+      summary: 所有分组，按配置里的顺序
+      parameters: [{ $ref: "#/components/parameters/Run" }]
+      responses:
+        "200":
+          description: 分组
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run_id, groups]
+                properties:
+                  run_id: { $ref: "#/components/schemas/RunId" }
+                  groups:
+                    type: array
+                    items: { $ref: "#/components/schemas/Group" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/groups/{id}:
+    parameters: [{ $ref: "#/components/parameters/GroupId" }]
+    get:
+      tags: [groups]
+      operationId: getGroup
+      summary: 一个分组
+      parameters: [{ $ref: "#/components/parameters/Run" }]
+      responses:
+        "200": { $ref: "#/components/responses/Group" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/groups/{id}/selection:
+    parameters: [{ $ref: "#/components/parameters/GroupId" }]
+    put:
+      tags: [groups]
+      operationId: selectMember
+      summary: 把 selector 分组切换到一个直接成员
+      description: |
+        之后的连接用新选择，已有的不受影响。只在这次运行里有效。
+        不是 selector 回 `409 not_selectable`；不是直接成员回 `422 invalid_member`。
+      parameters: [{ $ref: "#/components/parameters/Run" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [member]
+              properties:
+                member:
+                  type: string
+                  description: 成员的 `id`
+      responses:
+        "200": { $ref: "#/components/responses/Group" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/groups/{id}/probe:
+    parameters: [{ $ref: "#/components/parameters/GroupId" }]
+    post:
+      tags: [groups]
+      operationId: probeGroup
+      summary: 立即测一轮这个分组的直接成员
+      description: |
+        马上回 202。记下响应里 `group.probe.requested`，等 `completed` 追上它（事件流的 `group` 事件，或者轮询这个分组）。
+        正在测时并进这一轮，`requested` 不变。内核不受理（在停了）回 `503 not_running`。
+      parameters: [{ $ref: "#/components/parameters/Run" }]
+      responses:
+        "202": { $ref: "#/components/responses/Group" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/connections:
+    get:
+      tags: [connections]
+      operationId: listConnections
+      summary: 按游标读连接的变化
+      description: |
+        第一次不带 `cursor`，之后带上一次的 `next`。返回这之后打开、更新、关闭了的记录，各自最新的样子。
+        `reset` 为真时丢掉手上的表，从这一页重建。
+      parameters:
+        - $ref: "#/components/parameters/Run"
+        - $ref: "#/components/parameters/Cursor"
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 256, default: 64 }
+      responses:
+        "200":
+          description: 一页变化
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConnectionPage" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/connections/counters:
+    get:
+      tags: [connections]
+      operationId: getConnectionCounters
+      summary: 一些连接此刻的字节计数
+      parameters:
+        - $ref: "#/components/parameters/Run"
+        - name: ids
+          in: query
+          required: true
+          description: 连接的 ID，用逗号分开，最多 64 个
+          schema: { type: string }
+      responses:
+        "200":
+          description: 计数
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Counters" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/connections/close-all:
+    post:
+      tags: [connections]
+      operationId: closeAllConnections
+      summary: 请求关闭现在所有的连接
+      description: 受理不等于已经关闭。之后新来的连接不受影响。
+      parameters: [{ $ref: "#/components/parameters/Run" }]
+      responses:
+        "202":
+          description: 受理了几条
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run_id, accepted_count]
+                properties:
+                  run_id: { $ref: "#/components/schemas/RunId" }
+                  accepted_count: { type: integer, minimum: 0 }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/connections/{id}:
+    delete:
+      tags: [connections]
+      operationId: closeConnection
+      summary: 请求关闭一条连接
+      description: |
+        受理不等于已经关闭，结束后出现在连接的变化里（`reason: closed`）。
+        不活跃、或者不是这次运行的连接回 `404 not_found`。
+      parameters:
+        - $ref: "#/components/parameters/Run"
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "202":
+          description: 受理了
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run_id, accepted]
+                properties:
+                  run_id: { $ref: "#/components/schemas/RunId" }
+                  accepted: { type: boolean, const: true }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/traffic:
+    get:
+      tags: [metrics]
+      operationId: getTraffic
+      summary: 按秒的流量（最近 120 秒）和累计
+      parameters:
+        - $ref: "#/components/parameters/Run"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: 流量
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Traffic" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/stats:
+    get:
+      tags: [metrics]
+      operationId: getStats
+      summary: 资源占用和累计计数
+      parameters: [{ $ref: "#/components/parameters/Run" }]
+      responses:
+        "200":
+          description: 统计
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Stats" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/logs:
+    get:
+      tags: [logs]
+      operationId: listLogs
+      summary: 按游标读最近的日志
+      description: 日志缓冲属于进程：没有运行中的内核也能读。宿主没装日志缓冲时回 `404 not_found`。
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - name: limit
+          in: query
+          description: 最多扫过几条（过滤掉的也算）
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+        - name: level
+          in: query
+          description: 最低级别，默认全部
+          schema: { $ref: "#/components/schemas/LogLevel" }
+      responses:
+        "200":
+          description: 一页日志
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LogPage" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/events:
+    get:
+      tags: [events]
+      operationId: streamEvents
+      summary: 事件流（SSE）
+      description: |
+        一条流订阅若干个主题。每一帧有 `event`、`id`（续传标记）、`data`（一行 JSON）。
+
+        | event | data |
+        |---|---|
+        | `hello` | `Hello`。流开始、运行换了时 |
+        | `mode` | `Mode`。每次 hello 之后一次，之后变了才发 |
+        | `group` | `{ run_id, group: Group }`。每次 hello 之后每个分组一帧，之后哪个变了发哪个 |
+        | `traffic` | `Traffic`。每秒一帧 |
+        | `connections` | `ConnectionPage`。有变化时 |
+        | `logs` | `LogPage`。有新日志时 |
+        | `stopped` | `{ run_id }`。这一次运行结束 |
+
+        `traffic`、`connections`、`logs` 的 `reset: true` 表示丢掉这个主题此前的状态，从这一帧重建。
+        重连时把最后处理完的那一帧的 `id` 放进 `Last-Event-ID`。15 秒没有事件会有一行注释保活。
+        浏览器里用 `fetch` 读流（`EventSource` 不能带 `Authorization`）。
+      parameters:
+        - name: topics
+          in: query
+          required: true
+          description: 用逗号分开：`mode`、`groups`、`traffic`、`connections`、`logs`
+          schema: { type: string }
+        - name: log_level
+          in: query
+          description: 日志主题的最低级别，默认全部
+          schema: { $ref: "#/components/schemas/LogLevel" }
+        - name: Last-Event-ID
+          in: header
+          schema: { type: string, maxLength: 256 }
+      responses:
+        "200":
+          description: 事件流
+          content:
+            text/event-stream:
+              schema: { type: string }
+        default: { $ref: "#/components/responses/Problem" }
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: 配置里的 `control-api.secret`。TCP 监听必须有；Unix socket 没配就不用带。
+
+  parameters:
+    Run:
+      name: Scepter-Run
+      in: header
+      description: 调用方以为的这一次运行。带了就核对，对不上回 `409 stale_run`、不执行；不带就是执行时的当前运行。
+      schema: { $ref: "#/components/schemas/RunId" }
+    GroupId:
+      name: id
+      in: path
+      required: true
+      description: 分组的 `id`（百分号编码）
+      schema: { type: string }
+    Cursor:
+      name: cursor
+      in: query
+      description: 上一次响应的 `next`。不带是从头读；不是现在这次运行（日志：这个进程）的也从头读，响应里 `reset` 为真。
+      schema: { type: string }
+
+  responses:
+    Group:
+      description: 分组
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [run_id, group]
+            properties:
+              run_id: { $ref: "#/components/schemas/RunId" }
+              group: { $ref: "#/components/schemas/Group" }
+    Problem:
+      description: 错误。按 `code` 分支，不要解析 `detail`。
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  schemas:
+    RunId:
+      type: string
+      description: 一次运行的不透明标识
+    ModeName:
+      type: string
+      enum: [rule, global, direct]
+    LogLevel:
+      type: string
+      enum: [error, warn, info, debug, trace]
+    Decimal:
+      type: string
+      pattern: "^[0-9]+$"
+      description: 十进制的无符号 64 位整数
+
+    Problem:
+      type: object
+      required: [type, title, status, code, detail]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        code:
+          type: string
+          description: 稳定的标识。以后可以加新的。
+          examples:
+            - invalid_request
+            - precondition_unsupported
+            - unauthorized
+            - forbidden_origin
+            - not_found
+            - method_not_allowed
+            - stale_run
+            - not_selectable
+            - unsupported_media_type
+            - invalid_member
+            - too_many_streams
+            - not_running
+            - too_many_connections
+        detail: { type: string }
+
+    Runtime:
+      type: object
+      required: [api_version, scepter_version, process_id, run_id, started_at, uptime_ms, features]
+      properties:
+        api_version: { type: string, examples: ["1.0"] }
+        scepter_version: { type: string }
+        process_id: { type: string }
+        run_id: { type: [string, "null"] }
+        started_at: { type: [integer, "null"] }
+        uptime_ms: { type: [integer, "null"] }
+        features:
+          type: array
+          items: { type: string, examples: [logs] }
+
+    Mode:
+      type: object
+      required: [run_id, mode, global_target, direct_target]
+      properties:
+        run_id: { $ref: "#/components/schemas/RunId" }
+        mode: { $ref: "#/components/schemas/ModeName" }
+        global_target: { type: string, description: 全局模式交给的节点或分组 }
+        direct_target: { type: string, description: 直连模式交给的 direct 节点 }
+
+    Group:
+      type: object
+      required: [id, tag, type, selected, members, probe, ui]
+      properties:
+        id: { type: string }
+        tag: { type: string }
+        type:
+          type: string
+          examples: [selector, url-test, fallback, load-balance]
+        selected:
+          type: [string, "null"]
+          description: 现在用的直接成员的 `id`。load-balance 是 `null`。
+        members:
+          type: array
+          items: { $ref: "#/components/schemas/Member" }
+        probe: { $ref: "#/components/schemas/Probe" }
+        ui:
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [hidden]
+              properties:
+                hidden: { type: boolean }
+    Member:
+      type: object
+      required: [id, tag, type, state, delay_ms, error]
+      properties:
+        id: { type: string }
+        tag: { type: string }
+        type: { type: string, description: 节点是协议，分组是分组的种类 }
+        state:
+          type: string
+          description: 在这个分组看来的健康状态
+          examples: [up, down, unknown]
+        delay_ms: { type: [integer, "null"], description: "`up` 时的延迟" }
+        error: { type: [string, "null"], description: "`down` 时的原因" }
+    Probe:
+      type: object
+      description: 经这个接口发起的手动测试。`requested` 大于 `completed` 是正在测。
+      required: [requested, completed, last_result]
+      properties:
+        requested: { $ref: "#/components/schemas/Decimal" }
+        completed: { $ref: "#/components/schemas/Decimal" }
+        last_result:
+          type: [string, "null"]
+          examples: [completed, interrupted]
+
+    ConnectionPage:
+      type: object
+      required: [run_id, reset, connections, next, more, gap, sampled_ms]
+      properties:
+        run_id: { $ref: "#/components/schemas/RunId" }
+        reset: { type: boolean, description: 这一页是从头读的：丢掉手上的表重建 }
+        connections:
+          type: array
+          items: { $ref: "#/components/schemas/Connection" }
+        next: { type: string, description: 下一次的 `cursor` }
+        more: { type: boolean, description: 还没读完，马上再读 }
+        gap: { type: boolean, description: 更早的关闭记录不全 }
+        sampled_ms: { type: integer }
+    Connection:
+      type: object
+      required:
+        - id
+        - network
+        - inbound
+        - source
+        - destination
+        - echo_id
+        - domain
+        - domain_source
+        - override
+        - resolved
+        - rule
+        - chain
+        - via
+        - upload
+        - download
+        - started_at
+        - phase
+        - ended_at
+        - reason
+        - error
+      properties:
+        id: { type: string }
+        network: { type: string, examples: [tcp, udp, icmp] }
+        inbound: { type: string }
+        source: { type: string }
+        destination: { type: string, description: 客户端要去的地址（反查、改写之前） }
+        echo_id: { type: [integer, "null"] }
+        domain: { type: [string, "null"] }
+        domain_source:
+          type: [string, "null"]
+          examples: [fake-ip, hint, tls, http, quic]
+        override: { type: [string, "null"], description: 规则把目标改写成了什么 }
+        resolved:
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [ips, server]
+              properties:
+                ips: { type: array, items: { type: string } }
+                server: { type: string }
+        rule: { type: [string, "null"] }
+        chain: { type: array, items: { type: string }, description: 分组从外到内，最后是节点 }
+        via: { type: array, items: { type: string }, description: 节点经过的 detour 路径 }
+        upload: { $ref: "#/components/schemas/Decimal" }
+        download:
+          oneOf:
+            - { $ref: "#/components/schemas/Decimal" }
+            - { type: "null", description: 没法按这条连接算 }
+        started_at: { type: integer }
+        phase: { type: string, examples: [connecting, active, closed] }
+        ended_at: { type: [integer, "null"] }
+        reason:
+          type: [string, "null"]
+          examples: [done, error, closed, idle, network-changed, stopped, rejected]
+        error: { type: [string, "null"] }
+
+    Counters:
+      type: object
+      required: [run_id, sampled_ms, counters, inactive]
+      properties:
+        run_id: { $ref: "#/components/schemas/RunId" }
+        sampled_ms: { type: integer }
+        counters:
+          type: array
+          items:
+            type: object
+            required: [id, upload, download]
+            properties:
+              id: { type: string }
+              upload: { $ref: "#/components/schemas/Decimal" }
+              download:
+                oneOf:
+                  - { $ref: "#/components/schemas/Decimal" }
+                  - { type: "null" }
+        inactive:
+          type: array
+          description: 已经关了的、不认识的 ID
+          items: { type: string }
+
+    Traffic:
+      type: object
+      required: [run_id, reset, from, to, buckets, next, sampled_ms, upload, download, connections]
+      properties:
+        run_id: { $ref: "#/components/schemas/RunId" }
+        reset: { type: boolean, description: 时间窗的全量：整个替换，`from` 之前不知道 }
+        from: { type: integer }
+        to: { type: integer, description: "覆盖的秒是 [from, to)" }
+        buckets:
+          type: array
+          description: 有流量的秒 `[秒号, 上行字节, 下行字节]`，没列出来的是 0
+          items:
+            type: array
+            prefixItems: [{ type: integer }, { type: integer }, { type: integer }]
+            minItems: 3
+            maxItems: 3
+        next: { type: string }
+        sampled_ms: { type: [integer, "null"] }
+        upload: { $ref: "#/components/schemas/Decimal" }
+        download: { $ref: "#/components/schemas/Decimal" }
+        connections: { type: integer, description: 现在的 TCP 连接数加 UDP flow 数 }
+
+    Stats:
+      type: object
+      required:
+        - run_id
+        - uptime_ms
+        - upload
+        - download
+        - tasks
+        - tcp_connections
+        - udp_mappings
+        - udp_flows
+        - udp_channels
+        - udp_buffer_bytes
+        - dns_inflight
+        - dns_cache_entries
+        - fake_ip_entries
+        - reverse_mapping_entries
+        - counters
+      properties:
+        run_id: { $ref: "#/components/schemas/RunId" }
+        uptime_ms: { type: integer }
+        upload: { $ref: "#/components/schemas/Decimal" }
+        download: { $ref: "#/components/schemas/Decimal" }
+        tasks: { type: integer }
+        tcp_connections: { type: integer }
+        udp_mappings: { type: integer }
+        udp_flows: { type: integer }
+        udp_channels: { type: integer }
+        udp_buffer_bytes: { type: integer }
+        dns_inflight: { type: integer }
+        dns_cache_entries: { type: integer }
+        fake_ip_entries: { type: integer }
+        reverse_mapping_entries: { type: integer }
+        counters:
+          type: object
+          description: 诊断用的累计计数。名字随实现增减，不在稳定性承诺里。
+          additionalProperties: { $ref: "#/components/schemas/Decimal" }
+
+    LogPage:
+      type: object
+      required: [process_id, reset, records, next, more, gap]
+      properties:
+        process_id: { type: string }
+        reset: { type: boolean }
+        records:
+          type: array
+          items:
+            type: object
+            required: [seq, time_at, level, message]
+            properties:
+              seq: { $ref: "#/components/schemas/Decimal" }
+              time_at: { type: integer }
+              level: { $ref: "#/components/schemas/LogLevel" }
+              message: { type: string }
+        next: { type: string }
+        more: { type: boolean }
+        gap: { type: boolean, description: 游标之后有日志已经被挤出缓冲 }
+
+    Hello:
+      type: object
+      required: [api_version, process_id, run_id, topics]
+      properties:
+        api_version: { type: string }
+        process_id: { type: string }
+        run_id: { type: [string, "null"] }
+        topics: { type: array, items: { type: string } }

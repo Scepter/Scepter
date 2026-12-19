@@ -14,6 +14,7 @@ export default {
   tls: 'TLS',
   transport: 'WebSocket transport',
   limits: 'Limits',
+  'control-api': 'Control API',
   '-- examples': { type: 'separator', title: 'Examples' },
   examples: 'Complete examples'
 }

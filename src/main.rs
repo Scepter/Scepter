@@ -5,6 +5,16 @@
 use anyhow::Context;
 #[cfg(desktop)]
 use tracing_subscriber::EnvFilter;
+#[cfg(desktop)]
+use tracing_subscriber::layer::SubscriberExt;
+#[cfg(desktop)]
+use tracing_subscriber::util::SubscriberInitExt;
+
+/// Control API 的日志缓冲：最多这么多条、这么多字节（开了接口才有）。
+#[cfg(desktop)]
+const LOG_RECORDS: usize = 2048;
+#[cfg(desktop)]
+const LOG_BYTES: usize = 512 << 10;
 
 /// iOS 这类系统上内核只能当库用（托管模式），命令行外壳没有意义。
 #[cfg(not(desktop))]
@@ -15,11 +25,6 @@ fn main() {
 #[cfg(desktop)]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // 日志级别用环境变量 RUST_LOG 控制，默认 info；看解析细节用 RUST_LOG=scepter=debug
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
-
     let path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "config.yaml".into());
@@ -33,7 +38,23 @@ async fn main() -> anyhow::Result<()> {
     let defaults = scepter::Defaults::default()
         .with_resource_dir(dir)
         .with_cache_dir(dir.join(".scepter-cache"));
+    // 解析不记日志（出错直接返回），所以放在日志初始化之前：开没开 Control API 决定要不要日志缓冲
     let config = scepter::Config::parse_with(&text, &defaults)?;
+
+    // 日志级别用环境变量 RUST_LOG 控制，默认 info；看解析细节用 RUST_LOG=scepter=debug。
+    // 开了 Control API 时最近的日志另存一份在内存里，给它的日志端点读（级别同样受 RUST_LOG 限制）
+    let logs = config
+        .control_api
+        .as_ref()
+        .map(|_| std::sync::Arc::new(scepter::logs::LogBuffer::new(LOG_RECORDS, LOG_BYTES)));
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with(tracing_subscriber::fmt::layer())
+        .with(
+            logs.clone()
+                .map(|buffer| scepter::logs::layer(Some(buffer), |_, _| {})),
+        )
+        .init();
 
     // 远程规则集：先下载还没有的（启动本身不联网，docs/design/rule-set.md 7.5）
     let report = config
@@ -57,7 +78,16 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("远程规则集没准备好：{}", failed.join("；"));
     }
 
+    // Control API 先监听（地址被占用时和入站一样启动失败），内核启动好了再把这一次运行交给它
+    let api = match &config.control_api {
+        Some(api) => Some(scepter::api::Server::bind(api, logs).await?),
+        None => None,
+    };
+
     let mut instance = scepter::Instance::start(scepter::Prepared::new(config)?).await?;
+    if let Some(api) = &api {
+        api.started(instance.control());
+    }
     // 入站都监听好、对系统的修改都做完了（脚本等这一行判断启动完成）
     tracing::info!("已启动");
 
@@ -66,7 +96,14 @@ async fn main() -> anyhow::Result<()> {
         result = instance.wait() => result,
         signal = exit_signal() => signal.map(|name| tracing::info!("收到 {name}，正在停止")),
     };
+    // 先让接口知道这次运行结束了（开着的事件流收到 stopped），再停内核，最后断开接口的连接
+    if let Some(api) = &api {
+        api.stopped();
+    }
     instance.stop().await;
+    if let Some(api) = api {
+        api.shutdown().await;
+    }
     result
 }
 
