@@ -2,6 +2,7 @@
 name = "scepter-ffi"
 version = "0.1.0"
 edition = "2024"
+license = "MPL-2.0"
 description = "scepter 内核的 C 接口（给 iOS / macOS 的 Network Extension 用），头文件在 include/scepter.h"
 
 [lib]
