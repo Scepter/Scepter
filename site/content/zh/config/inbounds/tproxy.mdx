@@ -7,7 +7,7 @@ import { Callout } from 'nextra/components'
 和 [TUN](/zh/config/inbounds/tun) 相比，它不经过虚拟网卡，开销和普通代理一样；可以只接管某几块网卡进来的流量，适合 Linux 网关、旁路由和服务器。它只接管 TCP 和 UDP，ICMP 等其他协议照常转发。
 
 <Callout type="info">
-只支持 Linux，要 root（或 `CAP_NET_ADMIN` 加 `CAP_NET_BIND_SERVICE`）。开启 `auto-rules` 还要安装 nftables（`nft` 命令），内核 5.2 及以上；不用 root 时，`nft` 子进程也要拿到这些能力，只给 Scepter 的可执行文件设 `setcap` 不够，用 systemd 的 `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE`。
+只支持 Linux，要 root（或 `CAP_NET_ADMIN` 加 `CAP_NET_BIND_SERVICE`）。Scepter 只打开监听，**不添加也不修改防火墙规则和策略路由**，要自己写，见[防火墙规则](#防火墙规则)。
 </Callout>
 
 ## 结构
@@ -17,10 +17,6 @@ inbounds:
   - tag: tp                  # 字符串，必填
     type: tproxy             # 必填
     listen: '[::]:7893'      # IP:端口，必填
-    auto-rules: true         # 布尔；默认 false
-    local: true              # 布尔；默认 true，需要 auto-rules
-    interfaces: [br-lan]     # 网卡名，一个或列表；默认无，需要 auto-rules
-    route-exclude: 203.0.113.0/24   # 网段，一个或列表；默认无，需要 auto-rules
 ```
 
 ## 字段
@@ -35,52 +31,108 @@ inbounds:
 
 **类型**：`IP:端口`　**默认**：无　**必填**：是
 
-TCP 和 UDP 在同一个地址上监听，端口不能是 `0`。`[::]` 同时接收 IPv4 和 IPv6，`0.0.0.0` 只接收 IPv4。开启 `auto-rules` 时只能写这两种。
+TCP 和 UDP 在同一个地址上监听，端口不能是 `0`。`[::]` 同时接收 IPv4 和 IPv6，`0.0.0.0` 只接收 IPv4。按下面的例子写规则时要用这两种之一。
 
-### auto-rules
+## 防火墙规则
 
-**类型**：布尔　**默认**：`false`　**必填**：否
+把流量交给 tproxy 入站要两样东西：nftables 用 TPROXY 把包交给监听端口，策略路由让这些包被当成发往本机。
 
-自动添加防火墙规则和策略路由，退出时撤销：
+下面是一份完整的规则，接管本机流量和从 `br-lan` 进来的局域网流量，配合 `listen: '[::]:7893'` 使用。需要 nftables，内核 5.2 及以上。
 
-- nftables 的 `inet scepter_tproxy` 表；
-- 带标记 `0x2023` 的包查路由表 `2023`，表里是一条 `local default dev lo`。
+先加策略路由（标记 `0x1` 和路由表 `100` 可以换成别的，和下面的规则一致就行）：
 
-不开启时只打开监听，规则需要自己写，见[说明 · 手动规则](#手动规则)。
+```sh
+ip rule add fwmark 0x1 lookup 100
+ip route add local default dev lo table 100
+ip -6 rule add fwmark 0x1 lookup 100
+ip -6 route add local default dev lo table 100
+```
 
-全部入站中最多一个 `tproxy` 入站开启 `auto-rules`，并且不能和开启 `auto-route` 的 TUN 入站同时使用。
+再把规则存成 `tproxy.nft`，用 `nft -f tproxy.nft` 加载：
 
-### local
+```nft
+table inet transparent {
+  set bypass4 {
+    type ipv4_addr; flags interval
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+                 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 224.0.0.0/3 }
+  }
+  set bypass6 {
+    type ipv6_addr; flags interval
+    elements = { ::/127, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 }
+  }
 
-**类型**：布尔　**默认**：`true`　**必填**：否
+  chain prerouting {
+    type filter hook prerouting priority mangle; policy accept;
+    meta l4proto != { tcp, udp } return
+    meta mark 0x2022 return
+    iifname "lo" meta mark != 0x1 return
+    iifname != { "lo", "br-lan" } return
+    ct direction reply return
+    fib daddr type { local, broadcast, multicast } return
+    ip daddr 198.18.0.0/15 jump divert
+    ip6 daddr fc00::/18 jump divert
+    ip daddr @bypass4 return
+    ip6 daddr @bypass6 return
+    jump divert
+  }
 
-接管本机程序发出的流量。必须和 `auto-rules: true` 一起写。
+  chain divert {
+    meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:7893 meta mark set 0x1 accept
+    meta nfproto ipv6 meta l4proto { tcp, udp } tproxy ip6 to [::1]:7893 meta mark set 0x1 accept
+    counter drop
+  }
 
-### interfaces
+  chain output {
+    type route hook output priority mangle; policy accept;
+    meta l4proto != { tcp, udp } return
+    meta mark 0x2022 return
+    ct direction reply return
+    fib daddr type { local, broadcast, multicast } return
+    ip daddr 198.18.0.0/15 meta mark set 0x1 return
+    ip6 daddr fc00::/18 meta mark set 0x1 return
+    ip daddr @bypass4 return
+    ip6 daddr @bypass6 return
+    meta mark set 0x1
+  }
+}
+```
 
-**类型**：网卡名，一个或列表　**默认**：空　**必填**：否
+按自己的情况改：
 
-接管从这些网卡进来、经本机转发的流量，也就是把本机当作网关时局域网设备的流量。必须和 `auto-rules: true` 一起写。不写时不接管任何转发流量。网卡名最多 15 个字符，只能有字母、数字和 `-_.:@`，不能写 `lo`；还没创建的网卡也可以写。
+- **网卡**：`"br-lan"` 换成局域网那一侧的网卡。
+- **不接管本机流量**：删掉 `output` 链和 `iifname "lo" …` 那一行，并从 `iifname != { … }` 里去掉 `"lo"`。
+- **只接管 IPv4**：`listen` 写 `0.0.0.0:7893`，两条链的开头各加一行 `meta nfproto != ipv4 return`，不加 IPv6 的策略路由。
+- **不接管某些目标**：把网段加进 `bypass4`、`bypass6`。
+- **假 IP**：`198.18.0.0/15`、`fc00::/18` 换成自己的[假 IP](/zh/config/dns/fake-ip) 地址池，没有用就删掉这几行。它们要排在 `bypass` 前面，因为 `fc00::/18` 在 `fc00::/7` 里面。
 
-| `local` | `interfaces` | 接管范围 |
-|---|---|---|
-| 不写或 `true` | 不写 | 只有本机流量 |
-| `false` | 写了 | 只有这些网卡进来的转发流量 |
-| 不写或 `true` | 写了 | 两者都接管 |
-| `false` | 不写 | 加载报错 |
+### 不能省的几条
 
-### route-exclude
+- `meta mark 0x2022 return`：Scepter 自身发出的连接、tproxy 入站的监听和回包都带标记 `0x2022`（固定的）。不先放过它，Scepter 的连接会被接管回自己。
+- `ct direction reply return`：其他入站（`socks`、`direct`）和本机服务回给客户端的包不带标记，靠它放过。
+- `tproxy` 语句写回环地址（`127.0.0.1`、`[::1]`），`listen` 写 `0.0.0.0` 或 `[::]`。写成别的地址，UDP 可能交给错误的 socket。
 
-**类型**：网段，一个或列表　**默认**：空　**必填**：否
+### Scepter 没在运行时
 
-不接管的目标网段。必须和 `auto-rules: true` 一起写，不能和[假 IP](/zh/config/dns/fake-ip) 地址池重叠。
+规则一直在，不随 Scepter 启动、退出。`counter drop` 让该接管的流量在 Scepter 没在运行时被丢掉，不会绕过代理直接发出。希望这时局域网设备能直接上网，就删掉这一行；本机流量仍然不通，要撤掉规则才恢复。
 
-下面这些目标本来就不接管，不用写：本机地址、广播、组播，以及私网和保留网段：
+撤掉规则：
 
-- IPv4：`0.0.0.0/8`、`10.0.0.0/8`、`100.64.0.0/10`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.0.0.0/24`、`192.168.0.0/16`、`224.0.0.0/3`；
-- IPv6：`::/127`、`::ffff:0:0/96`、`fc00::/7`、`fe80::/10`、`ff00::/8`。
+```sh
+nft delete table inet transparent
+ip rule del fwmark 0x1 lookup 100
+ip route del local default dev lo table 100
+ip -6 rule del fwmark 0x1 lookup 100
+ip -6 route del local default dev lo table 100
+```
 
-假 IP 地址池优先于这些网段：地址池写成 `fc00::/18` 也照样接管。
+### 开机加载和防火墙重载
+
+`ip` 和 `nft` 命令加的规则重启后就没有了，要自己放进开机脚本。防火墙重载时如果会清空全部规则（`nft flush ruleset`，不少发行版的 `/etc/nftables.conf` 开头就是），这张表也会消失，之后的流量不经代理直接发出，要让重载之后重新加载 `tproxy.nft`。
+
+### 和已有防火墙共存
+
+被接管的包经过本机的 INPUT 链，目标地址仍然是原来的远端地址。INPUT 默认拒绝、只放行特定端口的防火墙，要放行带标记 `0x1` 的包，否则被接管的连接会被拒绝。其他程序也使用 fwmark（多线路、VPN）时可能冲突，换一个没人用的标记和路由表。
 
 ## 说明
 
@@ -103,60 +155,23 @@ route:
       action: { type: hijack-dns }
 ```
 
-发往局域网 DNS（比如 `192.168.1.1`）和本机 DNS（比如 `127.0.0.53`）的查询在不接管的网段里，不经过 Scepter。要接管这些查询，可以把设备的 DNS 改成一个公网地址，或者另开一个 `direct` 入站当 DNS 服务器（见[direct 入站 · 局域网 DNS 服务](/zh/config/inbounds/direct#局域网-dns-服务)）。
+按上面的规则，发往局域网 DNS（比如 `192.168.1.1`）和本机 DNS（比如 `127.0.0.53`）的查询在不接管的网段里，不经过 Scepter。要接管这些查询，可以把设备的 DNS 改成一个公网地址，或者另开一个 `direct` 入站当 DNS 服务器（见[direct 入站 · 局域网 DNS 服务](/zh/config/inbounds/direct#局域网-dns-服务)）。
 
 ### 当网关
 
-`interfaces` 写局域网那一侧的网卡，并把局域网设备的网关指向本机。不接管的流量（局域网内部、`route-exclude`）由系统转发，要开启 `net.ipv4.ip_forward`（IPv6 是 `net.ipv6.conf.all.forwarding`）。Scepter 不修改这些设置，没开时启动会告警。
+把局域网设备的网关指向本机。不接管的流量（局域网内部、`bypass` 里的网段）由系统转发，要开启 `net.ipv4.ip_forward`（IPv6 是 `net.ipv6.conf.all.forwarding`）。Scepter 不修改这些设置。
 
-### 退出和异常退出
+### 和 TUN 一起用
 
-正常退出时规则全部撤销。进程被强制结束（`kill -9`）而系统还在运行时规则会留下，该接管的流量被丢掉，不会绕过代理直接发出。下次以 `auto-rules` 的 tproxy 或 `auto-route` 的 TUN 启动时自动换掉旧规则；系统重启后规则通常不再存在。不再运行 Scepter 时，手动清除：
-
-```sh
-nft delete table inet scepter_tproxy
-ip rule del fwmark 0x2023 lookup 2023
-ip -6 rule del fwmark 0x2023 lookup 2023
-ip route del local default dev lo table 2023
-ip -6 route del local default dev lo table 2023
-```
-
-### 和已有防火墙共存
-
-被接管的包经过本机的 INPUT 链，目标地址仍然是原来的远端地址。INPUT 默认拒绝、只放行特定端口的防火墙，要放行带标记 `0x2023` 的包，否则被接管的连接会被拒绝。其他程序也使用 fwmark（多线路、VPN）时可能冲突。
-
-### 手动规则
-
-不开启 `auto-rules` 时需要自己写规则：
-
-- Scepter 自身发出的连接、tproxy 入站的监听和回包都带标记 `0x2022`，OUTPUT 和 PREROUTING 都要先放过这个标记，否则 Scepter 的连接会被接管回自己；
-- 保留 `ct direction reply return`：其他入站（`socks`、`direct`）回给客户端的包不带标记，靠它放过；
-- `tproxy` 语句写回环地址（`127.0.0.1`、`[::1]`），`listen` 写 `0.0.0.0` 或 `[::]`。
-
-`auto-rules` 生成的完整规则在设计文档 `docs/design/tproxy.md` 里，可以作为参考。
+TUN 入站的 `auto-route` 会接管本机流量，和接管本机流量的 tproxy 规则互相干扰，两者选一个。
 
 ## 示例
 
-### 只代理本机
-
 ```yaml
 inbounds:
   - tag: tp
     type: tproxy
     listen: '[::]:7893'
-    auto-rules: true
-```
-
-### Linux 网关
-
-```yaml
-inbounds:
-  - tag: tp
-    type: tproxy
-    listen: '[::]:7893'
-    auto-rules: true
-    local: false
-    interfaces: [br-lan]
 
 route:
   rules:
@@ -165,7 +180,7 @@ route:
   final: proxy
 ```
 
-接管从 `br-lan` 进来的局域网设备流量，本机自己的流量不接管。局域网设备发往公网 DNS 的查询由 DNS 模块回答。
+配合上面的规则，局域网设备和本机发往公网 DNS 的查询由 DNS 模块回答，其他流量按路由规则走。
 
 ## 加载时报错的写法
 
@@ -173,10 +188,3 @@ route:
 |---|---|
 | 在 macOS、Windows 上 | `tproxy 入站只支持 Linux` |
 | `listen: '[::]:0'` | `listen 要写端口……` |
-| 没有 `auto-rules: true`，写了 `interfaces` | `local、interfaces、route-exclude 只在开了 auto-rules 时有用` |
-| `auto-rules: true`，`listen: 127.0.0.1:7893` | `开了 auto-rules 时 listen 要是 0.0.0.0（只接管 IPv4）或 [::]……` |
-| `auto-rules: true`，`local: false`，没写 `interfaces` | `local 是 false、又没写 interfaces：什么流量都不接管` |
-| `interfaces: [lo]` | `interfaces 不能写 lo：本机流量用 local 接管` |
-| `route-exclude` 和假 IP 地址池重叠 | `route-exclude …… 和 fake-ip 地址池 …… 重叠：发往假 IP 的流量必须接管` |
-| 两个 `tproxy` 入站都开 `auto-rules` | `最多一个 tproxy 入站开 auto-rules` |
-| 同时有开 `auto-route` 的 TUN 入站 | `tproxy 的 auto-rules 和 TUN 的 auto-route 不能同时开……` |

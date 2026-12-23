@@ -55,22 +55,6 @@ pub async fn bind(
             let server = async move { tun::serve(&config, device, ifaces, tunnel).await };
             (Box::pin(server), Some(takeover))
         }
-        // 先监听，再加防火墙规则：规则生效时监听 socket 已经在了
-        #[cfg(target_os = "linux")]
-        InboundConfig::Tproxy(config) => {
-            let listener = tproxy::bind(&config.tag, config.listen).await?;
-            let takeover = if config.auto_rules {
-                let plan = tproxy::plan(&config, &tunnel.dns().fake_nets());
-                Some(
-                    platform::Takeover::tproxy(&plan)
-                        .with_context(|| format!("入站 {} 加防火墙规则失败", config.tag))?,
-                )
-            } else {
-                None
-            };
-            let server = tproxy::serve(config.tag.into(), listener, tunnel);
-            (Box::pin(server), takeover)
-        }
         config => (bind_listener(config, tunnel).await?, None),
     })
 }
@@ -94,7 +78,7 @@ pub async fn bind_hosted(
     }
 }
 
-/// 监听端口的入站（socks、direct）。
+/// 监听端口的入站（socks、direct、tproxy）。
 async fn bind_listener(config: InboundConfig, tunnel: Arc<Tunnel>) -> anyhow::Result<Server> {
     Ok(match config {
         InboundConfig::Socks { tag, listen } => {
@@ -105,9 +89,13 @@ async fn bind_listener(config: InboundConfig, tunnel: Arc<Tunnel>) -> anyhow::Re
             let listener = direct::bind(&tag, listen).await?;
             Box::pin(direct::serve(tag.into(), listener, tunnel))
         }
-        InboundConfig::Tproxy(config) => {
-            anyhow::bail!("入站 {}：tproxy 入站只支持 Linux", config.tag)
+        #[cfg(target_os = "linux")]
+        InboundConfig::Tproxy { tag, listen } => {
+            let listener = tproxy::bind(&tag, listen).await?;
+            Box::pin(tproxy::serve(tag.into(), listener, tunnel))
         }
+        #[cfg(not(target_os = "linux"))]
+        InboundConfig::Tproxy { tag, .. } => anyhow::bail!("入站 {tag}：tproxy 入站只支持 Linux"),
         InboundConfig::Tun(config) => anyhow::bail!("入站 {} 不是监听端口的入站", config.tag),
     })
 }

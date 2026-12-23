@@ -50,7 +50,7 @@ impl Prepared {
         inputs.log_problems();
         let config = &inputs.config;
         // 开了 auto-route，系统的默认路由会指向 TUN，内核自己的 socket 要绑定物理网卡才不会绕回来；
-        // 有 tproxy 入站时内核自己的 socket 打标记，防火墙按它放过（docs/design/tproxy.md 3.3）
+        // 有 tproxy 入站时内核自己的 socket 打标记，用户的防火墙规则按它放过（docs/design/tproxy.md 3.1）
         let (network, dialer) = if config.inbounds.iter().any(protects_sockets) {
             let network = Arc::new(platform::Network::new()?);
             (Some(network.clone()), Dialer::new(network))
@@ -136,10 +136,6 @@ impl Instance {
         // 对系统的修改随 takeovers 一起撤销
         let mut servers = Vec::new();
         let mut takeovers = Vec::new();
-        // 开了 auto-rules 的 tproxy 最后监听：它一加上防火墙规则就开始接管流量，这时别的入站都已经监听好了
-        // （配置检查保证最多一个）
-        let mut inbounds = inbounds;
-        inbounds.sort_by_key(|i| matches!(i, InboundConfig::Tproxy(t) if t.auto_rules));
         for inbound in inbounds {
             let (server, takeover) =
                 inbound::bind(inbound, tunnel.clone(), network.as_deref()).await?;
@@ -262,7 +258,7 @@ fn writer(files: Option<&FileSource>) -> PolicyWriter {
 pub(crate) fn protects_sockets(inbound: &InboundConfig) -> bool {
     match inbound {
         InboundConfig::Tun(tun) => tun.auto_route,
-        InboundConfig::Tproxy(_) => cfg!(target_os = "linux"),
+        InboundConfig::Tproxy { .. } => cfg!(target_os = "linux"),
         _ => false,
     }
 }
@@ -272,7 +268,7 @@ fn listens(inbounds: &[InboundConfig]) -> impl Iterator<Item = std::net::SocketA
     inbounds.iter().filter_map(|inbound| match inbound {
         InboundConfig::Socks { listen, .. }
         | InboundConfig::Direct { listen, .. }
-        | InboundConfig::Tproxy(crate::config::TproxyConfig { listen, .. }) => Some(*listen),
+        | InboundConfig::Tproxy { listen, .. } => Some(*listen),
         InboundConfig::Tun(_) => None,
     })
 }

@@ -14,7 +14,7 @@ use tokio::sync::Semaphore;
 
 use super::{
     ActionConfig, Config, DirectConfig, InboundConfig, LimitsConfig, MatchConfig, NodeConfig,
-    RuleConfig, SniffConfig, TproxyConfig, TunConfig, tun_peer,
+    RuleConfig, SniffConfig, TunConfig, tun_peer,
 };
 use super::{graph, plan};
 use crate::dial::{self, Budget, Dialer};
@@ -300,101 +300,26 @@ fn tun_rules(config: &Config, dns: &Dns, hosted: bool) -> anyhow::Result<Vec<Rul
     if tuns.iter().filter(|t| t.system_dns).count() > 1 {
         bail!("最多一个 TUN 入站开 system-dns");
     }
-    let tproxies: Vec<_> = config
-        .inbounds
-        .iter()
-        .filter_map(|c| match c {
-            InboundConfig::Tproxy(t) => Some(t),
-            _ => None,
-        })
-        .collect();
-    let fake = dns.fake_nets();
-    check_tproxy(&tproxies, &tuns, &fake, hosted, cfg!(target_os = "linux"))?;
-    let tproxy = tproxies
-        .iter()
-        .find(|t| t.auto_rules)
-        .map(|t| (t.tag.as_str(), t.local()));
-    check_fake_ip(&fake, &tuns, hosted, tproxy)?;
+    for c in &config.inbounds {
+        if let InboundConfig::Tproxy { tag, listen } = c {
+            check_tproxy(*listen, hosted, cfg!(target_os = "linux"))
+                .with_context(|| format!("入站 {tag}"))?;
+        }
+    }
+    check_fake_ip(&dns.fake_nets(), &tuns, hosted)?;
     Ok(rules)
 }
 
 /// 检查 tproxy 入站（docs/design/tproxy.md 第 1 节）。`linux`：是不是在 Linux 上（测试里两种都测）。
-fn check_tproxy(
-    tproxies: &[&TproxyConfig],
-    tuns: &[&TunConfig],
-    fake: &[IpNet],
-    hosted: bool,
-    linux: bool,
-) -> anyhow::Result<()> {
-    if tproxies.is_empty() {
-        return Ok(());
-    }
+fn check_tproxy(listen: std::net::SocketAddr, hosted: bool, linux: bool) -> anyhow::Result<()> {
     if hosted {
         bail!("托管模式下不支持 tproxy 入站");
     }
     if !linux {
         bail!("tproxy 入站只支持 Linux");
     }
-    for t in tproxies {
-        check_one_tproxy(t, fake).with_context(|| format!("入站 {}", t.tag))?;
-    }
-    // 防火墙表、策略路由只有一份
-    if tproxies.iter().filter(|t| t.auto_rules).count() > 1 {
-        bail!("最多一个 tproxy 入站开 auto-rules");
-    }
-    if tproxies.iter().any(|t| t.auto_rules) && tuns.iter().any(|t| t.auto_route) {
-        bail!(
-            "tproxy 的 auto-rules 和 TUN 的 auto-route 不能同时开：两者都要接管本机流量，策略路由会互相干扰"
-        );
-    }
-    Ok(())
-}
-
-fn check_one_tproxy(t: &TproxyConfig, fake: &[IpNet]) -> anyhow::Result<()> {
-    use crate::platform::nft;
-    if t.listen.port() == 0 {
+    if listen.port() == 0 {
         bail!("listen 要写端口（防火墙规则按端口把流量交给它）");
-    }
-    if !t.auto_rules {
-        if t.local.is_some() || !t.interfaces.is_empty() || !t.route_exclude.is_empty() {
-            bail!("local、interfaces、route-exclude 只在开了 auto-rules 时有用");
-        }
-        return Ok(());
-    }
-    if !t.listen.ip().is_unspecified() {
-        bail!(
-            "开了 auto-rules 时 listen 要是 0.0.0.0（只接管 IPv4）或 [::]（IPv4 和 IPv6），             防火墙按回环地址找这个监听"
-        );
-    }
-    if !t.local() && t.interfaces.is_empty() {
-        bail!("local 是 false、又没写 interfaces：什么流量都不接管");
-    }
-    let mut seen = HashSet::new();
-    for name in &t.interfaces {
-        if !nft::valid_interface(name) {
-            bail!(
-                "interfaces 里的网卡名 {name:?} 不合法（最多 15 个字符，只能有字母、数字和 -_.:@）"
-            );
-        }
-        if name == "lo" {
-            bail!("interfaces 不能写 lo：本机流量用 local 接管");
-        }
-        if !seen.insert(name) {
-            bail!("interfaces 里的网卡 {name} 写了两次");
-        }
-    }
-    if let Some((e, net)) = nft::overlaps(&t.route_exclude, fake) {
-        bail!("route-exclude {e} 和 fake-ip 地址池 {net} 重叠：发往假 IP 的流量必须接管");
-    }
-    if let Some((net, special)) = nft::overlaps(fake, &nft::untouchable()) {
-        bail!("fake-ip 地址池 {net} 和 {special} 重叠：这些地址不能被接管");
-    }
-    if !t.listen.is_ipv6()
-        && let Some(net) = fake.iter().find(|n| n.addr().is_ipv6())
-    {
-        tracing::warn!(
-            "fake-ip 有 IPv6 地址池 {net}，但 listen 是 IPv4 的 0.0.0.0，IPv6 不接管：拿到假 IPv6 的应用连不上"
-        );
     }
     Ok(())
 }
@@ -606,12 +531,7 @@ fn check_tun(tun: &TunConfig, hosted: bool) -> anyhow::Result<()> {
 
 /// fake-ip 地址池和 TUN 的关系（docs/design/tun.md 第 5 节）：发往假 IP 的流量必须进网卡，
 /// 地址池不能和网卡网段重叠（重叠的话系统把假 IP 当成本机地址）。
-fn check_fake_ip(
-    fake: &[IpNet],
-    tuns: &[&TunConfig],
-    hosted: bool,
-    tproxy: Option<(&str, bool)>,
-) -> anyhow::Result<()> {
+fn check_fake_ip(fake: &[IpNet], tuns: &[&TunConfig], hosted: bool) -> anyhow::Result<()> {
     let overlap = |a: &IpNet, b: &IpNet| a.contains(&b.network()) || b.contains(&a.network());
     for net in fake {
         for tun in tuns {
@@ -640,19 +560,10 @@ fn check_fake_ip(
         }
     }
     // 托管模式下没开 auto-route 时，地址池会加进网卡的路由（HostedTun）
-    // tproxy 的自动规则一定接管发往地址池的流量（排在保留网段前面）；`tproxy` 是开了 auto-rules 的那个：
-    // (tag, 接不接管本机流量)
     if !fake.is_empty() && !hosted && !tuns.iter().any(|t| t.auto_route) {
-        match tproxy {
-            None => tracing::warn!(
-                "配了 fake-ip，但没有 TUN 入站开 auto-route、也没有 tproxy 入站开 auto-rules：\
-                 发往假 IP 的流量要自己设置路由或防火墙，才能进内核"
-            ),
-            Some((tag, false)) => tracing::warn!(
-                "配了 fake-ip，tproxy 入站 {tag} 不接管本机流量（local: false）：本机程序拿到假 IP 会连不上"
-            ),
-            Some((_, true)) => {}
-        }
+        tracing::warn!(
+            "配了 fake-ip，但没有 TUN 入站开 auto-route：发往假 IP 的流量要自己设置路由或防火墙，才能进内核"
+        );
     }
     Ok(())
 }
@@ -772,94 +683,29 @@ mod tests {
     /// tproxy 入站的检查（docs/design/tproxy.md 第 1 节）。
     #[test]
     fn tproxy_checks() {
-        let tproxy = |yaml: &str| -> TproxyConfig {
-            serde_yaml_ng::from_str(&format!("{{ tag: tp, {yaml} }}")).unwrap()
+        let check = |listen: &str, hosted: bool, linux: bool| {
+            check_tproxy(listen.parse().unwrap(), hosted, linux).map_err(|e| e.to_string())
         };
-        let fake: Vec<IpNet> = vec![
-            "198.18.0.0/15".parse().unwrap(),
-            "fc00::/18".parse().unwrap(),
-        ];
-        let check = |list: &[&TproxyConfig], tuns: &[&TunConfig], hosted: bool, linux: bool| {
-            check_tproxy(list, tuns, &fake, hosted, linux).map_err(|e| format!("{e:#}"))
-        };
-        let ok = |yaml: &str| check(&[&tproxy(yaml)], &[], false, true);
-        let err = |yaml: &str, want: &str| {
-            let e = ok(yaml).expect_err(yaml);
-            assert!(e.contains(want), "{yaml}: {e}");
-        };
+        check("[::]:7893", false, true).unwrap();
+        check("127.0.0.1:7893", false, true).unwrap();
+        for (listen, hosted, linux, want) in [
+            ("[::]:0", false, true, "端口"),
+            ("[::]:7893", true, true, "托管"),
+            ("[::]:7893", false, false, "只支持 Linux"),
+        ] {
+            let e = check(listen, hosted, linux).unwrap_err();
+            assert!(e.contains(want), "{listen}: {e}");
+        }
 
-        ok("listen: '[::]:7893'").unwrap();
-        ok("listen: '127.0.0.1:7893'").unwrap();
-        ok("listen: '[::]:7893', auto-rules: true").unwrap();
-        ok("listen: '0.0.0.0:7893', auto-rules: true, local: false, interfaces: [br-lan, eth1]")
-            .unwrap();
-        // fake-ip 的 fc00::/18 在默认的保留网段 fc00::/7 里，照样能用（规则里排在前面）
-        ok("listen: '[::]:7893', auto-rules: true, route-exclude: [10.0.0.0/8, 'fd00::/8']")
-            .unwrap();
-
-        err("listen: '[::]:0', auto-rules: true", "端口");
-        err("listen: '[::]:7893', local: true", "auto-rules");
-        err("listen: '[::]:7893', interfaces: [eth0]", "auto-rules");
-        err(
-            "listen: '[::]:7893', route-exclude: [10.0.0.0/8]",
-            "auto-rules",
-        );
-        err("listen: '127.0.0.1:7893', auto-rules: true", "0.0.0.0");
-        err(
-            "listen: '[::]:7893', auto-rules: true, local: false",
-            "什么流量都不接管",
-        );
-        err(
-            "listen: '[::]:7893', auto-rules: true, interfaces: ['a\"b']",
-            "不合法",
-        );
-        err(
-            "listen: '[::]:7893', auto-rules: true, interfaces: [lo]",
-            "lo",
-        );
-        err(
-            "listen: '[::]:7893', auto-rules: true, interfaces: [eth0, eth0]",
-            "两次",
-        );
-        err(
-            "listen: '[::]:7893', auto-rules: true, route-exclude: [198.18.0.0/16]",
-            "fake-ip",
-        );
-
-        let (a, b) = (
-            tproxy("listen: '[::]:1', auto-rules: true"),
-            tproxy("listen: '[::]:2', auto-rules: true"),
-        );
-        assert!(
-            check(&[&a, &b], &[], false, true)
-                .unwrap_err()
-                .contains("最多一个")
-        );
-        let manual = tproxy("listen: '[::]:2'");
-        check(&[&a, &manual], &[], false, true).unwrap();
-        let tun: TunConfig = serde_yaml_ng::from_str("{ tag: t, auto-route: true }").unwrap();
-        assert!(
-            check(&[&a], &[&tun], false, true)
-                .unwrap_err()
-                .contains("auto-route")
-        );
-        check(&[&manual], &[&tun], false, true).unwrap();
-        assert!(
-            check(&[&manual], &[], true, true)
-                .unwrap_err()
-                .contains("托管")
-        );
-        assert!(
-            check(&[&manual], &[], false, false)
-                .unwrap_err()
-                .contains("只支持 Linux")
-        );
-        check(&[], &[], true, false).unwrap();
-
-        // fake-ip 地址池不能碰回环、组播
-        let bad: Vec<IpNet> = vec!["127.0.0.0/16".parse().unwrap()];
-        let e = check_tproxy(&[&a], &[], &bad, false, true).unwrap_err();
-        assert!(format!("{e:#}").contains("不能被接管"), "{e:#}");
+        // 不管防火墙：写了旧的自动规则的字段要报错，不能悄悄忽略
+        let e = Config::parse(
+            "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: [{ tag: tp, type: tproxy, listen: '[::]:7893', auto-rules: true }]
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }",
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("auto-rules"), "{e:#}");
     }
 
     fn build_yaml(route: &str) -> anyhow::Result<Tunnel> {

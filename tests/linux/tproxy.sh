@@ -3,7 +3,8 @@
 #
 #   cargo build && sudo tests/linux/tproxy.sh [target/debug/scepter]
 #
-# 三个网络命名空间（名字带这次运行的后缀，可以并行跑），网关里跑 Scepter（auto-rules）：
+# 三个网络命名空间（名字带这次运行的后缀，可以并行跑），网关里跑 Scepter。防火墙规则和策略路由由
+# 这个脚本加（和用户文档里的一样），Scepter 不碰它们：
 #
 #   client  c0 192.168.50.2   2001:db8:50::2
 #       |
@@ -120,7 +121,7 @@ dns:
     - { match: { purpose: client, qtype: [A, AAAA, HTTPS, SVCB] }, server: fake }
   final: up
 inbounds:
-  - { tag: tp, type: tproxy, listen: '$1', auto-rules: true, interfaces: [g0] }
+  - { tag: tp, type: tproxy, listen: '$1' }
 outbounds:
   - { tag: direct, type: direct }
 route:
@@ -131,8 +132,7 @@ route:
 EOF
 }
 
-# 启动，等日志里出现"已启动"（入站都监听好、规则都加好）。每次启动一份日志：
-# 被强杀后旧的规则还在，不能拿"表在不在"判断。
+# 启动，等日志里出现"已启动"（入站都监听好）。每次启动一份日志。
 start() {
     RUN=$((RUN + 1))
     LOG=$WORK/scepter-$RUN.log
@@ -154,36 +154,90 @@ stop() {
     [ "$status" -eq 0 ] || fail "Scepter 退出码 $status"
 }
 
-no_rules_left() {
-    local tables rules routes4 routes6
-    tables=$("${G[@]}" nft list tables) || return 1
-    rules=$("${G[@]}" ip -4 rule show && "${G[@]}" ip -6 rule show) || return 1
-    routes4=$("${G[@]}" ip -4 route show table all) || return 1
-    routes6=$("${G[@]}" ip -6 route show table all) || return 1
-    ! grep -q scepter_tproxy <<<"$tables" &&
-        ! grep -q 0x2023 <<<"$rules" &&
-        ! grep -q "table 2023" <<<"$routes4$routes6"
+# 用户自己写的那份规则：接管本机流量和 g0 进来的转发流量，IPv4 和 IPv6。改了要同步 site 的 inbounds/tproxy.mdx。
+rules_on() {
+    "${G[@]}" ip rule add fwmark 0x1 lookup 100
+    "${G[@]}" ip route add local default dev lo table 100
+    "${G[@]}" ip -6 rule add fwmark 0x1 lookup 100
+    "${G[@]}" ip -6 route add local default dev lo table 100
+    "${G[@]}" nft -f - <<'EOF'
+table inet transparent {
+  set bypass4 {
+    type ipv4_addr; flags interval
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+                 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 224.0.0.0/3 }
+  }
+  set bypass6 {
+    type ipv6_addr; flags interval
+    elements = { ::/127, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 }
+  }
+
+  chain prerouting {
+    type filter hook prerouting priority mangle; policy accept;
+    meta l4proto != { tcp, udp } return
+    meta mark 0x2022 return
+    iifname "lo" meta mark != 0x1 return
+    iifname != { "lo", "g0" } return
+    ct direction reply return
+    fib daddr type { local, broadcast, multicast } return
+    ip daddr 198.18.0.0/15 jump divert
+    ip6 daddr fc00::/18 jump divert
+    ip daddr @bypass4 return
+    ip6 daddr @bypass6 return
+    jump divert
+  }
+
+  chain divert {
+    meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:7893 meta mark set 0x1 accept
+    meta nfproto ipv6 meta l4proto { tcp, udp } tproxy ip6 to [::1]:7893 meta mark set 0x1 accept
+    counter drop
+  }
+
+  chain output {
+    type route hook output priority mangle; policy accept;
+    meta l4proto != { tcp, udp } return
+    meta mark 0x2022 return
+    ct direction reply return
+    fib daddr type { local, broadcast, multicast } return
+    ip daddr 198.18.0.0/15 meta mark set 0x1 return
+    ip6 daddr fc00::/18 meta mark set 0x1 return
+    ip daddr @bypass4 return
+    ip6 daddr @bypass6 return
+    meta mark set 0x1
+  }
+}
+EOF
 }
 
-has_v6_rule() {
-    local rules
-    rules=$("${G[@]}" ip -6 rule show) || return 1
-    grep -q 0x2023 <<<"$rules"
+rules_off() {
+    "${G[@]}" nft delete table inet transparent
+    "${G[@]}" ip rule del fwmark 0x1 lookup 100
+    "${G[@]}" ip route del local default dev lo table 100
+    "${G[@]}" ip -6 rule del fwmark 0x1 lookup 100
+    "${G[@]}" ip -6 route del local default dev lo table 100
 }
 
-no_v6_rule() {
-    local rules
-    rules=$("${G[@]}" ip -6 rule show) || return 1
-    ! grep -q 0x2023 <<<"$rules"
+# 网关上的防火墙（不带计数）、策略路由、路由表。内核自己按网卡地址加的路由不算：链路本地地址要过一会才生效
+system_state() {
+    "${G[@]}" nft -s list ruleset
+    "${G[@]}" ip -4 rule show
+    "${G[@]}" ip -6 rule show
+    { "${G[@]}" ip -4 route show table all && "${G[@]}" ip -6 route show table all; } | grep -v "proto kernel"
+}
+
+same_state() {
+    echo "$1" >"$WORK/want"
+    system_state >"$WORK/now"
+    diff "$WORK/want" "$WORK/now"
 }
 
 route_is_local() {
-    "${G[@]}" ip route get "$1" mark 0x2023 | grep -q "^local"
+    "${G[@]}" ip route get "$1" mark 0x1 | grep -q "^local"
 }
 
 # divert 链里 drop 的包数
 dropped() {
-    "${G[@]}" nft list chain inet scepter_tproxy divert | grep -o 'packets [0-9]*' | awk '{print $2}'
+    "${G[@]}" nft list chain inet transparent divert | grep -o 'packets [0-9]*' | awk '{print $2}'
 }
 
 # 双栈接管
@@ -221,43 +275,62 @@ check "TCP IPv6" "${C[@]}" "${PEER[@]}" tcp 2001:db8:100::2 8080 2001:db8:50::2
 check "UDP" "${C[@]}" "${PEER[@]}" udp 198.51.100.2 9090 192.168.50.2
 
 write_config '[::]:7893'
+
+echo "没有规则：Scepter 只监听，不改系统，流量照常直接转发"
+clean=$(system_state)
 start
+check "防火墙、策略路由、路由没有变" same_state "$clean"
+check "TCP 直接转发" "${C[@]}" "${PEER[@]}" tcp 198.51.100.2 7777 192.168.50.2
+stop
+
+echo "用户加上规则"
+rules_on
+ruled=$(system_state)
+start
+check "启动不改规则" same_state "$ruled"
 proxied
 
-echo "正常退出：规则都撤掉，流量恢复直接转发"
+echo "正常退出：规则是用户的，留着；该接管的流量丢掉，不漏出去"
 stop
-check "nftables 表、策略路由、路由都删了" no_rules_left
-check "7777 不再被拒绝，直接转发" "${C[@]}" "${PEER[@]}" tcp 198.51.100.2 7777 192.168.50.2
-
-echo "被强杀：规则留着、该接管的流量丢掉（不漏出去）；再启动时就地换掉"
-start
-kill -9 "$PID"
-wait "$PID" 2>/dev/null || true
-PID=
-check "规则还在" "${G[@]}" nft list table inet scepter_tproxy
-before=$(dropped)
+check "退出不改规则" same_state "$ruled"
 check "远端的服务还在" "${R[@]}" "${PEER[@]}" tcp 198.51.100.2 8080 198.51.100.2
+before=$(dropped)
 check "转发流量被丢掉（超时，不是直接转发）" "${C[@]}" "${PEER[@]}" tcp-timeout 198.51.100.2 8080
 after=$(dropped)
 check "drop 计数增加了（$before → $after）" test "$after" -gt "$before"
-start
-proxied
-stop
-check "再次退出后规则都撤掉" no_rules_left
+echo "停着时去掉 counter drop：转发流量直接出去，本机流量仍然不通"
+handle=$("${G[@]}" nft -a list chain inet transparent divert | sed -n 's/.*drop # handle //p')
+"${G[@]}" nft delete rule inet transparent divert handle "$handle"
+check "转发流量直接转发" "${C[@]}" "${PEER[@]}" tcp 198.51.100.2 8080 192.168.50.2
+check "本机流量连不上" "${G[@]}" bash -c '! timeout 3 bash -c "exec 3<>/dev/tcp/198.51.100.2/8080"'
+rules_off
+rules_on
 
-echo "双栈被强杀后改成只接管 IPv4（listen: 0.0.0.0）：IPv6 的那份删掉"
+echo "强杀之后再启动"
 start
 kill -9 "$PID"
 wait "$PID" 2>/dev/null || true
 PID=
-check "IPv6 的策略路由还留着" has_v6_rule
+check "转发流量被丢掉" "${C[@]}" "${PEER[@]}" tcp-timeout 198.51.100.2 8080
+start
+check "规则没有变" same_state "$ruled"
+proxied
+
+echo "运行中撤掉、再加上规则"
+rules_off
+check "撤掉：直接转发" "${C[@]}" "${PEER[@]}" tcp 198.51.100.2 7777 192.168.50.2
+rules_on
+check "加上：又被接管" "${C[@]}" "${PEER[@]}" tcp-reset 198.51.100.2 7777
+stop
+rules_off
+check "系统恢复原样" same_state "$clean"
+
+echo "只接管 IPv4 的监听（listen: 0.0.0.0）"
 write_config '0.0.0.0:7893'
+rules_on
 start
 check "TCP IPv4 被接管" "${C[@]}" "${PEER[@]}" tcp 198.51.100.2 8080 198.51.100.1
-check "TCP IPv6 直接转发" "${C[@]}" "${PEER[@]}" tcp 2001:db8:100::2 8080 2001:db8:50::2
-check "本机 IPv6 不接管（7777 连得上）" "${G[@]}" "${PEER[@]}" tcp 2001:db8:100::2 7777 2001:db8:100::1
-check "没有 IPv6 的策略路由" no_v6_rule
+check "UDP IPv4" "${C[@]}" "${PEER[@]}" udp 198.51.100.2 9090 198.51.100.1
 stop
-check "退出后规则都撤掉" no_rules_left
 
 echo "全部通过（$PASS 项）"

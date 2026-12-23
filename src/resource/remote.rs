@@ -777,9 +777,9 @@ pub async fn update(inputs: &Inputs, req: UpdateRequest<'_>) -> anyhow::Result<U
     update_with(inputs, &bootstrap_dialer(&inputs.config), req, &Net).await
 }
 
-/// 实例还没启动时下载用的 [`Dialer`]。Linux 上配置要接管流量（tproxy、TUN 的自动路由）时打上内核自己 socket
-/// 的标记：上次 tproxy 被强杀留下的防火墙规则还在时，不打标记的连接会被接管进已经不存在的监听，下载失败、
-/// 实例启动不了，也就没机会清掉那些规则（docs/design/tproxy.md 3.4）。上次是 tproxy、这次换成 TUN 也一样。
+/// 实例还没启动时下载用的 [`Dialer`]。Linux 上有 tproxy 入站（或者 TUN 的自动路由）时打上内核自己 socket
+/// 的标记：用户给 tproxy 写的防火墙规则一直在，不打标记的连接会被接管进还没有的监听，下载失败、实例启动不了
+/// （docs/design/tproxy.md 3.1）。
 fn bootstrap_dialer(config: &Config) -> Dialer {
     #[cfg(target_os = "linux")]
     if config

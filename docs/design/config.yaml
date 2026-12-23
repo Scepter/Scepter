@@ -83,14 +83,10 @@ inbounds:
     type: direct
     listen: 127.0.0.1:10080
 
-  # 透明代理（只有 Linux，要 root），见 tproxy.md。和开了 auto-route 的 TUN 二选一
+  # 透明代理（只有 Linux，要 root），见 tproxy.md。只打开监听，防火墙规则和策略路由自己写
   # - tag: tp
   #   type: tproxy
-  #   listen: "[::]:7893"       # TCP 和 UDP 同一个端口；开 auto-rules 时要是 0.0.0.0 或 [::]
-  #   auto-rules: true          # 自动加 nftables 规则（inet scepter_tproxy 表）和策略路由，退出时撤销
-  #   local: true               # 接管本机发出的流量（没写时接管）
-  #   interfaces: [br-lan]      # 接管从这些网卡进来的转发流量（当网关；没写时不接管）
-  #   route-exclude: [203.0.113.0/24]   # 额外不接管的目标网段；局域网、回环、组播默认就不接管
+  #   listen: "[::]:7893"       # TCP 和 UDP 同一个端口
 
 # ============================================================
 # 三、路由：决定连接走哪个出站
