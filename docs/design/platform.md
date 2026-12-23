@@ -38,7 +38,7 @@
 
 ### 托管模式（iOS / macOS 的 Network Extension）
 
-先 `HostedPrepared::new(config, selections, mode, cancel)`：按托管模式检查、换上下载好的远程规则集、建好内核要用的一切
+先 `FileSource::load` 读出输入（[storage.md](storage.md)），再 `HostedPrepared::new(inputs, cancel)`：按托管模式检查、换上下载好的远程规则集、建好内核要用的一切
 （不监听、不起任务），带着 App 要给网卡做的设置（地址、MTU、DNS、要进和不进网卡的路由）。App 按设置
 `setTunnelNetworkSettings` 之后，`Instance::start_hosted(prepared, port)` 启动的就是这一份，不再重新解析、读名单。
 准备好的实例只能启动一次。哪些流量进隧道由内核按配置决定，`auto-route`、`route-exclude` 的含义和桌面上一样，
@@ -109,7 +109,7 @@ TCP 全部不通（真机验证过）。网卡序号按公开的接口找（`pla
      （哪怕写成和桌面默认值一样），没写的用 `defaults`：`limits` 按项补，每个 tun 入站没写 `mtu` 时补 `tun_mtu`。
      实现上一次按类型解析：`limits` 先读成每项是 `Option` 的输入（写成 `null` 照样报错，不当成没写），
      tun 的 `mtu` 同样；解析完再补齐。补齐的函数逐项列出，以后加了一项而忘了接上时编译不过。
-   - 选哪一份是平台事实，放在平台胶水层（`ffi/src/lib.rs` 的 `parse_config`）一处，`scepter_prepare` 用它解析，
+   - 选哪一份是平台事实，放在平台胶水层（`ffi/src/lib.rs` 的 `ne_defaults`）一处，`scepter_load` 用它解析，
      装到网卡上的 MTU 和内核用的是同一份配置里的同一个值：Apple 的 NE 里 `tun_mtu = 4064`（utun 超过它会变慢，
      iOS 上实测，macOS 上待验证）；只有 iOS 用受限的 `limits`，macOS 的 NE 没有 iOS 那样的内存上限，先和桌面一样。
      以后 Android 的胶水层同样在一处选。

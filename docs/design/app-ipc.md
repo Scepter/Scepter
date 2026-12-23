@@ -14,7 +14,7 @@ App 只持有可以随时丢掉的显示快照，靠拉取校准，从不把一�
 |---|---|---|
 | VPN 配置、连接状态（`NEVPNStatus`） | 系统 | `NETunnelProviderManager`，常驻一个，状态变化看 `.NEVPNStatusDidChange` |
 | 这一次运行实际用的配置、分组选择、健康状态、以后的流量和连接 | 扩展里的内核 | `sendProviderMessage` 拉取（第 3 节），快照带运行身份和版本 |
-| 下次启动用的配置（`config.yaml`）、用户显式选过的分组（`selections.json`）和出站模式（`mode.json`，[mode.md](mode.md) 第 5 节） | App Group 文件 | 持共享锁读写（[groups.md](groups.md) 第 7 节） |
+| 下次启动用的配置（`config.yaml`）、用户显式选过的分组（`selections.json`）和出站模式（`mode.json`，[mode.md](mode.md) 第 5 节） | App Group 文件 | 内核持共享锁读写（[storage.md](storage.md)），App 导入配置时持同一把锁替换 |
 | 日志（`scepter.log`） | 扩展写、App 读 | 文件，按 inode 加锁（`LogFile`）。App 只在前台读，在后台时间里不阻塞地加锁（和 `shared.lock` 同样的规则） |
 | 显示快照、请求队列、错误提示 | App 内存 | 随时可丢，重新拉取就能恢复 |
 
@@ -127,7 +127,7 @@ App 自己产生的失败也用同一个类型：
 3. **先核对再执行。** 解信封 → 版本 → 解正文 → 是否在运行 → 命令带的 run 是否是现在这次 → 执行。任何一步不过都回 `failure`，不抛出到系统。
 4. **快照在队列上取、在队列上编号。** revision 只在取快照时加一。
 5. **回复一定发出。** 每条消息正好回复一次，包括出错；`completionHandler` 不能丢（丢了 App 只能等到超时）。
-6. **持久化写在执行之后，等锁有上限。** 比如切换：先让内核生效，再持锁写选择文件；队列上不能无限等锁（`DeadlineGate`，2 秒），等不到、写失败都只降级成 `saveError`。启动时取输入也一样（10 秒，等不到就让这次启动失败），否则停止也会排在后面。
+6. **持久化写在执行之后，等锁有上限。** 比如切换：先让内核生效，再持锁写选择文件；内核最多等 2 秒的锁，等不到、写失败都只降级成 `saveError`。启动时取输入最多等 10 秒，等不到就让这次启动失败；在后台队列上等，也随这一轮启动取消，不挡住停止。
 7. **回调回到队列后再核对。** 内核线程上的回调（测速完成）只投递；回到队列时运行可能已经换了，先确认还是发起时的那一次，再碰句柄。
 
 ## 5. App 端规则
@@ -248,7 +248,7 @@ App 用 `os.Logger`（subsystem `com.zayrick.scepter`，category `ipc`）记每�
    进入后台就停（5.3）。频率按需要定（流量图 1 秒），同一资源同一时刻最多一个在途的拉取，回来了再排下一次。
 4. **回复要小。** 全量列表分页或者只给变化；不要每秒传几百 KB。
 5. **只读的拉取失败照 5.4**：保留旧数据、标成没同步上、有限重试；不要一次失败就清空图表。
-6. **要持久化的东西才写 App Group 文件**，写之前读 [groups.md](groups.md) 第 7 节的锁规则；运行中的数据不写文件。
+6. **要持久化的东西才写 App Group 文件**，写之前读 [storage.md](storage.md) 第 5 节的锁规则；运行中的数据不写文件。
 7. **需要页面停着时自动更新**而拉取频率又不合适，再考虑 Darwin 通知做"有变化"提示（第 2 节），数据仍然拉。
 8. **验收时至少过这几个时序**：断开后旧的读取才成功（不能盖掉预览）；改了系统时间再重连（新运行照样被采用）；
    第一次运行的测速在第二次运行里完成（不能碰第二次的句柄，App 结束那次转圈）；游标在翻页、挂起期间过期（替换而不是拼接）。
@@ -258,7 +258,7 @@ App 用 `os.Logger`（subsystem `com.zayrick.scepter`，category `ipc`）记每�
 | 文件 | 内容 |
 |---|---|
 | `apple/Shared/TunnelIPC.swift` | 协议：信封、请求、回复、`RunInfo`、快照、错误 |
-| `apple/Shared/SharedLock.swift` | 共享锁，App 的后台时间门、扩展的等锁期限（`DeadlineGate`） |
+| `apple/Shared/SharedLock.swift` | 导入配置用的共享锁，后台时间的许可（`LockGate`，经 [KernelInputs.swift](../../apple/Shared/KernelInputs.swift) 交给内核） |
 | `apple/Shared/Groups.swift` | 分组的数据类型、选择文件 |
 | `apple/Shared/Mode.swift` | 出站模式（[mode.md](mode.md)） |
 | `apple/Shared/AppGroup.swift`、`LogFile.swift` | App Group 的标识和文件路径；日志文件的写入和读取 |

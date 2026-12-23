@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 use tokio::task::JoinSet;
 
-use crate::config::{Config, HostedTun, InboundConfig};
-use crate::control::{Control, Selections};
+use crate::config::{HostedTun, InboundConfig};
+use crate::control::Control;
 use crate::dial::Dialer;
 use crate::inbound::{self, Server};
-use crate::mode::Mode;
 #[cfg(desktop)]
 use crate::platform;
+use crate::storage::{FileSource, Inputs, PolicyWriter};
 use crate::tunnel::Tunnel;
 
 /// 一个正在运行的内核实例。
@@ -18,6 +18,8 @@ use crate::tunnel::Tunnel;
 /// 直接 drop 也会中止所有任务（JoinSet 的行为），但不会等它们结束；需要干净退出时用 [`stop`](Self::stop)。
 pub struct Instance {
     tunnel: Arc<Tunnel>,
+    /// 用户的显式切换都经过它，所有 [`Control`] 共用这一个。
+    policy: Arc<PolicyWriter>,
     /// 入站，还有开了自动路由时的网络监控。
     tasks: JoinSet<anyhow::Result<()>>,
     /// 分组的健康检查调度器（见 health/scheduler.rs）。单独放：它永远不会自己结束，
@@ -33,6 +35,7 @@ pub struct Instance {
 #[cfg(desktop)]
 pub struct Prepared {
     tunnel: Tunnel,
+    policy: PolicyWriter,
     inbounds: Vec<InboundConfig>,
     /// 开了 auto-route 时：内核自己的 socket 绑定物理网卡，也监控默认网卡的变化。
     network: Option<Arc<platform::Network>>,
@@ -41,8 +44,11 @@ pub struct Prepared {
 #[cfg(desktop)]
 impl Prepared {
     /// 不联网：远程规则集用已经下载好的（docs/design/rule-set.md 7.5，CLI 在这之前调
-    /// [`Config::update_resources`] 下载缺的）。必须在 tokio 运行时里调用（auto-route 时要监听网卡）。
-    pub fn new(config: Config) -> anyhow::Result<Self> {
+    /// [`Inputs::update_resources`] 下载缺的）。必须在 tokio 运行时里调用（auto-route 时要监听网卡）。
+    pub fn new(inputs: impl Into<Inputs>) -> anyhow::Result<Self> {
+        let inputs = inputs.into();
+        inputs.log_problems();
+        let config = &inputs.config;
         // 开了 auto-route，系统的默认路由会指向 TUN，内核自己的 socket 要绑定物理网卡才不会绕回来；
         // 有 tproxy 入站时内核自己的 socket 打标记，防火墙按它放过（docs/design/tproxy.md 3.3）
         let (network, dialer) = if config.inbounds.iter().any(protects_sockets) {
@@ -57,20 +63,15 @@ impl Prepared {
             crate::config::ControlListen::Unix(_) => None,
         });
         let dialer = dialer.listening(listens(&config.inbounds).chain(api));
-        let tunnel = crate::resource::prepare_local(
-            &config,
-            &dialer,
-            &Selections::new(),
-            false,
-            &Default::default(),
-        )?;
+        let tunnel = crate::resource::prepare_local(&inputs, &dialer, false, &Default::default())?;
         // 接受对端主动访问的 WireGuard 端点也是入站
         if config.inbounds.is_empty() && !tunnel.endpoints().iter().any(|wg| wg.wants_inbound()) {
             anyhow::bail!("没有配置任何入站");
         }
         Ok(Prepared {
             tunnel,
-            inbounds: config.inbounds,
+            policy: writer(inputs.files.as_ref()),
+            inbounds: inputs.config.inbounds,
             network,
         })
     }
@@ -84,6 +85,8 @@ pub struct HostedPrepared {
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     tunnel: Tunnel,
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    policy: PolicyWriter,
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     inbounds: Vec<InboundConfig>,
     settings: HostedTun,
 }
@@ -92,25 +95,20 @@ impl HostedPrepared {
     /// 按托管模式检查（要正好一个 TUN 入站，见 `build_with`），不联网：远程规则集用已经下载好的，
     /// 还没下载的报错（docs/design/rule-set.md 7.5）。
     ///
-    /// `selections` 是宿主保存的分组选择（见 [`Selections`]），没有就传空的；
-    /// `mode` 是宿主保存的出站模式，没有就用配置的 `route.default-mode`；
     /// `cancel` 是这一轮启动的取消：触发后不再改远程规则集的缓存，返回错误。
     pub fn new(
-        config: Config,
-        selections: &Selections,
-        mode: Option<Mode>,
+        inputs: impl Into<Inputs>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Self> {
-        let dialer = Dialer::default().listening(listens(&config.inbounds));
-        let tunnel = crate::resource::prepare_local(&config, &dialer, selections, true, cancel)?;
-        // 入站开始接流量之前就是保存的模式
-        if let Some(mode) = mode {
-            tunnel.router().set_mode(mode);
-        }
+        let inputs = inputs.into();
+        inputs.log_problems();
+        let dialer = Dialer::default().listening(listens(&inputs.config.inbounds));
+        let tunnel = crate::resource::prepare_local(&inputs, &dialer, true, cancel)?;
         Ok(HostedPrepared {
-            settings: config.hosted_tun(),
+            settings: inputs.config.hosted_tun(),
             tunnel,
-            inbounds: config.inbounds,
+            policy: writer(inputs.files.as_ref()),
+            inbounds: inputs.config.inbounds,
         })
     }
 
@@ -128,6 +126,7 @@ impl Instance {
     pub async fn start(prepared: Prepared) -> anyhow::Result<Self> {
         let Prepared {
             mut tunnel,
+            policy,
             inbounds,
             network,
         } = prepared;
@@ -162,6 +161,7 @@ impl Instance {
         Ok(Instance {
             scheduler: start_scheduler(&tunnel),
             tunnel,
+            policy: Arc::new(policy),
             tasks,
             takeovers,
         })
@@ -184,6 +184,7 @@ impl Instance {
     ) -> anyhow::Result<Self> {
         let HostedPrepared {
             mut tunnel,
+            policy,
             inbounds,
             ..
         } = prepared;
@@ -197,6 +198,7 @@ impl Instance {
             tasks: spawn(&tunnel, servers),
             scheduler: start_scheduler(&tunnel),
             tunnel,
+            policy: Arc::new(policy),
             #[cfg(desktop)]
             takeovers: Vec::new(),
         })
@@ -204,7 +206,7 @@ impl Instance {
 
     /// 控制接口，可以在 `Instance` 移走（比如交给等待它的任务）之前取出来。
     pub fn control(&self) -> Control {
-        Control::new(self.tunnel.clone())
+        Control::new(self.tunnel.clone(), self.policy.clone())
     }
 
     /// 等待内核出错。入站正常情况下一直运行，所以这个函数只会在某个入站出错时返回。
@@ -222,7 +224,9 @@ impl Instance {
     /// 跟着一起结束；内核自己的 DNS 查询由 DNS 的任务推动（等待的人走了也查完），`Tunnel::shutdown` 关 DNS 时取消。
     ///
     /// 先撤销对系统的修改（路由不再指向 TUN），再停入站。
+    /// 之后的切换都不执行；正在保存的那一次写完再返回。
     pub async fn stop(mut self) {
+        self.policy.close();
         // 之后结束的连接在连接表里记成"内核停止"
         self.tunnel.connections().stopping();
         #[cfg(desktop)]
@@ -231,6 +235,8 @@ impl Instance {
         self.scheduler.shutdown().await;
         self.tasks.shutdown().await;
         self.tunnel.shutdown().await;
+        // 放在最后：慢的磁盘不推迟撤销对系统的修改
+        self.policy.drain().await;
         tracing::info!("已停止");
     }
 }
@@ -238,12 +244,17 @@ impl Instance {
 impl Drop for Instance {
     /// 直接 drop 时任务随 JoinSet 中止；有自己连接的出站（hysteria2）另外关掉，见 [`Tunnel::close_runtimes`]。
     fn drop(&mut self) {
+        self.policy.close();
         // 先撤销对系统的修改（同 stop），再随字段的 drop 中止任务：规则还在、监听已经没了的话，
         // 该接管的流量会被丢掉
         #[cfg(desktop)]
         self.takeovers.clear();
         self.tunnel.close_runtimes();
     }
+}
+
+fn writer(files: Option<&FileSource>) -> PolicyWriter {
+    PolicyWriter::new(files.map(FileSource::policy))
 }
 
 /// 这个入站要不要内核自己的 socket 防回环（[`platform::Network`]）：开了 auto-route 的 TUN，tproxy。
@@ -331,9 +342,9 @@ rule-sets: [{ tag: list, path: list.yaml }]
 route:
   rules: [{ match: { rule-set: list }, action: { type: reject } }]
   final: direct";
-        let config =
-            Config::parse_with(text, &crate::Defaults::default().with_resource_dir(&dir)).unwrap();
-        let prepared = Prepared::new(config).unwrap();
+        std::fs::write(dir.join("config.yaml"), text).unwrap();
+        let files = FileSource::at(dir.join("config.yaml")).unwrap();
+        let prepared = Prepared::new(files.load(&Default::default()).unwrap()).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let instance = Instance::start(prepared).await.unwrap();

@@ -663,8 +663,7 @@ route: { final: direct }",
         )
         .unwrap();
         let tunnel = config::build::build_with(
-            &config,
-            &Default::default(),
+            &config.into(),
             &Default::default(),
             true,
             &Default::default(),

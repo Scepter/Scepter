@@ -17,7 +17,6 @@ use super::{
     RuleConfig, SniffConfig, TproxyConfig, TunConfig, tun_peer,
 };
 use super::{graph, plan};
-use crate::control::Selections;
 use crate::dial::{self, Budget, Dialer};
 use crate::dns::Dns;
 use crate::health::{Checker, Condition};
@@ -27,25 +26,51 @@ use crate::route::{Action, Modes, Router, Rule};
 use crate::ruleset::{Overrides, RuleSets, Sources};
 use crate::session::Address;
 use crate::session::Network;
+use crate::storage::{FileSource, Inputs, SavedPolicy};
 use crate::tunnel::{Groups, Tunnel, UdpBuffer};
 
 /// 测试用：桌面、没有保存的选择、名单都从磁盘读。
 #[cfg(test)]
 pub fn build(config: &Config, dialer: &Dialer) -> anyhow::Result<Tunnel> {
-    build_with(config, dialer, &Selections::new(), false, &Overrides::new())
+    build_from(
+        config,
+        None,
+        &SavedPolicy::default(),
+        dialer,
+        false,
+        &Overrides::new(),
+    )
 }
 
 /// 把配置建成运行时对象，同时做完所有检查。不监听、不起任务、不联网（[`Tunnel`] 建好后可以放着，启动时再用）。
 ///
 /// - `dialer` 是内核建向外 socket 的地方，交给 DNS 和出站；
-/// - `selections` 是宿主保存的分组选择（见 [`Selections`]）；
+/// - 文件从哪读、保存的分组选择和出站模式都在 `inputs` 里；
 /// - `hosted`：托管模式（见 `Instance::start_hosted`），网卡、路由、DNS 都由 App 设置：要正好一个 TUN 入站，
 ///   而且不能开 `strict-route`；
 /// - `overrides`：远程名单换成候选版本或待下载（docs/design/rule-set.md 7.4），空的是都从缓存目录读当前版本。
 pub(crate) fn build_with(
-    config: &Config,
+    inputs: &Inputs,
     dialer: &Dialer,
-    selections: &Selections,
+    hosted: bool,
+    overrides: &Overrides,
+) -> anyhow::Result<Tunnel> {
+    let files = inputs.files.as_ref();
+    build_from(
+        &inputs.config,
+        files,
+        &inputs.saved,
+        dialer,
+        hosted,
+        overrides,
+    )
+}
+
+fn build_from(
+    config: &Config,
+    files: Option<&FileSource>,
+    saved: &SavedPolicy,
+    dialer: &Dialer,
     hosted: bool,
     overrides: &Overrides,
 ) -> anyhow::Result<Tunnel> {
@@ -76,8 +101,8 @@ pub(crate) fn build_with(
     let rule_sets = RuleSets::load(
         &config.rule_sets,
         Sources {
-            resource_dir: config.resource_dir.as_deref(),
-            cache_dir: config.cache_dir.as_deref(),
+            resource_dir: files.map(|f| f.resources.as_path()),
+            cache_dir: files.map(|f| f.cache.as_path()),
             overrides: Some(overrides),
         },
     )?;
@@ -94,7 +119,7 @@ pub(crate) fn build_with(
     let index = plan::index(config)?;
     let (outbounds, groups) = build_outbounds(
         config,
-        plan::plan(&index, selections)?,
+        plan::plan(&index, &saved.selections)?,
         &dns,
         dialer,
         &budget,
@@ -147,9 +172,10 @@ pub(crate) fn build_with(
             )?))
         }
     };
-    let remotes = build_remotes(config, &outbounds, &direct)?;
+    let remotes = build_remotes(config, files, &outbounds, &direct)?;
     let modes = Modes {
-        initial: config.route.default_mode,
+        // 入站开始接流量之前就是保存的模式
+        initial: saved.mode.unwrap_or(config.route.default_mode),
         global: lookup_outbound(&outbounds, targets.global)?,
         direct,
     };
@@ -375,6 +401,7 @@ fn check_one_tproxy(t: &TproxyConfig, fake: &[IpNet]) -> anyhow::Result<()> {
 
 fn build_remotes(
     config: &Config,
+    files: Option<&FileSource>,
     outbounds: &Outbounds,
     direct: &Outbound,
 ) -> anyhow::Result<Option<Remotes>> {
@@ -392,13 +419,12 @@ fn build_remotes(
         sets.push(RemoteSet::new(c, url, via).with_context(|| format!("规则集 {}", c.tag))?);
     }
     if !sets.is_empty()
-        && let Some(dir) = &config.cache_dir
-        && let Some(lock) = crate::resource::lock_path(config)
+        && let Some(files) = files
     {
         return Ok(Some(Remotes {
             sets,
-            cache_dir: dir.clone(),
-            lock,
+            cache_dir: files.cache.clone(),
+            lock: crate::resource::lock_path(files),
         }));
     }
     Ok(None)
@@ -846,7 +872,7 @@ route: {route}"
         build(&Config::parse(&text)?, &Dialer::default())
     }
 
-    /// 出站模式的目标：默认值、检查，启动（build）和预览（preview_mode）结果一致。
+    /// 出站模式的目标：默认值、检查，启动（build）和预览（preview）结果一致。
     #[test]
     fn mode_targets() {
         let parse = |outbounds: &str, route: &str| {
@@ -859,7 +885,7 @@ route: {route}"
         };
         let preview = |outbounds: &str, route: &str| {
             let config = parse(outbounds, route)?;
-            let info = config.preview_mode(None)?;
+            let info = config.preview(&SavedPolicy::default())?.1;
             let built = build(&config, &Dialer::default())?.router().mode();
             assert_eq!(info, built, "预览和启动的结果一致");
             anyhow::Ok((info.mode.to_string(), info.global, info.direct))
@@ -908,7 +934,8 @@ route: {route}"
         ];
         // 预览自己就要报出来（App 只调预览），启动当然也通不过
         for (outbounds, route, want) in errors {
-            let e = parse(outbounds, route).and_then(|c| c.preview_mode(None).map(drop));
+            let e =
+                parse(outbounds, route).and_then(|c| c.preview(&SavedPolicy::default()).map(drop));
             let e = format!("{:#}", e.unwrap_err());
             assert!(e.contains(want), "{route}: {e}");
             assert!(preview(outbounds, route).is_err(), "{route}");
@@ -1154,16 +1181,21 @@ route: {{ final: direct }}"
             .collect();
         let config = Config::parse(&text)?;
         // 和 NE 启动时一样走托管模式（App 的预览对照的就是它）
-        let built = build_with(
+        let saved = SavedPolicy {
+            selections,
+            mode: None,
+        };
+        let built = build_from(
             &config,
+            None,
+            &saved,
             &Dialer::default(),
-            &selections,
             true,
             &Overrides::new(),
         );
         // 离线预览和启动共用分组规则（docs/design/groups.md 第 8 节）：这些配置只有分组可能写错，
         // 两条路径要么都失败，要么得到相同的分组
-        let preview = config.preview_groups(&selections);
+        let preview = config.preview(&saved).map(|p| p.0);
         match (&built, &preview) {
             (Ok(tunnel), Ok(preview)) => assert_eq!(&snapshot(tunnel), preview),
             (Err(_), Err(_)) => {}
@@ -1243,12 +1275,15 @@ groups: {groups}
 route: {{ final: direct }}"
         ))
         .unwrap();
-        let saved: Selections = saved
-            .iter()
-            .map(|(g, m)| (g.to_string(), m.to_string()))
-            .collect();
-        let first = config.preview_groups(&saved).unwrap();
-        assert_eq!(first, config.preview_groups(&saved).unwrap());
+        let saved = SavedPolicy {
+            selections: saved
+                .iter()
+                .map(|(g, m)| (g.to_string(), m.to_string()))
+                .collect(),
+            mode: None,
+        };
+        let first = config.preview(&saved).unwrap().0;
+        assert_eq!(first, config.preview(&saved).unwrap().0);
         // 成员带着配置里的 type：分组是种类，节点是协议
         let proxy = first.iter().find(|g| g.tag == "proxy").unwrap();
         let kinds: Vec<_> = proxy.members.iter().map(|m| m.kind).collect();
@@ -1259,10 +1294,10 @@ route: {{ final: direct }}"
             "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
 inbounds: []
 outbounds: [{ tag: direct, type: direct }]
-route: { final: nowhere }",
+route: { final: direct, rules: [{ match: {}, action: { type: route, outbound: nowhere } }] }",
         )
         .unwrap();
-        assert_eq!(config.preview_groups(&Selections::new()).unwrap(), []);
+        assert_eq!(config.preview(&SavedPolicy::default()).unwrap().0, []);
         assert!(build(&config, &Dialer::default()).is_err());
     }
 
@@ -1971,10 +2006,11 @@ outbounds: [{ tag: direct, type: direct }]
 route: { final: direct }";
         let config = Config::parse(text).unwrap();
         assert!(build(&config, &Dialer::default()).is_err());
-        let hosted = build_with(
+        let hosted = build_from(
             &config,
+            None,
+            &SavedPolicy::default(),
             &Dialer::default(),
-            &Selections::new(),
             true,
             &Overrides::new(),
         );

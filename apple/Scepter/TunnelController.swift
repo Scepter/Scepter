@@ -27,7 +27,7 @@ struct PolicySnapshot {
     /// 在线时扩展给的快照（排序、运行配置的摘要）。
     let live: GroupsSnapshot?
     /// 预览时保存的选择、模式文件读不出来或坏了（预览当作没有）。在线时没有。
-    let problems: SavedPolicy.Problems
+    let problems: PolicyProblems
 }
 
 /// 一次启动的结果，只交给发起的人（docs/design/app-ipc.md 5.6）。
@@ -166,6 +166,8 @@ final class TunnelController: ObservableObject {
     @Published private var choiceErrors: [PolicyChoice.Key: String] = [:]
     @Published private var pendingChoices: [PolicyChoice.Key: PendingChoice] = [:]
     @Published private var unsaved: [UnsavedSelection] = []
+    /// 算出现在这份预览的输入（`policy` 是预览时），预选时用。
+    private var previewInputs: KernelInputs?
     /// 正在手动测速的分组（tag 的 UTF-8 字节，见 PolicyGroup）→ 这一次的编号（docs/design/policy-ui.md 2.4）。
     /// 只管测速按钮转不转圈；成员显示的一直是内核发布的上一轮结果，测完整轮一起换。
     @Published private(set) var probing: [Data: Int] = [:]
@@ -494,13 +496,14 @@ final class TunnelController: ObservableObject {
         }
         await commits?.value
         var failed: [String] = []
+        // 这一轮用的就是这一份配置，之后每一步都和它核对
+        let digest: Data?
+        do {
+            digest = try GroupPreview.currentDigest()
+        } catch {
+            return .failed("读不出配置文件，没有启动：\(error.localizedDescription)")
+        }
         if !failedCommits.isEmpty {
-            let digest: Data?
-            do {
-                digest = try GroupPreview.currentDigest()
-            } catch {
-                return .failed("读不出配置文件，没有启动：\(error.localizedDescription)")
-            }
             failed = failedCommits.filter { $0.applies(to: digest) }.map(\.key.title)
             failedCommits.removeAll { $0.applies(to: digest) }
         }
@@ -519,9 +522,9 @@ final class TunnelController: ObservableObject {
             }
             // 远程规则集：确认隧道没在运行后，缺的先下载（启动本身不联网，docs/design/rule-set.md 7.5）。
             // 用的就是这一份配置；下载期间换了配置（别的窗口导入）就不启动
-            if let config {
-                if let problem = await prepareResources(config.text) { return .failed(problem) }
-                guard self.config?.digest == config.digest else {
+            if let digest {
+                if let problem = await prepareResources(digest) { return .failed(problem) }
+                guard try GroupPreview.currentDigest() == digest else {
                     return .failed("下载规则集期间配置换了，这次没有启动；再按一次用新配置启动")
                 }
             }
@@ -586,18 +589,29 @@ final class TunnelController: ObservableObject {
 
     /// 启动前看有没有缺的规则集，有就先下载。返回没法启动的原因，能启动时是 nil。
     /// 不缺时只读状态，不等网络；下载期间 `preparingResources`，可以取消。
-    private func prepareResources(_ text: String) async -> String? {
-        let status = await Task.detached { Result { try ResourceService.status(config: text) } }.value
+    /// `digest` 是启动要用的那份配置的。
+    private func prepareResources(_ digest: Data) async -> String? {
+        let read = await withBackgroundTime { gate -> (inputs: KernelInputs, items: [ResourceStatus])? in
+            guard let inputs = try KernelInputs.load(gate: gate) else { return nil }
+            return (inputs, try ResourceService.status(inputs))
+        }
+        let inputs: KernelInputs
         let missing: [String]
-        switch status {
+        switch read {
         case .failure(let error): return "读取规则集状态失败：\(error.localizedDescription)"
-        case .success(let items): missing = items.filter(\.isMissing).map(\.tag)
+        case .success(nil): return "还没有导入配置"
+        case .success(let read?):
+            inputs = read.inputs
+            missing = read.items.filter(\.isMissing).map(\.tag)
+        }
+        guard inputs.digest == digest else {
+            return "配置换了，这次没有启动；再按一次用新配置启动"
         }
         guard !missing.isEmpty else { return nil }
         preparingResources = true
         preparingCancelled = false
         defer { preparingResources = false }
-        let outcome = await resources.update(tags: missing, all: false, config: text)
+        let outcome = await resources.update(tags: missing, all: false, inputs: inputs)
         // 按了取消：哪怕最后一份已经下完、检查也过了，这次也不启动
         if preparingCancelled { return "已取消" }
         switch outcome {
@@ -722,6 +736,7 @@ final class TunnelController: ObservableObject {
             policy = PolicySnapshot(
                 groups: snapshot.groups, mode: snapshot.mode, origin: origin, live: nil, problems: snapshot.problems
             )
+            previewInputs = snapshot.inputs
             sync = .synced
         case .failure(let error):
             // 保留现在显示的（只读），标成没同步上
@@ -833,12 +848,15 @@ final class TunnelController: ObservableObject {
                 await self?.send(choice, token: token, run: run, epoch: epoch)
             }
         case .preview(let digest):
-            guard let digest else { return settle(choice, token: token, .failed) }
+            // 生成这一行的那份输入，点击时就取定
+            guard let digest, let inputs = previewInputs, inputs.digest == digest else {
+                return settle(choice, token: token, .failed)
+            }
             let epoch = offlineEpoch
             let previous = commits
             commits = Task { [weak self] in
                 await previous?.value
-                await self?.commit(choice, token: token, digest: digest, epoch: epoch)
+                await self?.commit(choice, token: token, inputs: inputs, epoch: epoch)
             }
         }
     }
@@ -996,11 +1014,12 @@ final class TunnelController: ObservableObject {
 
     /// 写一个离线预选。点击之后离开过离线状态（比如从系统设置启动了）就放弃：迟到的离线点击不能变成在线的选择，
     /// 也不能盖掉在线时的新选择。
-    private func commit(_ choice: PolicyChoice, token: Int, digest: Data, epoch: Int) async {
+    private func commit(_ choice: PolicyChoice, token: Int, inputs: KernelInputs, epoch: Int) async {
         let key = choice.key
+        let digest = inputs.digest
         guard offline, epoch == offlineEpoch else { return settle(choice, token: token, .failed) }
         let result = await withBackgroundTime { gate in
-            try GroupPreview.commit(choice, digest: digest, gate: gate)
+            try GroupPreview.commit(choice, inputs: inputs, gate: gate)
         }
         // 结果回来时还是点击时那份预览（同一段离线、同一份配置）才在界面上说
         let current = offline && epoch == offlineEpoch && policy?.origin == .preview(digest)

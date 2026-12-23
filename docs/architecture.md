@@ -78,6 +78,7 @@ src/
 ├── session.rs        Address、Metadata（只放数据）、Dial（出站拨号要的信息）
 ├── domain.rs         域名匹配（精确、后缀、关键字、通配符、正则），路由和 DNS 分流表共用
 ├── rule.rs           路由规则和 DNS 分流表共有的条件（入站、域名）
+├── storage/          文件来源、一次取定的输入、保存的选择和模式、原子写和跨进程锁（docs/design/storage.md）
 ├── ruleset.rs        规则集：具名的域名、网段名单，解析、索引（docs/design/rule-set.md）
 ├── resource/         外部资源的来源：本地文件、远程下载（remote、http）、缓存目录（cache），规则集用，以后订阅也用
 ├── route.rs          匹配规则 → Action（只判断，不执行）

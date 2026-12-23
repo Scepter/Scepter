@@ -94,7 +94,8 @@ curl -N -H "Authorization: Bearer $SECRET" \
 - Quantities that keep growing, such as cumulative bytes, are decimal strings (to stay within the precision of JSON numbers); instantaneous values and times are numbers.
 - IDs and cursors are opaque strings. Pass them back unchanged and do not parse them.
 - Errors use the `application/problem+json` content type. Branch on the `code` field, such as `unauthorized`, `not_found`, `not_running` or `stale_run`.
-- Changes made through the interface last for the current run only and are not written back to the configuration file.
+- Groups and the outbound mode switched through the interface are saved and restored at the next start, taking precedence over `default` and `default-mode` in the config. They are not written back to the configuration file: they are kept next to it in `.scepter-state/<config file name>/`. To return to the defaults in the config, stop Scepter and delete that directory.
+- The response to a switch carries `persistence`: a `status` of `saved` means it was saved; `failed` means the switch took effect but could not be saved (see `error`), and the next start will use the previous choice.
 - Clients should ignore fields and events they do not recognize: within `/v1`, things are only added, and existing fields are never removed or changed.
 
 ### Event stream

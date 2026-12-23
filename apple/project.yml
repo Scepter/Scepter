@@ -51,7 +51,7 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
-        # App 也链接内核的静态库，只用 scepter_config_groups（隧道没运行时显示、预选分组，docs/design/groups.md 7.1）。
+        # App 也链接内核的静态库，只用输入、预览、预选和规则集的函数（隧道没运行时显示、预选分组，docs/design/groups.md 7.1）。
         # 链接时 dead strip 掉其余的代码；不要加 -all_load / -force_load
         SWIFT_OBJC_BRIDGING_HEADER: Shared/Scepter-Bridging-Header.h
         HEADER_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/../ffi/include']

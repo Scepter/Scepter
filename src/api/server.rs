@@ -22,6 +22,7 @@ use crate::config::{ControlApiConfig, ControlListen};
 use crate::control::Control;
 use crate::logs::{LogBuffer, LogLevel};
 use crate::mode::Mode;
+use crate::storage::{Persistence, Stopped};
 
 /// 还没发过带令牌的请求的连接最多几条。满了挤掉最早的那条：不带令牌的人占不住名额。
 const FRESH_LIMIT: usize = 16;
@@ -345,7 +346,7 @@ async fn serve(shared: &Arc<Shared>, mut conn: Conn, id: u64, established: &mut 
                 }
             }
         }
-        match shared.handle(&request, authorized) {
+        match shared.handle(&request, authorized).await {
             Reply::Response(response) => {
                 // 没过鉴权的回完就关：不让它占着连接一直试
                 let close = request.close || !authorized && response.status == 401;
@@ -453,7 +454,7 @@ impl Shared {
     }
 
     /// 处理一个请求。`authorized`：[`authorized`](Self::authorized) 的结果。
-    fn handle(&self, request: &Request, authorized: bool) -> Reply {
+    async fn handle(&self, request: &Request, authorized: bool) -> Reply {
         // 在名单里的来源才回 CORS 头；别的来源照常处理，只是浏览器不让那个网页读响应。
         // 不靠 Origin 拦请求：每个请求都要令牌，令牌不是浏览器会自动带上的东西
         let cors: Vec<(&'static str, String)> = match request.header("origin") {
@@ -500,10 +501,10 @@ impl Shared {
         if path == ["v1", "events"] {
             return self.events(request, cors.clone()).unwrap_or_else(&finish);
         }
-        finish(self.route(request, &path))
+        finish(self.route(request, &path).await)
     }
 
-    fn route(&self, request: &Request, path: &[&str]) -> Handled {
+    async fn route(&self, request: &Request, path: &[&str]) -> Handled {
         use Method::{Delete, Get, Post, Put};
         // HEAD 同 GET，正文由连接那一层去掉
         let method = match request.method {
@@ -523,13 +524,13 @@ impl Shared {
             (["v1", "runtime"], Get) => self.runtime(),
             (["v1", "runtime"], _) => allow("GET, HEAD"),
             (["v1", "mode"], Get) => self.mode(request),
-            (["v1", "mode"], Put) => self.set_mode(request),
+            (["v1", "mode"], Put) => self.set_mode(request).await,
             (["v1", "mode"], _) => allow("GET, HEAD, PUT"),
             (["v1", "groups"], Get) => self.groups(request),
             (["v1", "groups"], _) => allow("GET, HEAD"),
             (["v1", "groups", id], Get) => self.group(request, id),
             (["v1", "groups", _], _) => allow("GET, HEAD"),
-            (["v1", "groups", id, "selection"], Put) => self.select(request, id),
+            (["v1", "groups", id, "selection"], Put) => self.select(request, id).await,
             (["v1", "groups", _, "selection"], _) => allow("PUT"),
             (["v1", "groups", id, "probe"], Post) => self.probe(request, id),
             (["v1", "groups", _, "probe"], _) => allow("POST"),
@@ -625,14 +626,31 @@ impl Shared {
         ))
     }
 
-    fn set_mode(&self, request: &Request) -> Handled {
+    /// 切换要等保存（等锁、写盘），放到阻塞线程上。客户端断开、服务停止都不打断已经开始的：
+    /// 阻塞线程上的那段照样做完。
+    async fn change(
+        run: &Arc<Run>,
+        change: impl FnOnce(&Control) -> anyhow::Result<Persistence> + Send + 'static,
+    ) -> Result<model::Persistence, Problem> {
+        let owned = run.clone();
+        let result = tokio::task::spawn_blocking(move || change(&owned.control))
+            .await
+            .unwrap_or_else(|e| Err(e.into()));
+        match result {
+            Ok(persistence) => Ok(persistence.into()),
+            Err(e) if e.is::<Stopped>() => Err(Problem::not_running()),
+            Err(e) => Err(Problem::new(500, "internal", format!("{e:#}"))),
+        }
+    }
+
+    async fn set_mode(&self, request: &Request) -> Handled {
         let run = self.writing(request)?;
         let SetMode { mode } = Self::body(request)?;
-        run.control.set_mode(mode);
-        Ok(json(
-            200,
-            &model::ModeState::new(&run.id, run.control.mode()),
-        ))
+        let persistence = Self::change(&run, move |control| control.set_mode(mode)).await?;
+        // 说的是这一次切换的结果：回复之前别人可能又切走了，那由事件流告诉客户端
+        let mut state = model::ModeState::new(&run.id, run.control.mode());
+        state.mode = mode;
+        Ok(json(200, &model::Changed { state, persistence }))
     }
 
     fn groups(&self, request: &Request) -> Handled {
@@ -671,7 +689,7 @@ impl Shared {
         Self::group_response(&run, 200, id)
     }
 
-    fn select(&self, request: &Request, id: &str) -> Handled {
+    async fn select(&self, request: &Request, id: &str) -> Handled {
         let run = self.writing(request)?;
         let SetSelection { member } = Self::body(request)?;
         let (_, group) = Self::find(&run, id)?;
@@ -689,10 +707,16 @@ impl Shared {
                 format!("`{member}` 不是分组 `{id}` 的直接成员"),
             ));
         };
-        run.control
-            .select(&group.tag, &target.tag)
-            .map_err(|e| Problem::new(500, "internal", format!("{e:#}")))?;
-        Self::group_response(&run, 200, id)
+        let (group, tag) = (group.tag, target.tag.clone());
+        let persistence = Self::change(&run, move |control| control.select(&group, &tag)).await?;
+        let (_, mut group) = Self::find(&run, id)?;
+        // 同 set_mode
+        group.selected = Some(member);
+        let state = model::OneGroup {
+            run_id: &run.id,
+            group,
+        };
+        Ok(json(200, &model::Changed { state, persistence }))
     }
 
     fn probe(&self, request: &Request, id: &str) -> Handled {

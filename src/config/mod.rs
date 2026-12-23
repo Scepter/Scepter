@@ -14,7 +14,6 @@ pub use secret::{Secret, Url, mask_url};
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -26,6 +25,7 @@ use crate::domain::DomainFields;
 use crate::mode::{Mode, ModeInfo};
 use crate::route::RejectMethod;
 use crate::session::Network;
+use crate::storage::SavedPolicy;
 
 /// 解析好的配置，没写的项已经按 [`Defaults`] 补齐。只能从文本解析（[`Config::parse`]、[`Config::parse_with`]）：
 /// 解析前对整份文本的检查不能绕过。
@@ -45,10 +45,6 @@ pub struct Config {
     /// Control API（docs/design/control-api.md）。没写就不开。内核只检查；服务由宿主启动（[`crate::api`]），
     /// 托管模式不起。
     pub control_api: Option<ControlApiConfig>,
-    /// 资源目录：规则集的 `path` 相对它。只能由宿主给（[`Defaults::resource_dir`]），配置里不能写。
-    pub resource_dir: Option<PathBuf>,
-    /// 缓存目录：远程规则集（`url`）下载下来放在这里。只能由宿主给（[`Defaults::cache_dir`]）。
-    pub cache_dir: Option<PathBuf>,
 }
 
 /// 配置文件里写的样子：没写的 `limits` 项、tun 的 `mtu` 还是 `None`，[`resolve`](Self::resolve) 时补齐。
@@ -89,8 +85,6 @@ impl ConfigInput {
             rule_sets: self.rule_sets,
             limits: self.limits.resolve(&defaults.limits),
             control_api: self.control_api,
-            resource_dir: defaults.resource_dir.clone(),
-            cache_dir: defaults.cache_dir.clone(),
         }
     }
 }
@@ -105,7 +99,8 @@ impl Config {
             .chain(self.groups.iter().map(Target::Group))
     }
 
-    /// 从文本解析，没写的项用桌面的默认值。只收文本、不读文件：配置从哪来（文件、App 传入、远程下载）是外壳的事。
+    /// 从文本解析，没写的项用桌面的默认值。只收文本、不读文件；从文件读用
+    /// [`FileSource::load`](crate::FileSource::load)。
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         Self::parse_with(text, &Defaults::default())
     }
@@ -282,12 +277,6 @@ pub struct Defaults {
     pub limits: LimitsConfig,
     /// tun 入站没写 `mtu` 时用它。
     pub tun_mtu: u16,
-    /// 资源目录：规则集的 `path` 相对它（CLI 是主配置所在的目录，iOS 是 App Group 里的 `Library/Scepter/`）。
-    /// 没有时只能用 `inline`。
-    pub resource_dir: Option<PathBuf>,
-    /// 缓存目录：远程规则集下载下来放在这里（CLI 是主配置所在目录下的 `.scepter-cache/`，
-    /// iOS 是 App Group 里的 `Library/Caches/Scepter/`），和资源目录分开。没有时不能用 `url`。
-    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for Defaults {
@@ -296,8 +285,6 @@ impl Default for Defaults {
         Defaults {
             limits: LimitsConfig::default(),
             tun_mtu: DESKTOP_TUN_MTU,
-            resource_dir: None,
-            cache_dir: None,
         }
     }
 }
@@ -311,16 +298,6 @@ impl Defaults {
 
     pub fn with_tun_mtu(mut self, mtu: u16) -> Self {
         self.tun_mtu = mtu;
-        self
-    }
-
-    pub fn with_resource_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.resource_dir = Some(dir.into());
-        self
-    }
-
-    pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.cache_dir = Some(dir.into());
         self
     }
 }
@@ -341,45 +318,26 @@ pub struct HostedTun {
 }
 
 impl Config {
-    /// 各分组启动时的状态（按配置里的书写顺序），不需要实例，也不建任何运行时对象：给 App 在隧道没运行时显示、预选
-    /// （docs/design/groups.md 7.1）。规则和启动时完全相同（同一份代码），但只检查分组，
-    /// 路由、DNS、TUN 的错误要到启动时才报。`selections` 和启动时传入的一样。
-    pub fn preview_groups(
+    /// 启动时各分组的状态（按书写顺序）和出站模式，见 [`Inputs::preview`](crate::Inputs::preview)。
+    pub(crate) fn preview(
         &self,
-        selections: &crate::Selections,
-    ) -> anyhow::Result<Vec<GroupPreview>> {
-        let plan = plan::plan(&plan::index(self)?, selections)?;
+        saved: &SavedPolicy,
+    ) -> anyhow::Result<(Vec<GroupPreview>, ModeInfo)> {
+        let index = plan::index(self)?;
+        let plan = plan::plan(&index, &saved.selections)?;
         let kinds = self.targets().map(|c| (c.tag(), c.kind())).collect();
-        Ok(plan
+        let groups = plan
             .listing
             .iter()
             .map(|&i| GroupPreview::new(&plan.groups[i], &kinds))
-            .collect())
-    }
-
-    /// 启动时的出站模式和它的两个目标，给 App 在隧道没运行时显示、预选（docs/design/mode.md 第 6 节）。
-    /// 目标的默认值和检查与启动时是同一份代码。`saved` 是宿主保存的模式，和启动时传入的一样。
-    pub fn preview_mode(&self, saved: Option<Mode>) -> anyhow::Result<ModeInfo> {
-        let targets = plan::mode_targets(&plan::index(self)?)?;
-        Ok(ModeInfo {
-            mode: saved.unwrap_or(self.route.default_mode),
+            .collect();
+        let targets = plan::mode_targets(&index)?;
+        let mode = ModeInfo {
+            mode: saved.mode.unwrap_or(self.route.default_mode),
             global: targets.global.to_string(),
             direct: targets.direct_tag().to_string(),
-        })
-    }
-
-    /// 更新远程规则集（docs/design/rule-set.md 7.5）：不需要实例、不开隧道也行，下载的只写成候选版本，
-    /// 下次启动的本地准备再换上。必须在 tokio 运行时里调用。
-    pub async fn update_resources(
-        &self,
-        request: crate::resource::UpdateRequest<'_>,
-    ) -> anyhow::Result<crate::resource::UpdateReport> {
-        crate::resource::update(self, request).await
-    }
-
-    /// 远程规则集的状态（磁盘上的版本），不联网。
-    pub fn resource_status(&self) -> anyhow::Result<Vec<crate::resource::SetStatus>> {
-        crate::resource::status(self)
+        };
+        Ok((groups, mode))
     }
 
     /// 托管模式下 App 要给网卡做的设置。配置已经按托管模式检查过（`build_with` 的 `hosted`）。
@@ -2010,8 +1968,7 @@ outbounds: [{ tag: d, type: direct }]"
 
     /// 按托管模式准备，返回网卡设置。
     fn hosted(config: Config) -> anyhow::Result<HostedTun> {
-        let prepared =
-            crate::HostedPrepared::new(config, &Default::default(), None, &Default::default())?;
+        let prepared = crate::HostedPrepared::new(config, &Default::default())?;
         Ok(prepared.settings().clone())
     }
 

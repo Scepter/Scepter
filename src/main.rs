@@ -2,8 +2,6 @@
 //! 这里不要加内核功能，App 等其他外壳用不到 main.rs。
 
 #[cfg(desktop)]
-use anyhow::Context;
-#[cfg(desktop)]
 use tracing_subscriber::EnvFilter;
 #[cfg(desktop)]
 use tracing_subscriber::layer::SubscriberExt;
@@ -28,22 +26,15 @@ async fn main() -> anyhow::Result<()> {
     let path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "config.yaml".into());
-    let text = std::fs::read_to_string(&path).with_context(|| format!("读取配置 {path} 失败"))?;
-    // 规则集的 path 相对主配置所在的目录（docs/design/rule-set.md 第 6 节）
-    let dir = std::path::Path::new(&path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    // 远程规则集的缓存放在主配置旁边（docs/design/rule-set.md 7.4）
-    let defaults = scepter::Defaults::default()
-        .with_resource_dir(dir)
-        .with_cache_dir(dir.join(".scepter-cache"));
+    // 状态、缓存放在主配置旁边（docs/design/storage.md 第 2 节）
+    let files = scepter::FileSource::at(&path)?;
     // 解析不记日志（出错直接返回），所以放在日志初始化之前：开没开 Control API 决定要不要日志缓冲
-    let config = scepter::Config::parse_with(&text, &defaults)?;
+    let inputs = files.load(&scepter::Defaults::default())?;
 
     // 日志级别用环境变量 RUST_LOG 控制，默认 info；看解析细节用 RUST_LOG=scepter=debug。
     // 开了 Control API 时最近的日志另存一份在内存里，给它的日志端点读（级别同样受 RUST_LOG 限制）
-    let logs = config
+    let logs = inputs
+        .config()
         .control_api
         .as_ref()
         .map(|_| std::sync::Arc::new(scepter::logs::LogBuffer::new(LOG_RECORDS, LOG_BYTES)));
@@ -57,9 +48,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     // 远程规则集：先下载还没有的（启动本身不联网，docs/design/rule-set.md 7.5）
-    let report = config
+    let report = inputs
         .update_resources(scepter::UpdateRequest {
-            selections: &scepter::Selections::new(),
             tags: None,
             all: false,
             hosted: false,
@@ -79,12 +69,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Control API 先监听（地址被占用时和入站一样启动失败），内核启动好了再把这一次运行交给它
-    let api = match &config.control_api {
+    let api = match &inputs.config().control_api {
         Some(api) => Some(scepter::api::Server::bind(api, logs).await?),
         None => None,
     };
 
-    let mut instance = scepter::Instance::start(scepter::Prepared::new(config)?).await?;
+    let mut instance = scepter::Instance::start(scepter::Prepared::new(inputs)?).await?;
     if let Some(api) = &api {
         api.started(instance.control());
     }

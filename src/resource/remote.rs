@@ -6,7 +6,7 @@
 //! - `build`：只读缓存里的当前版本（见 `ruleset::load_remote`）。
 //! - 刷新（[`refresh`]）：运行中按间隔下载，只写候选版本，下次启动时的准备再检查、提升。
 //!
-//! App 和扩展会同时用同一个缓存目录，写缓存都在跨进程的锁里（[`cache::Lock`]）。
+//! App 和扩展会同时用同一个缓存目录，写缓存都在跨进程的锁里（[`cache::lock`]）。
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -22,12 +22,13 @@ use super::cache::{self, Cache, Version};
 use super::http::{self, BodyBudget, Response};
 use crate::config::build::build_with;
 use crate::config::{Config, RuleSetConfig};
-use crate::control::Selections;
 use crate::dial::Dialer;
 use crate::dns::Dns;
 use crate::outbound::Outbound;
 use crate::ruleset::{Override, Overrides, RuleSet, SOURCE_LIMIT, TOTAL_SOURCE_LIMIT};
 use crate::session::{Address, Dial};
+use crate::storage::fs::CANCELLED;
+use crate::storage::{FileSource, Inputs};
 use crate::transport::tls;
 use crate::tunnel::Tunnel;
 
@@ -243,13 +244,17 @@ fn check_body(body: Vec<u8>) -> anyhow::Result<(String, usize)> {
     Ok((text, skipped))
 }
 
-/// 缓存目录的跨进程锁文件（docs/design/rule-set.md 7.5）：放在资源目录里（不会被系统清理），没有时放缓存目录里。
-pub fn lock_path(config: &Config) -> Option<PathBuf> {
-    match (&config.resource_dir, &config.cache_dir) {
-        (Some(dir), _) => Some(dir.join(".scepter-cache.lock")),
-        (None, Some(dir)) => Some(dir.join(".lock")),
-        (None, None) => None,
-    }
+/// 缓存目录的跨进程锁文件（docs/design/rule-set.md 7.5）：放在资源目录里，不会被系统清理。
+pub fn lock_path(files: &FileSource) -> PathBuf {
+    files.resources.join(".scepter-cache.lock")
+}
+
+/// 远程名单要有文件来源。
+fn source(inputs: &Inputs) -> anyhow::Result<&FileSource> {
+    inputs
+        .files
+        .as_ref()
+        .context("没有缓存目录（只给了配置文本），不能用 url 规则集")
 }
 
 /// 配置里的远程名单：(声明, URL)。
@@ -273,8 +278,8 @@ struct Slot {
 }
 
 /// 读所有远程名单的状态（正文边读边核对，不留在内存里）。
-fn load_slots(config: &Config, cache: &Cache) -> anyhow::Result<Vec<Slot>> {
-    remotes(config)
+fn load_slots(inputs: &Inputs, cache: &Cache) -> anyhow::Result<Vec<Slot>> {
+    remotes(&inputs.config)
         .into_iter()
         .map(|(c, url)| {
             let manifest = cache.manifest(&c.tag, url)?;
@@ -307,9 +312,8 @@ fn load_slots(config: &Config, cache: &Cache) -> anyhow::Result<Vec<Slot>> {
 
 /// 检查用的上下文：检查就是建出启动要用的运行时对象，通过的那一份直接拿去启动。
 struct Checker<'a> {
-    config: &'a Config,
+    inputs: &'a Inputs,
     dialer: &'a Dialer,
-    selections: &'a Selections,
     hosted: bool,
 }
 
@@ -322,13 +326,7 @@ impl Checker<'_> {
                 (slots[i].tag.clone(), Override::Candidate(version))
             })
             .collect();
-        crate::config::build::build_with(
-            self.config,
-            self.dialer,
-            self.selections,
-            self.hosted,
-            &overrides,
-        )
+        build_with(self.inputs, self.dialer, self.hosted, &overrides)
     }
 
     /// 决定换上哪些候选（docs/design/rule-set.md 7.4 的 ②）：检查的就是最终要用的那一组。
@@ -377,8 +375,8 @@ impl Checker<'_> {
 }
 
 /// 重读一遍，返回还没有可用版本的。
-fn missing_after(config: &Config, cache: &Cache) -> anyhow::Result<Vec<String>> {
-    Ok(missing(&load_slots(config, cache)?))
+fn missing_after(inputs: &Inputs, cache: &Cache) -> anyhow::Result<Vec<String>> {
+    Ok(missing(&load_slots(inputs, cache)?))
 }
 
 /// 名单都有可用的版本吗：没有的返回它们的 tag。
@@ -397,9 +395,8 @@ fn missing(slots: &[Slot]) -> Vec<String> {
 /// `cancel` 触发后返回错误、不再改缓存：开始时、等锁时、提交前都看。等锁的过程中这一轮启动已经被停止的，
 /// 不能再按它的配置换上或丢掉候选。提交（写一组清单）是一个整体，开始了就做完，不回滚。
 pub(crate) fn prepare_local(
-    config: &Config,
+    inputs: &Inputs,
     dialer: &Dialer,
-    selections: &Selections,
     hosted: bool,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<Tunnel> {
@@ -412,19 +409,17 @@ pub(crate) fn prepare_local(
     live()?;
     // 没有要换的候选：照常建，建完再看一次取消（建要几十毫秒）
     let build = || {
-        let tunnel = build_with(config, dialer, selections, hosted, &Overrides::new())?;
+        let tunnel = build_with(inputs, dialer, hosted, &Overrides::new())?;
         live()?;
         Ok(tunnel)
     };
-    if remotes(config).is_empty() {
+    if remotes(&inputs.config).is_empty() {
         return build();
     }
-    let (Some(dir), Some(lock)) = (config.cache_dir.as_deref(), lock_path(config)) else {
-        bail!("配置里有 url 规则集，但宿主没给缓存目录");
-    };
-    let cache = Cache::open(dir)?;
-    let _lock = cache::Lock::acquire(&lock, cancel)?;
-    let mut slots = load_slots(config, &cache)?;
+    let files = source(inputs)?;
+    let cache = Cache::open(&files.cache)?;
+    let _lock = cache::lock(&lock_path(files), cancel)?;
+    let mut slots = load_slots(inputs, &cache)?;
     let lacking = missing(&slots);
     if !lacking.is_empty() {
         bail!(
@@ -433,9 +428,8 @@ pub(crate) fn prepare_local(
         );
     }
     let checker = Checker {
-        config,
+        inputs,
         dialer,
-        selections,
         hosted,
     };
     let required: Vec<usize> = (0..slots.len()).filter(|&i| !slots[i].current).collect();
@@ -531,7 +525,6 @@ pub struct UpdateReport {
 
 /// 更新哪些。
 pub struct UpdateRequest<'a> {
-    pub selections: &'a Selections,
     /// 只更新这些 tag，None 是全部。
     pub tags: Option<&'a [String]>,
     /// false：只下没有可用版本的；true：全部（有版本的带 If-None-Match）。
@@ -647,7 +640,7 @@ async fn merge(
         changed: false,
         error: Some(format!("{e:#}")),
     };
-    let lock = match cache::Lock::acquire_async(lock, cancel).await {
+    let lock = match cache::lock_async(lock, cancel).await {
         Ok(lock) => lock,
         Err(e) => return failed(e),
     };
@@ -778,12 +771,10 @@ fn cancelled(items: Vec<ItemResult>, missing: Vec<String>) -> UpdateReport {
     }
 }
 
-pub(super) const CANCELLED: &str = "已取消";
-
 /// 更新（docs/design/rule-set.md 7.5）：不需要实例，联网下载选中的名单，只写成候选；
 /// 最后做一次只读的整份检查，告诉调用方下次启动能不能用。
-pub async fn update(config: &Config, req: UpdateRequest<'_>) -> anyhow::Result<UpdateReport> {
-    update_with(config, &bootstrap_dialer(config), req, &Net).await
+pub async fn update(inputs: &Inputs, req: UpdateRequest<'_>) -> anyhow::Result<UpdateReport> {
+    update_with(inputs, &bootstrap_dialer(&inputs.config), req, &Net).await
 }
 
 /// 实例还没启动时下载用的 [`Dialer`]。Linux 上配置要接管流量（tproxy、TUN 的自动路由）时打上内核自己 socket
@@ -803,12 +794,12 @@ fn bootstrap_dialer(config: &Config) -> Dialer {
 }
 
 async fn update_with(
-    config: &Config,
+    inputs: &Inputs,
     dialer: &Dialer,
     req: UpdateRequest<'_>,
     fetcher: &dyn Fetcher,
 ) -> anyhow::Result<UpdateReport> {
-    if remotes(config).is_empty() {
+    if remotes(&inputs.config).is_empty() {
         return Ok(UpdateReport {
             items: Vec::new(),
             ready: true,
@@ -817,11 +808,10 @@ async fn update_with(
             rejected: Vec::new(),
         });
     }
-    let (Some(dir), Some(lock)) = (config.cache_dir.as_deref(), lock_path(config)) else {
-        bail!("配置里有 url 规则集，但宿主没给缓存目录");
-    };
-    let cache = Cache::open(dir)?;
-    let slots = load_slots(config, &cache)?;
+    let files = source(inputs)?;
+    let lock = lock_path(files);
+    let cache = Cache::open(&files.cache)?;
+    let slots = load_slots(inputs, &cache)?;
     let wanted = |s: &Slot| {
         req.tags.is_none_or(|t| t.contains(&s.tag))
             && (req.all || (!s.current && s.candidate.is_none()))
@@ -855,9 +845,7 @@ async fn update_with(
                 .map(|s| (s.tag.clone(), Override::Pending))
                 .collect()
         };
-        let build = |overrides: &Overrides| {
-            build_with(config, dialer, req.selections, req.hosted, overrides)
-        };
+        let build = |overrides: &Overrides| build_with(inputs, dialer, req.hosted, overrides);
         let temp = build(&pending(false))
             .or_else(|_| build(&pending(true)))
             .context("准备下载远程规则集")?;
@@ -902,13 +890,12 @@ async fn update_with(
     if req.cancel.is_cancelled() {
         return Ok(cancelled(items, missing_before));
     }
-    let slots = load_slots(config, &cache)?;
+    let slots = load_slots(inputs, &cache)?;
     let missing = missing(&slots);
     let (check_error, rejected) = if missing.is_empty() && req.verify {
         let checker = Checker {
-            config,
+            inputs,
             dialer,
-            selections: req.selections,
             hosted: req.hosted,
         };
         // 只读的检查：建出来的运行时对象马上放掉
@@ -923,8 +910,8 @@ async fn update_with(
             Err(e) => {
                 // 没有能启动的组合：同启动时一样，丢掉没有当前版本的那些候选，下次更新重新下载（上游可能已经改好）
                 // 先在锁内重读、再查一遍：等锁期间别的进程可能已经把组合修好了，那就不删
-                if let Ok(_lock) = cache::Lock::acquire_async(&lock, &req.cancel).await
-                    && let Ok(slots) = load_slots(config, &cache)
+                if let Ok(_lock) = cache::lock_async(&lock, &req.cancel).await
+                    && let Ok(slots) = load_slots(inputs, &cache)
                     && checker.decide(&slots, true).is_err()
                 {
                     for s in slots.iter().filter(|s| !s.current && s.candidate.is_some()) {
@@ -948,7 +935,7 @@ async fn update_with(
     };
     let missing = if check_error.is_some() && !req.cancel.is_cancelled() {
         // 丢掉的那些又缺了
-        missing_after(config, &cache).unwrap_or(missing)
+        missing_after(inputs, &cache).unwrap_or(missing)
     } else {
         missing
     };
@@ -989,15 +976,12 @@ pub struct SetStatus {
 }
 
 /// 所有远程名单的状态：不联网、不建运行时对象。
-pub fn status(config: &Config) -> anyhow::Result<Vec<SetStatus>> {
-    let remotes = remotes(config);
+pub fn status(inputs: &Inputs) -> anyhow::Result<Vec<SetStatus>> {
+    let remotes = remotes(&inputs.config);
     if remotes.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(dir) = config.cache_dir.as_deref() else {
-        bail!("配置里有 url 规则集，但宿主没给缓存目录");
-    };
-    let cache = Cache::open(dir)?;
+    let cache = Cache::open(&source(inputs)?.cache)?;
     remotes
         .into_iter()
         .map(|(c, url)| {
@@ -1165,7 +1149,7 @@ mod tests {
 
     /// 几份 url 名单（`https://lists.test/<tag>.yaml`），第一份被 DNS 规则引用（命中的问 `hit`，见 [`hits`]）。
     /// 缓存目录、资源目录都在临时目录里。
-    fn setup(name: &str, tags: &[&str]) -> (PathBuf, Config) {
+    fn setup(name: &str, tags: &[&str]) -> (PathBuf, Inputs) {
         let dir =
             std::env::temp_dir().join(format!("scepter-remote-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1180,11 +1164,12 @@ mod tests {
             tags[0],
             sets.join(", ")
         );
-        let defaults = Defaults::default()
-            .with_cache_dir(dir.join("cache"))
-            .with_resource_dir(dir.join("res"));
         std::fs::create_dir_all(dir.join("res")).unwrap();
-        let config = Config::parse_with(&text, &defaults).unwrap();
+        std::fs::write(dir.join("res/config.yaml"), &text).unwrap();
+        let config = FileSource::shared(dir.join("res"), dir.join("cache"))
+            .unwrap()
+            .load(&Defaults::default())
+            .unwrap();
         (dir, config)
     }
 
@@ -1236,9 +1221,8 @@ mod tests {
         })
     }
 
-    async fn update(config: &Config, fake: &Fake, all: bool) -> UpdateReport {
+    async fn update(config: &Inputs, fake: &Fake, all: bool) -> UpdateReport {
         let req = UpdateRequest {
-            selections: &Selections::new(),
             tags: None,
             all,
             hosted: false,
@@ -1251,14 +1235,8 @@ mod tests {
     }
 
     /// 启动前的本地准备，返回要启动的那份运行时对象。
-    fn start(config: &Config) -> anyhow::Result<Tunnel> {
-        prepare_local(
-            config,
-            &Dialer::default(),
-            &Selections::new(),
-            false,
-            &Default::default(),
-        )
+    fn start(config: &Inputs) -> anyhow::Result<Tunnel> {
+        prepare_local(config, &Dialer::default(), false, &Default::default())
     }
 
     /// 要启动的运行时对象里，第一份名单（DNS 规则引用的那份）有没有 `name`。
@@ -1272,15 +1250,15 @@ mod tests {
         tunnel.dns().pick_why(&query).unwrap().0.tag == "hit"
     }
 
-    fn manifest(config: &Config, tag: &str) -> cache::Manifest {
-        Cache::open(config.cache_dir.as_deref().unwrap())
+    fn manifest(config: &Inputs, tag: &str) -> cache::Manifest {
+        Cache::open(&config.files.as_ref().unwrap().cache)
             .unwrap()
             .manifest(tag, &url(tag))
             .unwrap()
     }
 
-    fn current_text(config: &Config, tag: &str) -> String {
-        let cache = Cache::open(config.cache_dir.as_deref().unwrap()).unwrap();
+    fn current_text(config: &Inputs, tag: &str) -> String {
+        let cache = Cache::open(&config.files.as_ref().unwrap().cache).unwrap();
         let m = manifest(config, tag);
         String::from_utf8(
             cache
@@ -1390,13 +1368,14 @@ mod tests {
         assert!(manifest(&config, "a").candidate.is_none());
         assert_eq!(current_text(&config, "a"), LIST2);
         // 当前版本的正文丢了：304 之前就不带条件；收到同样的内容时把正文补回来
-        let cache = Cache::open(config.cache_dir.as_deref().unwrap()).unwrap();
+        let cache = Cache::open(&config.files.as_ref().unwrap().cache).unwrap();
         let v = manifest(&config, "a").current.unwrap();
         std::fs::remove_file(
             config
-                .cache_dir
-                .as_deref()
+                .files
+                .as_ref()
                 .unwrap()
+                .cache
                 .join("rule-sets")
                 .join(&v.file),
         )
@@ -1456,7 +1435,6 @@ mod tests {
         start(&config).unwrap();
         let tags = ["a".to_string(), "b".to_string()];
         let req = UpdateRequest {
-            selections: &Selections::new(),
             tags: Some(&tags),
             all: true,
             hosted: false,
@@ -1471,7 +1449,7 @@ mod tests {
             .await
             .unwrap();
         // c 的当前版本没了，重新下载到 20 条（必需）
-        let cache = Cache::open(config.cache_dir.as_deref().unwrap()).unwrap();
+        let cache = Cache::open(&config.files.as_ref().unwrap().cache).unwrap();
         let mut c = manifest(&config, "c");
         c.current = None;
         cache.commit(&c).unwrap();
@@ -1536,7 +1514,7 @@ mod tests {
         )
         .await;
         start(&config).unwrap();
-        let cache_dir = config.cache_dir.clone().unwrap();
+        let cache_dir = config.files.as_ref().unwrap().cache.clone();
         let file = manifest(&config, "a").current.unwrap().file;
         let mut fake = Fake::new(vec![("a", Ok(Response::NotModified))]);
         fake.hook = Some(Box::new(move || {
@@ -1561,7 +1539,7 @@ mod tests {
         let (dir, config) = setup("stale", &["a"]);
         update(&config, &Fake::new(vec![("a", ok(LIST, None))]), false).await;
         start(&config).unwrap();
-        let cache_dir = config.cache_dir.clone().unwrap();
+        let cache_dir = config.files.as_ref().unwrap().cache.clone();
         let other = move || {
             // 另一个进程这时写进了一个候选
             let cache = Cache::open(&cache_dir).unwrap();
@@ -1591,17 +1569,13 @@ mod tests {
             text.push_str(&format!("    - +.host{i}.example.com\n"));
         }
         let pending = Overrides::from([("a".to_string(), Override::Pending)]);
-        let temp = build_with(
-            &config,
-            &Dialer::default(),
-            &Selections::new(),
-            false,
-            &pending,
-        )
-        .unwrap();
-        let cache = Cache::open(config.cache_dir.as_deref().unwrap()).unwrap();
+        let temp = build_with(&config, &Dialer::default(), false, &pending).unwrap();
+        let cache = Cache::open(&config.files.as_ref().unwrap().cache).unwrap();
         let fake = Fake::new(vec![("a", ok(&text, None))]);
-        let (budget, lock) = (BodyBudget::new(SOURCE_LIMIT), lock_path(&config).unwrap());
+        let (budget, lock) = (
+            BodyBudget::new(SOURCE_LIMIT),
+            lock_path(config.files.as_ref().unwrap()),
+        );
         let ctx = FetchCtx {
             dns: temp.dns(),
             cache: &cache,

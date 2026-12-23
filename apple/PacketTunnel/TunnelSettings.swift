@@ -8,11 +8,10 @@ final class PreparedKernel {
     let settings: TunnelSettings
 
     /// 会阻塞一会儿：整份检查，配置里有远程规则集时先做本地准备（不联网，docs/design/rule-set.md 7.5），在后台队列上调用。
-    init(config: String, selections: String, mode: String?, cancel: OpaquePointer?) throws {
+    /// `inputs` 被取走。
+    init(_ inputs: KernelInputs, cancel: OpaquePointer?) throws {
         var error: UnsafeMutablePointer<CChar>?
-        let resources = try AppGroup.directory().path
-        let cache = try AppGroup.cacheDirectory().path
-        guard let handle = scepter_prepare(config, resources, cache, selections, mode, cancel, &error) else {
+        guard let handle = scepter_prepare(inputs.take(), cancel, &error) else {
             throw rustFailure("准备内核", error)
         }
         do {

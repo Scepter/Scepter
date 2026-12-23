@@ -72,27 +72,18 @@ struct ResourceReport: Decodable, Equatable {
 
 /// 调内核的阻塞函数。不要在主线程调用。
 enum ResourceService {
-    /// 读配置和保存的分组选择（选择在共享锁里读）。没有配置时返回 nil。
-    static func inputs(gate: LockGate) throws -> (config: String, selections: String)? {
-        guard let config = try ConfigurationFile.current() else { return nil }
-        let saved = try SharedLock.run(gate: gate) { SavedPolicy.load() }
-        return (config.text, saved.selectionsJSON)
-    }
-
-    static func status(config: String) throws -> [ResourceStatus] {
-        let resources = try AppGroup.directory().path
-        let cache = try AppGroup.cacheDirectory().path
-        return try decode("读取规则集状态") { scepter_resources(config, resources, cache, &$0) }
+    static func status(_ inputs: KernelInputs) throws -> [ResourceStatus] {
+        try inputs.withHandle { handle in
+            try decode("读取规则集状态") { scepter_resources(handle, &$0) }
+        }
     }
 
     static func update(
-        config: String, selections: String, tags: [String]?, all: Bool, cancel: OpaquePointer?
+        _ inputs: KernelInputs, tags: [String]?, all: Bool, cancel: OpaquePointer?
     ) throws -> ResourceReport {
-        let resources = try AppGroup.directory().path
-        let cache = try AppGroup.cacheDirectory().path
         let tagsJSON = try tags.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
-        return try decode("下载规则集") {
-            scepter_update_resources(config, resources, cache, selections, tagsJSON, all ? 1 : 0, cancel, &$0)
+        return try inputs.withHandle { handle in
+            try decode("下载规则集") { scepter_update_resources(handle, tagsJSON, all ? 1 : 0, cancel, &$0) }
         }
     }
 
@@ -127,8 +118,8 @@ final class ResourceStore: ObservableObject {
     /// 重读状态（不联网）。
     func reload() async {
         let result = await withBackgroundTime { gate -> [ResourceStatus] in
-            guard let (config, _) = try ResourceService.inputs(gate: gate) else { return [] }
-            return try ResourceService.status(config: config)
+            guard let inputs = try KernelInputs.load(gate: gate) else { return [] }
+            return try ResourceService.status(inputs)
         }
         switch result {
         case .success(let items):
@@ -140,10 +131,10 @@ final class ResourceStore: ObservableObject {
     }
 
     /// 下载（只写候选版本），完了重读状态。同时只有一次更新；在进行中时返回 nil。
-    /// `config` 是要用的配置文本（启动前补齐时传启动用的那一份），nil 时读现在的配置文件。
+    /// `inputs` 是要用的输入（启动前补齐时传启动前读的那一份），nil 时读现在的。
     /// 下载期间向系统要后台时间；用完时取消（内核之后不再取缓存目录的锁，尽快返回）。下载一结束就交还，不等重读状态。
     @discardableResult
-    func update(tags: [String]?, all: Bool, config: String? = nil) async -> Result<ResourceReport, Error>? {
+    func update(tags: [String]?, all: Bool, inputs: KernelInputs? = nil) async -> Result<ResourceReport, Error>? {
         guard !isUpdating else { return nil }
         updating = Set(tags ?? items.map(\.tag))
         if updating.isEmpty { updating = ["*"] }
@@ -166,9 +157,8 @@ final class ResourceStore: ObservableObject {
         }
         // 句柄的地址传进后台任务（OpaquePointer 不是 Sendable）；调用结束前不会释放
         let raw = UInt(bitPattern: handle)
-        let read = await withBackgroundTime { gate -> (config: String, selections: String)? in
-            guard let inputs = try ResourceService.inputs(gate: gate) else { return nil }
-            return (config ?? inputs.config, inputs.selections)
+        let read = await withBackgroundTime { gate in
+            try inputs ?? KernelInputs.load(gate: gate, cancel: OpaquePointer(bitPattern: raw))
         }
         let result: Result<ResourceReport, Error>
         switch read {
@@ -180,8 +170,7 @@ final class ResourceStore: ObservableObject {
             result = await Task.detached {
                 Result {
                     try ResourceService.update(
-                        config: inputs.config, selections: inputs.selections, tags: tags, all: all,
-                        cancel: OpaquePointer(bitPattern: raw)
+                        inputs, tags: tags, all: all, cancel: OpaquePointer(bitPattern: raw)
                     )
                 }
             }.value

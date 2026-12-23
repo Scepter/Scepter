@@ -91,44 +91,36 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             let run = TunnelRun(self)
             self.state = .starting(run, completionHandler)
-            do {
-                // 配置、分组选择和出站模式在同一次持锁里取定，之后不再读盘（docs/design/groups.md 第 7 节）：
-                // App 在这之前提交的选择这一轮就生效，之后提交的留给下一轮
-                let inputs = try StartInputs.read()
-                let config = try AppGroup.configText(inputs.config)
-                #if BENCH
-                self.log.install(filter: PerfSettings.load()?.log)
-                #else
-                self.log.install()
-                #endif
-                for problem in inputs.saved.problems.all { self.log.write(SCEPTER_LOG_WARN, problem) }
-                let saved = inputs.saved
-                let digest = configDigest(inputs.config)
-                // 准备：整份检查、建好内核，有远程规则集时先做本地准备（检查下载好的新版本、换上，docs/design/rule-set.md 7.5）。
-                // 不联网但要整份检查几次：不占生命周期队列。结果回到队列上，这一轮还在启动才接着走；
-                // 设置好网卡后启动的就是这一份
-                DispatchQueue.global(qos: .userInitiated).async { [weak self, weak run] in
-                    guard let run, !run.isEnded else { return }
-                    let prepared = Result {
-                        try PreparedKernel(
-                            config: config, selections: saved.selectionsJSON, mode: saved.mode?.rawValue,
-                            cancel: run.cancel
-                        )
+            #if BENCH
+            self.log.install(filter: PerfSettings.load()?.log)
+            #else
+            self.log.install()
+            #endif
+            // 读输入：配置、分组选择和出站模式在同一次持锁里取定，之后不再读盘（docs/design/storage.md 第 5 节）：
+            // App 在这之前提交的选择这一轮就生效，之后提交的留给下一轮。
+            // 准备：整份检查、建好内核，有远程规则集时先做本地准备（检查下载好的新版本、换上，docs/design/rule-set.md 7.5）。
+            // 要等锁、整份检查几次：不占生命周期队列。结果回到队列上，这一轮还在启动才接着走；
+            // 设置好网卡后启动的就是这一份
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak run] in
+                guard let run, !run.isEnded else { return }
+                let prepared = Result { () throws -> (kernel: PreparedKernel, digest: Data) in
+                    guard let inputs = try KernelInputs.load(cancel: run.cancel) else {
+                        throw scepterError("还没有导入配置")
                     }
-                    guard let self else { return }
-                    self.queue.async { [weak run] in
-                        guard let run, case .starting(let current, _) = self.state, current === run else { return }
-                        do {
-                            let prepared = try prepared.get()
-                            run.prepared = prepared
-                            self.applySettings(try prepared.settings.networkSettings(), to: run, digest: digest)
-                        } catch {
-                            self.failStart(run, error: error)
-                        }
+                    let digest = inputs.digest
+                    return (try PreparedKernel(inputs, cancel: run.cancel), digest)
+                }
+                guard let self else { return }
+                self.queue.async { [weak run] in
+                    guard let run, case .starting(let current, _) = self.state, current === run else { return }
+                    do {
+                        let (kernel, digest) = try prepared.get()
+                        run.prepared = kernel
+                        self.applySettings(try kernel.settings.networkSettings(), to: run, digest: digest)
+                    } catch {
+                        self.failStart(run, error: error)
                     }
                 }
-            } catch {
-                self.failStart(run, error: error)
             }
         }
     }
@@ -341,19 +333,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 throw TunnelFailure(.invalid, "分组或成员的名字里有 NUL")
             }
             var detail: UnsafeMutablePointer<CChar>?
-            guard scepter_select(instance, group, member, &detail) == 0 else {
+            var unsaved: UnsafeMutablePointer<CChar>?
+            guard scepter_select(instance, group, member, &unsaved, &detail) == 0 else {
                 throw TunnelFailure(.invalid, rustFailure("切换分组", detail).localizedDescription)
             }
-            // 持锁重读、只改这一项（App 离线时可能改过别的分组）
-            replySwitched(instance, run, reply) {
-                try SavedSelections.commit(group: group, member: member, gate: $0)
-            }
+            replySwitched(instance, run, unsaved, reply)
         case .setMode(let mode):
             var detail: UnsafeMutablePointer<CChar>?
-            guard scepter_set_mode(instance, mode.rawValue, &detail) == 0 else {
+            var unsaved: UnsafeMutablePointer<CChar>?
+            guard scepter_set_mode(instance, mode.rawValue, &unsaved, &detail) == 0 else {
                 throw TunnelFailure(.invalid, rustFailure("切换出站模式", detail).localizedDescription)
             }
-            replySwitched(instance, run, reply) { try SavedMode.commit(mode, gate: $0) }
+            replySwitched(instance, run, unsaved, reply)
         case .connections(let since, let limit, let active):
             let limit = UInt32(clamping: min(limit, Self.connectionPage))
             let page: ConnectionPage = try rustJSON("读连接") {
@@ -390,19 +381,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return try JSONDecoder().decode(T.self, from: Data(bytes: json, count: strlen(json)))
     }
 
-    /// 切换（分组或者出站模式）已经生效之后：保存，回复切换、保存的结果和之后取的一份快照。
-    /// 已经生效，之后不再抛错：结果一定要回给 App。`save` 等锁最多 2 秒，不让生命周期队列一直等。在队列上调。
+    /// 切换（分组或者出站模式）已经生效、内核保存过之后：回复保存的结果（`unsaved` 是没能保存的原因，这里释放）
+    /// 和之后取的一份快照。已经生效，不再抛错：结果一定要回给 App。在队列上调。
     private func replySwitched(
-        _ instance: OpaquePointer, _ run: RunInfo, _ reply: (TunnelResult) -> Void,
-        save: (LockGate) throws -> Void
+        _ instance: OpaquePointer, _ run: RunInfo, _ unsaved: UnsafeMutablePointer<CChar>?,
+        _ reply: (TunnelResult) -> Void
     ) {
         var saveError: String?
-        do {
-            try save(DeadlineGate(seconds: 2))
-        } catch {
-            let message = "本轮已切换，但没能保存：\(error.localizedDescription)"
-            log.write(SCEPTER_LOG_WARN, message)
-            saveError = message
+        if let unsaved {
+            saveError = "本轮已切换，但没能保存：\(String(cString: unsaved))"
+            scepter_string_free(unsaved)
         }
         // 切换、保存之后取一次采样；外层自动分组由内核异步重新算，可能还没跟上，App 之后会再读
         reply(.selected(snapshot: try? snapshot(instance, run), saveError: saveError))

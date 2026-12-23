@@ -61,7 +61,7 @@ groups:
 
 ### 2.1 给界面用的设置：`ui`
 
-四种分组都可以写 `ui`，内核只解析、原样放进快照（`scepter_groups`）和预览（`scepter_config_groups`），不影响路由、选择和健康检查。
+四种分组都可以写 `ui`，内核只解析、原样放进快照（`scepter_groups`）和预览（`scepter_preview`），不影响路由、选择和健康检查。
 
 ```yaml
   - tag: lb
@@ -239,26 +239,9 @@ DNS 规则里写分组的 tag 时报错，而不是：
 
 ## 7. 选中项的保存
 
-**由宿主保存，内核只提供读写接口。** iOS 上存在 App Group 里的一个小文件（`selections.json`，`[{group, member}]` 数组，原子替换）。有两个写入者：隧道运行时由 NE 在切换成功后写，隧道没运行时由 App 写（离线预选，见 7.1）。NE 启动时读出来交给内核。
-
-| 接口 | 说明 |
-|---|---|
-| 启动时传入 | `{分组 id → 成员 id}`。在 `build` 里生效，入站开始接流量之前就是恢复后的选择。分组不在了忽略；成员不在了（改了配置）忽略并记一条警告，回到 `default`，没写 `default` 就是第一个 |
-| 只存用户选过的 | 宿主只记用户显式切换过的分组，不记整张快照：否则用户从没选过的分组会被固定在当时的默认值上，改了配置里的 `default` 也不跟着变。读取、预览都不往文件里写 |
-| 文件不存在 | 当作空数组；写入时从空数组新建 |
-| 文件坏了（读到了，但不是合法的数组） | 启动、预览时当作空数组，记一条警告。下次用户显式保存时从空数组重建 |
-| 读不出来（权限、暂时性 I/O 错误） | 启动、预览时当作空数组并警告；**写入时让这次写入失败**，不把读不到的文件当成空表覆盖 |
-| 写文件失败 | 在线：选择已经生效，告诉 App"本轮已切换，但没能保存"。离线：保持原来的选中项，报错 |
-
-文件里是数组，交给内核（`scepter_prepare`、`scepter_config_groups`）的是 JSON 对象 `{分组: 成员}`，两处都用同一个逐项编码的函数转换，不经过 Swift 的字典（`[String: String]` 会把规范等价的两个 tag 合成一项）。直接把文件原文传进去会被当成格式不对、整个忽略，界面上看不出来，只是总显示默认项。
-
-内核不自己写文件（[lib.rs](../../src/lib.rs)：内核不读写文件）。桌面 CLI 暂时没有切换的办法，以后有了控制接口再定它的保存方式。
-
-**两个写入者怎么不丢更新。** 原子替换只保证读不到半份 JSON；两个进程各自"读一份、改、整份写回"仍会互相覆盖（以前 NE 启动时把整个数组缓存在内存里，之后每次切换都写回这份缓存，App 离线改的会被冲掉）。所以：
-
-1. **一把跨进程的锁。** App Group 里放一个不会被替换、删除的 `shared.lock`，两个进程都用 `flock`（不能锁 JSON 本身：原子替换会换掉它的 inode）。App 在共享容器里持着文件锁时被挂起会被系统杀掉（0xdead10cc），所以 App 持锁的操作都在后台线程上、并向系统要一点后台时间（`beginBackgroundTask`）。持锁的操作：选择的读改写、App 导入配置时的最后一步替换、NE 启动时取快照。锁里只做短的文件读写；解析 YAML、调用 FFI、设置网卡、`scepter_start`、等 IPC 都在锁外。
-2. **每次只提交一个选择。** 进锁后重读最新的数组，按字节相同的分组 tag（`sameTag`）只改这一项，再原子写回。改不同分组的两次提交都保留，同一个分组后提交的生效。NE 不再在内存里缓存数组。旧文件里同一个分组（字节相同）出现多次时，后面的生效，下次写入时合成一项。
-3. **NE 启动时一次取定输入。** 进入 starting 后，在同一次持锁里读配置和选择（还有出站模式，[mode.md](mode.md) 第 5 节），随即解锁；网卡设置和稍后的 `scepter_start` 都用这一份，期间不再读盘（等系统应用网卡设置可能要几十秒，不能一直持锁）。以前配置在 `startTunnel` 开头读、选择在网卡设置完成后才读，合并到开头。
+**由内核保存**：运行中经 `Control::select` 切换的，内核切换后写进 `selections.json`；隧道没运行时 App 的预选（7.1）经 `Inputs::preselect` 写。
+启动时读出来，入站开始接流量之前就是恢复后的选择。只存用户显式切换过的分组。文件的位置、格式、坏了怎么办、并发和锁见
+[storage.md](storage.md) 第 4、5 节。
 
 **"下次启动"以 NE 取快照为界。** App 离线提交在 NE 持锁取快照之前，这一轮就用新选择；在之后（比如用户从系统设置启动，App 还没收到状态通知），新选择留在文件里给下一轮。连上后 App 显示 NE 实际在用的（`scepter_groups`），和用户刚点的不一样也不自动重放旧的点击（可能覆盖更新的在线选择），用户可以在线再切一次。
 
@@ -270,7 +253,7 @@ DNS 规则里写分组的 tag 时报错，而不是：
 
 App 在隧道没运行时也显示分组，并且可以预先切换 selector，下次启动生效。**不测速、不显示健康状态、没有测速入口**（App 不链接拨号、TLS 这些代码，见第 8 节）。
 
-**显示的是启动时的状态**，由内核从配置和保存的选择算出来（`Config::preview_groups`），规则和启动时 `build` 完全相同（同一份代码，见第 8 节）：
+**显示的是启动时的状态**，由内核从配置和保存的选择算出来（`Inputs::preview`），规则和启动时 `build` 完全相同（同一份代码，见第 8 节）：
 
 | 种类 | `selected` |
 |---|---|
@@ -304,19 +287,20 @@ Rust：`Instance::control()` 返回一个可以 clone 的 `Control`，在 `Insta
 | Rust | C | 说明 |
 |---|---|---|
 | `Control::groups()` | `scepter_groups(instance, err) -> char*` | JSON 快照，按配置里的书写顺序（界面照这个顺序列；内部建分组、重新计算用的依赖顺序不对外）：每个分组的类型、成员（按顺序，带配置里的 `type`）、当前选中、每个成员的健康状态和延迟（还没测过是 `null`；是最近一次发布的整轮结果，见 6.3"结果"）。只读内存，不发包、不推进 load-balance、不算"用到"分组 |
-| `Control::select(group, member)` | `scepter_select(instance, group, member, err) -> int32_t` | 只对 selector；只能选直接成员。返回后新连接就用新选择 |
+| `Control::select(group, member)` | `scepter_select(instance, group, member, save_error, err) -> int32_t` | 只对 selector；只能选直接成员。返回后新连接就用新选择，也保存过了；没能保存时照样返回 0，原因在 `save_error`（[storage.md](storage.md) 4.1） |
 | `Control::probe(group, done)` | `scepter_probe(instance, group, done, ctx, err) -> int32_t` | 立即测一个分组，见 6.3 的"手动"。放进队列就返回 0；之后 `done(ctx, ok)` 正好调一次：`ok` 为 1 是这一轮测完、选择已经按新结果算过，为 0 是中断。在内核的线程上调，最晚在 `scepter_stop` 返回前；回调里只能投递，不能调本实例的其他函数。返回 -1（分组不存在、已停止）时不调 `done`。`done` 不能为 NULL。单独测一个节点没有测试条件可用，不提供 |
-| `HostedPrepared::new(config, selections, mode, cancel)` | `scepter_prepare(config, …, selections, mode, cancel, err)` | 准备时恢复选中项，`selections` 是 JSON 对象，可以是 NULL。启动（`scepter_start`）用的就是准备好的这一份 |
-| `Config::preview_groups(selections)` | `scepter_config_groups(config, selections, err) -> char*` | 不需要实例：只从配置和保存的选择算出各分组启动时的状态（7.1）。JSON 数组，按配置里的书写顺序：`[{"tag":"proxy","type":"selector","members":[{"tag":"auto","type":"url-test"},{"tag":"direct","type":"direct"}],"selected":"auto"}]`，没有健康字段，成员只有 tag 和配置里的 `type`，自动分组的 `selected` 是 `null`。没有分组时是 `[]`。配置反序列化失败或分组检查失败返回 NULL，错误写进 `err`。配置按和 `scepter_prepare` 一样的平台默认值解析；`selections` 是 JSON 对象（不是文件里的数组，见第 7 节），NULL、格式不对和 `scepter_prepare` 一样处理（共用同一个函数）。返回值和错误串都用 `scepter_string_free` 释放。不起任务、不需要 tokio 运行时 |
+| `HostedPrepared::new(inputs, cancel)` | `scepter_prepare(inputs, cancel, err)` | 准备时恢复选中项，保存的选择在 `inputs`（`scepter_load`）里。启动（`scepter_start`）用的就是准备好的这一份 |
+| `Inputs::preview()` | `scepter_preview(inputs, err) -> char*` | 不需要实例：从配置和保存的选择、模式算出启动时的状态（7.1），格式见 `ffi/include/scepter.h`。分组按配置里的书写顺序，没有健康字段，成员只有 tag 和配置里的 `type`，自动分组的 `selected` 是 `null`。分组或模式的目标有错时返回 NULL，错误写进 `err` |
+| `Inputs::preselect(choice, access)` | `scepter_preselect(…)`、`scepter_preselect_mode(…)` | 预选，下次启动生效；配置文件已经换了就不写（[storage.md](storage.md) 第 5 节） |
 
 **预览和启动共用一份分组规则。** 分组规划（`config::plan`）只做不依赖 `Node`、`Dns` 的部分：节点、端点、分组 tag 的唯一性（共用一个名字空间）、`/` 和 NUL 检查、点名展开（前向引用、不能重复、不能为空、引用不存在）、全图判环、最多 16 层、自动分组不能经过 load-balance、各策略参数的检查、selector 的初始选择（先检查 `default`，写错了就报配置错，保存的选择有效也一样；再按保存的 → `default` → 第一个）。结果是按依赖顺序（内层在前）排的分组（tag、种类、直接成员 tag、初始选中下标、检查过的参数、`ui`），加上书写顺序（`listing`，前者的下标）。
 
 - 启动：`build_outbounds` 先规划，再建节点，再把成员 tag 换成 `Outbound`、按依赖顺序建 `Group`；`Tunnel` 另按 `listing` 留一份书写顺序的列表，`Control::groups` 照它输出。几处同时写错时先报分组的错。
 - 预览：按 `listing` 把规划结果投影成上面的 JSON，不建 `Dns`、TLS、`Tunnel`。
 
-用户主动切换（`Group::select`）的校验仍然是"只对 selector、只能选直接成员"；离线预选在 App 里按预览做同样的检查（7.1），不另加 FFI。
+用户主动切换（`Group::select`）的校验仍然是"只对 selector、只能选直接成员"；离线预选（`Inputs::preselect`）按预览的结果做同样的检查。
 
-**App 也链接 `libscepter_ffi.a`**，不拆 crate、不加 feature：App 只调用预览入口 `scepter_config_groups`（和释放用的 `scepter_string_free`），链接时（dead strip）只留下 YAML 解析、分组规划和 JSON（实测 Release 的 App 可执行文件从约 0.6 MB 到 2.1 MB，扩展不变）。验收看 Release 主 App 的 link map 里最终留下的代码：出现 BoringSSL、tokio 运行时、TUN 就说明预览的调用链带进了不该带的东西，要先改调用链；改不动再考虑把配置类型和分组规划拆到单独的 crate。不能用 `-all_load` / `-force_load`。Xcode 里由一个 `RustBuild` aggregate target 调 `build-rust.sh`，App 和扩展都依赖它，一次构建只跑一次 cargo。
+**App 也链接 `libscepter_ffi.a`**，不拆 crate、不加 feature：App 只调用输入、预览、预选和规则集的入口（`scepter_load`、`scepter_preview`、`scepter_preselect`、`scepter_update_resources` 等），链接时（dead strip）去掉其余的。只有预览时（实测 Release 的 App 可执行文件从约 0.6 MB 到 2.1 MB，扩展不变）。验收看 Release 主 App 的 link map 里最终留下的代码：更新规则集要联网，会带上 BoringSSL 和 tokio 运行时；出现 TUN、入站就说明带进了不该带的东西，要先改调用链；改不动再考虑把配置类型和分组规划拆到单独的 crate。不能用 `-all_load` / `-force_load`。Xcode 里由一个 `RustBuild` aggregate target 调 `build-rust.sh`，App 和扩展都依赖它，一次构建只跑一次 cargo。
 
 **句柄的生命周期。** C 的 `scepter_instance *` 是裸指针：同一个句柄上的 `scepter_groups` / `scepter_select` / `scepter_probe` 和 `scepter_stop` 必须由调用方串行，`scepter_stop` 之后指针失效。内核自己出错停下（`on_exit`）后，句柄在 `scepter_stop` 之前仍然可以调用，只是切换已经没有意义。
 
@@ -342,7 +326,7 @@ iOS：App 通过 `NETunnelProviderSession.sendProviderMessage` 发命令，扩�
 | 2 | 拆出拨号参数；HTTP 健康检查；调度器（去重、并发、取消）；健康表；`probe` | 只经 socks 可达的测试站能测通；拨号失败、超时、状态码不对分得清；读 `groups` 不发包；测试进行中 stop 能及时结束 |
 | 3 | url-test、fallback；空闲；被动触发 | 用虚拟时间覆盖：冷启动、抖动在容差内不换、全部失败、恢复要连续两次、空闲后再用 |
 | 4 | UDP 通道总数上限；load-balance（轮询） | 读状态不前进；同一个 flow 多次发包只选一次 |
-| 5 | 分组规划；`preview_groups` / `scepter_config_groups`；App 链接静态库；离线显示和预选；选择文件的跨进程锁（7、7.1） | Rust：合法配置下，预览（`scepter_config_groups`）和运行时快照（`Control::groups`）的分组顺序（书写顺序）、种类、成员、初始选中、`ui` 逐项相同（无保存、成员删了、分组删了、嵌套、16 层、NFC/NFD 两个不同 tag）；不合法的（重复成员、`default` 写错加有效保存、没选中的成员成环、17 层、自动分组经过 load-balance）两条路径都拒绝；连续预览两次 load-balance 结果相同。跨进程：用同步点固定"App 提交在先""NE 取快照在先"两种顺序；两个进程改不同分组都保留；点击后配置被替换时放弃；在线切换后断开，预览显示新选择。App 的 link map 里没有 BoringSSL、tokio 运行时、TUN |
+| 5 | 分组规划；`Inputs::preview` / `scepter_preview`；App 链接静态库；离线显示和预选；选择文件的跨进程锁（7、7.1） | Rust：合法配置下，预览（`scepter_preview`）和运行时快照（`Control::groups`）的分组顺序（书写顺序）、种类、成员、初始选中、`ui` 逐项相同（无保存、成员删了、分组删了、嵌套、16 层、NFC/NFD 两个不同 tag）；不合法的（重复成员、`default` 写错加有效保存、没选中的成员成环、17 层、自动分组经过 load-balance）两条路径都拒绝；连续预览两次 load-balance 结果相同。跨进程：用同步点固定"App 提交在先""NE 取快照在先"两种顺序；两个进程改不同分组都保留；点击后配置被替换时放弃；在线切换后断开，预览显示新选择。App 的 link map 里没有 TUN |
 
 以后：provider 查询成员、热更新时带过选中项、UDP 探测、按网络（TCP/UDP）分别选、切换时中断已有连接、一致性哈希。
 

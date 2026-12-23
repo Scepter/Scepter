@@ -5,18 +5,21 @@
 //! - 清单：`<键>.meta`（YAML），`current`（启动用的版本）和 `candidate`（刷新下来、下次准备时检查的版本）。
 //!   整个文件原子替换：同目录下独占创建的临时文件，fsync 后 rename，再 fsync 目录。
 //!
-//! App 和扩展会同时用同一个缓存目录：写正文、写清单、清理旧正文都在跨进程的锁里做（[`Lock`]，锁文件上的 `flock`，
+//! App 和扩展会同时用同一个缓存目录：写正文、写清单、清理旧正文都在跨进程的锁里做（[`lock`]，锁文件上的 `flock`，
 //! docs/design/rule-set.md 7.5）。读不加锁：清单整个原子替换、正文写好后不再改，读到的总是完整的一份
 //! （正文可能刚被清理掉，读的一方按"没有这一版"处理）。
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
+use crate::storage::fs::{self, Access, FileLock};
 
 /// 子目录名：以后代理订阅用别的目录。
 const SUBDIR: &str = "rule-sets";
@@ -225,7 +228,7 @@ impl Cache {
             validated_at: 0,
         };
         if !self.intact(&existing, body.len()) {
-            self.replace(&path, body)?;
+            fs::replace(&path, body)?;
         }
         Ok(existing)
     }
@@ -241,10 +244,10 @@ impl Cache {
     pub fn write_manifest(&self, manifest: &Manifest) -> anyhow::Result<()> {
         let key = key(&manifest.tag, &manifest.url);
         let text = serde_yaml_ng::to_string(manifest).context("清单")?;
-        self.replace(&self.dir.join(format!("{key}.meta")), text.as_bytes())
+        fs::replace(&self.dir.join(format!("{key}.meta")), text.as_bytes())
     }
 
-    /// 删掉这份名单不再被清单引用的正文，和被打断的写入留下的临时文件（[`replace`](Self::replace)
+    /// 删掉这份名单不再被清单引用的正文，和被打断的写入留下的临时文件（[`fs::replace`]
     /// 写好临时文件、还没 rename 时进程被杀掉，比如 iOS 刷新到一半扩展被系统终止，最多留下一份 8 MiB 的）。
     /// 调用方持有缓存目录的锁（docs/design/rule-set.md 7.5）：写缓存都在锁内，这时的临时文件没有人在写，
     /// 不管是哪份名单的都可以删。
@@ -262,152 +265,41 @@ impl Cache {
                 let Some(name) = name.to_str() else { continue };
                 let stale =
                     name.starts_with(&prefix) && name.ends_with(".yaml") && !keep.contains(&name);
-                if stale || temp_name(name) {
+                if stale || fs::temp_name(name).is_some() {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
         }
     }
-
-    /// 写同目录下独占创建、不跟随链接的临时文件（名字见 [`temp_name`]），fsync，rename 到 `path`，再 fsync 目录。
-    fn replace(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("x");
-        let mut suffix = [0u8; TEMP_SUFFIX];
-        getrandom::fill(&mut suffix).context("随机数")?;
-        let tmp = self.dir.join(format!(".{name}.{}.tmp", hex(&suffix)));
-        let write = || -> std::io::Result<()> {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            // 只有自己能读：CLI 的缓存在配置文件旁边，目录可能别人也能进
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
-            }
-            let mut file = options.open(&tmp)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, path)?;
-            // 目录也 fsync：rename 本身落盘（失败不致命，有的文件系统不支持）
-            if let Ok(dir) = File::open(&self.dir) {
-                let _ = dir.sync_all();
-            }
-            Ok(())
-        };
-        write().map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            anyhow::Error::from(e).context(format!("写缓存 {}", path.display()))
-        })
-    }
 }
 
-/// 临时文件名里随机后缀的字节数（写成两倍长的十六进制）。
-const TEMP_SUFFIX: usize = 8;
-
-/// [`Cache::replace`] 起的临时文件名：`.<目标文件名>.<随机后缀>.tmp`。
-fn temp_name(name: &str) -> bool {
-    name.strip_prefix('.')
-        .and_then(|n| n.strip_suffix(".tmp"))
-        .and_then(|n| n.rsplit_once('.'))
-        .is_some_and(|(target, suffix)| {
-            !target.is_empty()
-                && suffix.len() == TEMP_SUFFIX * 2
-                && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-        })
-}
-
-/// 缓存目录的跨进程锁（docs/design/rule-set.md 7.5）：锁文件上的 `flock` 排他锁，drop 时释放。
-/// 只在同步的短段里持有；进程死了随 fd 关闭释放。
-pub struct Lock {
-    _file: File,
-}
+/// 缓存目录的跨进程锁（docs/design/rule-set.md 7.5）。
+pub type Lock = FileLock<'static>;
 
 /// 等锁最多多久。
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-/// 重试间隔。
-const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
+const LOCK_WHAT: &str = "缓存目录";
 
-impl Lock {
-    fn open(path: &Path) -> anyhow::Result<File> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("锁文件的目录 {}", dir.display()))?;
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
-        }
-        options
-            .open(path)
-            .with_context(|| format!("锁文件 {}", path.display()))
+fn open_lock(path: &Path) -> anyhow::Result<File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("锁文件的目录 {}", dir.display()))?;
     }
+    fs::open_lock(path).with_context(|| format!("锁文件 {}", path.display()))
+}
 
-    /// 试一次，拿不到返回 None。
-    fn try_lock(file: &File) -> anyhow::Result<bool> {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            // SAFETY: fd 在 file 活着时有效
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(true);
-            }
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                return Ok(false);
-            }
-            Err(anyhow::Error::from(e).context("锁缓存目录"))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = file;
-            Ok(true)
-        }
-    }
+/// 同步地等锁（最多 5 秒）；`cancel` 触发后不再取。
+pub fn lock<'a>(path: &Path, cancel: &'a CancellationToken) -> anyhow::Result<FileLock<'a>> {
+    let access = Access {
+        gate: None,
+        cancel: Some(cancel),
+        wait: LOCK_WAIT,
+    };
+    FileLock::acquire(open_lock(path)?, LOCK_WHAT, access)
+}
 
-    /// 同步地等锁（最多 5 秒）；`cancel` 触发后不再取。
-    pub fn acquire(
-        path: &Path,
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> anyhow::Result<Self> {
-        let file = Self::open(path)?;
-        let deadline = std::time::Instant::now() + LOCK_WAIT;
-        loop {
-            if cancel.is_cancelled() {
-                bail!(super::remote::CANCELLED);
-            }
-            if Self::try_lock(&file)? {
-                return Ok(Lock { _file: file });
-            }
-            if std::time::Instant::now() >= deadline {
-                bail!("缓存目录被别的进程占着（等了 {} 秒）", LOCK_WAIT.as_secs());
-            }
-            std::thread::sleep(LOCK_RETRY);
-        }
-    }
-
-    /// 在异步任务里等锁（最多 5 秒），不占着线程；`cancel` 触发后不再取。
-    pub async fn acquire_async(
-        path: &Path,
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> anyhow::Result<Self> {
-        let file = Self::open(path)?;
-        let deadline = tokio::time::Instant::now() + LOCK_WAIT;
-        loop {
-            if cancel.is_cancelled() {
-                bail!(super::remote::CANCELLED);
-            }
-            if Self::try_lock(&file)? {
-                return Ok(Lock { _file: file });
-            }
-            if tokio::time::Instant::now() >= deadline {
-                bail!("缓存目录被别的进程占着（等了 {} 秒）", LOCK_WAIT.as_secs());
-            }
-            tokio::time::sleep(LOCK_RETRY).await;
-        }
-    }
+/// 在异步任务里等锁（最多 5 秒），不占着线程；`cancel` 触发后不再取。
+pub async fn lock_async(path: &Path, cancel: &CancellationToken) -> anyhow::Result<Lock> {
+    FileLock::acquire_async(open_lock(path)?, LOCK_WHAT, LOCK_WAIT, cancel).await
 }
 
 /// 打开一个普通文件来读（不跟随符号链接）。不存在、不是普通文件时返回 None。
@@ -562,8 +454,12 @@ mod tests {
         for name in foreign {
             assert!(dir.join(name).exists(), "{name}");
         }
-        assert!(temp_name(".a.yaml.0123456789abcdef.tmp"));
-        assert!(!temp_name("..0123456789abcdef.tmp") && !temp_name(".a.0123456789abcdeg.tmp"));
+        assert_eq!(
+            fs::temp_name(".a.yaml.0123456789abcdef.tmp"),
+            Some("a.yaml")
+        );
+        assert_eq!(fs::temp_name("..0123456789abcdef.tmp"), None);
+        assert_eq!(fs::temp_name(".a.0123456789abcdeg.tmp"), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -591,12 +487,13 @@ mod tests {
     fn lock_is_exclusive_across_handles() {
         let root = temp("lock");
         let path = root.join(".lock");
-        let held = Lock::acquire(&path, &Default::default()).unwrap();
+        let cancel = Default::default();
+        let held = lock(&path, &cancel).unwrap();
         // flock 按打开的文件算：另一个打开（同进程也一样）拿不到
-        let other = Lock::open(&path).unwrap();
-        assert!(!Lock::try_lock(&other).unwrap());
+        let other = open_lock(&path).unwrap();
+        assert!(other.try_lock().is_err());
         drop(held);
-        assert!(Lock::try_lock(&other).unwrap());
+        other.try_lock().unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 

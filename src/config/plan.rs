@@ -10,9 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 
 use super::{AutoGroupConfig, Config, GroupConfig, GroupUi, NodeConfig, Target};
-use crate::control::Selections;
 use crate::health::{Condition, TestUrl};
 use crate::outbound::GroupKind;
+use crate::storage::Selections;
 
 /// 分组最多嵌套几层（只有节点的分组是 1 层）。实际配置很少超过 3 层；限制它是为了建分组的递归不会耗尽栈：
 /// 准备（`HostedPrepared`）、预览也走这里，栈溢出没法当成配置错误返回给 App。
@@ -302,8 +302,8 @@ fn auto_condition(c: &AutoGroupConfig) -> anyhow::Result<Condition> {
     })
 }
 
-/// 一个分组启动时的状态，[`Config::preview_groups`](super::Config::preview_groups) 的结果，
-/// 序列化成 FFI 的 `scepter_config_groups` 返回的 JSON。没有健康状态：预览不测速。
+/// 一个分组启动时的状态，[`Inputs::preview`](crate::Inputs::preview) 的结果，
+/// 序列化成 FFI 的 `scepter_preview` 返回的 JSON。没有健康状态：预览不测速。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct GroupPreview {
     pub tag: String,

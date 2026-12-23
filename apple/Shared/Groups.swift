@@ -8,7 +8,7 @@ func sameTag(_ a: String, _ b: String) -> Bool {
     a.utf8.elementsEqual(b.utf8)
 }
 
-/// 一个分组的状态：隧道运行时对应 scepter_groups 返回的 JSON；没运行时由 scepter_config_groups 的预览转换过来
+/// 一个分组的状态：隧道运行时对应 scepter_groups 返回的 JSON；没运行时由 scepter_preview 的预览转换过来
 /// （成员都是 unknown，见 Scepter/GroupPreview.swift）。
 struct GroupState: Codable, Equatable, Sendable {
     let tag: String
@@ -42,64 +42,5 @@ struct MemberState: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case tag, type, state, error
         case delayMs = "delay_ms"
-    }
-}
-
-/// 用户切换过的一个分组。
-struct SavedSelection: Codable, Equatable {
-    let group: String
-    var member: String
-}
-
-/// 用户切换过的分组选择。两个写入者：隧道运行时扩展在切换成功后写，没运行时 App 写（离线预选）。
-/// 只记用户显式切换过的分组：没切换过的跟着配置里的 default 走（docs/design/groups.md 第 7 节）。
-/// 存成数组而不是字典：字典的键按 String 的 == 合并，规范等价的两个分组会互相覆盖。
-enum SavedSelections {
-    static let file = "selections.json"
-
-    private static let what = "分组选择"
-
-    /// 严格地读（见 `SavedFile.read`），没有就是空数组。要在 `SharedLock` 里调用。
-    static func read() throws -> (selections: [SavedSelection], problem: String?) {
-        let read: (value: [SavedSelection]?, problem: String?) = try SavedFile.read(file, what: what)
-        return (read.value ?? [], read.problem)
-    }
-
-    /// 启动、预览用（见 `SavedFile.load`），没有就是空数组。要在 `SharedLock` 里调用。
-    static func load() -> (selections: [SavedSelection], problem: String?) {
-        let loaded: (value: [SavedSelection]?, problem: String?) = SavedFile.load(file, what: what)
-        return (loaded.value ?? [], loaded.problem)
-    }
-
-    /// 记下一个选择：持锁重读最新的文件，只改这一个分组，原子写回。另一个进程同时改别的分组不会丢。
-    /// `check` 在锁里、读文件之前调用，抛错就不写。文件读不出来时不写（不把读不到的当成空表覆盖）；
-    /// 格式坏了的从空数组重建。
-    static func commit(
-        group: String, member: String, gate: LockGate? = nil, check: () throws -> Void = {}
-    ) throws {
-        try SharedLock.run(gate: gate) {
-            try check()
-            var selections = try read().selections
-            set(&selections, group: group, member: member)
-            try JSONEncoder().encode(selections).write(to: AppGroup.file(file), options: .atomic)
-        }
-    }
-
-    /// 同一个分组（字节相同）只留一项：旧文件里出现多次的（后面的生效）在这里合成一项。
-    private static func set(_ selections: inout [SavedSelection], group: String, member: String) {
-        selections.removeAll { sameTag($0.group, group) }
-        selections.append(SavedSelection(group: group, member: member))
-    }
-
-    /// 交给 scepter_prepare、scepter_config_groups 的 JSON 对象 {"分组": "成员"}。逐项编码，不经过 Swift 的字典。
-    /// 同一个分组出现多次时，内核取后面的。
-    static func json(_ selections: [SavedSelection]) -> String {
-        let encoder = JSONEncoder()
-        let pairs = selections.compactMap { item -> String? in
-            guard let key = try? encoder.encode(item.group), let value = try? encoder.encode(item.member)
-            else { return nil }
-            return String(decoding: key, as: UTF8.self) + ":" + String(decoding: value, as: UTF8.self)
-        }
-        return "{" + pairs.joined(separator: ",") + "}"
     }
 }

@@ -65,6 +65,32 @@ pub(super) struct Runtime<'a> {
     pub features: Vec<&'static str>,
 }
 
+/// 切换的响应：切换后的状态（同 GET），和这一次保存了没有。
+#[derive(Serialize)]
+pub(super) struct Changed<T: Serialize> {
+    #[serde(flatten)]
+    pub state: T,
+    pub persistence: Persistence,
+}
+
+#[derive(Serialize)]
+pub(super) struct Persistence {
+    pub status: &'static str,
+    pub error: Option<String>,
+}
+
+impl From<crate::storage::Persistence> for Persistence {
+    fn from(p: crate::storage::Persistence) -> Self {
+        use crate::storage::Persistence::{Disabled, Failed, Saved};
+        let (status, error) = match p {
+            Saved => ("saved", None),
+            Disabled => ("disabled", None),
+            Failed(error) => ("failed", Some(error)),
+        };
+        Persistence { status, error }
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct ModeState<'a> {
     pub run_id: &'a str,

@@ -12,7 +12,7 @@ rustup target add aarch64-apple-ios
 (cd apple && xcodegen generate)
 ```
 
-Xcode 的 Debug、Release 和 Bench 配置都构建并链接 `target/aarch64-apple-ios/release/libscepter_ffi.a`：扩展用它运行内核，App 只用它在隧道没运行时显示、预选分组（`scepter_config_groups`，见 [groups.md](../docs/design/groups.md) 7.1），其余代码链接时去掉。`RustBuild` target 调 `build-rust.sh`，两个 target 都依赖它。Bench 配置（`Scepter-Bench` scheme）多编译性能测试的代码，见 [bench/README.md](bench/README.md)。修改 `project.yml` 或增删源码后重新运行 XcodeGen。
+Xcode 的 Debug、Release 和 Bench 配置都构建并链接 `target/aarch64-apple-ios/release/libscepter_ffi.a`：扩展用它运行内核，App 只用它在隧道没运行时显示、预选分组（`scepter_preview`，见 [groups.md](../docs/design/groups.md) 7.1），其余代码链接时去掉。`RustBuild` target 调 `build-rust.sh`，两个 target 都依赖它。Bench 配置（`Scepter-Bench` scheme）多编译性能测试的代码，见 [bench/README.md](bench/README.md)。修改 `project.yml` 或增删源码后重新运行 XcodeGen。
 
 ## 安装到 iPhone 或 iPad
 
@@ -112,7 +112,7 @@ ping、换网和停止时序用了临时诊断代码。常规构建不延迟写�
 - 连着时在线切回 `direct`，断开：预览显示 `direct`（选择文件已被扩展更新）。
 - 连着时导入新配置：分组仍是扩展在用的，副标题提示「新配置下次启动时使用」；断开后显示新配置的分组。
 - 用 `devicectl` 推送一份分组写错的配置，回到 App：策略页保留之前的分组、顶部提示没能同步（第一次打开时整页显示错误），不能切换，「启动」后扩展报同样的错。
-- NE 先取快照、App 后提交：断开时从系统设置里打开 VPN，App 收到状态通知前在 Scepter 里切换（窗口很短，可在 `StartInputs.read` 后加断点卡住扩展）。本轮运行值是旧的，磁盘上是新的；连上后 App 显示运行值，下次启动用新的。
+- NE 先取快照、App 后提交：断开时从系统设置里打开 VPN，App 收到状态通知前在 Scepter 里切换（窗口很短，可在 `KernelInputs.load` 后加断点卡住扩展）。本轮运行值是旧的，磁盘上是新的；连上后 App 显示运行值，下次启动用新的。
 - 两个写入者改不同分组：配置里放两个 selector A、B。断开时把 A 切到非默认项，启动，在线把 B 切到非默认项，断开：预览里 A、B 都是切过的（扩展写文件时重读了它，没有用启动时的旧内容盖掉 A）。
 - 点击之后、写入之前换了配置：断开时切换分组，同时在另一个窗口（iPad）导入另一份配置：切换被放弃，提示「配置已经换了，请重新选择」，文件里没有这次的选择。
 

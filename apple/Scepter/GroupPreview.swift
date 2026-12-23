@@ -63,8 +63,8 @@ extension OutboundMode {
     }
 }
 
-/// 隧道没运行时的策略：由内核从配置和保存的选择算出启动时的分组和出站模式（scepter_config_groups、
-/// scepter_config_mode），预选写进文件，下次启动生效（docs/design/groups.md 7.1）。不测速，成员都是 unknown。
+/// 隧道没运行时的策略：由内核从配置和保存的选择算出启动时的分组和出站模式（scepter_preview），
+/// 预选由内核写进文件（scepter_preselect），下次启动生效（docs/design/groups.md 7.1）。不测速，成员都是 unknown。
 enum GroupPreview {
     struct Snapshot {
         let groups: [GroupState]
@@ -74,10 +74,18 @@ enum GroupPreview {
         /// 没有配置文件时是 nil（也没有分组）。
         let digest: Data?
         /// 选择、模式文件读不出来或者坏了（预览当作没有）。
-        let problems: SavedPolicy.Problems
+        let problems: PolicyProblems
+        /// 算这份预览的输入，预选时用它。没有配置文件时是 nil。
+        let inputs: KernelInputs?
     }
 
-    /// scepter_config_groups 返回的一项。
+    /// scepter_preview 的结果。
+    private struct Preview: Decodable {
+        let groups: [Item]
+        let mode: ModeState
+        let problems: PolicyProblems
+    }
+
     private struct Item: Decodable {
         let tag: String
         let type: String
@@ -96,22 +104,18 @@ enum GroupPreview {
         var errorDescription: String? { "配置已经换了，请重新选择" }
     }
 
-    /// 在同一次持锁里读出配置和保存的策略，解锁后算预览。会阻塞，不要在主线程调用。
+    /// 读输入、算预览。会阻塞，不要在主线程调用。
     static func compute(gate: LockGate) throws -> Snapshot {
-        let (data, saved) = try SharedLock.run(gate: gate) { () -> (Data?, SavedPolicy) in
-            let config: Data?
-            do {
-                config = try Data(contentsOf: AppGroup.file(AppGroup.configFile))
-            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-                config = nil
-            }
-            return (config, SavedPolicy.load())
+        guard let inputs = try KernelInputs.load(gate: gate) else {
+            return Snapshot(groups: [], mode: nil, digest: nil, problems: .none, inputs: nil)
         }
-        guard let data else { return Snapshot(groups: [], mode: nil, digest: nil, problems: .none) }
-        let text = try AppGroup.configText(data)
-        let items: [Item] = try configJSON("读取分组") { scepter_config_groups(text, saved.selectionsJSON, &$0) }
-        let mode: ModeState = try configJSON("读取出站模式") { scepter_config_mode(text, saved.mode?.rawValue, &$0) }
-        let groups = items.map { item in
+        let preview = try inputs.withHandle { handle -> Preview in
+            var detail: UnsafeMutablePointer<CChar>?
+            guard let json = scepter_preview(handle, &detail) else { throw rustFailure("读取分组", detail) }
+            defer { scepter_string_free(json) }
+            return try JSONDecoder().decode(Preview.self, from: Data(bytes: json, count: strlen(json)))
+        }
+        let groups = preview.groups.map { item in
             GroupState(
                 tag: item.tag, type: item.type,
                 members: item.members.map { MemberState(tag: $0.tag, type: $0.type, state: "unknown", delayMs: nil, error: nil) },
@@ -119,49 +123,42 @@ enum GroupPreview {
                 ui: item.ui
             )
         }
-        return Snapshot(groups: groups, mode: mode, digest: digest(data), problems: saved.problems)
+        return Snapshot(
+            groups: groups, mode: preview.mode, digest: inputs.digest, problems: preview.problems, inputs: inputs
+        )
     }
 
-    /// 调一个返回 JSON 的离线函数（`call` 把错误写进参数），解成 `T`。
-    private static func configJSON<T: Decodable>(
-        _ what: String, _ call: (inout UnsafeMutablePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-    ) throws -> T {
+    /// 预选：内核按生成这一行的那份输入检查目标，持锁确认配置没换过，再写文件。会阻塞，不要在主线程调用。
+    static func commit(_ choice: PolicyChoice, inputs: KernelInputs, gate: LockGate) throws {
         var detail: UnsafeMutablePointer<CChar>?
-        guard let json = call(&detail) else { throw rustFailure(what, detail) }
-        defer { scepter_string_free(json) }
-        return try JSONDecoder().decode(T.self, from: Data(bytes: json, count: strlen(json)))
-    }
-
-    /// 预选：按生成这一行的预览校验（分组要是 selector、目标是直接成员，tag 按字节比较），
-    /// 持锁确认配置没换过，再写文件。会阻塞，不要在主线程调用。
-    static func commit(_ choice: PolicyChoice, digest: Data, gate: LockGate) throws {
-        let check = {
-            let current = try Data(contentsOf: AppGroup.file(AppGroup.configFile))
-            guard self.digest(current) == digest else { throw ConfigChanged() }
-        }
-        switch choice {
-        case .member(let group, let member):
-            guard group.type == "selector" else { throw scepterError("分组 \(group.tag) 不能手动切换") }
-            guard group.members.contains(where: { sameTag($0.tag, member) }) else {
-                throw scepterError("\(member) 不是分组 \(group.tag) 的成员")
+        let result = try inputs.withHandle { handle in
+            try withLockGate(gate) { gate -> Int32 in
+                switch choice {
+                case .member(let group, let member):
+                    // 传给 C 时 NUL 后面的部分会被截掉。配置里的 tag 不会有 NUL
+                    guard !group.tag.utf8.contains(0), !member.utf8.contains(0) else {
+                        throw scepterError("分组或成员的名字里有 NUL")
+                    }
+                    return scepter_preselect(handle, group.tag, member, gate, &detail)
+                case .mode(let mode):
+                    return scepter_preselect_mode(handle, mode.rawValue, gate, &detail)
+                }
             }
-            try SavedSelections.commit(group: group.tag, member: member, gate: gate, check: check)
-        case .mode(let mode):
-            try SavedMode.commit(mode, gate: gate, check: check)
+        }
+        switch result {
+        case 0: return
+        case 1: throw ConfigChanged()
+        default: throw rustFailure("保存选择", detail)
         }
     }
 
     /// 现在的配置文件的摘要，没有配置时是 nil，读不出来抛错。不持锁（只用来判断启动前的保存失败还算不算数）。
     static func currentDigest() throws -> Data? {
         do {
-            return digest(try Data(contentsOf: AppGroup.file(AppGroup.configFile)))
+            return configDigest(try Data(contentsOf: AppGroup.file(AppGroup.configFile)))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         }
-    }
-
-    private static func digest(_ data: Data) -> Data {
-        configDigest(data)
     }
 }
 

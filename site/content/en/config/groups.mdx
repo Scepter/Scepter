@@ -65,7 +65,7 @@ When a member is a group, the outer group uses the node that the inner group cur
 
 **Type**: member tag · **Default**: first member · **Required**: no
 
-`selector` only. The member selected when the user has not chosen one. It must be a direct member of this group. If the App has saved a choice and that member is still in the group, the saved choice wins.
+`selector` only. The member selected when the user has not chosen one. It must be a direct member of this group. If a choice has been saved and that member is still in the group, the saved choice wins.
 
 ### url
 
@@ -158,7 +158,7 @@ route:
 ```
 
 <Callout type="info">
-A `selector` is switched from the App (or another program that embeds the core). The desktop command-line program has no way to switch, so a `selector` always uses `default`, or the first member if `default` is unset.
+A `selector` is switched from the App or, for the command-line program, through the [Control API](/en/config/control-api). The choice is saved and takes precedence over `default` at the next start; a group that was never switched uses `default`, or the first member if `default` is unset.
 </Callout>
 
 ### Primary and backup

@@ -168,94 +168,195 @@ fn ne_defaults(memory_limited: bool) -> scepter::Defaults {
     }
 }
 
-/// 这个宿主上配置里没写的项用什么值。平台差异只在这里选（docs/design/platform.md「宿主接口」）：
-/// macOS 的 NE 没有 iOS 那样的内存上限，先用普通的 limits。
-fn parse_config(text: &str) -> anyhow::Result<scepter::Config> {
-    scepter::Config::parse_with(text, &ne_defaults(cfg!(target_os = "ios")))
+// ---------- 输入（docs/design/storage.md 第 5 节） ----------
+
+/// 一次取定的输入（[`scepter_load`]）：解析好的配置和同一刻保存的策略。只读，可以在多个线程上同时用。
+pub struct Inputs(scepter::Inputs);
+
+/// 宿主对"持着锁"这段时间的许可，见 include/scepter.h 和 [`scepter::LockGate`]。
+#[repr(C)]
+pub struct LockGate {
+    pub ctx: *mut c_void,
+    pub enter: Option<extern "C" fn(ctx: *mut c_void) -> bool>,
+    pub leave: Option<extern "C" fn(ctx: *mut c_void)>,
 }
 
-/// 同 [`parse_config`]，再带上资源目录（规则集的 `path` 相对它，docs/design/rule-set.md 第 6 节）和
-/// 缓存目录（`url` 的名单下载到这里，7.4 节），NULL 时没有。
-fn parse_config_in(
-    text: &str,
-    resource_dir: Option<&str>,
-    cache_dir: Option<&str>,
-) -> anyhow::Result<scepter::Config> {
-    let mut defaults = ne_defaults(cfg!(target_os = "ios"));
-    if let Some(dir) = resource_dir {
-        defaults = defaults.with_resource_dir(dir);
+// SAFETY: 只在调用它的那个线程上同步地用，不交给别的线程；头文件要求 ctx 在调用期间有效
+unsafe impl Sync for LockGate {}
+
+impl scepter::LockGate for LockGate {
+    fn enter(&self) -> bool {
+        self.enter.is_none_or(|enter| enter(self.ctx))
     }
-    if let Some(dir) = cache_dir {
-        defaults = defaults.with_cache_dir(dir);
+
+    fn leave(&self) {
+        if let Some(leave) = self.leave {
+            leave(self.ctx);
+        }
     }
-    scepter::Config::parse_with(text, &defaults)
 }
 
-/// 宿主保存的分组选择，启动和离线预览共用。坏了当作没有（docs/design/groups.md 第 7 节），不让内核起不来。
-fn parse_selections(text: Option<&str>) -> scepter::Selections {
-    let Some(text) = text else {
-        return scepter::Selections::new();
+/// # Safety
+/// `gate` 为 NULL 或在 `'a` 期间有效；`cancel` 同。
+unsafe fn access<'a>(gate: *const LockGate, cancel: *const Cancel) -> scepter::Access<'a> {
+    scepter::Access {
+        // SAFETY: 调用方保证
+        gate: unsafe { gate.as_ref() }.map(|g| g as &dyn scepter::LockGate),
+        // SAFETY: 调用方保证
+        cancel: unsafe { cancel.as_ref() }.map(|c| &c.0),
+        ..Default::default()
+    }
+}
+
+/// 读配置和保存的策略，见 include/scepter.h。没有配置文件时返回 NULL，`*err` 也是 NULL。
+///
+/// 平台差异只在这里选（docs/design/platform.md「宿主接口」）：macOS 的 NE 没有 iOS 那样的内存上限，先用普通的 limits。
+///
+/// # Safety
+/// `root`、`cache` 指向 NUL 结尾的字符串；`gate` 为 NULL 或调用期间有效；
+/// `cancel` 为 NULL 或 [`scepter_cancel_new`] 返回的、调用期间不释放的句柄；`err` 为 NULL 或可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scepter_load(
+    root: *const c_char,
+    cache: *const c_char,
+    gate: *const LockGate,
+    cancel: *const Cancel,
+    err: *mut *mut c_char,
+) -> *mut Inputs {
+    let result = guard(|| {
+        // SAFETY: 调用方保证
+        let root = unsafe { opt_str(root) }?.context("root 是 NULL")?;
+        // SAFETY: 调用方保证
+        let cache = unsafe { opt_str(cache) }?.context("cache 是 NULL")?;
+        // SAFETY: 调用方保证
+        let access = unsafe { access(gate, cancel) };
+        let defaults = ne_defaults(cfg!(target_os = "ios"));
+        let inputs = scepter::FileSource::shared(root, cache)?.load_with(&defaults, access)?;
+        Ok(inputs.map_or(ptr::null_mut(), |i| Box::into_raw(Box::new(Inputs(i)))))
+    });
+    // SAFETY: 调用方保证
+    unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+}
+
+/// 释放。NULL 时什么都不做。交给 [`scepter_prepare`] 的已经被取走，不能再释放。
+///
+/// # Safety
+/// `inputs` 为 NULL 或 [`scepter_load`] 返回的、还没释放的句柄，释放时没有别的调用在用它。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scepter_inputs_free(inputs: *mut Inputs) {
+    if !inputs.is_null() {
+        // SAFETY: 调用方保证
+        drop(unsafe { Box::from_raw(inputs) });
+    }
+}
+
+/// 把配置文件原始字节的 SHA-256 写进 `out`（32 字节）。
+///
+/// # Safety
+/// `inputs` 是 [`scepter_load`] 返回的、还没释放的句柄；`out` 可写 32 字节。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scepter_inputs_digest(inputs: *const Inputs, out: *mut u8) {
+    // SAFETY: 调用方保证
+    if let Some(digest) = unsafe { inputs.as_ref() }.and_then(|i| i.0.digest()) {
+        // SAFETY: 调用方保证
+        unsafe { ptr::copy_nonoverlapping(digest.as_ptr(), out, digest.len()) };
+    }
+}
+
+/// # Safety
+/// `inputs` 为 NULL 或 [`scepter_load`] 返回的、`'a` 期间不释放的句柄。
+unsafe fn inputs_ref<'a>(inputs: *const Inputs) -> anyhow::Result<&'a scepter::Inputs> {
+    // SAFETY: 调用方保证
+    unsafe { inputs.as_ref() }
+        .map(|i| &i.0)
+        .context("inputs 是 NULL")
+}
+
+/// 不需要实例：启动时的分组和出站模式，见 include/scepter.h 和 [`scepter::Inputs::preview`]。
+///
+/// # Safety
+/// `inputs` 是 [`scepter_load`] 返回的、调用期间不释放的句柄；`err` 为 NULL 或可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scepter_preview(
+    inputs: *const Inputs,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    let result = guard(|| {
+        // SAFETY: 调用方保证
+        let preview = unsafe { inputs_ref(inputs) }?.preview()?;
+        Ok(to_cstring(serde_json::to_vec(&preview)?).into_raw())
+    });
+    // SAFETY: 调用方保证
+    unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+}
+
+/// 预选：0 写好了，1 配置文件已经换了（没有写），-1 失败。
+///
+/// # Safety
+/// 同 [`scepter_preselect`]。
+unsafe fn preselect(
+    inputs: *const Inputs,
+    choice: impl FnOnce() -> anyhow::Result<scepter::Choice>,
+    gate: *const LockGate,
+    err: *mut *mut c_char,
+) -> i32 {
+    let result = guard(|| {
+        // SAFETY: 调用方保证
+        let (inputs, access) = unsafe { (inputs_ref(inputs)?, access(gate, ptr::null())) };
+        Ok(match inputs.preselect(&choice()?, access)? {
+            scepter::Preselected::Saved => 0,
+            scepter::Preselected::ConfigChanged => 1,
+        })
+    });
+    // SAFETY: 调用方保证
+    unsafe { finish(result, err) }.unwrap_or(-1)
+}
+
+/// 实例没在运行时预先切换一个 selector 分组，见 include/scepter.h。
+///
+/// # Safety
+/// `inputs` 是 [`scepter_load`] 返回的、调用期间不释放的句柄；`group`、`member` 指向 NUL 结尾的字符串；
+/// `gate` 为 NULL 或调用期间有效；`err` 为 NULL 或可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scepter_preselect(
+    inputs: *const Inputs,
+    group: *const c_char,
+    member: *const c_char,
+    gate: *const LockGate,
+    err: *mut *mut c_char,
+) -> i32 {
+    let choice = || {
+        Ok(scepter::Choice::Member {
+            // SAFETY: 调用方保证
+            group: unsafe { opt_str(group) }?.context("group 是 NULL")?.into(),
+            // SAFETY: 调用方保证
+            member: unsafe { opt_str(member) }?
+                .context("member 是 NULL")?
+                .into(),
+        })
     };
-    serde_json::from_str(text).unwrap_or_else(|e| {
-        tracing::warn!("保存的分组选择格式不对，忽略: {e}");
-        scepter::Selections::new()
-    })
-}
-
-/// 宿主保存的出站模式，启动和离线预览共用。NULL 是没保存过；认不出来当作没有（同分组选择），用配置的。
-fn parse_mode(text: Option<&str>) -> Option<scepter::Mode> {
-    text?
-        .parse()
-        .inspect_err(|e| tracing::warn!("保存的出站模式不对，用配置的: {e}"))
-        .ok()
-}
-
-// ---------- 离线预览 ----------
-
-/// 不需要实例：从配置和保存的选择算出各分组启动时的状态，见 include/scepter.h 和
-/// [`scepter::Config::preview_groups`]。App 在隧道没运行时调用（docs/design/groups.md 7.1）。
-///
-/// # Safety
-/// `config` 指向 NUL 结尾的字符串；`selections` 为 NULL 或指向 NUL 结尾的字符串；`err` 为 NULL 或可写。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scepter_config_groups(
-    config: *const c_char,
-    selections: *const c_char,
-    err: *mut *mut c_char,
-) -> *mut c_char {
-    let result = guard(|| {
-        // SAFETY: 调用方保证
-        let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
-        let config = parse_config(text)?;
-        // SAFETY: 调用方保证
-        let selections = parse_selections(unsafe { opt_str(selections) }?);
-        let json = serde_json::to_vec(&config.preview_groups(&selections)?)?;
-        Ok(to_cstring(json).into_raw())
-    });
     // SAFETY: 调用方保证
-    unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+    unsafe { preselect(inputs, choice, gate, err) }
 }
 
-/// 不需要实例：启动时的出站模式和它的两个目标，见 include/scepter.h 和 [`scepter::Config::preview_mode`]。
+/// 同 [`scepter_preselect`]，预先切换出站模式。
 ///
 /// # Safety
-/// `config` 指向 NUL 结尾的字符串；`mode` 为 NULL 或指向 NUL 结尾的字符串；`err` 为 NULL 或可写。
+/// 同 [`scepter_preselect`]；`mode` 指向 NUL 结尾的字符串。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scepter_config_mode(
-    config: *const c_char,
+pub unsafe extern "C" fn scepter_preselect_mode(
+    inputs: *const Inputs,
     mode: *const c_char,
+    gate: *const LockGate,
     err: *mut *mut c_char,
-) -> *mut c_char {
-    let result = guard(|| {
+) -> i32 {
+    let choice = || {
         // SAFETY: 调用方保证
-        let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
-        // SAFETY: 调用方保证
-        let mode = parse_mode(unsafe { opt_str(mode) }?);
-        let json = serde_json::to_vec(&parse_config(text)?.preview_mode(mode)?)?;
-        Ok(to_cstring(json).into_raw())
-    });
+        let mode = unsafe { opt_str(mode) }?.context("mode 是 NULL")?;
+        Ok(scepter::Choice::Mode(mode.parse()?))
+    };
     // SAFETY: 调用方保证
-    unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+    unsafe { preselect(inputs, choice, gate, err) }
 }
 
 // ---------- 准备 ----------
@@ -270,34 +371,23 @@ pub struct Prepared {
 }
 
 /// # Safety
-/// `config` 指向 NUL 结尾的字符串；`resource_dir`、`cache_dir`、`selections`、`mode` 为 NULL 或指向 NUL 结尾的字符串；
+/// `inputs` 是 [`scepter_load`] 返回的、还没释放的句柄，不管成败都被取走，之后不能再用、再释放；
 /// `cancel` 为 NULL 或 [`scepter_cancel_new`] 返回的、调用期间不释放的句柄；`err` 为 NULL 或可写。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scepter_prepare(
-    config: *const c_char,
-    resource_dir: *const c_char,
-    cache_dir: *const c_char,
-    selections: *const c_char,
-    mode: *const c_char,
+    inputs: *mut Inputs,
     cancel: *const Cancel,
     err: *mut *mut c_char,
 ) -> *mut Prepared {
     let result = guard(|| {
-        // SAFETY: 调用方保证
-        let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
-        // SAFETY: 调用方保证
-        let config = parse_config_in(text, unsafe { opt_str(resource_dir) }?, unsafe {
-            opt_str(cache_dir)
-        }?)?;
-        // SAFETY: 调用方保证
-        let selections = parse_selections(unsafe { opt_str(selections) }?);
-        // SAFETY: 调用方保证
-        let mode = parse_mode(unsafe { opt_str(mode) }?);
+        anyhow::ensure!(!inputs.is_null(), "inputs 是 NULL");
+        // SAFETY: 调用方交出所有权
+        let inputs = unsafe { Box::from_raw(inputs) }.0;
         // SAFETY: 调用方保证
         let cancel = unsafe { cancel.as_ref() }
             .map(|c| c.0.clone())
             .unwrap_or_default();
-        let prepared = scepter::HostedPrepared::new(config, &selections, mode, &cancel)?;
+        let prepared = scepter::HostedPrepared::new(inputs, &cancel)?;
         let settings = to_cstring(settings_json(prepared.settings()).into_bytes());
         Ok(Box::into_raw(Box::new(Prepared {
             inner: Mutex::new(Some(prepared)),
@@ -401,22 +491,16 @@ pub unsafe extern "C" fn scepter_cancel_free(cancel: *mut Cancel) {
 /// 远程规则集的状态（磁盘上的版本），JSON 数组，格式见 `include/scepter.h`。不联网，不需要实例。
 ///
 /// # Safety
-/// `config` 指向 NUL 结尾的字符串；`resource_dir`、`cache_dir` 为 NULL 或指向 NUL 结尾的字符串；`err` 为 NULL 或可写。
+/// `inputs` 是 [`scepter_load`] 返回的、调用期间不释放的句柄；`err` 为 NULL 或可写。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scepter_resources(
-    config: *const c_char,
-    resource_dir: *const c_char,
-    cache_dir: *const c_char,
+    inputs: *const Inputs,
     err: *mut *mut c_char,
 ) -> *mut c_char {
     let result = guard(|| {
         // SAFETY: 调用方保证
-        let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
-        // SAFETY: 调用方保证
-        let config = parse_config_in(text, unsafe { opt_str(resource_dir) }?, unsafe {
-            opt_str(cache_dir)
-        }?)?;
-        let json = serde_json::to_string(&config.resource_status()?)?;
+        let inputs = unsafe { inputs_ref(inputs) }?;
+        let json = serde_json::to_string(&inputs.resource_status()?)?;
         Ok(to_cstring(json.into_bytes()).into_raw())
     });
     // SAFETY: 调用方保证
@@ -427,15 +511,11 @@ pub unsafe extern "C" fn scepter_resources(
 /// 返回 JSON 报告，格式见 `include/scepter.h`。
 ///
 /// # Safety
-/// `config` 指向 NUL 结尾的字符串；`resource_dir`、`cache_dir`、`selections`、`tags` 为 NULL 或指向 NUL 结尾的字符串；
+/// `inputs` 是 [`scepter_load`] 返回的、调用期间不释放的句柄；`tags` 为 NULL 或指向 NUL 结尾的字符串；
 /// `cancel` 为 NULL 或 [`scepter_cancel_new`] 返回的、调用期间不会释放的句柄；`err` 为 NULL 或可写。
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn scepter_update_resources(
-    config: *const c_char,
-    resource_dir: *const c_char,
-    cache_dir: *const c_char,
-    selections: *const c_char,
+    inputs: *const Inputs,
     tags: *const c_char,
     all: i32,
     cancel: *const Cancel,
@@ -443,13 +523,7 @@ pub unsafe extern "C" fn scepter_update_resources(
 ) -> *mut c_char {
     let result = guard(|| {
         // SAFETY: 调用方保证
-        let text = unsafe { opt_str(config) }?.context("config 是 NULL")?;
-        // SAFETY: 调用方保证
-        let config = parse_config_in(text, unsafe { opt_str(resource_dir) }?, unsafe {
-            opt_str(cache_dir)
-        }?)?;
-        // SAFETY: 调用方保证
-        let selections = parse_selections(unsafe { opt_str(selections) }?);
+        let inputs = unsafe { inputs_ref(inputs) }?;
         // SAFETY: 调用方保证
         let tags: Option<Vec<String>> = match unsafe { opt_str(tags) }? {
             Some(t) => Some(serde_json::from_str(t).context("tags 要是 JSON 字符串数组")?),
@@ -463,8 +537,7 @@ pub unsafe extern "C" fn scepter_update_resources(
             .enable_all()
             .build()
             .context("创建 tokio 运行时失败")?
-            .block_on(config.update_resources(scepter::UpdateRequest {
-                selections: &selections,
+            .block_on(inputs.update_resources(scepter::UpdateRequest {
                 tags: tags.as_deref(),
                 all: all != 0,
                 hosted: true,
@@ -911,8 +984,9 @@ mod instance {
         .unwrap_or(-1)
     }
 
-    /// 把 selector 分组 `group` 切换到它的直接成员 `member`。成功返回 0，失败返回 -1。只写内存，不等网络。
-    /// 之后的连接用新选择，已有的不受影响。内核不保存选择，App 要自己记下来，下次传给 [`scepter_prepare`](super::scepter_prepare)。
+    /// 把 selector 分组 `group` 切换到它的直接成员 `member`。切换了返回 0，没有切换返回 -1。
+    /// 之后的连接用新选择，已有的不受影响。切换后由内核保存；没能保存时返回值仍是 0，原因写进 `*save_error`。
+    /// 会阻塞（等锁最多 2 秒，写盘）。
     ///
     /// # Safety
     /// 同 [`scepter_groups`]；`group`、`member` 指向 NUL 结尾的字符串。
@@ -921,6 +995,7 @@ mod instance {
         instance: *const Instance,
         group: *const c_char,
         member: *const c_char,
+        save_error: *mut *mut c_char,
         err: *mut *mut c_char,
     ) -> i32 {
         let result = guard(|| {
@@ -930,11 +1005,10 @@ mod instance {
             let group = unsafe { opt_str(group) }?.context("group 是 NULL")?;
             // SAFETY: 调用方保证
             let member = unsafe { opt_str(member) }?.context("member 是 NULL")?;
-            instance.control.select(group, member)?;
-            Ok(0)
+            instance.control.select(group, member)
         });
         // SAFETY: 调用方保证
-        unsafe { finish(result, err) }.unwrap_or(-1)
+        unsafe { switched(result, save_error, err) }
     }
 
     /// 现在的出站模式和两个目标，JSON（[`scepter::ModeInfo`]），见 include/scepter.h。只读内存。
@@ -956,8 +1030,7 @@ mod instance {
         unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
     }
 
-    /// 切换出站模式（`rule`、`global`、`direct`）。成功返回 0，失败返回 -1。只写内存。
-    /// 内核不保存模式，App 要自己记下来，下次传给 [`scepter_prepare`](super::scepter_prepare)。
+    /// 切换出站模式（`rule`、`global`、`direct`）。返回值、保存、阻塞同 [`scepter_select`]。
     ///
     /// # Safety
     /// 同 [`scepter_groups`]；`mode` 指向 NUL 结尾的字符串。
@@ -965,6 +1038,7 @@ mod instance {
     pub unsafe extern "C" fn scepter_set_mode(
         instance: *const Instance,
         mode: *const c_char,
+        save_error: *mut *mut c_char,
         err: *mut *mut c_char,
     ) -> i32 {
         let result = guard(|| {
@@ -972,11 +1046,30 @@ mod instance {
             let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
             // SAFETY: 调用方保证
             let mode = unsafe { opt_str(mode) }?.context("mode 是 NULL")?;
-            instance.control.set_mode(mode.parse()?);
-            Ok(0)
+            instance.control.set_mode(mode.parse()?)
         });
         // SAFETY: 调用方保证
-        unsafe { finish(result, err) }.unwrap_or(-1)
+        unsafe { switched(result, save_error, err) }
+    }
+
+    /// 切换的结果：没有切换写 `err`、返回 -1；切换了返回 0，没能保存的原因写进 `save_error`。
+    ///
+    /// # Safety
+    /// `save_error`、`err` 为 NULL 或可写。
+    unsafe fn switched(
+        result: anyhow::Result<scepter::Persistence>,
+        save_error: *mut *mut c_char,
+        err: *mut *mut c_char,
+    ) -> i32 {
+        let unsaved = match &result {
+            Ok(scepter::Persistence::Failed(e)) => Err(anyhow::anyhow!("{e}")),
+            _ => Ok(()),
+        };
+        // SAFETY: 调用方保证
+        unsafe {
+            finish(unsaved, save_error);
+            finish(result, err).map_or(-1, |_| 0)
+        }
     }
 
     /// 立即测一个分组（按它的测试条件，selector 用默认的）。放进队列就返回 0，之后 `done` 正好调一次；
@@ -1131,19 +1224,28 @@ mod instance {
         }
 
         fn prepare(config: &str) -> *mut super::super::Prepared {
-            let config = CString::new(config).unwrap();
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("scepter-ffi-instance-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("config.yaml"), config).unwrap();
+            let root = CString::new(dir.to_str().unwrap()).unwrap();
             let mut err = ptr::null_mut();
-            let prepared = unsafe {
-                super::super::scepter_prepare(
-                    config.as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
+            let inputs = unsafe {
+                super::super::scepter_load(
+                    root.as_ptr(),
+                    root.as_ptr(),
                     ptr::null(),
                     ptr::null(),
                     &mut err,
                 )
             };
+            assert!(!inputs.is_null(), "{}", take(err));
+            let prepared = unsafe { super::super::scepter_prepare(inputs, ptr::null(), &mut err) };
+            // 启动不再读文件
+            std::fs::remove_dir_all(&dir).unwrap();
             assert!(!prepared.is_null(), "{}", take(err));
             prepared
         }
@@ -1520,9 +1622,7 @@ route: { final: direct }";
         let text = include_str!("../../apple/config-ios.yaml");
         let config = scepter::Config::parse_with(text, &ne_defaults(true)).unwrap();
         assert_eq!(config.limits.udp_mappings, 512, "iOS 上是受限环境的 limits");
-        let prepared =
-            scepter::HostedPrepared::new(config, &Default::default(), None, &Default::default())
-                .unwrap();
+        let prepared = scepter::HostedPrepared::new(config, &Default::default()).unwrap();
         let tun = prepared.settings();
         assert_eq!(tun.mtu, 4064);
         assert_eq!(tun.routes, vec!["0.0.0.0/0".parse().unwrap()]);
@@ -1535,34 +1635,53 @@ route: { final: direct }";
         assert_eq!(config.limits.udp_mappings, 1024);
     }
 
-    /// 准备一次、取网卡设置、释放（不需要 tokio 运行时）：准备失败时返回 NULL，错误在 `err` 里。
-    unsafe fn settings_of(
-        config: *const c_char,
-        resource_dir: *const c_char,
-        cache_dir: *const c_char,
-        selections: *const c_char,
-        err: *mut *mut c_char,
-    ) -> *mut c_char {
-        // SAFETY: 调用方保证
-        let prepared = unsafe {
-            scepter_prepare(
-                config,
-                resource_dir,
-                cache_dir,
-                selections,
-                ptr::null(),
-                ptr::null(),
-                err,
-            )
-        };
-        if prepared.is_null() {
-            return ptr::null_mut();
+    /// 一个临时的数据目录，drop 时删掉。
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(name: &str, config: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("scepter-ffi-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let dir = Dir(dir);
+            dir.write("config.yaml", config);
+            dir
         }
-        // SAFETY: 刚准备好
-        let json = unsafe { scepter_prepared_settings(prepared) };
-        // SAFETY: 只释放一次
-        unsafe { scepter_prepared_free(prepared) };
-        json
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.0.join(name), text).unwrap();
+        }
+
+        fn load(&self, gate: *const LockGate, err: *mut *mut c_char) -> *mut Inputs {
+            let root = CString::new(self.0.to_str().unwrap()).unwrap();
+            let cache = CString::new(self.0.join("cache").to_str().unwrap()).unwrap();
+            unsafe { scepter_load(root.as_ptr(), cache.as_ptr(), gate, ptr::null(), err) }
+        }
+
+        fn inputs(&self) -> *mut Inputs {
+            let mut err = ptr::null_mut();
+            let inputs = self.load(ptr::null(), &mut err);
+            assert!(!inputs.is_null(), "{}", take(err));
+            inputs
+        }
+
+        /// 准备一次、取网卡设置、释放（不需要 tokio 运行时）：准备失败时返回 NULL，错误在 `err` 里。
+        fn settings(&self, err: *mut *mut c_char) -> *mut c_char {
+            let prepared = unsafe { scepter_prepare(self.inputs(), ptr::null(), err) };
+            if prepared.is_null() {
+                return ptr::null_mut();
+            }
+            let json = unsafe { scepter_prepared_settings(prepared) };
+            unsafe { scepter_prepared_free(prepared) };
+            json
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn take(s: *mut c_char) -> String {
@@ -1574,17 +1693,8 @@ route: { final: direct }";
 
     #[test]
     fn tun_settings() {
-        let config = CString::new(CONFIG).unwrap();
         let mut err = ptr::dangling_mut::<c_char>();
-        let json = unsafe {
-            settings_of(
-                config.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                &mut err,
-            )
-        };
+        let json = Dir::new("tun", CONFIG).settings(&mut err);
         assert!(err.is_null(), "成功时清空 err");
         let json: serde_json::Value = serde_json::from_str(&take(json)).unwrap();
         assert_eq!(
@@ -1602,152 +1712,71 @@ route: { final: direct }";
             })
         );
 
-        let bad = CString::new(CONFIG.replace("auto-route: true", "strict-route: true")).unwrap();
-        let json = unsafe {
-            settings_of(
-                bad.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                &mut err,
-            )
-        };
-        assert!(json.is_null());
+        let bad = Dir::new(
+            "bad",
+            &CONFIG.replace("auto-route: true", "strict-route: true"),
+        );
+        assert!(bad.settings(&mut err).is_null());
         assert!(take(err).contains("strict-route"));
         // err 为 NULL 时不写
         assert!(
-            unsafe {
-                settings_of(
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null_mut(),
-                )
-            }
-            .is_null()
+            unsafe { scepter_prepare(ptr::null_mut(), ptr::null(), ptr::null_mut()) }.is_null()
         );
     }
 
-    /// 规则集的 path 相对传进来的资源目录；没传时只能用 inline。
+    /// 规则集的 path 相对数据目录；url 的名单没下载时启动报错、不联网；取消。
     #[test]
-    fn prepare_resource_dir() {
-        let dir = std::env::temp_dir().join(format!("scepter-ffi-rules-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("a.yaml"),
-            "rule-set-version: 1\nentries:\n  domain: a.test\n",
-        )
-        .unwrap();
-        let text = CONFIG.replace(
-            "route: { final: direct }",
-            "rule-sets: [{ tag: a, path: a.yaml }]\nroute: { final: direct, rules: [{ match: { rule-set: a }, action: { type: route, outbound: direct } }] }",
-        );
-        let config = CString::new(text).unwrap();
-        let root = CString::new(dir.to_str().unwrap()).unwrap();
+    fn prepare_resources() {
         let mut err = ptr::null_mut();
-        let json = unsafe {
-            settings_of(
-                config.as_ptr(),
-                root.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                &mut err,
-            )
-        };
+        let dir = Dir::new(
+            "path",
+            &CONFIG.replace(
+                "route: { final: direct }",
+                "rule-sets: [{ tag: a, path: a.yaml }]\nroute: { final: direct, rules: [{ match: { rule-set: a }, action: { type: route, outbound: direct } }] }",
+            ),
+        );
+        dir.write(
+            "a.yaml",
+            "rule-set-version: 1\nentries:\n  domain: a.test\n",
+        );
+        let json = dir.settings(&mut err);
         assert!(err.is_null());
         take(json);
-        let json = unsafe {
-            settings_of(
-                config.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                &mut err,
-            )
-        };
-        assert!(json.is_null());
-        assert!(take(err).contains("只能用 inline"));
-        // url 的名单：没有缓存目录时报错（不会去下载）
-        let remote = CString::new(CONFIG.replace(
-            "route: { final: direct }",
-            "rule-sets: [{ tag: r, url: 'https://lists.test/r.yaml' }]\nroute: { final: direct }",
-        ))
-        .unwrap();
-        let json = unsafe {
-            settings_of(
-                remote.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                &mut err,
-            )
-        };
-        assert!(json.is_null());
-        assert!(take(err).contains("缓存目录"));
-        // 有缓存目录、但还没下载：预检不联网，直接报"还没下载"
-        let cache = CString::new(dir.join("cache").to_str().unwrap()).unwrap();
-        let json = unsafe {
-            settings_of(
-                remote.as_ptr(),
-                root.as_ptr(),
-                cache.as_ptr(),
-                ptr::null(),
-                &mut err,
-            )
-        };
-        assert!(json.is_null());
+
+        let dir = Dir::new(
+            "url",
+            &CONFIG.replace(
+                "route: { final: direct }",
+                "rule-sets: [{ tag: r, url: 'https://lists.test/r.yaml' }]\nroute: { final: direct }",
+            ),
+        );
+        // 还没下载：准备不联网，直接报"还没下载"
+        assert!(dir.settings(&mut err).is_null());
         assert!(take(err).contains("还没下载"));
         // 这一轮启动已经取消：拿到缓存的锁后不再读、不再改
         let cancel = scepter_cancel_new();
         unsafe { scepter_cancel_fire(cancel) };
-        let prepared = unsafe {
-            scepter_prepare(
-                remote.as_ptr(),
-                root.as_ptr(),
-                cache.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                cancel,
-                &mut err,
-            )
-        };
-        assert!(prepared.is_null());
+        assert!(unsafe { scepter_prepare(dir.inputs(), cancel, &mut err) }.is_null());
         assert!(take(err).contains("已取消"));
-        unsafe { scepter_cancel_free(cancel) };
         // 状态：一份，没有版本
-        let json =
-            unsafe { scepter_resources(remote.as_ptr(), root.as_ptr(), cache.as_ptr(), &mut err) };
+        let inputs = dir.inputs();
+        let json = unsafe { scepter_resources(inputs, &mut err) };
         let status: serde_json::Value = serde_json::from_str(&take(json)).unwrap();
         assert_eq!(status[0]["tag"], "r");
         assert_eq!(status[0]["current"], serde_json::Value::Null);
         // 先触发的取消：更新不会去下载，逐份报"已取消"
-        let cancel = scepter_cancel_new();
-        unsafe { scepter_cancel_fire(cancel) };
-        let json = unsafe {
-            scepter_update_resources(
-                remote.as_ptr(),
-                root.as_ptr(),
-                cache.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                0,
-                cancel,
-                &mut err,
-            )
-        };
+        let json = unsafe { scepter_update_resources(inputs, ptr::null(), 0, cancel, &mut err) };
         let report: serde_json::Value = serde_json::from_str(&take(json)).unwrap();
         assert_eq!(report["ready"], false);
         assert_eq!(report["missing"][0], "r");
         assert_eq!(report["items"][0]["error"], "已取消");
-        unsafe { scepter_cancel_free(cancel) };
-        std::fs::remove_dir_all(&dir).unwrap();
+        unsafe {
+            scepter_cancel_free(cancel);
+            scepter_inputs_free(inputs);
+        }
     }
 
-    /// 离线预览：保存的选择生效；选择坏了当作没有；配置错了报错。
-    #[test]
-    fn config_groups() {
-        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+    const GROUPS: &str = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
 inbounds: []
 outbounds:
   - { tag: direct, type: direct }
@@ -1755,62 +1784,127 @@ groups:
   - { tag: proxy, type: selector, members: [auto, direct] }
   - { tag: auto, type: url-test, members: [direct], ui: { hidden: true } }
 route: { final: proxy }";
-        let config = CString::new(text).unwrap();
-        let preview = |selections: Option<&str>| {
-            let selections = selections.map(|s| CString::new(s).unwrap());
-            let selections = selections.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+
+    /// 离线预览和预选：写进文件的下次读得到；坏了当作没有并说明；配置换了不写；许可成对进出。
+    #[test]
+    fn preview_and_preselect() {
+        extern "C" fn enter(ctx: *mut c_void) -> bool {
+            let state = unsafe { &*(ctx as *const Mutex<(i32, i32, bool)>) };
+            let mut state = state.lock().unwrap();
+            state.0 += i32::from(state.2);
+            state.2
+        }
+        extern "C" fn leave(ctx: *mut c_void) {
+            let state = unsafe { &*(ctx as *const Mutex<(i32, i32, bool)>) };
+            state.lock().unwrap().1 += 1;
+        }
+        let state = Mutex::new((0, 0, true));
+        let gate = LockGate {
+            ctx: &state as *const _ as *mut c_void,
+            enter: Some(enter),
+            leave: Some(leave),
+        };
+        let preview = |dir: &Dir| {
+            let inputs = dir.inputs();
             let mut err = ptr::dangling_mut::<c_char>();
-            let json = unsafe { scepter_config_groups(config.as_ptr(), selections, &mut err) };
+            let json = unsafe { scepter_preview(inputs, &mut err) };
             assert!(err.is_null(), "成功时清空 err");
+            unsafe { scepter_inputs_free(inputs) };
             serde_json::from_str::<serde_json::Value>(&take(json)).unwrap()
         };
+        let dir = Dir::new("preview", GROUPS);
+        let mut err = ptr::null_mut();
         let direct = serde_json::json!({ "tag": "direct", "type": "direct" });
         let auto = serde_json::json!({
             "tag": "auto", "type": "url-test", "members": [direct], "selected": null, "ui": { "hidden": true },
         });
+        assert_eq!(preview(&dir)["groups"][0]["selected"], "auto");
+
+        let inputs = dir.load(&gate, &mut err);
+        let text = |s: &str| CString::new(s).unwrap();
+        let (proxy, member, global) = (text("proxy"), text("direct"), text("global"));
+        let result =
+            unsafe { scepter_preselect(inputs, proxy.as_ptr(), member.as_ptr(), &gate, &mut err) };
+        assert_eq!(result, 0);
+        let result = unsafe { scepter_preselect_mode(inputs, global.as_ptr(), &gate, &mut err) };
+        assert_eq!(result, 0);
+        assert_eq!(*state.lock().unwrap(), (3, 3, true), "每次进去都出来了");
         // 按书写顺序：proxy 点名了写在后面的 auto，仍排在前面。成员不带 ui
         assert_eq!(
-            preview(Some(r#"{"proxy": "direct"}"#)),
-            serde_json::json!([{
-                "tag": "proxy", "type": "selector",
-                "members": [{ "tag": "auto", "type": "url-test" }, direct],
-                "selected": "direct",
-            }, auto])
+            preview(&dir),
+            serde_json::json!({
+                "groups": [{
+                    "tag": "proxy", "type": "selector",
+                    "members": [{ "tag": "auto", "type": "url-test" }, direct],
+                    "selected": "direct",
+                }, auto],
+                "mode": { "mode": "global", "global": "proxy", "direct": "direct" },
+                "problems": { "selections": null, "mode": null },
+            })
         );
-        for selections in [
-            None,
-            Some("not json"),
-            Some(r#"[{"group":"proxy","member":"direct"}]"#),
-        ] {
-            assert_eq!(preview(selections)[0]["selected"], "auto", "{selections:?}");
-        }
+        // 不是 selector
+        let auto = text("auto");
+        let result =
+            unsafe { scepter_preselect(inputs, auto.as_ptr(), member.as_ptr(), &gate, &mut err) };
+        assert_eq!(result, -1);
+        assert!(take(err).contains("selector"));
+        // 后台时间用完了：不再取锁
+        state.lock().unwrap().2 = false;
+        let rule = text("rule");
+        let result = unsafe { scepter_preselect_mode(inputs, rule.as_ptr(), &gate, &mut err) };
+        assert_eq!(result, -1);
+        assert!(take(err).contains("后台"));
+        // 配置换了：不写
+        let mut before = [0u8; 32];
+        unsafe { scepter_inputs_digest(inputs, before.as_mut_ptr()) };
+        assert_ne!(before, [0u8; 32]);
+        dir.write("config.yaml", &format!("{GROUPS}\n"));
+        let result =
+            unsafe { scepter_preselect_mode(inputs, rule.as_ptr(), ptr::null(), &mut err) };
+        assert_eq!(result, 1);
+        assert_eq!(preview(&dir)["mode"]["mode"], "global");
+        unsafe { scepter_inputs_free(inputs) };
 
-        let bad = CString::new(text.replace("[auto, direct]", "[auto, nowhere]")).unwrap();
-        let mut err = ptr::null_mut();
-        assert!(unsafe { scepter_config_groups(bad.as_ptr(), ptr::null(), &mut err) }.is_null());
-        assert!(take(err).contains("nowhere"));
-        assert!(
-            unsafe { scepter_config_groups(ptr::null(), ptr::null(), ptr::null_mut()) }.is_null()
+        // 坏了的当作没有，说明原因
+        dir.write("selections.json", "{\"proxy\": \"direct\"}");
+        let json = preview(&dir);
+        assert_eq!(json["groups"][0]["selected"], "auto");
+        assert!(json["problems"]["selections"].is_string());
+
+        // 没有配置文件：NULL，不是错误
+        std::fs::remove_file(dir.0.join("config.yaml")).unwrap();
+        err = ptr::dangling_mut();
+        assert!(dir.load(ptr::null(), &mut err).is_null());
+        assert!(err.is_null());
+        dir.write(
+            "config.yaml",
+            &GROUPS.replace("[auto, direct]", "[auto, nowhere]"),
         );
+        let inputs = dir.inputs();
+        assert!(unsafe { scepter_preview(inputs, &mut err) }.is_null());
+        assert!(take(err).contains("nowhere"));
+        unsafe { scepter_inputs_free(inputs) };
+        assert!(unsafe { scepter_preview(ptr::null(), ptr::null_mut()) }.is_null());
     }
 
-    /// 保存的选择坏了不影响启动；NULL 句柄报错而不是崩溃。
+    /// NULL 句柄报错而不是崩溃。
     #[cfg(target_vendor = "apple")]
     #[test]
     fn groups_api() {
         use super::instance::{scepter_groups, scepter_select};
-        assert!(parse_selections(None).is_empty());
-        assert!(parse_selections(Some("not json")).is_empty());
-        assert!(parse_selections(Some("[1]")).is_empty());
-        let selections = parse_selections(Some(r#"{"proxy": "hk"}"#));
-        assert_eq!(selections["proxy"], "hk");
-
         let mut err = ptr::null_mut();
         assert!(unsafe { scepter_groups(ptr::null(), &mut err) }.is_null());
         assert!(take(err).contains("NULL"));
         let (group, member) = (CString::new("proxy").unwrap(), CString::new("hk").unwrap());
-        let result =
-            unsafe { scepter_select(ptr::null(), group.as_ptr(), member.as_ptr(), &mut err) };
+        let result = unsafe {
+            scepter_select(
+                ptr::null(),
+                group.as_ptr(),
+                member.as_ptr(),
+                ptr::null_mut(),
+                &mut err,
+            )
+        };
         assert_eq!(result, -1);
         assert!(take(err).contains("NULL"));
         use super::instance::{

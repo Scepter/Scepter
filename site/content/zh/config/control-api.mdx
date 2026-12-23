@@ -94,7 +94,8 @@ curl -N -H "Authorization: Bearer $SECRET" \
 - 累计字节数等持续增长的量是十进制字符串（避免超出 JSON 数字的精度），瞬时量和时间是数字。
 - ID 和游标是不透明字符串，原样传回即可，不要解析。
 - 错误的 `Content-Type` 是 `application/problem+json`，按其中的 `code` 字段判断原因，如 `unauthorized`、`not_found`、`not_running`、`stale_run`。
-- 通过接口做的切换只在本次运行内有效，不写回配置文件。
+- 经接口切换的分组和出站模式会被保存，下次启动时恢复，优先于配置里的 `default` 和 `default-mode`；不写回配置文件。保存在配置文件旁边的 `.scepter-state/<配置文件名>/`，停止 Scepter 后删除该目录即恢复为配置里的默认值。
+- 切换的响应带有 `persistence`：`status` 为 `saved` 表示已保存；为 `failed` 表示切换已生效但未能保存，原因见 `error`，下次启动会回到之前的选择。
 - 客户端应忽略不认识的字段和事件：`/v1` 之内只会增加，不会删改已有的字段。
 
 ### 事件流

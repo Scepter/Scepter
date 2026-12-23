@@ -58,7 +58,7 @@ paths:
       tags: [mode]
       operationId: setMode
       summary: 切换出站模式
-      description: 之后路由的连接用新模式，已有的不受影响。幂等，最后写的赢。
+      description: 之后路由的连接用新模式，已有的不受影响。幂等，最后写的赢。切换会保存，下次启动恢复；没能保存看响应里的 `persistence`。
       parameters: [{ $ref: "#/components/parameters/Run" }]
       requestBody:
         required: true
@@ -75,7 +75,7 @@ paths:
           description: 切换后的出站模式
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Mode" }
+              schema: { $ref: "#/components/schemas/ModeChanged" }
         default: { $ref: "#/components/responses/Problem" }
 
   /v1/groups:
@@ -117,7 +117,7 @@ paths:
       operationId: selectMember
       summary: 把 selector 分组切换到一个直接成员
       description: |
-        之后的连接用新选择，已有的不受影响。只在这次运行里有效。
+        之后的连接用新选择，已有的不受影响。切换会保存，下次启动恢复；没能保存看响应里的 `persistence`。
         不是 selector 回 `409 not_selectable`；不是直接成员回 `422 invalid_member`。
       parameters: [{ $ref: "#/components/parameters/Run" }]
       requestBody:
@@ -133,7 +133,7 @@ paths:
                   type: string
                   description: 成员的 `id`
       responses:
-        "200": { $ref: "#/components/responses/Group" }
+        "200": { $ref: "#/components/responses/GroupChanged" }
         default: { $ref: "#/components/responses/Problem" }
 
   /v1/groups/{id}/probe:
@@ -371,6 +371,17 @@ components:
             properties:
               run_id: { $ref: "#/components/schemas/RunId" }
               group: { $ref: "#/components/schemas/Group" }
+    GroupChanged:
+      description: 切换后的分组，和这一次保存了没有
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [run_id, group, persistence]
+            properties:
+              run_id: { $ref: "#/components/schemas/RunId" }
+              group: { $ref: "#/components/schemas/Group" }
+              persistence: { $ref: "#/components/schemas/Persistence" }
     Problem:
       description: 错误。按 `code` 分支，不要解析 `detail`。
       content:
@@ -440,6 +451,25 @@ components:
         mode: { $ref: "#/components/schemas/ModeName" }
         global_target: { type: string, description: 全局模式交给的节点或分组 }
         direct_target: { type: string, description: 直连模式交给的 direct 节点 }
+
+    ModeChanged:
+      allOf:
+        - { $ref: "#/components/schemas/Mode" }
+        - type: object
+          required: [persistence]
+          properties:
+            persistence: { $ref: "#/components/schemas/Persistence" }
+
+    Persistence:
+      type: object
+      description: 这一次切换保存了没有。切换本身已经生效。
+      required: [status, error]
+      properties:
+        status:
+          type: string
+          description: "`failed`：没能保存，下次启动会回到旧的。`disabled`：这个实例没有地方保存。"
+          examples: [saved, failed, disabled]
+        error: { type: [string, "null"] }
 
     Group:
       type: object

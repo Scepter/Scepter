@@ -69,7 +69,7 @@ impl ModeCell {
 }
 
 /// 现在的模式和两个强制模式的目标（出站的 tag），给宿主显示。
-/// 序列化成 FFI 的 `scepter_mode`、`scepter_config_mode` 返回的 JSON。
+/// 序列化成 FFI 的 `scepter_mode` 返回的 JSON，也是 `scepter_preview` 里的 `mode`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ModeInfo {
     pub mode: Mode,

@@ -1124,19 +1124,18 @@ limits: {limits}"
             nic: Nic,
             ports: Option<std::ops::RangeInclusive<u16>>,
         ) -> Self {
-            let mut config = Config::parse(text).unwrap();
+            let mut inputs = crate::Inputs::from(Config::parse(text).unwrap());
             // 假网卡由测试交给入站，和托管模式一样（桌面模式在 macOS 上不支持 system-dns）
             let tunnel = Arc::new(
                 config::build::build_with(
-                    &config,
-                    &Default::default(),
+                    &inputs,
                     &Default::default(),
                     true,
                     &Default::default(),
                 )
                 .unwrap(),
             );
-            let Some(InboundConfig::Tun(config)) = config.inbounds.pop() else {
+            let Some(InboundConfig::Tun(config)) = inputs.config.inbounds.pop() else {
                 unreachable!()
             };
             let (sent_tx, sent) = mpsc::unbounded_channel();

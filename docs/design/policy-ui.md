@@ -25,7 +25,7 @@ App 不自己算当前节点和嵌套分组的延迟，这些都由内核给出�
 节点卡片第二行显示协议（Trojan、SOCKS5……）或分组种类（手动选择……）。内核的两份 JSON 里成员都带 `type`：
 
 - `scepter_groups`：`MemberInfo.type`，节点是配置里的 `type`（`direct`、`socks`、`trojan`），分组是分组种类。
-- `scepter_config_groups`：`members` 是 `[{"tag": "auto", "type": "url-test"}]`。
+- `scepter_preview`：`members` 是 `[{"tag": "auto", "type": "url-test"}]`。
 
 两边是同一个字段，App 解码到同一个 `MemberState.type`。
 

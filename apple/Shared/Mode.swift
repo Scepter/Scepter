@@ -5,7 +5,7 @@ enum OutboundMode: String, Codable, CaseIterable, Sendable {
     case rule, global, direct
 }
 
-/// 现在的模式和两个强制模式的目标（出站的 tag）：scepter_mode、scepter_config_mode 返回的 JSON。
+/// 现在的模式和两个强制模式的目标（出站的 tag）：scepter_mode 返回的 JSON，也是 scepter_preview 里的 mode。
 struct ModeState: Codable, Equatable, Sendable {
     let mode: OutboundMode
     /// 全局模式交给的节点或分组。
@@ -19,26 +19,6 @@ struct ModeState: Codable, Equatable, Sendable {
         case .rule: nil
         case .global: global
         case .direct: direct
-        }
-    }
-}
-
-/// 用户显式选过的出站模式：App Group 里的 `mode.json`（一个 JSON 字符串）。没选过跟着配置的 `default-mode`。
-/// 两个写入者和规则同分组选择（docs/design/mode.md 第 5 节）；只有一个值，直接覆盖，不用读改写。
-enum SavedMode {
-    static let file = "mode.json"
-
-    /// 启动、预览用（见 `SavedFile.load`）。要在 `SharedLock` 里调用。
-    static func load() -> (mode: OutboundMode?, problem: String?) {
-        let loaded: (value: OutboundMode?, problem: String?) = SavedFile.load(file, what: "出站模式")
-        return (loaded.value, loaded.problem)
-    }
-
-    /// 记下模式。`check` 在锁里、写之前调用，抛错就不写。
-    static func commit(_ mode: OutboundMode, gate: LockGate? = nil, check: () throws -> Void = {}) throws {
-        try SharedLock.run(gate: gate) {
-            try check()
-            try JSONEncoder().encode(mode).write(to: AppGroup.file(file), options: .atomic)
         }
     }
 }

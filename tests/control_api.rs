@@ -429,6 +429,9 @@ async fn runtime_mode_and_errors() {
     );
     let reply = client.call("PUT", "/v1/mode", r#"{"mode":"global"}"#).await;
     assert_eq!((reply.status, &reply.body["mode"]), (200, &json!("global")));
+    // 只有配置文本：没有地方保存
+    let disabled = json!({ "status": "disabled", "error": null });
+    assert_eq!(reply.body["persistence"], disabled);
     assert_eq!(setup.instance.control().mode().mode, scepter::Mode::Global);
     // HEAD 同 GET，没有正文
     let reply = client.call("HEAD", "/v1/mode", "").await;
@@ -1105,6 +1108,76 @@ control-api: {{ listen: 'unix:{}' }}",
     let stale = dir.join("stale.sock");
     drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
     let api = Server::bind(&config(&stale), None).await.unwrap();
+    api.shutdown().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 经接口切换的保存下来，重启后恢复；没能保存照样生效，响应里说明。
+#[tokio::test]
+async fn choices_survive_restart() {
+    let dir = std::env::temp_dir().join(format!("scepter-api-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.yaml");
+    let port = free_port().await;
+    std::fs::write(
+        &path,
+        format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:{port}' }}]
+outbounds: [{{ tag: a, type: direct }}, {{ tag: b, type: direct }}]
+groups: [{{ tag: proxy, type: selector, members: [a, b] }}]
+route: {{ final: proxy }}
+control-api: {{ listen: '127.0.0.1:0', secret: {SECRET} }}"
+        ),
+    )
+    .unwrap();
+    let start = || async {
+        let files = scepter::FileSource::at(&path).unwrap();
+        let inputs = files.load(&Default::default()).unwrap();
+        let api = Server::bind(inputs.config().control_api.as_ref().unwrap(), None)
+            .await
+            .unwrap();
+        let instance = Instance::start(Prepared::new(inputs).unwrap())
+            .await
+            .unwrap();
+        api.started(instance.control());
+        let client = Client::connect(api.local_addr().unwrap()).await;
+        (api, instance, client)
+    };
+    let select = |member: &str| json!({ "member": member }).to_string();
+
+    let (api, instance, mut client) = start().await;
+    let reply = client
+        .call("PUT", "/v1/groups/proxy/selection", &select("b"))
+        .await;
+    let saved = json!({ "status": "saved", "error": null });
+    assert_eq!((reply.status, &reply.body["persistence"]), (200, &saved));
+    let reply = client.call("PUT", "/v1/mode", r#"{"mode":"direct"}"#).await;
+    assert_eq!(reply.body["persistence"], saved);
+    let control = instance.control();
+    instance.stop().await;
+    // 停止之后的切换不执行，不写盘
+    assert!(control.set_mode(scepter::Mode::Global).is_err());
+    let reply = client.call("PUT", "/v1/mode", r#"{"mode":"rule"}"#).await;
+    assert_eq!((reply.status, reply.code()), (503, "not_running"));
+    api.shutdown().await;
+
+    let (api, instance, mut client) = start().await;
+    assert_eq!(client.get("/v1/mode").await["mode"], "direct");
+    let group = client.get("/v1/groups/proxy").await;
+    assert_eq!(group["group"]["selected"], "b");
+    // 状态目录的位置被一个文件占着：建不了，切换照样生效
+    std::fs::remove_dir_all(dir.join(".scepter-state")).unwrap();
+    std::fs::write(dir.join(".scepter-state"), "").unwrap();
+    let reply = client
+        .call("PUT", "/v1/groups/proxy/selection", &select("a"))
+        .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["group"]["selected"], "a");
+    assert_eq!(reply.body["persistence"]["status"], "failed");
+    assert!(reply.body["persistence"]["error"].is_string());
+    instance.stop().await;
     api.shutdown().await;
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -1,21 +1,18 @@
 //! 运行中的内核的控制接口：查看分组、手动切换，切换出站模式，查看、关闭连接。给 App（经 FFI）和嵌入内核的程序用。
 //!
 //! [`Control`] 可以 clone，和 [`Instance`](crate::Instance) 分开持有：FFI 把 `Instance`
-//! 移进等待它结束的任务里，App 仍然要能切换分组。所有调用都只读写内存，很快，不等网络。
+//! 移进等待它结束的任务里，App 仍然要能切换分组。所有调用都不等网络；除了 [`select`](Control::select)、
+//! [`set_mode`](Control::set_mode) 要写盘，都只读写内存，很快。
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Context;
 
 use crate::mode::{Mode, ModeInfo};
 pub use crate::outbound::{GroupInfo, MemberInfo};
+use crate::storage::{Choice, Persistence, PolicyWriter};
 use crate::tunnel::Tunnel;
 pub use crate::tunnel::{ConnectionInfo, ConnectionPage};
-
-/// 启动时恢复的分组选择：`{分组 tag → 成员 tag}`。由宿主保存：切换成功后宿主自己记下来，
-/// 下次启动时交给内核（docs/design/groups.md 第 7 节）。成员已经不在分组里时忽略，回到默认。
-pub type Selections = HashMap<String, String>;
 
 /// 首页流量图的一次读数，见 [`Control::traffic`]。
 ///
@@ -159,11 +156,12 @@ pub struct Stats {
 #[derive(Clone)]
 pub struct Control {
     tunnel: Arc<Tunnel>,
+    policy: Arc<PolicyWriter>,
 }
 
 impl Control {
-    pub(crate) fn new(tunnel: Arc<Tunnel>) -> Self {
-        Control { tunnel }
+    pub(crate) fn new(tunnel: Arc<Tunnel>, policy: Arc<PolicyWriter>) -> Self {
+        Control { tunnel, policy }
     }
 
     /// 默认网络换了，见 docs/design/platform.md「宿主接口」。托管模式下宿主检测到默认网卡变了时调用
@@ -217,10 +215,20 @@ impl Control {
     }
 
     /// 把 selector 分组 `group` 切换到它的直接成员 `member`。之后的连接用新选择，已有的不受影响。
-    pub fn select(&self, group: &str, member: &str) -> anyhow::Result<()> {
-        self.find(group)?.select(member)?;
-        self.tunnel.touch();
-        Ok(())
+    /// 切换生效后记下来，下次启动时恢复（docs/design/storage.md 第 4 节）。
+    ///
+    /// 返回错误是没有切换（目标不对；实例已经在停，见 [`Stopped`](crate::Stopped)）；切换了但没能保存是
+    /// [`Persistence::Failed`]。**会阻塞**（等跨进程锁最多 2 秒，写盘）：在异步任务里要放进 `spawn_blocking`。
+    pub fn select(&self, group: &str, member: &str) -> anyhow::Result<Persistence> {
+        let choice = Choice::Member {
+            group: group.into(),
+            member: member.into(),
+        };
+        self.policy.change(&choice, || {
+            self.find(group)?.select(member)?;
+            self.tunnel.touch();
+            Ok(())
+        })
     }
 
     /// 现在的出站模式和两个强制模式的目标。只读内存。
@@ -229,11 +237,14 @@ impl Control {
     }
 
     /// 切换出站模式（docs/design/mode.md）。之后路由的连接用新模式；已有的连接不关，也不清 DNS 缓存。
-    /// 内核不保存模式，宿主自己记下来，下次启动时传入。
-    pub fn set_mode(&self, mode: Mode) {
-        self.tunnel.router().set_mode(mode);
-        self.tunnel.touch();
-        tracing::info!("出站模式切换为 {mode}");
+    /// 保存、返回值和阻塞同 [`select`](Self::select)。
+    pub fn set_mode(&self, mode: Mode) -> anyhow::Result<Persistence> {
+        self.policy.change(&Choice::Mode(mode), || {
+            self.tunnel.router().set_mode(mode);
+            self.tunnel.touch();
+            tracing::info!("出站模式切换为 {mode}");
+            Ok(())
+        })
     }
 
     /// 出站模式、分组的选择或成员的健康状态变了时收到一次通知（`changed().await`），之后自己重新读

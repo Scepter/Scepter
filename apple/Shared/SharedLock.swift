@@ -1,8 +1,9 @@
 import Darwin
 import Foundation
 
-/// App 和扩展共用的一把跨进程锁，保护配置、分组选择和出站模式这几个文件（docs/design/groups.md 第 7 节）：
-/// 选择的读改写、App 导入配置的最后一步替换、扩展启动时取快照都要拿着它。
+/// App 和扩展共用的一把跨进程锁，保护配置、分组选择和出站模式这几个文件（docs/design/storage.md 第 5 节）。
+/// 读写选择和模式、启动时取快照由内核做，拿的是同一个文件上的同一种锁（src/storage/fs.rs）；
+/// 这里只给 App 导入配置的最后一步替换用。
 /// 锁的是一个不会被替换、删除的旁路文件：配置和选择都是原子替换写的，替换后 inode 就变了，锁不住。
 ///
 /// 锁里只做短的文件读写；解析 YAML、调 FFI、等 IPC 都放在锁外。
@@ -55,89 +56,11 @@ extension LockGate {
     var refusal: String { "App 进入后台，没有完成" }
 }
 
-/// 等锁有个期限：到了就不再等（扩展在生命周期队列上保存选择时用，不能让队列一直等锁，docs/design/app-ipc.md 第 4 节）。
-/// 只限制等锁，拿到锁之后照常做完。
-final class DeadlineGate: LockGate, @unchecked Sendable {
-    private let deadline: DispatchTime
+/// 保存的分组选择、出站模式的文件读不出来或者坏了的原因（scepter_preview 的 problems）：内核当作没有，照常预览、启动。
+/// 按文件分开：App 把分组选择的问题显示在策略页，出站模式的显示在首页。
+struct PolicyProblems: Decodable, Equatable, Sendable {
+    var selections: String?
+    var mode: String?
 
-    init(seconds: Double) {
-        deadline = .now() + seconds
-    }
-
-    func enter() -> Bool { DispatchTime.now() < deadline }
-    func leave() {}
-    var refusal: String { "等共享锁超时" }
-}
-
-/// App Group 里一个由 `SharedLock` 保护的小 JSON 文件的读法（docs/design/groups.md 第 7 节）。要在锁里调用。
-enum SavedFile {
-    /// 严格地读：文件不存在是 nil；读到了但格式不对返回原因（当作 nil）；读不出来（权限、I/O）抛错。
-    /// `what` 是提示里它的名字。
-    static func read<T: Decodable>(_ file: String, what: String) throws -> (value: T?, problem: String?) {
-        let data: Data
-        do {
-            data = try Data(contentsOf: AppGroup.file(file))
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return (nil, nil)
-        }
-        do {
-            return (try JSONDecoder().decode(T.self, from: data), nil)
-        } catch {
-            return (nil, "保存的\(what)格式不对，忽略：\(error.localizedDescription)")
-        }
-    }
-
-    /// 启动、预览用：什么问题都当作没有，并说明原因，不影响启动。
-    static func load<T: Decodable>(_ file: String, what: String) -> (value: T?, problem: String?) {
-        do {
-            return try read(file, what: what)
-        } catch {
-            return (nil, "读取保存的\(what)失败，忽略：\(error.localizedDescription)")
-        }
-    }
-}
-
-/// 用户保存的策略：分组选择和出站模式。启动、预览时在同一次持锁里读出来，交给内核。
-struct SavedPolicy: Sendable {
-    let selections: [SavedSelection]
-    let mode: OutboundMode?
-    let problems: Problems
-
-    /// 文件读不出来或者坏了：当作没有，照常启动、预览，各记一条警告。按文件分开：App 把分组选择的问题显示在策略页，
-    /// 出站模式的显示在首页。
-    struct Problems: Equatable, Sendable {
-        var selections: String?
-        var mode: String?
-
-        static let none = Problems()
-
-        var all: [String] { [selections, mode].compactMap { $0 } }
-    }
-
-    /// 要在 `SharedLock` 里调用。
-    static func load() -> SavedPolicy {
-        let selections = SavedSelections.load()
-        let mode = SavedMode.load()
-        return SavedPolicy(
-            selections: selections.selections, mode: mode.mode,
-            problems: Problems(selections: selections.problem, mode: mode.problem)
-        )
-    }
-
-    /// 交给 scepter_prepare、scepter_config_groups 的分组选择。
-    var selectionsJSON: String { SavedSelections.json(selections) }
-}
-
-/// 扩展启动时一次取定的输入：配置和保存的策略在同一次持锁里读出来。
-struct StartInputs {
-    let config: Data
-    let saved: SavedPolicy
-
-    /// 等锁最多 10 秒：生命周期队列不能一直等（停止也排在它后面），等不到就让这次启动失败。
-    static func read() throws -> StartInputs {
-        try SharedLock.run(gate: DeadlineGate(seconds: 10)) {
-            let config = try Data(contentsOf: AppGroup.file(AppGroup.configFile))
-            return StartInputs(config: config, saved: SavedPolicy.load())
-        }
-    }
+    static let none = PolicyProblems()
 }

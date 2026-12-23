@@ -202,7 +202,7 @@ Mac（Apple M 系列）release 实测：10 万域名（精确、后缀各半）�
 
 ## 6. 资源目录（宿主给）
 
-`Config::parse` 仍然只收文本，不读文件；规则集在组装运行时对象（`build`）时读。`path` 相对**资源目录**，资源目录只能由宿主给（`Defaults`），配置里不能写：
+`Config::parse` 仍然只收文本，不读文件；规则集在组装运行时对象（`build`）时读。`path` 相对**资源目录**，资源目录只能由宿主给（[storage.md](storage.md) 的 `FileSource`），配置里不能写：
 
 - CLI：主配置文件所在的目录。
 - iOS：App Group 里的 `Library/Scepter/`（主配置 `config.yaml` 也在这里）。
@@ -277,7 +277,7 @@ rule-sets:
 | `detour` | 下载经哪个出站（节点或分组，每次下载选一次），不经过路由规则和出站模式。不写时用直连模式的目标（`route.direct`，没写就是第一个 direct 节点，配置里没有时是内核隐式的直连）。只能和 `url` 一起写 |
 | `max-size` | 不做：硬上限（一份 8 MiB、合计 16 MiB）已经在 |
 
-**缓存目录**由宿主给（`Defaults::cache_dir`），和资源目录分开，配置里不能写。iOS：App Group 根目录下的 `Library/Caches/Scepter/`（系统可能清掉 Caches，清掉了就是没有缓存，下次启动时重新下载；要离线也能启动就别依赖 Caches 以外的东西，这一版不做随包的初始名单）。CLI：主配置所在目录下的 `.scepter-cache/`。没有缓存目录时写 `url` 报错。
+**缓存目录**由宿主给（[storage.md](storage.md) 的 `FileSource`），和资源目录分开，配置里不能写。iOS：App Group 根目录下的 `Library/Caches/Scepter/`（系统可能清掉 Caches，清掉了就是没有缓存，下次启动时重新下载；要离线也能启动就别依赖 Caches 以外的东西，这一版不做随包的初始名单）。CLI：主配置所在目录下的 `.scepter-cache/`。没有缓存目录时写 `url` 报错。
 
 **缓存的布局**：`<缓存目录>/rule-sets/` 下，每份名单的键是 `SHA-256(tag + "\n" + url)` 的前 32 个十六进制字符（tag 不进文件名，没有路径穿越）：
 
@@ -334,17 +334,17 @@ rule-sets:
 
 `current` 只在启动前的准备里由扩展（CLI 是它自己）改：App 的更新、刷新都只碰候选和状态字段。
 
-**更新接口**（`Config::update_resources`，FFI `scepter_update_resources`）：
+**更新接口**（`Inputs::update_resources`，FFI `scepter_update_resources`）：
 
-- 参数：`selections`（`detour` 是分组时按它选，和启动一样）、要更新的 tag（不给就是全部）、范围（`missing`：只下没有可用版本的；`all`：全部，有版本的带 `If-None-Match`）、取消句柄。
+- 参数：`Inputs`（里面有保存的选择，`detour` 是分组时按它选，和启动一样）、要更新的 tag（不给就是全部）、范围（`missing`：只下没有可用版本的；`all`：全部，有版本的带 `If-None-Match`）、取消句柄。
 - 下载：建临时运行时对象（没有可用当前版本的名单待下载），出站和 DNS 照配置；在 App 进程里跑：不开 VPN 时走普通网络；开着时 App 自己的连接按隧道的规则走（`detour` 的节点可能多绕一层代理；以后在线时改成经 IPC 让扩展用它的出站下载）。6 份同时下，共用 16 MiB 的正文额度，**每份单独出结果**，一份失败不影响其他份，取消时已经下完的照样保留。
 - 结果（JSON）：`{ items: [{ tag, ok, changed, error }], ready, missing: [tag], check-error, rejected: [tag] }`。`ready`：每份都有可用的版本，而且只读的整份检查通过（就是下次启动的本地准备会成功）；`check-error` 是没有能启动的组合的原因；`rejected` 是下载了、但和其余名单合起来检查不过的新版本（下次启动丢掉，照旧用当前版本）。
 
-**状态接口**（`Config::resource_status`，FFI `scepter_resources`）：不联网、不建运行时对象，读清单和磁盘上的正文，给出每份 `url` 名单：`tag`、去掉查询串的 URL、`interval`（秒）、`detour`、当前版本和候选版本（字节数、下载时间、上次确认时间，Unix 秒；正文不在或对不上就没有这一版）、`checked-at`、`error`（上次失败的原因，去掉 URL 查询串）、`due`（预计下次检查：`validated-at + interval`，只是预计：隧道没开时没人刷新，失败后还有退避）。清单为此多记 `checked-at`（上次尝试，成功失败都记）和 `error`（成功时清掉），旧清单没有这两项照样读。显示的是**磁盘上的**版本，不是隧道正在用的（要经 IPC 问扩展，以后再做）。
+**状态接口**（`Inputs::resource_status`，FFI `scepter_resources`）：不联网、不建运行时对象，读清单和磁盘上的正文，给出每份 `url` 名单：`tag`、去掉查询串的 URL、`interval`（秒）、`detour`、当前版本和候选版本（字节数、下载时间、上次确认时间，Unix 秒；正文不在或对不上就没有这一版）、`checked-at`、`error`（上次失败的原因，去掉 URL 查询串）、`due`（预计下次检查：`validated-at + interval`，只是预计：隧道没开时没人刷新，失败后还有退避）。清单为此多记 `checked-at`（上次尝试，成功失败都记）和 `error`（成功时清掉），旧清单没有这两项照样读。显示的是**磁盘上的**版本，不是隧道正在用的（要经 IPC 问扩展，以后再做）。
 
 **多个进程写缓存**：App（更新）和扩展（启动、刷新）会同时用同一个缓存目录。
 
-- 锁：资源目录（不会被系统清理）下的 `.scepter-cache.lock` 上的 `flock` 排他锁；没有资源目录时用缓存目录下的。非阻塞地试（`LOCK_NB`），每 20 毫秒重试，最多等 5 秒，超时报错；取消之后不再取新锁。持锁的只有同步的短段（毫秒级）：重读清单、写正文、写清单、清理旧正文；启动时的"检查并换上"整段持锁。**不在等网络、解析大文件时持锁**。进程死了锁随 fd 关闭释放。
+- 锁：资源目录（不会被系统清理）下的 `.scepter-cache.lock` 上的 `flock` 排他锁。非阻塞地试（`LOCK_NB`），每 10 毫秒重试，最多等 5 秒，超时报错；取消之后不再取新锁。持锁的只有同步的短段（毫秒级）：重读清单、写正文、写清单、清理旧正文；启动时的"检查并换上"整段持锁。**不在等网络、解析大文件时持锁**。进程死了锁随 fd 关闭释放。
 - 合并：下载前记下基准（当时最新的版本的摘要）；下完、解析完，加锁重读清单：最新的版本变了（别的进程发布了），这次结果作废（304 不续期、200 不写），也不记失败（不盖掉别人的成功）。
 - 正文和清单都在锁内写：别的进程的清理只删清单不引用的正文，锁外写好的正文可能还没被引用就被删掉。
 - iOS：App 被挂起时持着 App Group 里的文件锁会被系统以 `0xdead10cc` 杀掉。更新放在 `beginBackgroundTask` 里，后台时间快用完时触发取消句柄（之后不再取锁、尽快返回）；持锁的段只有毫秒级。
