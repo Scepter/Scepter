@@ -14,18 +14,31 @@ use std::task::{Context as TaskContext, Poll};
 use anyhow::{Context, bail};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::server::{DnsDep, How, Lookup, Server, Via};
-use crate::config::{EchConfig, TlsConfig, TransportConfig, WsConfig};
+use super::server::{DnsDep, How, Lookup, Server, Via, outer_path};
+use super::{Picked, Runtime, grpc};
+use crate::config::{
+    EchConfig, GrpcConfig, LimitsConfig, Secret, TlsConfig, TransportConfig, WsConfig,
+};
 use crate::dial::{Dialer, Stream};
 use crate::dns::{Dns, Purpose, Query};
-use crate::transport::tls_config::{self, Scene};
+use crate::transport::grpc as h2;
+use crate::transport::tls_config::{self, Carrier, Scene};
 use crate::transport::{tls, ws};
 
 /// 一个流式节点的服务器、TLS 和传输层，build 时建好。
 pub struct Stack {
     server: Server,
     tls: Option<NodeTls>,
-    ws: Option<Arc<ws::Request>>,
+    transport: Transport,
+}
+
+/// TLS（或裸的流）上面、协议下面的一层。
+enum Transport {
+    None,
+    /// 每条代理连接一条 WebSocket。
+    Ws(Arc<ws::Request>),
+    /// 代理连接是共用的 HTTP/2 连接上的一个流（docs/design/grpc.md）。
+    Grpc(Arc<grpc::Pool>),
 }
 
 /// 节点的 TLS：连接器、ECH，和实际发的 ALPN。
@@ -33,7 +46,7 @@ struct NodeTls {
     connector: tls::Connector,
     /// 开了 ECH 时，ECHConfigList 从哪来。
     ech: Option<EchSource>,
-    /// TLS 里实际发的 ALPN（ws 没写时是 http/1.1）。按它筛 HTTPS 记录。
+    /// 能用的 ALPN：TLS 里实际发的（没写时 ws 是 http/1.1），grpc 时只有 h2。按它筛 HTTPS 记录。
     alpn: Vec<String>,
 }
 
@@ -58,6 +71,7 @@ pub struct StackConfig<'a> {
     pub server_resolver: Option<&'a str>,
     /// 节点自己的 tag（按分流表选 ECH 的 DNS 服务器时用）。
     pub node: &'a str,
+    pub limits: &'a LimitsConfig,
 }
 
 impl Stack {
@@ -69,29 +83,43 @@ impl Stack {
             dns,
             dialer,
         )?;
-        let has_ws = matches!(config.transport, Some(TransportConfig::Ws(_)));
+        let carrier = match config.transport {
+            None => Carrier::Raw,
+            Some(TransportConfig::Ws(_)) => Carrier::Ws,
+            Some(TransportConfig::Grpc(_)) => Carrier::Grpc,
+        };
         let settings = match config.tls {
             None => None,
-            Some(tls) => tls_config::settings(tls, Scene::Stream { ws: has_ws }).context("tls")?,
+            Some(tls) => tls_config::settings(tls, Scene::Stream(carrier)).context("tls")?,
         };
-        // SNI 和证书校验用的名字；ws 的 Host 默认也用它。不开 TLS 时就是 server 的主机名
+        // SNI 和证书校验用的名字；ws、grpc 的 host 默认也用它。不开 TLS 时就是 server 的主机名
         let server_name = match settings.as_ref().and_then(|t| t.server_name) {
             Some(name) => name.to_owned(),
             None => server.host(),
         };
-        let ws = match config.transport {
-            None => None,
+        let transport = match config.transport {
+            None => Transport::None,
             Some(TransportConfig::Ws(ws)) => {
-                Some(Arc::new(ws_request(ws, &server_name).context("transport")?))
+                Transport::Ws(Arc::new(ws_request(ws, &server_name).context("transport")?))
+            }
+            Some(TransportConfig::Grpc(grpc)) => {
+                let request =
+                    grpc_request(grpc, &server_name, settings.is_some()).context("transport")?;
+                let windows = grpc_windows(config.limits);
+                Transport::Grpc(Arc::new(grpc::Pool::new(config.node, request, windows)))
             }
         };
         let tls = match settings {
             None => None,
             Some(settings) => {
-                Some(node_tls(settings, &server_name, ws.is_some(), &config, dns).context("tls")?)
+                Some(node_tls(settings, &server_name, carrier, &config, dns).context("tls")?)
             }
         };
-        Ok(Stack { server, tls, ws })
+        Ok(Stack {
+            server,
+            tls,
+            transport,
+        })
     }
 
     pub fn server(&self) -> &Server {
@@ -115,20 +143,67 @@ impl Stack {
     /// 有 ws 传输层时它的请求设置。
     #[cfg(test)]
     pub fn ws(&self) -> Option<&Arc<ws::Request>> {
-        self.ws.as_ref()
+        match &self.transport {
+            Transport::Ws(request) => Some(request),
+            _ => None,
+        }
+    }
+
+    /// 有 grpc 传输层时它的请求设置。
+    #[cfg(test)]
+    pub fn grpc(&self) -> Option<&h2::Request> {
+        match &self.transport {
+            Transport::Grpc(pool) => Some(pool.request()),
+            _ => None,
+        }
+    }
+
+    /// 有共用的连接时是它的管理者：随换网 reset、随停止回收（见 [`Node::runtime`](super::Node::runtime)）。
+    pub fn runtime(&self) -> Option<Arc<dyn Runtime>> {
+        match &self.transport {
+            Transport::Grpc(pool) => Some(pool.clone()),
+            Transport::None | Transport::Ws(_) => None,
+        }
     }
 
     /// 经 `via` 连到服务器，握完 TLS 和传输层，写出 `prefix`（协议的首段，可以是空的）并 flush，返回之后透传的流
     /// 和连上的服务器地址。ws early data 时握手推迟到第一次写，`prefix` 和第一段数据一起进 Upgrade 请求
-    /// （docs/design/tls.md 第 4 节）。
+    /// （docs/design/tls.md 第 4 节）。grpc 时是共用连接上的一个新流，没有能用的连接才真的去连。
     pub async fn open(
         &self,
         via: Via<'_>,
         dns: &Dns,
         prefix: Vec<u8>,
     ) -> io::Result<(Stream, SocketAddr)> {
+        let (mut stream, addr): (Stream, _) = match &self.transport {
+            Transport::None => self.lower(via, dns).await?,
+            Transport::Ws(request) => {
+                let (lower, addr) = self.lower(via, dns).await?;
+                if request.early.is_some() {
+                    let early = ws::EarlyStream::new(lower, request.clone(), prefix);
+                    return Ok((Box::new(early), addr));
+                }
+                (Box::new(ws::connect(lower, request).await?), addr)
+            }
+            Transport::Grpc(pool) => {
+                // 选到末端是 direct 时和不写 detour 一样走本机（outer_path），连接也共用
+                let path = outer_path(via).map(Picked::path).unwrap_or_default();
+                let stream = pool.open(path, || self.lower(via, dns)).await?;
+                let addr = stream.peer();
+                (Box::new(stream), addr)
+            }
+        };
+        if !prefix.is_empty() {
+            stream.write_all(&prefix).await?;
+            stream.flush().await?;
+        }
+        Ok((stream, addr))
+    }
+
+    /// 连到服务器、握完 TLS（没开就是裸的流）：传输层下面的部分。
+    async fn lower(&self, via: Via<'_>, dns: &Dns) -> io::Result<(Stream, SocketAddr)> {
         let server = &self.server;
-        let (lower, addr): (Stream, _) = match &self.tls {
+        let lower: (Stream, _) = match &self.tls {
             None => server.connect(via, dns).await?,
             Some(tls) => match &tls.ech {
                 None => {
@@ -146,19 +221,7 @@ impl Stack {
                 }
             },
         };
-        let mut stream: Stream = match &self.ws {
-            Some(request) if request.early.is_some() => {
-                let early = ws::EarlyStream::new(lower, request.clone(), prefix);
-                return Ok((Box::new(early), addr));
-            }
-            Some(request) => Box::new(ws::connect(lower, request).await?),
-            None => lower,
-        };
-        if !prefix.is_empty() {
-            stream.write_all(&prefix).await?;
-            stream.flush().await?;
-        }
-        Ok((stream, addr))
+        Ok(lower)
     }
 }
 
@@ -189,15 +252,20 @@ async fn connect_ech(
 }
 
 /// 建节点的 TLS（trojan.md 第 1 节、tls.md）。`settings` 已经按场景检查过（tls_config.rs）：
-/// ws 时 ALPN 只有 http/1.1，ECH 不和 insecure、指纹一起。
+/// ws 时 ALPN 只有 http/1.1、grpc 时有 h2，ECH 不和 insecure、指纹一起。
 fn node_tls(
     settings: tls_config::Settings<'_>,
     server_name: &str,
-    has_ws: bool,
+    carrier: Carrier,
     config: &StackConfig<'_>,
     dns: &Dns,
 ) -> anyhow::Result<NodeTls> {
-    let alpn = settings.alpn;
+    // 没写时按传输层给；要求对方选中的也由它定
+    let (alpn, require) = match carrier {
+        Carrier::Raw => (settings.alpn.to_vec(), tls::Require::Any),
+        Carrier::Ws => (or_default(settings.alpn, "http/1.1"), tls::Require::Http1),
+        Carrier::Grpc => (or_default(settings.alpn, "h2"), tls::Require::H2),
+    };
     let ech = match settings.ech {
         Some(ech) => Some(
             ech_source(ech, server_name, config.server_resolver, config.node, dns)
@@ -208,8 +276,8 @@ fn node_tls(
     let connector = tls::Connector::new(
         settings.trust,
         server_name,
-        alpn,
-        has_ws,
+        &alpn,
+        require,
         settings.fingerprint,
     )?;
     // 写死的配置让 BoringSSL 实际解析一遍：外形对、内容坏的在加载时就报出来
@@ -219,16 +287,24 @@ fn node_tls(
     if ech.is_some() && server_name.parse::<std::net::IpAddr>().is_ok() {
         bail!("ech 要求 server-name 是域名（ECH 保护的就是它）");
     }
-    let alpn = if has_ws && alpn.is_empty() {
-        vec!["http/1.1".to_string()]
-    } else {
-        alpn.to_vec()
+    // 只能用 h2 时，只支持别的协议的 HTTPS 记录不能用，写了也不算
+    let alpn = match carrier {
+        Carrier::Grpc => vec!["h2".to_owned()],
+        Carrier::Raw | Carrier::Ws => alpn,
     };
     Ok(NodeTls {
         connector,
         ech,
         alpn,
     })
+}
+
+fn or_default(alpn: &[String], default: &str) -> Vec<String> {
+    if alpn.is_empty() {
+        vec![default.to_owned()]
+    } else {
+        alpn.to_vec()
+    }
 }
 
 /// 擦除了类型的流，加上 `Debug`（BoringSSL 取错误栈要求流是 `Debug`，见 [`tls::Connector::connect_ech`]）。
@@ -402,26 +478,7 @@ fn ws_request(config: &WsConfig, server_name: &str) -> anyhow::Result<ws::Reques
     {
         bail!("path 里不能有空格、控制字符和 #");
     }
-    let host = match &config.host {
-        Some(host) => {
-            if !authority_ok(host) {
-                bail!("host `{host}` 不合法，要写成 域名、域名:端口、[IPv6] 或 [IPv6]:端口");
-            }
-            host.clone()
-        }
-        // IPv6 要加方括号；不带端口。默认值也要检查：不开 TLS 时 server 的主机名没经过 TLS 名字的检查
-        None => {
-            let host = if server_name.contains(':') {
-                format!("[{server_name}]")
-            } else {
-                server_name.to_string()
-            };
-            if !authority_ok(&host) {
-                bail!("默认的 Host `{host}` 不合法，请写 host");
-            }
-            host
-        }
-    };
+    let host = host_or(&config.host, server_name)?;
     const RESERVED: &[&str] = &[
         "host",
         "upgrade",
@@ -437,13 +494,7 @@ fn ws_request(config: &WsConfig, server_name: &str) -> anyhow::Result<ws::Reques
         if RESERVED.contains(&lower.as_str()) || lower.starts_with("sec-websocket-") {
             bail!("请求头 `{name}` 由 WebSocket 握手自己设置，不能写");
         }
-        if name.is_empty() || !name.bytes().all(is_token) {
-            bail!("请求头的名字 `{name}` 不合法");
-        }
-        if !header_value_ok(value.expose()) {
-            // 不带值：可能是令牌
-            bail!("请求头 `{name}` 的值里不能有换行等控制字符");
-        }
+        header_ok(name, value)?;
     }
     let early = early_data(config, path, &host)?;
     Ok(ws::Request {
@@ -456,6 +507,108 @@ fn ws_request(config: &WsConfig, server_name: &str) -> anyhow::Result<ws::Reques
             .collect(),
         early,
     })
+}
+
+/// `host` 字段（ws 的 Host 头、grpc 的 `:authority`），不写时用 `server_name`。
+fn host_or(host: &Option<String>, server_name: &str) -> anyhow::Result<String> {
+    match host {
+        Some(host) => {
+            if !authority_ok(host) {
+                bail!("host `{host}` 不合法，要写成 域名、域名:端口、[IPv6] 或 [IPv6]:端口");
+            }
+            Ok(host.clone())
+        }
+        // IPv6 要加方括号；不带端口。默认值也要检查：不开 TLS 时 server 的主机名没经过 TLS 名字的检查
+        None => {
+            let host = if server_name.contains(':') {
+                format!("[{server_name}]")
+            } else {
+                server_name.to_string()
+            };
+            if !authority_ok(&host) {
+                bail!("默认的 Host `{host}` 不合法，请写 host");
+            }
+            Ok(host)
+        }
+    }
+}
+
+/// 用户写的请求头的名字和值能不能放进请求。
+fn header_ok(name: &str, value: &Secret) -> anyhow::Result<()> {
+    if name.is_empty() || !name.bytes().all(is_token) {
+        bail!("请求头的名字 `{name}` 不合法");
+    }
+    if !header_value_ok(value.expose()) {
+        // 不带值：可能是令牌
+        bail!("请求头 `{name}` 的值里不能有换行等控制字符");
+    }
+    Ok(())
+}
+
+/// 检查 grpc 的设置，拼好请求（docs/design/grpc.md 第 1 节）。
+fn grpc_request(config: &GrpcConfig, server_name: &str, tls: bool) -> anyhow::Result<h2::Request> {
+    let name = config.service_name.as_str();
+    if name.is_empty() {
+        bail!("service-name 不能为空");
+    }
+    // 原样放进路径，不转义：服务端有的比较转义前的，有的比较转义后的，要转义的话写成服务端认的那种
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/%".contains(&b);
+    if !name.bytes().all(allowed) {
+        bail!("service-name 里只能有字母、数字和 -._~!$&'()*+,;=:@/，别的字符写成 %XX");
+    }
+    let mut escapes = name.split('%').skip(1).map(str::as_bytes);
+    if !escapes.all(|s| s.len() >= 2 && s[..2].iter().all(u8::is_ascii_hexdigit)) {
+        bail!("service-name 里的 % 后面要有两位十六进制数字");
+    }
+    // 以 / 开头是完整的路径；否则是服务名，方法固定是 Tun
+    let path = if name.starts_with('/') {
+        name.to_owned()
+    } else {
+        format!("/{name}/Tun")
+    };
+    let host = host_or(&config.host, server_name)?;
+    const RESERVED: &[&str] = &[
+        "connection",
+        "content-length",
+        "content-type",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for (name, value) in &config.headers {
+        let lower = name.to_ascii_lowercase();
+        if lower == "host" {
+            bail!("Host 头写在 host 字段里");
+        }
+        if RESERVED.contains(&lower.as_str()) || lower.starts_with("grpc-") {
+            bail!("请求头 `{name}` 由 gRPC 自己设置，不能写");
+        }
+        header_ok(name, value)?;
+        if !seen.insert(lower) {
+            bail!("请求头 `{name}` 写了两次");
+        }
+    }
+    let headers: Vec<_> = config
+        .headers
+        .iter()
+        .map(|(n, v)| (n.clone(), v.expose().to_string()))
+        .collect();
+    h2::Request::new(tls, &host, &path, &headers)
+}
+
+/// HTTP/2 的缓冲：整条连接的接收窗口和 hysteria2 一样用 `limits.quic-window`，单个流是它的四分之一；
+/// 发送方向每个流一个转发缓冲那么多（`limits.relay-buffer`），一次读满的正好一次交出去。
+fn grpc_windows(limits: &LimitsConfig) -> h2::Windows {
+    // HTTP/2 的窗口最大 2^31-1，最小用协议的默认值（更小要对方先收到 SETTINGS 才生效）
+    let connection = limits.quic_window.clamp(64 * 1024, i32::MAX as usize) as u32;
+    h2::Windows {
+        connection,
+        stream: (connection / 4).max(64 * 1024),
+        send: limits.relay_buffer,
+    }
 }
 
 /// early data 的设置（docs/design/tls.md 第 4 节）。
@@ -621,7 +774,7 @@ route: { final: x }";
                     "a".repeat(pad)
                 ));
                 let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&yaml).unwrap();
-                Trojan::new(&config, &dns, &Dialer::default())
+                Trojan::new(&config, &dns, &Dialer::default(), &LimitsConfig::default())
             };
             let pad = (1..4096).rev().find(|&pad| build(pad).is_ok()).unwrap();
             let trojan = build(pad).unwrap();
@@ -651,7 +804,7 @@ route: { final: x }";
         let dns = Dns::new(&config.dns, &config.limits, &Dialer::default()).unwrap();
         let build = |yaml: &str| -> anyhow::Result<Trojan> {
             let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&trojan_yaml(yaml))?;
-            Trojan::new(&config, &dns, &Dialer::default())
+            Trojan::new(&config, &dns, &Dialer::default(), &LimitsConfig::default())
         };
         let error = |yaml: &str| format!("{:#}", build(yaml).err().expect(yaml));
 
@@ -677,7 +830,8 @@ route: { final: x }";
             error("tls: { enabled: true, ech: true }").contains("映射"),
             "ech 只能写成映射"
         );
-        assert!(error("transport: { type: grpc }").contains("grpc"));
+        assert!(error("transport: { type: grpc }").contains("service-name"));
+        assert!(error("transport: { type: quic }").contains("quic"));
         build("tls: { enabled: true, client-fingerprint: chrome }").unwrap();
         build("tls: { enabled: true, client-fingerprint: default }").unwrap();
         assert!(error("tls: { enabled: true, client-fingerprint: firefox }").contains("firefox"));
@@ -777,7 +931,7 @@ route: { final: x }";
             "{ tag: t, server: '1.2.3.4:443', password: p, tls: { enabled: true, server-name: a.example, ech: { enabled: true } } }",
         )
         .unwrap();
-        let deps = Trojan::new(&config, &dns, &Dialer::default())
+        let deps = Trojan::new(&config, &dns, &Dialer::default(), &LimitsConfig::default())
             .unwrap()
             .stack()
             .dns_deps();
@@ -791,7 +945,7 @@ route: { final: x }";
                 "{ tag: t, server: 'a:1', password: '', tls: { enabled: false } }"
             )
             .map_err(anyhow::Error::from)
-            .and_then(|c| Trojan::new(&c, &dns, &Dialer::default()))
+            .and_then(|c| Trojan::new(&c, &dns, &Dialer::default(), &LimitsConfig::default()))
             .err()
             .unwrap()
         );
@@ -802,7 +956,7 @@ route: { final: x }";
                 "{{ tag: t, server: '{server}', password: p, tls: {{ enabled: false }} }}"
             ))
             .unwrap();
-            Trojan::new(&config, &dns, &Dialer::default()).is_ok()
+            Trojan::new(&config, &dns, &Dialer::default(), &LimitsConfig::default()).is_ok()
         };
         assert!(bare("a.example.com:443"));
         assert!(bare("1.2.3.4:443"));
@@ -827,13 +981,13 @@ route: { final: x }";
         let dns = Dns::new(&config.dns, &config.limits, &Dialer::default()).unwrap();
         let trojan = |fields: &str| -> anyhow::Result<Trojan> {
             let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&trojan_yaml(fields))?;
-            Trojan::new(&config, &dns, &Dialer::default())
+            Trojan::new(&config, &dns, &Dialer::default(), &LimitsConfig::default())
         };
         let socks = |fields: &str| -> anyhow::Result<crate::outbound::Socks> {
             let yaml =
                 format!("{{ tag: s, server: 'a.example.com:1080', server-resolver: d, {fields} }}");
             let config: crate::config::SocksOutboundConfig = serde_yaml_ng::from_str(&yaml)?;
-            crate::outbound::Socks::new(&config, &dns, &Dialer::default())
+            crate::outbound::Socks::new(&config, &dns, &Dialer::default(), &LimitsConfig::default())
         };
         let check = |build: &dyn Fn(&str) -> anyhow::Result<()>| {
             build("").unwrap();
@@ -886,13 +1040,13 @@ route: { final: x }";
             "{ tag: t, server: '1.2.3.4:80', password: p, tls: { enabled: false }, transport: { type: ws } }",
         )
         .unwrap();
-        let ip = Trojan::new(&config, &dns, &Dialer::default()).unwrap();
+        let ip = Trojan::new(&config, &dns, &Dialer::default(), &LimitsConfig::default()).unwrap();
         assert_eq!(ip.stack().ws().unwrap().host, "1.2.3.4");
         let config: TrojanOutboundConfig = serde_yaml_ng::from_str(
             "{ tag: t, server: '[::1]:80', password: p, tls: { enabled: false }, transport: { type: ws } }",
         )
         .unwrap();
-        let ip = Trojan::new(&config, &dns, &Dialer::default()).unwrap();
+        let ip = Trojan::new(&config, &dns, &Dialer::default(), &LimitsConfig::default()).unwrap();
         assert_eq!(ip.stack().ws().unwrap().host, "[::1]");
         // 明文 ws 的 Host 默认是 server 的主机名；开了 TLS 默认是 server-name
         let plain = trojan("transport: { type: ws }").unwrap();
@@ -950,7 +1104,7 @@ route: { final: x }";
                  tls: {{ enabled: true, ech: {{ enabled: true, query-name: ech.example }} }} }}"
             );
             let config: TrojanOutboundConfig = serde_yaml_ng::from_str(&yaml).unwrap();
-            Trojan::new(&config, &dns, &Dialer::default())
+            Trojan::new(&config, &dns, &Dialer::default(), &LimitsConfig::default())
                 .unwrap()
                 .stack()
                 .dns_deps()
@@ -978,7 +1132,7 @@ route: { final: x }";
         )
         .unwrap();
         let picked = labels(
-            &Trojan::new(&config, &dns, &Dialer::default())
+            &Trojan::new(&config, &dns, &Dialer::default(), &LimitsConfig::default())
                 .unwrap()
                 .stack()
                 .dns_deps(),
@@ -1044,5 +1198,68 @@ route: { final: x }";
         assert!(ws("/", None, &[("Sec-WebSocket-Key", "x")]).is_err());
         assert!(ws("/", None, &[("Bad Name", "x")]).is_err());
         assert!(ws("/", None, &[("X", "a\nb")]).is_err());
+    }
+
+    /// grpc 的路径、host、请求头，和各种写错的情况。
+    #[test]
+    fn grpc_settings() {
+        let config = crate::config::Config::parse(
+            "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+route: { final: direct }",
+        )
+        .unwrap();
+        let dns = Dns::new(&config.dns, &config.limits, &Dialer::default()).unwrap();
+        let build = |fields: &str| {
+            let config: TrojanOutboundConfig =
+                serde_yaml_ng::from_str(&trojan_yaml(fields)).unwrap();
+            Trojan::new(&config, &dns, &Dialer::default(), &LimitsConfig::default())
+        };
+        let uri = |fields: &str| {
+            let node = build(fields).unwrap();
+            assert!(node.stack().runtime().is_some());
+            node.stack().grpc().unwrap().uri().to_string()
+        };
+        assert_eq!(
+            uri("transport: { type: grpc, service-name: GunService }"),
+            "http://a.example.com/GunService/Tun"
+        );
+        assert_eq!(
+            uri(
+                "tls: { enabled: true, server-name: sni.example }, transport: { type: grpc, service-name: a.b }"
+            ),
+            "https://sni.example/a.b/Tun"
+        );
+        assert_eq!(
+            uri(
+                "tls: { enabled: true }, transport: { type: grpc, service-name: /x/y%20z, host: 'cdn.example:8443' }"
+            ),
+            "https://cdn.example:8443/x/y%20z"
+        );
+        let error = |fields: &str| format!("{:#}", build(fields).err().expect(fields));
+        let grpc = |rest: &str| error(&format!("transport: {{ type: grpc, {rest} }}"));
+        assert!(grpc("service-name: ''").contains("不能为空"));
+        for name in ["a b", "a?b", "a#b", "名字", "a%", "a%2", "%GG"] {
+            assert!(grpc(&format!("service-name: '{name}'")).contains("service-name"));
+        }
+        assert!(grpc("service-name: a, host: 'a/b'").contains("host"));
+        assert!(grpc("service-name: a, headers: { Host: b }").contains("host 字段"));
+        assert!(grpc("service-name: a, headers: { TE: b }").contains("gRPC 自己设置"));
+        assert!(grpc("service-name: a, headers: { grpc-timeout: 1S }").contains("gRPC 自己设置"));
+        assert!(grpc("service-name: a, headers: { x-a: b, X-A: c }").contains("两次"));
+        let e = grpc("service-name: a, headers: { x-a: \"s3cret\\n\" }");
+        assert!(e.contains("x-a") && !e.contains("s3cret"), "{e}");
+        assert!(
+            error("tls: { enabled: true, alpn: [http/1.1] }, transport: { type: grpc, service-name: a }")
+                .contains("要有 h2")
+        );
+        // Debug 不带请求头的值
+        let node = build("transport: { type: grpc, service-name: a, headers: { x-a: s3cret } }");
+        let debug = format!("{:?}", node.unwrap().stack().grpc().unwrap());
+        assert!(
+            debug.contains("x-a") && !debug.contains("s3cret"),
+            "{debug}"
+        );
     }
 }

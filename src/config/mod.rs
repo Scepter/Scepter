@@ -932,6 +932,21 @@ pub struct EchConfig {
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum TransportConfig {
     Ws(WsConfig),
+    Grpc(GrpcConfig),
+}
+
+/// docs/design/grpc.md 第 1 节。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct GrpcConfig {
+    /// 服务名，请求的路径是 `/<服务名>/Tun`；以 `/` 开头时是完整的路径。
+    pub service_name: String,
+    /// `:authority`，不写用 TLS 的名字。
+    #[serde(default)]
+    pub host: Option<String>,
+    /// 其他请求头。
+    #[serde(default, deserialize_with = "ordered_map")]
+    pub headers: Vec<(String, Secret)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1369,7 +1384,7 @@ pub struct LimitsConfig {
     /// 连接表里最近关闭的记录留多少条（docs/design/connections.md 第 4 节）。不能在配置里写：
     /// 桌面上留得多，连接换得快时读得慢的面板也不容易出缺口；内存受限的环境留得少。
     pub connection_history: usize,
-    /// 每条 QUIC 连接（hysteria2）最多缓冲多少收到、应用还没读走的数据，发送方向还没确认的数据同样多；
+    /// 每条多路复用的连接（hysteria2 的 QUIC、grpc 传输层的 HTTP/2）最多缓冲多少收到、应用还没读走的数据，QUIC 发送方向还没确认的数据同样多；
     /// 单个流是它的四分之一。也是吞吐的上限：窗口 / RTT。
     pub quic_window: usize,
     /// TCP 转发每个方向的缓冲最大多少。从 8 KiB 起步，一次读满了就翻倍到这个大小，空闲时缩回去（tunnel/relay.rs）：

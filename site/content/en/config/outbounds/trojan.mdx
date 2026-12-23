@@ -2,7 +2,7 @@ import { Callout } from 'nextra/components'
 
 # Trojan
 
-An outbound with `type: trojan` connects to a proxy server over the Trojan protocol, over TLS (or plaintext) and optionally WebSocket. It is listed under `outbounds`.
+An outbound with `type: trojan` connects to a proxy server over the Trojan protocol, over TLS (or plaintext) and optionally WebSocket or gRPC. It is listed under `outbounds`.
 
 ## Structure
 
@@ -19,12 +19,12 @@ outbounds:
       enabled: true                    #   boolean, required; false for plaintext Trojan
       server-name: hk.example.com      #   default: host of server
       certificate-sha256: ...          #   server identity and other fields: see the TLS page
-    transport:                         # mapping; default none, see WebSocket transport
+    transport:                         # mapping; default none, see Transport
       type: ws                         #   required
       path: /                          #   default /
 ```
 
-All fields of `tls` and `transport` are described in [TLS](/en/config/tls) and [WebSocket transport](/en/config/transport).
+All fields of `tls` and `transport` are described in [TLS](/en/config/tls) and [Transport](/en/config/transport).
 
 ## Fields
 
@@ -71,7 +71,7 @@ Connects to `server` through another outbound. See [Outbounds · detour](/en/con
 TLS client settings. Both `tls` and `tls.enabled` are required, so whether the connection is encrypted is always written out. With `tls: { enabled: false }` the node speaks plaintext Trojan, and neither the password nor the traffic is encrypted; no other TLS field is allowed then.
 
 - `tls.server-name` defaults to the host of `server`. When `server` is an IP address, the certificate is verified against the IP and no SNI is sent.
-- With WebSocket, `tls.alpn` defaults to `http/1.1` and can only be `http/1.1`.
+- With WebSocket, `tls.alpn` defaults to `http/1.1` and can only be `http/1.1`; with gRPC it defaults to `h2`.
 - Only one way of verifying the server can be chosen: built-in root certificates, `trusted-certificate`, one of the two fingerprints, or `insecure`.
 
 See [TLS](/en/config/tls) for all fields.
@@ -80,7 +80,7 @@ See [TLS](/en/config/tls) for all fields.
 
 **Type**: mapping · **Default**: none · **Required**: no
 
-Adds a WebSocket layer between Trojan and TLS (or plain TCP); `type: ws` is currently the only type. If `host` is omitted it falls back to `tls.server-name`, then to the host of `server`. See [WebSocket transport](/en/config/transport) for all fields.
+Adds a WebSocket (`type: ws`) or gRPC (`type: grpc`) layer between Trojan and TLS (or plain TCP). If `host` is omitted it falls back to `tls.server-name`, then to the host of `server`. See [Transport](/en/config/transport) for all fields.
 
 ## Examples
 
@@ -148,7 +148,7 @@ A connection is built from these layers:
 
 ```text
  Trojan protocol   password, udp
- WebSocket         transport (optional)
+ WebSocket/gRPC    transport (optional)
  TLS               tls (enabled: false skips this layer)
  TCP               to server, or through detour
 ```

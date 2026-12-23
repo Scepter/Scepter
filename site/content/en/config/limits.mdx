@@ -108,7 +108,7 @@ Maximum number of group health checks running at once. Each check is one HTTP re
 
 **Type**: size, at least `256KiB` · **Default**: `16MiB`, iOS `4MiB` · **Required**: no
 
-Per QUIC connection (Hysteria 2), the maximum amount of received data not yet read by the application; the same bound applies to unacknowledged sent data. A single stream gets a quarter of it. Peak throughput of one connection is about the window divided by the round-trip time: `4MiB` at a 100 ms round trip is about 300 Mbit/s.
+Per multiplexed connection (a Hysteria 2 QUIC connection, or an HTTP/2 connection of the [gRPC transport](/en/config/transport#grpc)), the maximum amount of received data not yet read by the application; for QUIC, the same bound applies to unacknowledged sent data. A single stream gets a quarter of it. Peak throughput of one connection is about the window divided by the round-trip time: `4MiB` at a 100 ms round trip is about 300 Mbit/s.
 
 ### relay-buffer
 

@@ -9,7 +9,7 @@ use tokio::net::UdpSocket;
 
 use super::server::{Via, packet_picked, target_error};
 use super::stack::{Stack, StackConfig};
-use crate::config::{Secret, SocksOutboundConfig};
+use crate::config::{LimitsConfig, Secret, SocksOutboundConfig};
 use crate::dial::{
     self, Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Stream,
 };
@@ -31,7 +31,12 @@ struct Auth {
 }
 
 impl Socks {
-    pub fn new(config: &SocksOutboundConfig, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
+    pub fn new(
+        config: &SocksOutboundConfig,
+        dns: &Dns,
+        dialer: &Dialer,
+        limits: &LimitsConfig,
+    ) -> anyhow::Result<Self> {
         let auth = match (&config.username, &config.password) {
             (None, None) => None,
             (Some(username), Some(password)) => {
@@ -57,6 +62,7 @@ impl Socks {
                 transport: config.transport.as_ref(),
                 server_resolver: config.server_resolver.as_deref(),
                 node: &config.tag,
+                limits,
             },
             dns,
             dialer,
@@ -454,7 +460,7 @@ route: { final: x }";
                 tls: None,
                 transport: None,
             };
-            Socks::new(&config, &dns, &Dialer::default()).is_ok()
+            Socks::new(&config, &dns, &Dialer::default(), &LimitsConfig::default()).is_ok()
         };
         assert!(new(None, None));
         assert!(new(Some("u"), Some("p")));

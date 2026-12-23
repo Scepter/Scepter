@@ -57,6 +57,10 @@ aho-corasick = { version = "1.1.5", default-features = false, features = ["std"]
 # hysteria2 的 QUIC（docs/design/hysteria2.md）：只用协议状态机，驱动自己写（transport/quic/driver.rs，每条连接一个任务）；
 # 不开 rustls、ring，TLS 和包保护用自己写的 BoringSSL 后端（transport/quic/crypto.rs），拥塞控制要能在认证后换成 Brutal
 quinn-proto = { version = "0.11.14", default-features = false }
+# grpc 传输层的 HTTP/2（docs/design/grpc.md）：只用客户端。0.4.21 起被取消的流记得够久，
+# 取消得多时迟到的帧不会让整条连接出错
+h2 = "0.4.21"
+http = "1"
 
 [dev-dependencies]
 # 测试用的 trojan 服务端：现签证书（rcgen），rustls 的 TLS 服务端，独立实现的 ws（tungstenite）

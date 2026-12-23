@@ -11,6 +11,7 @@
 
 mod direct;
 mod group;
+mod grpc;
 mod hysteria2;
 pub mod ping;
 mod server;
@@ -227,8 +228,8 @@ impl Node {
                 Direct::new(&c.resolve, dns, dialer).map(Kind::Direct),
                 &None,
             ),
-            NodeConfig::Socks(c) => (Socks::new(c, dns, dialer).map(Kind::Socks), &c.detour),
-            NodeConfig::Trojan(c) => (Trojan::new(c, dns, dialer).map(Kind::Trojan), &c.detour),
+            NodeConfig::Socks(c) => (Socks::new(c, dns, dialer, limits).map(Kind::Socks), &c.detour),
+            NodeConfig::Trojan(c) => (Trojan::new(c, dns, dialer, limits).map(Kind::Trojan), &c.detour),
             NodeConfig::Hysteria2(c) => (
                 Hysteria2::new(c, dns, dialer, limits, budget)
                     .map(|h| Kind::Hysteria2(Arc::new(h))),
@@ -335,7 +336,10 @@ impl Node {
     pub fn runtime(&self) -> Option<Arc<dyn Runtime>> {
         match &self.kind {
             Kind::Hysteria2(o) => Some(o.clone()),
-            Kind::Direct(_) | Kind::Socks(_) | Kind::Trojan(_) | Kind::WireGuard(_) => None,
+            // 有 grpc 传输层时是它的连接池
+            Kind::Socks(o) => o.stack().runtime(),
+            Kind::Trojan(o) => o.stack().runtime(),
+            Kind::Direct(_) | Kind::WireGuard(_) => None,
         }
     }
 

@@ -1,8 +1,13 @@
 import { Callout } from 'nextra/components'
 
-# WebSocket transport
+# Transport
 
-The `transport` block adds a transport layer between the proxy protocol and TLS (or plain TCP). The only type is `ws` (WebSocket). It appears in `socks` and `trojan` outbounds.
+The `transport` block adds a transport layer between the proxy protocol and TLS (or plain TCP). It appears in `socks` and `trojan` outbounds. There are two types:
+
+- `type: ws` (WebSocket): each proxied connection opens its own connection.
+- `type: grpc` (gRPC): proxied connections share an HTTP/2 connection, so new ones skip the handshakes. See [gRPC](#grpc) for its fields.
+
+The server determines which one to use; both ends must match. Everything before the gRPC section is about WebSocket.
 
 ## Structure
 
@@ -15,7 +20,7 @@ outbounds:
     tls:
       enabled: true
     transport:
-      type: ws                                  # required; ws is the only type
+      type: ws                                  # required
       path: /ws                                 # starts with /, may include a query; default /
       host: cdn.example.com                     # host or host:port; default: see the entry
       headers:                                  # name-to-value mapping; default unset
@@ -30,9 +35,9 @@ Layers from outside in: TCP → TLS (when `tls` is enabled) → WebSocket → pr
 
 ### type
 
-**Type**: `ws` · **Default**: none · **Required**: yes
+**Type**: `ws`, `grpc` · **Default**: none · **Required**: yes
 
-The transport type. `ws` is the only one.
+The transport type.
 
 ### path
 
@@ -171,4 +176,63 @@ When early data goes in the path, it contains the proxy protocol's request heade
 | `early-data-header-name` alone | `写了 early-data-header-name，要再写 max-early-data` | `early-data-header-name` requires `max-early-data`. |
 | `early-data-header-name` repeating a `headers` name | ``early-data-header-name `X-Ed` 和 headers 里的重复了`` | The name duplicates one in `headers`. |
 | Request too large with early data | `开了 early data 后整个请求头约 … 字节，超过 8 KiB，调小 max-early-data 或者请求头` | With early data the request is about … bytes, over 8 KiB; reduce `max-early-data` or the headers. |
-| `type: grpc` | ``unknown variant `grpc` `` | Unknown transport type. |
+| `type: quic` | ``unknown variant `quic` `` | Unknown transport type. |
+
+## gRPC
+
+Compatible with the common gRPC proxy transport: a service name plus the `Tun` method, streaming in both directions.
+
+```yaml
+transport:
+  type: grpc                    # required
+  service-name: GunService      # required; must match the server
+  host: cdn.example.com         # host or host:port; default: same as the WebSocket host
+  headers:                      # name-to-value mapping; default unset
+    User-Agent: my-client
+```
+
+### service-name
+
+**Type**: string · **Default**: none · **Required**: yes
+
+The service name; the request path is `/<service-name>/Tun`. A value starting with `/` is used as the complete path, without adding `/Tun`. It must match the server. If the server does not set a service name, check what it uses by default.
+
+Only characters that need no escaping in a URL path are allowed. Write others as `%XX`; the value is sent as written.
+
+### host and headers
+
+`host` is the request's `:authority` (the equivalent of `Host`), with the same format and default as the WebSocket [host](#host).
+
+`headers` adds request headers and may replace the default `User-Agent`. It cannot contain `Host` (use the `host` field), headers that gRPC or HTTP/2 define such as `Content-Type`, `TE` and `Connection`, any header starting with `grpc-`, or the same name twice.
+
+### Example
+
+```yaml
+- tag: hk
+  type: trojan
+  server: hk.example.com:443
+  password: your-password
+  tls:
+    enabled: true
+  transport:
+    type: grpc
+    service-name: GunService
+```
+
+### Notes
+
+- The TLS `alpn` defaults to `h2`, and the server must select it. Without `tls` (or with `enabled: false`), plaintext HTTP/2 is used directly.
+- One HTTP/2 connection carries up to 64 proxied connections, or fewer if the server allows fewer; beyond that another one is opened. A UDP channel counts as one. Connections close after 90 idle seconds.
+- Connections that take different `detour` paths are not shared. All of them are rebuilt when the network changes.
+- Sharing a connection means that packet loss affects every proxied connection on it. On very lossy networks, WebSocket or plain TLS may be more stable.
+- With a wrong service name or password, the inbound has already told the client that the connection succeeded, and the connection closes afterwards. The log shows the reason.
+- [`limits.quic-window`](/en/config/limits#quic-window) sets the receive buffer of each connection.
+
+### Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| no `service-name` | ``missing field `service-name` `` | `service-name` is required. |
+| `service-name: "a b"` | `service-name 里只能有字母、数字和 …，别的字符写成 %XX` | Write characters that need escaping as `%XX`. |
+| `TE` in `headers` | ``请求头 `TE` 由 gRPC 自己设置，不能写`` | This header is set by gRPC and cannot be written. |
+| `tls.alpn: http/1.1` | `alpn 里要有 h2：gRPC 只能跑在 HTTP/2 上（不写 alpn 就是 h2）` | gRPC runs only over HTTP/2, so `alpn` must include `h2`. |

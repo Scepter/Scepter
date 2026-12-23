@@ -16,7 +16,7 @@ outbounds:
     tls:                          # mapping; default no encryption, see TLS
       enabled: true               #   boolean, required when tls is present
       server-name: proxy.example.com   # default: host of server
-    transport:                    # mapping; default none, see WebSocket transport
+    transport:                    # mapping; default none, see Transport
       type: ws                    #   required
       path: /                     #   default /
 ```
@@ -69,7 +69,7 @@ Wraps SOCKS5 in TLS. When `tls` is present, `tls.enabled` is required. See [TLS]
 
 **Type**: mapping · **Default**: none · **Required**: no
 
-Adds a WebSocket layer between SOCKS5 and TLS (or plain TCP). See [WebSocket transport](/en/config/transport) for the fields.
+Adds a WebSocket or gRPC layer between SOCKS5 and TLS (or plain TCP). See [Transport](/en/config/transport) for the fields.
 
 ## Examples
 

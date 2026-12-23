@@ -577,3 +577,196 @@ async fn udp<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
     down.abort();
 }
+
+/// grpc 服务端（h2 的服务端，消息在这里独立编解码）怎么表现。
+#[derive(Clone, Copy, Default)]
+pub struct Grpc {
+    pub tls: bool,
+    /// SETTINGS_MAX_CONCURRENT_STREAMS。
+    pub max_streams: Option<u32>,
+    /// 每条连接接受了这么多个流以后发 GOAWAY（已有的流照常）。
+    pub goaway_after: Option<usize>,
+}
+
+pub const GRPC_PATH: &str = "/GunService/Tun";
+
+/// 起一个 trojan + grpc 服务端。路径不对的回 404。
+pub async fn start_grpc(options: Grpc) -> TrojanServer {
+    let (acceptor, ca) = tls_acceptor();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = TrojanServer {
+        addr,
+        ca,
+        seen: Arc::default(),
+        frames: Arc::default(),
+        accepts: Arc::default(),
+        ech_config: String::new(),
+        conns: Arc::default(),
+    };
+    let (seen, frames, accepts) = (
+        server.seen.clone(),
+        server.frames.clone(),
+        server.accepts.clone(),
+    );
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            accepts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (acceptor, seen, frames) = (acceptor.clone(), seen.clone(), frames.clone());
+            tokio::spawn(async move {
+                if !options.tls {
+                    grpc_conn(tcp, Seen::default(), options, seen, frames).await;
+                    return;
+                }
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let conn = tls.get_ref().1;
+                let info = Seen {
+                    sni: conn.server_name().map(String::from),
+                    alpn: conn.alpn_protocol().map(<[u8]>::to_vec),
+                    ..Default::default()
+                };
+                grpc_conn(tls, info, options, seen, frames).await;
+            });
+        }
+    });
+    server
+}
+
+async fn grpc_conn<S>(
+    stream: S,
+    info: Seen,
+    options: Grpc,
+    record: Arc<Mutex<Vec<Seen>>>,
+    frames: Arc<Mutex<Vec<SocketAddr>>>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut builder = h2::server::Builder::new();
+    if let Some(max) = options.max_streams {
+        builder.max_concurrent_streams(max);
+    }
+    let Ok(mut conn) = builder.handshake::<_, bytes::Bytes>(stream).await else {
+        return;
+    };
+    let mut count = 0;
+    while let Some(Ok((request, mut respond))) = conn.accept().await {
+        count += 1;
+        if options.goaway_after == Some(count) {
+            conn.graceful_shutdown();
+        }
+        let ok = request.method() == "POST"
+            && request.uri().path() == GRPC_PATH
+            && request.headers()["content-type"] == "application/grpc"
+            && request.headers()["te"] == "trailers";
+        if !ok {
+            let response = http::Response::builder().status(404).body(()).unwrap();
+            let _ = respond.send_response(response, true);
+            continue;
+        }
+        let mut info = info.clone();
+        info.path = Some(request.uri().path().to_owned());
+        info.headers = request
+            .headers()
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_str().unwrap().to_owned()))
+            .chain([(
+                "host".to_owned(),
+                request.uri().authority().unwrap().to_string(),
+            )])
+            .collect();
+        let (record, frames) = (record.clone(), frames.clone());
+        let (mine, theirs) = tokio::io::duplex(256 * 1024);
+        tokio::spawn(serve(mine, info, record, frames));
+        tokio::spawn(grpc_bridge(request.into_body(), respond, theirs));
+    }
+}
+
+/// 一个 `Tun` 流和一条管道互相转发。应答头等到有数据要发时才发（很多服务端是这样）。
+async fn grpc_bridge(
+    mut body: h2::RecvStream,
+    mut respond: h2::server::SendResponse<bytes::Bytes>,
+    pipe: tokio::io::DuplexStream,
+) {
+    let (mut read, mut write) = tokio::io::split(pipe);
+    let up = async {
+        let mut buf = Vec::new();
+        while let Some(Ok(data)) = body.data().await {
+            let _ = body.flow_control().release_capacity(data.len());
+            buf.extend_from_slice(&data);
+            while buf.len() >= 5 {
+                assert_eq!(buf[0], 0, "没有压缩");
+                let len = u32::from_be_bytes(buf[1..5].try_into().unwrap()) as usize;
+                if buf.len() < 5 + len {
+                    break;
+                }
+                let message: Vec<u8> = buf.drain(..5 + len).skip(5).collect();
+                assert_eq!(message[0], 0x0a, "字段 1，长度分隔");
+                let (mut size, mut at) = (0usize, 1);
+                loop {
+                    size |= usize::from(message[at] & 0x7f) << (7 * (at - 1));
+                    at += 1;
+                    if message[at - 1] & 0x80 == 0 {
+                        break;
+                    }
+                }
+                assert_eq!(message.len() - at, size);
+                if write.write_all(&message[at..]).await.is_err() {
+                    return;
+                }
+            }
+        }
+        let _ = write.shutdown().await;
+    };
+    let down = async {
+        let mut data = vec![0u8; 40_000];
+        let mut send = None;
+        loop {
+            let n = read.read(&mut data).await.unwrap_or(0);
+            if send.is_none() {
+                let response = http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(())
+                    .unwrap();
+                match respond.send_response(response, false) {
+                    Ok(s) => send = Some(s),
+                    Err(_) => return,
+                }
+            }
+            let send = send.as_mut().unwrap();
+            if n == 0 {
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", "0".parse().unwrap());
+                let _ = send.send_trailers(trailers);
+                return;
+            }
+            let mut varint = Vec::new();
+            let mut rest = n;
+            while rest > 0x7f {
+                varint.push(rest as u8 | 0x80);
+                rest >>= 7;
+            }
+            varint.push(rest as u8);
+            let mut message = vec![0];
+            message.extend_from_slice(&((1 + varint.len() + n) as u32).to_be_bytes());
+            message.push(0x0a);
+            message.extend_from_slice(&varint);
+            message.extend_from_slice(&data[..n]);
+            // 等有窗口了再发，不无限攒
+            let mut message = bytes::Bytes::from(message);
+            while !message.is_empty() {
+                send.reserve_capacity(message.len());
+                let Some(Ok(n)) = std::future::poll_fn(|cx| send.poll_capacity(cx)).await else {
+                    return;
+                };
+                let part = message.split_to(n.min(message.len()));
+                if send.send_data(part, false).is_err() {
+                    return;
+                }
+            }
+        }
+    };
+    tokio::join!(up, down);
+}

@@ -46,7 +46,7 @@ tls:
 
 **类型**：域名或 IP　**默认**：节点为 `server` 的主机名；DNS 服务器为地址中的 IP　**必填**：否
 
-TLS 握手发送的 SNI（Server Name Indication，客户端在握手开头以明文告诉服务器要访问的域名），也是校验证书时使用的名字。不改变连接的地址。为 IP 时不发送 SNI，按 IP 校验证书。不能是空字符串。使用 WebSocket 传输时，`Host` 请求头默认也取这个值；DNS 的 `https://` 服务器用它作为 HTTP 请求的 `Host`。IPv6 不加方括号。
+TLS 握手发送的 SNI（Server Name Indication，客户端在握手开头以明文告诉服务器要访问的域名），也是校验证书时使用的名字。不改变连接的地址。为 IP 时不发送 SNI，按 IP 校验证书。不能是空字符串。使用 WebSocket、gRPC 传输时，`Host` 请求头（`:authority`）默认也取这个值；DNS 的 `https://` 服务器用它作为 HTTP 请求的 `Host`。IPv6 不加方括号。
 
 ### alpn
 
@@ -55,6 +55,7 @@ TLS 握手发送的 SNI（Server Name Indication，客户端在握手开头以�
 按偏好排序的 ALPN（Application-Layer Protocol Negotiation，在 TLS 握手中协商其上运行的应用协议）协议名，例如 `[h2, http/1.1]`。每项 1 到 255 字节；每项另加 1 字节长度前缀后，合计不超过 1024 字节。不能写成空列表。
 
 - 使用 WebSocket 传输时，只能是 `http/1.1`；不写时也发送 `http/1.1`。
+- 使用 gRPC 传输时，必须包含 `h2`；不写时发送 `h2`。服务器没有选中 `h2` 时连接失败。
 - `hysteria2` 不能写，内核固定使用 `h3`。
 - DNS 服务器暂不支持，`tls://` 固定使用 `dot`，`https://` 固定使用 `http/1.1`。
 
@@ -259,7 +260,7 @@ dns:
 |---|---|---|---|---|
 | `enabled` | 写了 `tls` 就必填 | 可不写，不能为 `false` | 同左 | 同左 |
 | `server-name` | 支持 | 支持 | 支持 | 支持 |
-| `alpn` | 支持；WebSocket 下只能是 `http/1.1` | 协议限制 | 暂不支持 | 暂不支持 |
+| `alpn` | 支持；WebSocket 下只能是 `http/1.1`，gRPC 下要包含 `h2` | 协议限制 | 暂不支持 | 暂不支持 |
 | `trusted-certificate`、两种指纹 | 支持 | 支持 | 支持 | 支持 |
 | `insecure: true` | 支持 | 支持 | 暂不支持 | 暂不支持 |
 | `client-fingerprint` | 支持 | 暂不支持 | 暂不支持 | 暂不支持 |

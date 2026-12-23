@@ -15,7 +15,7 @@ use tokio_util::io::poll_read_buf;
 
 use super::server::Via;
 use super::stack::{Stack, StackConfig};
-use crate::config::TrojanOutboundConfig;
+use crate::config::{LimitsConfig, TrojanOutboundConfig};
 use crate::dial::{
     Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Permit, Stream,
 };
@@ -31,7 +31,12 @@ pub struct Trojan {
 }
 
 impl Trojan {
-    pub fn new(config: &TrojanOutboundConfig, dns: &Dns, dialer: &Dialer) -> anyhow::Result<Self> {
+    pub fn new(
+        config: &TrojanOutboundConfig,
+        dns: &Dns,
+        dialer: &Dialer,
+        limits: &LimitsConfig,
+    ) -> anyhow::Result<Self> {
         if config.password.expose().is_empty() {
             bail!("password 不能为空");
         }
@@ -42,6 +47,7 @@ impl Trojan {
                 transport: config.transport.as_ref(),
                 server_resolver: config.server_resolver.as_deref(),
                 node: &config.tag,
+                limits,
             },
             dns,
             dialer,

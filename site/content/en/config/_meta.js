@@ -12,7 +12,7 @@ export default {
   endpoints: 'Endpoints',
   '-- shared': { type: 'separator', title: 'Shared settings' },
   tls: 'TLS',
-  transport: 'WebSocket transport',
+  transport: 'Transport',
   limits: 'Limits',
   'control-api': 'Control API',
   '-- examples': { type: 'separator', title: 'Examples' },

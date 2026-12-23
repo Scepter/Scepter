@@ -50,7 +50,7 @@ pub struct Window {
 
 impl Default for History {
     fn default() -> Self {
-        let born = continuous_ms();
+        let born = crate::clock::continuous_ms();
         History {
             ring: Mutex::new(Ring {
                 born,
@@ -72,7 +72,7 @@ impl History {
         if upload == 0 && download == 0 {
             return;
         }
-        let now = continuous_ms();
+        let now = crate::clock::continuous_ms();
         let pending = &self.pending;
         if let Some(now) = now {
             let born = pending.born.load(Ordering::Relaxed);
@@ -123,7 +123,7 @@ impl History {
     /// 宿主看 `from` 是不是自己的游标来决定接在后面还是整个替换。
     pub fn read(&self, since: Option<u64>) -> Window {
         let mut ring = self.lock();
-        let (to, sampled_ms) = ring.advance(continuous_ms());
+        let (to, sampled_ms) = ring.advance(crate::clock::continuous_ms());
         self.flush(&mut ring, to);
         // `to` 之前的秒交出去了，之后并进来的累加器不能再记进它们
         ring.finalized = ring.finalized.max(to);
@@ -230,41 +230,12 @@ impl Ring {
     }
 }
 
-/// 单调时钟，毫秒，**含设备睡眠的时间**：图的横轴是真实经过的时间，解锁后睡前的流量不会被挤到"刚刚"。
-/// Apple 上 `CLOCK_MONOTONIC` 睡眠时照样走（`CLOCK_UPTIME_RAW` 才停，`Instant` 用的是它），Linux 上是 `CLOCK_BOOTTIME`。
-/// 取不到时是 None（调用方用上一次的，不换成别的时钟）。
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-fn continuous_ms() -> Option<u64> {
-    #[cfg(target_vendor = "apple")]
-    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: ts 是有效的可写指针
-    if unsafe { libc::clock_gettime(CLOCK, &mut ts) } != 0 {
-        return None;
-    }
-    Some(ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000)
-}
-
-/// 别的平台：不含睡眠的单调时钟，一直用它。
-#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
-fn continuous_ms() -> Option<u64> {
-    use std::sync::OnceLock;
-    use std::time::Instant;
-    static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    Some(ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64)
-}
-
 impl History {
     /// 所有槽里记着的字节（不管是哪一秒的）。
     #[cfg(test)]
     pub(crate) fn recorded(&self) -> (u64, u64) {
         let mut ring = self.lock();
-        let (second, _) = ring.advance(continuous_ms());
+        let (second, _) = ring.advance(crate::clock::continuous_ms());
         self.flush(&mut ring, second);
         ring.slots
             .iter()
@@ -389,8 +360,8 @@ mod tests {
 
     #[test]
     fn clock_moves_forward() {
-        let a = continuous_ms().unwrap();
-        let b = continuous_ms().unwrap();
+        let a = crate::clock::continuous_ms().unwrap();
+        let b = crate::clock::continuous_ms().unwrap();
         assert!(b >= a);
     }
 

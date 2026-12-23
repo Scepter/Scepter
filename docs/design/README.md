@@ -317,7 +317,7 @@ server-resolver: local     # 节点自己的域名用哪个 DNS 解析，可以�
 
 目标域名原样交给远端解析。
 
-代理节点（socks、trojan）的 `tls`（socks 不写就是明文；trojan 必须写，要写 `enabled`）、`transport`（WebSocket）、`detour`（经过别的出站连到节点，链式代理）
+代理节点（socks、trojan）的 `tls`（socks 不写就是明文；trojan 必须写，要写 `enabled`）、`transport`（WebSocket，或者 [gRPC](grpc.md)）、`detour`（经过别的出站连到节点，链式代理）
 见 [layers.md](layers.md)；hysteria2 和 WireGuard 端点也能写 `detour`（外层 UDP 经它的报文通道发出，layers.md 第 8 节），trojan 的字段见 [trojan.md](trojan.md)。经过 detour 时节点的域名仍按下面的方式在本机解析，交给下一跳的是 IP。
 
 时刻 ④：代理节点经常写成域名，连接它之前得先查出它的 IP。写了 `server-resolver` 就问这台；没写时查分流表，
@@ -369,7 +369,7 @@ iOS 的 Network Extension 只有约 50 MB 内存，用"受限环境"一列（`Li
 | `probes` | 4 | 2 | 分组的健康检查同时进行几个 | 不能是 0 |
 | `fake-ip` | 16384 | 4096 | fake-ip 映射条数（一个域名一条，A、AAAA 共用，一条两三百字节），满了回收最久没用的；还不超过地址池能发的地址数 | 不能是 0 |
 | `reverse-mapping` | 4096 | 1024 | real-ip 反查记多少个 IP，满了挤掉最早的 | 不能是 0 |
-| `quic-window` | `16MiB` | `4MiB` | 每条 QUIC 连接（hysteria2）的接收窗口上限，单个流的接收窗口取四分之一。发送方向也以此为上限，实际随在途数据量调整。也是吞吐上限（窗口 / RTT），见 [hysteria2.md](hysteria2.md) 第 5 节 | 不少于 `256KiB` |
+| `quic-window` | `16MiB` | `4MiB` | 每条多路复用连接（hysteria2 的 QUIC、[grpc 传输层](grpc.md)的 HTTP/2）的接收窗口上限，单个流的接收窗口取四分之一。QUIC 的发送方向也以此为上限，实际随在途数据量调整。也是吞吐上限（窗口 / RTT），见 [hysteria2.md](hysteria2.md) 第 5 节 | 不少于 `256KiB` |
 | `relay-buffer` | `64KiB` | `16KiB` | TCP 转发每个方向的缓冲上限。一开始不分配：先读进栈上 4 KiB 的小缓冲，读到的小消息直接写出去；读满了（或者写端要等）才分配 8 KiB，之后一次读满就翻倍到上限，一秒内没读到数据就整个还掉（再读满时直接回到长到过的大小）（`tunnel/relay.rs`）。只有正在大量传输、一次读得满的连接用到这么大，空闲的连接不占转发缓冲。桌面按 2.5 Gbit/s 的出口算（每 100 微秒约 31 KB），64 KiB 够用；更大的只在回环满速时省 CPU（直连 64/128/256 KiB 每 GB 0.18/0.15/0.13 秒），真实链路用不到。WireGuard 用户态 TCP 每条连接的收发缓冲最大是它的 16 倍（最多 4 MiB，[endpoint.md](endpoint.md) 第 5 节） | `8KiB` 到 `1MiB` |
 
 时长写 `30s`、`5m`、`1h`，大小写 `KiB`、`MiB`、`GiB`；不带单位、单位写错、字段名写错都在加载时报错。

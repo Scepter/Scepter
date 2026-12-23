@@ -55,6 +55,7 @@ The SNI (Server Name Indication: the name the client sends in plaintext at the s
 ALPN (Application-Layer Protocol Negotiation: agreeing in the TLS handshake on the application protocol that runs over it) protocol names, in order of preference, such as `[h2, http/1.1]`. Each name is 1–255 bytes; counting a 1-byte length prefix per name, the total is at most 1024 bytes. It cannot be an empty list.
 
 - With the WebSocket transport, only `http/1.1` is allowed, and `http/1.1` is sent even when `alpn` is unset.
+- With the gRPC transport, the list must include `h2`, and `h2` is sent when `alpn` is unset. The connection fails if the server does not select `h2`.
 - `hysteria2` does not accept it; the core always uses `h3`.
 - DNS servers do not support it yet: `tls://` always uses `dot`, and `https://` always uses `http/1.1`.
 
@@ -259,7 +260,7 @@ With a fingerprint, an expired certificate still passes. When the certificate (o
 |---|---|---|---|---|
 | `enabled` | Required with `tls` | Optional, not `false` | Same | Same |
 | `server-name` | Yes | Yes | Yes | Yes |
-| `alpn` | Yes; only `http/1.1` with WebSocket | Protocol limit | Not supported yet | Not supported yet |
+| `alpn` | Yes; only `http/1.1` with WebSocket, must include `h2` with gRPC | Protocol limit | Not supported yet | Not supported yet |
 | `trusted-certificate`, fingerprints | Yes | Yes | Yes | Yes |
 | `insecure: true` | Yes | Yes | Not supported yet | Not supported yet |
 | `client-fingerprint` | Yes | Not supported yet | Not supported yet | Not supported yet |

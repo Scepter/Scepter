@@ -16,7 +16,7 @@ outbounds:
     tls:                          # 映射；默认不加密，见 TLS
       enabled: true               #   布尔，写了 tls 就必填
       server-name: proxy.example.com   # 默认 server 的主机名
-    transport:                    # 映射；默认无，见 WebSocket 传输
+    transport:                    # 映射；默认无，见传输层
       type: ws                    #   必填
       path: /                     #   默认 /
 ```
@@ -69,7 +69,7 @@ outbounds:
 
 **类型**：映射　**默认**：无　**必填**：否
 
-在 SOCKS5 和 TLS（或裸 TCP）之间加一层 WebSocket。字段见 [WebSocket 传输](/zh/config/transport)。
+在 SOCKS5 和 TLS（或裸 TCP）之间加一层 WebSocket 或 gRPC。字段见[传输层](/zh/config/transport)。
 
 ## 示例
 

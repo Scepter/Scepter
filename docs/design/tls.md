@@ -73,7 +73,7 @@ build 时为每个节点建好不可变的 `SslContext`（`SSL_CTX`），每条�
 
 测试（`fingerprint_tests`）和样本逐项比：legacy session id 长度、密码套件、组、key share（组和长度）、签名算法、ALPN、版本、证书压缩、PSK 模式、点格式、status_request、trust anchor ids、扩展集合；GREASE 的取值归一化，但要一头一尾各一个。扩展顺序每次都要不一样。ECH GREASE 的长度 BoringSSL 每次随机（载荷 32 × 4..=7 字节加 16 字节标签），Chrome 的样本和我们的都在这个范围里。另有一个测试让服务器用 brotli 压缩证书，确认解压的路径走到了、协商出了 X25519MLKEM768。每个配置项都做过变异检查（去掉它，对比测试就失败）。和一个独立实现的服务端（用 Go 标准库的 TLS）的 ws、纯 TLS 入站互通。
 
-**差异和范围**：承诺的是**第一个冷 ClientHello**，而且只承诺 ws（ALPN 只有 http/1.1）时和 Chrome 的 wss 一样。之后的时序不一样：Chrome 开了 TLS 1.2 的 False Start（收到服务器的 Finished 之前就写数据），我们握完手才写，为了像而提前发 trojan 数据会改变连接的语义，不做。密码套件的顺序固定成这台 Mac（有 AES 硬件）上 Chrome 的：没有 AES 硬件的机器上，Chrome 会把 ChaCha20 提前，TLS 1.3 部分 BoringSSL 也会按本机硬件调整，那时和当地的 Chrome 不完全一样。ML-DSA 的验签有测试（服务器用 ML-DSA-65 证书签 TLS 1.3 握手）。纯 TLS 的 trojan 不发 ALPN（除非写了 `alpn`），而 Chrome 总会发，打开普通网页时还有 h2 和 ALPS（`17613`），这些不模仿：我们说不了 h2，ALPS 要给出 h2 的 SETTINGS。冷握手（不做会话恢复）。Chrome 升级后样本要跟着更新。
+**差异和范围**：承诺的是**第一个冷 ClientHello**，而且只承诺 ws（ALPN 只有 http/1.1）时和 Chrome 的 wss 一样。之后的时序不一样：Chrome 开了 TLS 1.2 的 False Start（收到服务器的 Finished 之前就写数据），我们握完手才写，为了像而提前发 trojan 数据会改变连接的语义，不做。密码套件的顺序固定成这台 Mac（有 AES 硬件）上 Chrome 的：没有 AES 硬件的机器上，Chrome 会把 ChaCha20 提前，TLS 1.3 部分 BoringSSL 也会按本机硬件调整，那时和当地的 Chrome 不完全一样。ML-DSA 的验签有测试（服务器用 ML-DSA-65 证书签 TLS 1.3 握手）。纯 TLS 的 trojan 不发 ALPN（除非写了 `alpn`），而 Chrome 总会发，打开普通网页时还有 h2 和 ALPS（`17613`），这些不模仿：只有 grpc 传输层说 h2，ALPS 要给出 h2 的 SETTINGS。冷握手（不做会话恢复）。Chrome 升级后样本要跟着更新。
 
 字段叫 `client-fingerprint`：光写 `fingerprint` 容易和服务器证书的指纹（`certificate-sha256`）混淆。不叫 `client-hello`：`chrome` 改变的不只是 ClientHello（还有 TLS 1.2 的套件、接受的签名算法）。
 
@@ -233,7 +233,7 @@ transport:
 |---|---|---|---|---|
 | `enabled` | 写了 `tls` 就必须写。socks 不写 `tls` 是明文；trojan 必须写 `tls`，明文写 `enabled: false`（[layers.md](layers.md) 第 1 节） | 可以不写或写 `true`；`false` 是协议限制（QUIC 的握手就是 TLS，最低 TLS 1.3，RFC 9001 4.2） | 同 QUIC：`false` 是协议限制（DoT 就是 TLS） | 同左（`https` 就是 TLS） |
 | `server-name` | 支持 | 支持 | 支持 | 支持 |
-| `alpn` | 支持，不写就不发。套 ws 时不写默认发 `http/1.1`，也只能写它：WebSocket over HTTP/2（RFC 8441）暂不支持 | 协议限制：hysteria2 的认证是 HTTP/3 请求，必须协商出 `h3`（RFC 9114），内核固定发它；写了（哪怕是 `[h3]`）报错，提示去掉 | 暂不支持（固定发 `dot`，RFC 7858 没有规定 ALPN，`dot` 是 IANA 登记的） | 暂不支持（固定发 `http/1.1`；HTTP/2 的 DoH 暂不支持） |
+| `alpn` | 支持，不写就不发。套 ws 时不写默认发 `http/1.1`，也只能写它：WebSocket over HTTP/2（RFC 8441）暂不支持。套 grpc 时默认发 `h2`，写了要包含它，对方必须选中它 | 协议限制：hysteria2 的认证是 HTTP/3 请求，必须协商出 `h3`（RFC 9114），内核固定发它；写了（哪怕是 `[h3]`）报错，提示去掉 | 暂不支持（固定发 `dot`，RFC 7858 没有规定 ALPN，`dot` 是 IANA 登记的） | 暂不支持（固定发 `http/1.1`；HTTP/2 的 DoH 暂不支持） |
 | `trusted-certificate` | 支持 | 支持 | 支持 | 支持 |
 | `certificate-sha256`、`public-key-sha256` | 支持 | 支持 | 支持 | 支持 |
 | `insecure` | 支持 | 支持 | `true` 暂不支持（`false` 就是默认，可以写；RFC 8310 / RFC 9250 都有不认证服务器的机会式用法；没做是因为加密 DNS 不认服务器就防不了篡改，要做时再定） | `true` 暂不支持（同左；DoH 的安全性建立在认证服务器上，RFC 8484 第 10 节） |

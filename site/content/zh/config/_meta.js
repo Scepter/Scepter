@@ -12,7 +12,7 @@ export default {
   endpoints: '端点',
   '-- shared': { type: 'separator', title: '共用设置' },
   tls: 'TLS',
-  transport: 'WebSocket 传输',
+  transport: '传输层',
   limits: '资源上限',
   'control-api': 'Control API',
   '-- examples': { type: 'separator', title: '示例' },

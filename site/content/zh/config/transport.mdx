@@ -1,8 +1,13 @@
 import { Callout } from 'nextra/components'
 
-# WebSocket 传输
+# 传输层
 
-`transport` 块，在代理协议和 TLS（或裸 TCP）之间加一层传输。目前只有 `type: ws`（WebSocket）。写在 `socks`、`trojan` 出站里。
+`transport` 块，在代理协议和 TLS（或裸 TCP）之间加一层传输，写在 `socks`、`trojan` 出站里。两种类型：
+
+- `type: ws`（WebSocket）：每条代理连接单独建立一条连接。
+- `type: grpc`（gRPC）：多条代理连接共用一条 HTTP/2 连接，新的代理连接不必重新握手。字段见 [gRPC](#grpc)。
+
+使用哪一种由服务器决定，两端必须一致。gRPC 一节之前的内容都针对 WebSocket。
 
 ## 结构
 
@@ -15,7 +20,7 @@ outbounds:
     tls:
       enabled: true
     transport:
-      type: ws                                  # 必填，目前只有 ws
+      type: ws                                  # 必填
       path: /ws                                 # 以 / 开头，可带查询串，默认 /
       host: cdn.example.com                     # 主机或主机:端口，默认见词条
       headers:                                  # 名字到值的映射，默认不写
@@ -30,9 +35,9 @@ outbounds:
 
 ### type
 
-**类型**：`ws`　**默认**：无　**必填**：是
+**类型**：`ws`、`grpc`　**默认**：无　**必填**：是
 
-传输类型。目前只有 `ws`。
+传输类型。
 
 ### path
 
@@ -171,4 +176,63 @@ early data 放在路径中时，其中包含代理协议的请求头（Trojan �
 | 只写 `early-data-header-name` | `写了 early-data-header-name，要再写 max-early-data` |
 | `early-data-header-name` 与 `headers` 重名 | ``early-data-header-name `X-Ed` 和 headers 里的重复了`` |
 | 开启 early data 后请求过大 | `开了 early data 后整个请求头约 … 字节，超过 8 KiB，调小 max-early-data 或者请求头` |
-| `type: grpc` | ``unknown variant `grpc` `` |
+| `type: quic` | ``unknown variant `quic` `` |
+
+## gRPC
+
+兼容常见的 gRPC 代理传输：服务名加 `Tun` 方法，双向流。
+
+```yaml
+transport:
+  type: grpc                    # 必填
+  service-name: GunService      # 必填，与服务器一致
+  host: cdn.example.com         # 主机或主机:端口，默认同 WebSocket 的 host
+  headers:                      # 名字到值的映射，默认不写
+    User-Agent: my-client
+```
+
+### service-name
+
+**类型**：字符串　**默认**：无　**必填**：是
+
+服务名，请求的路径为 `/<service-name>/Tun`。以 `/` 开头时视为完整的路径，不再追加 `/Tun`。必须与服务器的设置一致；服务器没有设置服务名时，查看它的默认值。
+
+只能包含 URL 路径中不需要转义的字符。其他字符写成 `%XX`，内核原样发送。
+
+### host、headers
+
+`host` 是请求的 `:authority`（相当于 `Host` 头），写法和默认值与 WebSocket 的 [host](#host) 相同。
+
+`headers` 是附加的请求头，可以替换默认的 `User-Agent`。不能写 `Host`（用 `host` 字段）、`Content-Type`、`TE`、`Connection` 等由 gRPC 或 HTTP/2 规定的头，以及 `grpc-` 开头的头；名字不能重复。
+
+### 示例
+
+```yaml
+- tag: hk
+  type: trojan
+  server: hk.example.com:443
+  password: your-password
+  tls:
+    enabled: true
+  transport:
+    type: grpc
+    service-name: GunService
+```
+
+### 说明
+
+- TLS 的 `alpn` 默认发送 `h2`，服务器必须选中它。不写 `tls`（或 `enabled: false`）时直接使用明文 HTTP/2。
+- 一条 HTTP/2 连接最多承载 64 条代理连接，或者服务器允许的更少的数量，超出时再建一条。UDP 通道也占用一条。空闲 90 秒后关闭。
+- 经过不同 `detour` 路径的连接不共用。网络切换时全部重建。
+- 共用一条连接意味着丢包会同时影响其上的所有代理连接。网络丢包严重时，WebSocket 或直接使用 TLS 可能更稳定。
+- 服务名或密码错误时，入站已先向客户端回复连接成功，随后连接关闭，原因见日志。
+- 每条连接的接收缓冲由 [`limits.quic-window`](/zh/config/limits#quic-window) 决定。
+
+### 加载时报错的写法
+
+| 写法 | 报错 |
+|---|---|
+| 不写 `service-name` | ``missing field `service-name` `` |
+| `service-name: "a b"` | `service-name 里只能有字母、数字和 …，别的字符写成 %XX` |
+| `headers` 里写 `TE` | ``请求头 `TE` 由 gRPC 自己设置，不能写`` |
+| `tls.alpn: http/1.1` | `alpn 里要有 h2：gRPC 只能跑在 HTTP/2 上（不写 alpn 就是 h2）` |

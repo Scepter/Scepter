@@ -1464,7 +1464,11 @@ fn encrypted(endpoint: &Endpoint, config: Option<&TlsConfig>) -> anyhow::Result<
         settings.trust,
         &name,
         &[alpn.to_owned()],
-        https,
+        if https {
+            tls::Require::Http1
+        } else {
+            tls::Require::Any
+        },
         tls::Fingerprint::Default,
     )
     .context("tls")?;

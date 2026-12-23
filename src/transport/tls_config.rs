@@ -11,8 +11,8 @@ use crate::config::{EchConfig, TlsConfig};
 /// `tls` 块用在哪。
 #[derive(Clone, Copy, Debug)]
 pub enum Scene {
-    /// TCP 上的节点（socks、trojan）：TLS 可选。`ws`：上面套了 WebSocket。
-    Stream { ws: bool },
+    /// TCP 上的节点（socks、trojan）：TLS 可选。上面套的传输层决定 ALPN。
+    Stream(Carrier),
     /// QUIC 上的节点：TLS 一定有、ALPN 由协议定死。`protocol` 是协议名（报错用），`alpn` 是它的 ALPN。
     Quic {
         protocol: &'static str,
@@ -22,11 +22,20 @@ pub enum Scene {
     Dns { scheme: &'static str },
 }
 
+/// 节点的 TLS 上面是什么。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carrier {
+    /// 代理协议直接跑在 TLS 上。
+    Raw,
+    Ws,
+    Grpc,
+}
+
 impl Scene {
     /// 报错里的场景名。
     fn name(self) -> String {
         match self {
-            Scene::Stream { .. } => "节点".to_owned(),
+            Scene::Stream(_) => "节点".to_owned(),
             Scene::Quic { protocol, .. } => protocol.to_owned(),
             Scene::Dns { scheme } => format!("{scheme}:// 上游"),
         }
@@ -54,10 +63,10 @@ pub fn settings(config: &TlsConfig, scene: Scene) -> anyhow::Result<Option<Setti
 
     // enabled
     match (scene, config.enabled) {
-        (Scene::Stream { .. }, None) => {
+        (Scene::Stream(_), None) => {
             bail!("写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密")
         }
-        (Scene::Stream { .. }, Some(false)) => {
+        (Scene::Stream(_), Some(false)) => {
             if config.server_name.is_some()
                 || config.alpn.is_some()
                 || config.trusted_certificate.is_some()
@@ -102,14 +111,19 @@ pub fn settings(config: &TlsConfig, scene: Scene) -> anyhow::Result<Option<Setti
     let alpn = config.alpn.as_deref().unwrap_or_default();
     if config.alpn.is_some() {
         match scene {
-            Scene::Stream { ws: true } => {
+            Scene::Stream(Carrier::Ws) => {
                 if let Some(other) = alpn.iter().find(|p| *p != "http/1.1") {
                     bail!(
                         "alpn 里的 `{other}` 用不了：WebSocket 现在只能跑在 http/1.1 上（HTTP/2 上的 WebSocket 暂不支持）"
                     );
                 }
             }
-            Scene::Stream { ws: false } => {}
+            Scene::Stream(Carrier::Grpc) => {
+                if !alpn.iter().any(|p| p == "h2") {
+                    bail!("alpn 里要有 h2：gRPC 只能跑在 HTTP/2 上（不写 alpn 就是 h2）");
+                }
+            }
+            Scene::Stream(Carrier::Raw) => {}
             Scene::Quic { protocol, alpn } => {
                 return Err(protocol_limit(
                     "alpn",
@@ -158,14 +172,14 @@ pub fn settings(config: &TlsConfig, scene: Scene) -> anyhow::Result<Option<Setti
     // client-fingerprint
     let fingerprint = match (&config.client_fingerprint, scene) {
         (None, _) => Fingerprint::Default,
-        (Some(name), Scene::Stream { .. }) => Fingerprint::parse(name)?,
+        (Some(name), Scene::Stream(_)) => Fingerprint::parse(name)?,
         (Some(_), _) => return Err(unsupported("client-fingerprint")),
     };
 
     // ech
     let ech = match &config.ech {
         None => None,
-        Some(_) if !matches!(scene, Scene::Stream { .. }) => return Err(unsupported("ech")),
+        Some(_) if !matches!(scene, Scene::Stream(_)) => return Err(unsupported("ech")),
         Some(ech) => match ech.enabled {
             None => bail!("写了 ech 就要写 ech.enabled（true 或 false）"),
             Some(false) => {
@@ -211,8 +225,9 @@ mod tests {
         settings(&config, scene).map(|s| s.is_some())
     }
 
-    const STREAM: Scene = Scene::Stream { ws: false };
-    const WS: Scene = Scene::Stream { ws: true };
+    const STREAM: Scene = Scene::Stream(Carrier::Raw);
+    const WS: Scene = Scene::Stream(Carrier::Ws);
+    const GRPC: Scene = Scene::Stream(Carrier::Grpc);
     const HY2: Scene = Scene::Quic {
         protocol: "hysteria2",
         alpn: "h3",
@@ -240,6 +255,8 @@ mod tests {
         assert!(check("{ enabled: true, alpn: h2 }", STREAM).unwrap());
         assert!(check("{ enabled: true, alpn: [http/1.1] }", WS).unwrap());
         assert!(err("{ enabled: true, alpn: [h2] }", WS).contains("暂不支持"));
+        assert!(check("{ enabled: true, alpn: [h2, http/1.1] }", GRPC).unwrap());
+        assert!(err("{ enabled: true, alpn: [http/1.1] }", GRPC).contains("要有 h2"));
         assert!(err("{ enabled: true, alpn: [] }", STREAM).contains("空列表"));
         assert!(err("{ alpn: [h3] }", HY2).contains("协议限制"));
         assert!(err("{ alpn: [dot] }", DOT).contains("暂不支持"));

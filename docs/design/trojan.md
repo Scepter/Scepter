@@ -39,7 +39,7 @@ outbounds:
 | `tls.server-name` | 不写时：server 是域名就用它；是 IP 就按 IP 校验证书（IP SAN），不发 SNI（IP 不能放进 SNI） | CDN 节点常见写法是 `server` 写 IP、`sni` 写域名，必须能单独指定 |
 | `tls.alpn` | 每项 1 到 255 字节，一共最多 1024 字节。有 ws 时默认 `[http/1.1]`，也只能写 `http/1.1`（写了 h2 在 build 时报错），对方选了别的协议握手失败，对方不选 ALPN 可以。没有 ws 时按写的发 | ws 的 Upgrade 只能在 HTTP/1.1 上做；两种都支持的 CDN 看到 h2 会选 h2 |
 | `tls.trusted-certificate`、`tls.certificate-sha256`、`tls.public-key-sha256`、`tls.insecure` | 服务器身份四选一，见 [tls.md](tls.md) 6.2。`trusted-certificate` 是 PEM 文本（不是路径），可以有多张 | 自签节点用它的证书或指纹，不用关掉校验；测试也靠它 |
-| `transport.type` | 现在只有 `ws` | grpc、httpupgrade 以后各加一种 |
+| `transport.type` | `ws` 或 `grpc`；下面几项是 ws 的，grpc 的见 [grpc.md](grpc.md) | httpupgrade 以后再加 |
 | `transport.path` | 以 `/` 开头，可以带查询串，原样发出；不能有空格、控制字符、`#` | |
 | `transport.host` | `Host` 头，可以带端口（`name:8443`、`[::1]:8443`）。不写时用 `tls.server-name`，没有就用 server 的主机名（IPv6 加方括号）；默认值不带端口（443 以外的端口也不加）| CDN 按 Host 分发；默认值要是用 `server` 的 `host:port`，写 IP 的节点会发错 |
 | `transport.headers` | 按书写顺序发出。配置和运行时的 Debug、build 的错误只打印头的名字，路径的查询串打印成 `?…`（可能放了令牌）；头的值写成不加引号的数字时，报错不带值（同 `password`）。不能写 `Host`（用 `host`）、WebSocket 自己的头（`Upgrade`、`Connection`、`Sec-WebSocket-*`）和 `Content-Length`、`Transfer-Encoding`；名字要是 token，值不能有换行等控制字符 | 避免两种写法、写坏握手 |

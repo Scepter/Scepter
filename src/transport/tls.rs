@@ -672,18 +672,28 @@ pub struct Connector {
     fingerprint: Fingerprint,
     /// 用的是内置根证书：chrome 指纹才发 Trust Anchor IDs（见 `chrome::ssl`）。
     builtin: bool,
-    /// 要求对方要么不选 ALPN，要么选 http/1.1（WebSocket、DoH 的 HTTP/1.1 客户端只能跑在 HTTP/1.1 上）。
-    http1_only: bool,
+    require: Require,
+}
+
+/// 对对方选的 ALPN 的要求。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Require {
+    /// 选什么都行。
+    Any,
+    /// 要么不选，要么选 http/1.1（WebSocket、DoH 的 HTTP/1.1 客户端只能跑在 HTTP/1.1 上）。
+    Http1,
+    /// 必须选 h2（RFC 9113 3.2）：不选的话对方多半不会 HTTP/2，早点报错比发过去才断开清楚。
+    H2,
 }
 
 impl Connector {
     /// `name`：SNI 和证书校验用的名字，域名或 IP；是 IP 时按 IP 校验证书、不发 SNI。
-    /// `http1_only`：见字段说明，为真时 `alpn` 为空就发 `http/1.1`。
+    /// `require`：对对方选的 ALPN 的要求；要 http/1.1 时 `alpn` 为空就发它。
     pub fn new(
         trust: Trust,
         name: &str,
         alpn: &[String],
-        http1_only: bool,
+        require: Require,
         fingerprint: Fingerprint,
     ) -> anyhow::Result<Self> {
         let name = Name::parse(name)?;
@@ -696,7 +706,7 @@ impl Connector {
         if alpn.iter().map(|p| p.len() + 1).sum::<usize>() > 1024 {
             bail!("alpn 太长（一共最多 1024 字节）");
         }
-        if http1_only && alpn.is_empty() {
+        if require == Require::Http1 && alpn.is_empty() {
             alpn.push(b"http/1.1");
         }
         let (verify_name, insecure, pinned, builtin) = trust.flags();
@@ -709,7 +719,7 @@ impl Connector {
             pinned,
             fingerprint,
             builtin,
-            http1_only,
+            require,
         })
     }
 
@@ -754,7 +764,7 @@ impl Connector {
             pinned,
             fingerprint: Fingerprint::Default,
             builtin,
-            http1_only: false,
+            require: Require::Any,
         })
     }
 
@@ -875,19 +885,21 @@ impl Connector {
     }
 
     fn check_alpn<S>(&self, stream: &TlsStream<S>) -> io::Result<()> {
-        if self.http1_only
-            && let Some(proto) = stream.ssl().selected_alpn_protocol()
-            && proto != b"http/1.1"
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "TLS 协商出的 ALPN 是 {}，要的是 http/1.1",
-                    String::from_utf8_lossy(proto)
-                ),
-            ));
-        }
-        Ok(())
+        let selected = stream.ssl().selected_alpn_protocol();
+        let want = match (self.require, selected) {
+            (Require::Any, _) | (Require::Http1, None | Some(b"http/1.1")) => return Ok(()),
+            (Require::H2, Some(b"h2")) => return Ok(()),
+            (Require::Http1, Some(_)) => "http/1.1",
+            (Require::H2, _) => "h2",
+        };
+        let got = match selected {
+            Some(proto) => String::from_utf8_lossy(proto).into_owned(),
+            None => "空的（服务器没有选）".to_owned(),
+        };
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("TLS 协商出的 ALPN 是 {got}，要的是 {want}"),
+        ))
     }
 }
 
@@ -1585,9 +1597,14 @@ mod tests {
                     s.read_to_end(&mut got).await.unwrap();
                     got
                 });
-                let connector =
-                    Connector::new(Trust::Pem(ca), "a.test", &[], false, Fingerprint::Default)
-                        .unwrap();
+                let connector = Connector::new(
+                    Trust::Pem(ca),
+                    "a.test",
+                    &[],
+                    Require::Any,
+                    Fingerprint::Default,
+                )
+                .unwrap();
                 let throttle = Throttle {
                     inner: client,
                     budget: usize::MAX,
@@ -1742,7 +1759,7 @@ mod tests {
             Trust::Pem(ca.into()),
             name,
             &[],
-            false,
+            Require::Any,
             Fingerprint::Default,
         )
         .unwrap();
@@ -1816,8 +1833,14 @@ mod tests {
         tokio::spawn(async move {
             let _ = acceptor.accept(srv).await;
         });
-        let connector =
-            Connector::new(Trust::Pins(pins), name, &[], false, Fingerprint::Default).unwrap();
+        let connector = Connector::new(
+            Trust::Pins(pins),
+            name,
+            &[],
+            Require::Any,
+            Fingerprint::Default,
+        )
+        .unwrap();
         connector.connect(client).await.map(drop)
     }
 
@@ -1908,8 +1931,14 @@ mod tests {
             s.write_all(&got).await.unwrap();
             s.shutdown().await.unwrap();
         });
-        let connector =
-            Connector::new(Trust::Pem(ca), "a.test", &[], false, Fingerprint::Default).unwrap();
+        let connector = Connector::new(
+            Trust::Pem(ca),
+            "a.test",
+            &[],
+            Require::Any,
+            Fingerprint::Default,
+        )
+        .unwrap();
         let mut s = connector.connect(client).await.unwrap();
         s.write_all(b"ping").await.unwrap();
         s.shutdown().await.unwrap();
@@ -1932,8 +1961,14 @@ mod tests {
             // 不 shutdown，直接把底层断掉
             drop(s);
         });
-        let connector =
-            Connector::new(Trust::Pem(ca), "a.test", &[], false, Fingerprint::Default).unwrap();
+        let connector = Connector::new(
+            Trust::Pem(ca),
+            "a.test",
+            &[],
+            Require::Any,
+            Fingerprint::Default,
+        )
+        .unwrap();
         let mut s = connector.connect(client).await.unwrap();
         let mut buf = [0u8; 7];
         s.read_exact(&mut buf).await.unwrap();
@@ -2047,8 +2082,14 @@ mod tests {
                 .iter()
                 .map(|c| String::from_utf8(c.to_pem().unwrap()).unwrap())
                 .collect();
-            let connector =
-                Connector::new(Trust::Pem(pem), name, &[], false, Fingerprint::Default).unwrap();
+            let connector = Connector::new(
+                Trust::Pem(pem),
+                name,
+                &[],
+                Require::Any,
+                Fingerprint::Default,
+            )
+            .unwrap();
             connector.connect(client).await.is_ok()
         }
     }
@@ -2218,7 +2259,7 @@ mod tests {
                 Trust::Pem(pem(&root)),
                 "a.test",
                 &[],
-                false,
+                Require::Any,
                 Fingerprint::Default
             )
             .is_ok()
@@ -2228,7 +2269,7 @@ mod tests {
                 Trust::Pem(pem(&own)),
                 "a.test",
                 &[],
-                false,
+                Require::Any,
                 Fingerprint::Default
             )
             .is_ok(),
@@ -2238,7 +2279,7 @@ mod tests {
             Trust::Pem(pem(&leaf)),
             "a.test",
             &[],
-            false,
+            Require::Any,
             Fingerprint::Default,
         )
         .err()
@@ -2545,7 +2586,7 @@ pub(crate) mod ech_tests {
             Trust::Pem(ca.into()),
             INNER,
             &[],
-            false,
+            Require::Any,
             Fingerprint::Default,
         )
         .unwrap();
@@ -2627,8 +2668,14 @@ pub(crate) mod ech_tests {
             inner: client,
             written: written.clone(),
         };
-        let connector =
-            Connector::new(Trust::Insecure, INNER, &[], false, Fingerprint::Default).unwrap();
+        let connector = Connector::new(
+            Trust::Insecure,
+            INNER,
+            &[],
+            Require::Any,
+            Fingerprint::Default,
+        )
+        .unwrap();
         let result = connector.connect_ech(tee, &list(&[&key.config])).await;
         assert!(matches!(result, Err(EchError::Fatal(_))));
         assert!(written.lock().unwrap().is_empty());
@@ -2826,8 +2873,14 @@ mod fingerprint_tests {
             // 关掉，客户端的握手失败就结束了
         });
         // wss 的设置：ALPN 只有 http/1.1
-        let connector =
-            Connector::new(Trust::Builtin, "probe.test", &[], true, Fingerprint::Chrome).unwrap();
+        let connector = Connector::new(
+            Trust::Builtin,
+            "probe.test",
+            &[],
+            Require::Http1,
+            Fingerprint::Chrome,
+        )
+        .unwrap();
         let _ = connector.connect(client).await;
         reader.await.unwrap();
         std::mem::take(&mut *got.lock().unwrap())
@@ -2951,7 +3004,7 @@ mod fingerprint_tests {
             Trust::Pem(ca.pem()),
             "a.test",
             &[],
-            true,
+            Require::Http1,
             Fingerprint::Chrome,
         )
         .unwrap();
@@ -3037,8 +3090,14 @@ mod fingerprint_tests {
                 let _s = tokio_boring::accept(&acceptor, srv).await;
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             });
-            let connector =
-                Connector::new(Trust::Pem(ca.pem()), "a.test", &[], true, fingerprint).unwrap();
+            let connector = Connector::new(
+                Trust::Pem(ca.pem()),
+                "a.test",
+                &[],
+                Require::Http1,
+                fingerprint,
+            )
+            .unwrap();
             let result = connector.connect(client).await;
             assert_eq!(
                 result.is_ok(),
@@ -3074,7 +3133,7 @@ mod fingerprint_tests {
             Trust::Builtin,
             "probe.test",
             &[],
-            true,
+            Require::Http1,
             Fingerprint::Default,
         )
         .unwrap();

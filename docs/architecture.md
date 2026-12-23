@@ -94,7 +94,7 @@ src/
 │       └── mapping.rs  一个来源的映射：按 flow 路由、按实际节点共用通道
 ├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 Packet（PacketSend / PacketRecv）、排队的包 Held
 ├── protocol/         协议编解码，入站和出站共用（socks5、trojan、hysteria2、h3）
-├── transport/        叠在任意流上的传输层：TLS（BoringSSL，tls_config 是共用的 tls 块）、WebSocket 客户端；quic/ 是 hysteria2 用的 QUIC 部件
+├── transport/        叠在任意流上的传输层：TLS（BoringSSL，tls_config 是共用的 tls 块）、WebSocket 客户端、gRPC（HTTP/2）客户端；quic/ 是 hysteria2 用的 QUIC 部件
 ├── platform/         跟操作系统打交道：TunDevice（收发 IP 包的网卡）、打开网卡、自动路由和系统 DNS、防回环（Network）、默认网卡监控
 ├── inbound/          入站：`bind` 按配置监听；握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用）
 │   ├── tun/          把 IP 包变成连接和包；TCP 在 SYN 上判决（judge）、直通 WireGuard（through）、分片重组（frag）
