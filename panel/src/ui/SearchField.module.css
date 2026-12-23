@@ -1,0 +1,31 @@
+.root {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 280px;
+  min-width: 0;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--sunken);
+  color: var(--ink-3);
+}
+
+.root:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.root input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--ink);
+}
+
+.root input::placeholder {
+  color: var(--ink-3);
+}

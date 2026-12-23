@@ -1,32 +1,28 @@
-# React + TypeScript + Vite
+# Scepter 面板
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+Scepter 的网页管理面板：切换分组和出站模式、测试延迟、查看连接、日志和流量。通过
+[Control API](../docs/design/control-api.md) 管理运行中的内核。设计见 [docs/design/panel.md](../docs/design/panel.md)。
 
-Currently, two official plugins are available:
+## 开发
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
-
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+pnpm install
+pnpm dev      # http://127.0.0.1:5173
+pnpm lint
+pnpm test
+pnpm build    # 结果在 dist/
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+内核的配置里要允许开发服务器的来源：
+
+```yaml
+control-api:
+  listen: 127.0.0.1:9090
+  secret: "至少 16 个字符的随机串"
+  allowed-origins: ["http://127.0.0.1:5173"]
+```
+
+## 部署
+
+`dist/` 是静态文件，放在哪个路径下都能用。把面板的来源（如 `http://192.168.1.1:8080`）写进内核的 `allowed-origins`；
+或者用反向代理把面板和 `/v1` 放在同一个来源下，这样不用配。

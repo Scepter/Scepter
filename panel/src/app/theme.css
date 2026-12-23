@@ -1,0 +1,172 @@
+/* 颜色、字、间距的变量。组件里只用变量，不写颜色值。 */
+
+:root {
+  color-scheme: light;
+
+  --canvas: #f4f6fa;
+  --surface: #ffffff;
+  --sunken: #eceff6;
+  --raised: #ffffff;
+  --line: #e5e8f0;
+  --line-strong: #cbd2e0;
+  --ink: #0f1422;
+  --ink-2: #4e576b;
+  --ink-3: #667088;
+
+  --accent: #2451e8;
+  --accent-hover: #1c44cf;
+  --accent-on: #ffffff;
+  --accent-text: #1e46d9;
+  --accent-wash: #edf2ff;
+
+  --good: #0e8354;
+  --warn: #a86200;
+  --bad: #d12f38;
+  --good-wash: #e6f7ef;
+  --warn-wash: #fef4e0;
+  --bad-wash: #fdecee;
+
+  --download: #2451e8;
+  --upload: #e07016;
+
+  --brand-tile: #2451e8;
+  --brand-wing: #faf9f5;
+  --brand-base: #c7d6fc;
+
+  --shadow-hair: 0 1px 3px #0f142214;
+  --shadow-card: 0 1px 2px #0f14220a, 0 4px 14px -2px #0f142208;
+  --shadow-float: 0 2px 6px #0f14220d, 0 12px 32px -6px #0f14221a;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+
+  --sans: system-ui, -apple-system, 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+  --mono: 'IBM Plex Mono', ui-monospace, 'PingFang SC', 'Noto Sans SC', monospace;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --canvas: #090b10;
+  --surface: #11141d;
+  --sunken: #181c28;
+  --raised: #1c2131;
+  --line: #212636;
+  --line-strong: #313a4f;
+  --ink: #eff2f8;
+  --ink-2: #9ea8bd;
+  --ink-3: #7f8aa4;
+
+  --accent: #3b68f5;
+  --accent-hover: #527af7;
+  --accent-text: #82a4ff;
+  --accent-wash: #152042;
+
+  --good: #38d18e;
+  --warn: #f0b437;
+  --bad: #ff7470;
+  --good-wash: #0f291e;
+  --warn-wash: #2b210e;
+  --bad-wash: #33181b;
+
+  --download: #5b84ff;
+  --upload: #dc7a24;
+
+  --brand-tile: #172347;
+  --brand-wing: #8daeff;
+  --brand-base: #3b68f5;
+
+  --shadow-hair: 0 1px 3px #00000040;
+  --shadow-card: none;
+  --shadow-float: 0 2px 6px #00000050, 0 12px 32px -6px #00000080;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--canvas);
+  color: var(--ink);
+  font: 13px/20px var(--sans);
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+dl,
+dd {
+  margin: 0;
+  padding: 0;
+}
+
+ul {
+  list-style: none;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  border: 0;
+  background: none;
+  padding: 0;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

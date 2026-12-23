@@ -1,0 +1,16 @@
+.root {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 64px 24px;
+  color: var(--ink-2);
+  text-align: center;
+}
+
+.title {
+  color: var(--ink);
+  font-weight: 500;
+}

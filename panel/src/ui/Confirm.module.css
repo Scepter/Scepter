@@ -1,0 +1,54 @@
+.backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  background: #0f142259;
+  transition: opacity 0.15s;
+}
+
+.popup {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 21;
+  width: 400px;
+  max-width: calc(100% - 32px);
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--raised);
+  box-shadow: var(--shadow-float);
+  translate: -50% -50%;
+  transition:
+    opacity 0.15s,
+    scale 0.15s;
+}
+
+.backdrop[data-starting-style],
+.backdrop[data-ending-style],
+.popup[data-starting-style],
+.popup[data-ending-style] {
+  opacity: 0;
+}
+
+.popup[data-starting-style],
+.popup[data-ending-style] {
+  scale: 0.97;
+}
+
+.title {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.text {
+  margin-top: 8px;
+  color: var(--ink-2);
+}
+
+.actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 20px;
+}

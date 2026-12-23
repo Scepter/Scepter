@@ -1,0 +1,161 @@
+.page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+  padding: 20px max(20px, calc((100% - 1200px) / 2));
+}
+
+.card {
+  flex: none;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.card h2 {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.figures {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px 32px;
+  margin-bottom: 16px;
+}
+
+.speed {
+  min-width: 170px;
+}
+
+.speed small,
+.total small {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.speed i {
+  width: 10px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.download {
+  background: var(--download);
+}
+
+.upload {
+  background: var(--upload);
+}
+
+.speed strong {
+  font: 600 30px/36px var(--mono);
+  letter-spacing: -0.02em;
+}
+
+.speed span {
+  margin-left: 8px;
+  color: var(--ink-2);
+  font: 12px/18px var(--mono);
+}
+
+.total strong {
+  font: 500 16px/24px var(--mono);
+}
+
+.speed + .total {
+  margin-left: auto;
+}
+
+.columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+.rows {
+  margin-top: 10px;
+}
+
+.rows > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+
+.rows dt {
+  color: var(--ink-2);
+}
+
+.rows dd {
+  font: 12px/20px var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.hint {
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.counters {
+  width: 100%;
+  margin-top: 10px;
+  border-collapse: collapse;
+}
+
+.counters th,
+.counters td {
+  padding: 7px 0 7px 12px;
+  border-top: 1px solid var(--line);
+  font-weight: 400;
+  text-align: right;
+}
+
+.counters th:first-child {
+  padding-left: 0;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.counters thead th {
+  border: 0;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.counters tbody th,
+.counters td {
+  font: 12px/18px var(--mono);
+}
+
+.zero {
+  color: var(--ink-3);
+}
+
+@media (max-width: 760px) {
+  .page {
+    gap: 12px;
+    padding: 12px;
+  }
+
+  .card {
+    padding: 14px;
+  }
+
+  .speed {
+    min-width: 130px;
+  }
+
+  .speed + .total {
+    margin-left: 0;
+  }
+}

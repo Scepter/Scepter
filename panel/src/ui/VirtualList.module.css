@@ -1,0 +1,15 @@
+.root {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+
+.track {
+  position: relative;
+}
+
+.row {
+  position: absolute;
+  inset: 0 0 auto;
+}

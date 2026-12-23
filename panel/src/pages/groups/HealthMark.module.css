@@ -1,0 +1,43 @@
+.mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  font: 500 12px/18px var(--mono);
+  white-space: nowrap;
+}
+
+.mark:not(.plain)::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.plain {
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--sunken);
+}
+
+[aria-current] > .plain {
+  background: var(--surface);
+}
+
+.good {
+  color: var(--good);
+}
+
+.slow {
+  color: var(--warn);
+}
+
+.bad {
+  color: var(--bad);
+}
+
+.none {
+  color: var(--ink-2);
+  font-weight: 400;
+}

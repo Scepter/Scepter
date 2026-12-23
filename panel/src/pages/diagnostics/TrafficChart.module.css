@@ -1,0 +1,103 @@
+.root {
+  position: relative;
+  border-radius: var(--radius-sm);
+  touch-action: pan-y;
+}
+
+.root svg {
+  position: absolute;
+  inset: 0;
+}
+
+.grid {
+  stroke: var(--line);
+}
+
+.label {
+  fill: var(--ink-3);
+  font: 11px var(--mono);
+}
+
+.download,
+.upload {
+  fill: none;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.download {
+  stroke: var(--download);
+}
+
+.upload {
+  stroke: var(--upload);
+}
+
+.area {
+  fill: var(--download);
+  opacity: 0.1;
+}
+
+.cross {
+  stroke: var(--line-strong);
+}
+
+.downloadDot,
+.uploadDot {
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+
+.downloadDot {
+  fill: var(--download);
+}
+
+.uploadDot {
+  fill: var(--upload);
+}
+
+.tip {
+  position: absolute;
+  top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--raised);
+  box-shadow: var(--shadow-float);
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 18px;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.tip span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tip strong {
+  min-width: 9ch;
+  color: var(--ink);
+  font: 500 12px/18px var(--mono);
+}
+
+.keyDownload,
+.keyUpload {
+  width: 10px;
+  height: 2px;
+  border-radius: 1px;
+}
+
+.keyDownload {
+  background: var(--download);
+}
+
+.keyUpload {
+  background: var(--upload);
+}

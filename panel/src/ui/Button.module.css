@@ -1,0 +1,86 @@
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color 0.15s,
+    border-color 0.15s;
+}
+
+.button[data-disabled] {
+  opacity: 0.55;
+}
+
+.primary {
+  background: var(--accent);
+  color: var(--accent-on);
+}
+
+.primary:hover:not([data-disabled]) {
+  background: var(--accent-hover);
+}
+
+.secondary {
+  border-color: var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-hair);
+}
+
+.secondary:hover:not([data-disabled]) {
+  border-color: var(--line-strong);
+}
+
+.danger {
+  border-color: color-mix(in srgb, var(--bad) 45%, transparent);
+  background: var(--surface);
+  color: var(--bad);
+}
+
+.danger:hover:not([data-disabled]) {
+  background: var(--bad-wash);
+}
+
+.text {
+  height: auto;
+  padding: 0;
+  border: 0;
+  color: var(--accent-text);
+}
+
+.text:hover:not([data-disabled]) {
+  text-decoration: underline;
+}
+
+.icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-md);
+  color: var(--ink-2);
+}
+
+.icon:hover {
+  background: var(--sunken);
+  color: var(--ink);
+}
+
+.spin {
+  display: inline-flex;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    rotate: 1turn;
+  }
+}

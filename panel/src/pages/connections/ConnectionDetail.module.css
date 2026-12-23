@@ -1,0 +1,160 @@
+.root {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 380px;
+  border-left: 1px solid var(--line);
+}
+
+.head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 53px;
+  padding: 0 12px 0 20px;
+  border-bottom: 1px solid var(--line);
+}
+
+.head h2 {
+  flex: 1;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.back {
+  display: none;
+}
+
+.body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px;
+}
+
+.path {
+  margin: 0;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  background: var(--canvas);
+  list-style: none;
+}
+
+.step {
+  position: relative;
+  padding: 0 0 16px 22px;
+}
+
+.step::before {
+  content: '';
+  position: absolute;
+  top: 5px;
+  left: 0;
+  z-index: 1;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--line-strong);
+  border-radius: 50%;
+  background: var(--surface);
+}
+
+.step:not(.last)::after {
+  content: '';
+  position: absolute;
+  top: 10px;
+  bottom: -10px;
+  left: 4px;
+  width: 2px;
+  background: var(--line);
+}
+
+.last {
+  padding-bottom: 0;
+}
+
+.last::before {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.step small,
+.step strong,
+.step span {
+  display: block;
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.step small {
+  color: var(--ink-3);
+}
+
+.step strong {
+  font-weight: 500;
+  white-space: pre-line;
+}
+
+.step span {
+  color: var(--ink-2);
+}
+
+.error {
+  margin-top: 16px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bad-wash);
+  color: var(--bad);
+  overflow-wrap: anywhere;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 16px;
+  margin-top: 20px;
+}
+
+.facts dt {
+  color: var(--ink-2);
+}
+
+.facts dd {
+  text-align: right;
+}
+
+.foot {
+  display: flex;
+  flex: none;
+  padding: 16px 20px;
+  border-top: 1px solid var(--line);
+}
+
+.foot button {
+  flex: 1;
+  height: 38px;
+}
+
+@media (max-width: 1000px) {
+  .root {
+    position: absolute;
+    inset: 0;
+    width: auto;
+    border-left: 0;
+  }
+
+  .head {
+    padding: 0 12px;
+  }
+
+  .back {
+    display: flex;
+  }
+
+  .close {
+    display: none;
+  }
+}
