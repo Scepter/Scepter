@@ -266,7 +266,7 @@ providers:
 
 ```yaml
 rule-sets:
-  - { tag: geosite:cn, url: "https://assets.oxio.uno/rules/geo/geosite/scepter/cn.yaml" }
+  - { tag: geosite:cn, url: "https://assets.oxio.uno/example.com/geosite/cn.list" }
   - { tag: geosite:gfw, url: "https://…/gfw.yaml", interval: 12h, detour: Default }
 ```
 
@@ -382,13 +382,13 @@ rule-sets:
 
 ## 10. 其他格式名单的转换（Cloudflare Worker）
 
-内核只读自家格式，转换放在内核外面：现在是一个 Cloudflare Worker（代码不在仓库里），代理一个按目录存放逐行规则名单的上游（下面写成 `https://example.com/…`）。请求路径里的 `scepter` 对应上游的名单目录、扩展名换成 `.yaml`，就得到转换好的名单：
+内核只读自家格式，转换放在内核外面：现在是一个 Cloudflare Worker（代码不在仓库里）。把名单地址去掉 `https://` 接在 Worker 的域名后面，就得到转换好的名单：
 
 | 请求 | 上游 |
 |---|---|
-| `/rules/{geo,geo-lite}/geosite/scepter/<名字>.yaml` | `https://example.com/…/geosite/<名字>.list` |
-| `/rules/{geo,geo-lite}/geoip/scepter/<名字>.yaml` | `https://example.com/…/geoip/<名字>.list` |
-| `/rules/asn/scepter/<名字>.yaml` | `https://example.com/…/asn/<名字>.list`（每行一个裸网段） |
+| `/example.com/geosite/cn.list` | `https://example.com/geosite/cn.list` |
+
+上游只走 HTTPS，可以带端口和查询串，主机必须是域名。支持逐行规则名单和每行一个的裸网段，按第一条有效行有没有逗号区分。
 
 **读上游**：按逗号分开，每段去掉两端空格，类型不分大小写；`DOMAIN-REGEX` 的值是第一个逗号后面的所有段，其他类型只取第二段（`no-resolve`、`src` 不读）。空行、`#` 和 `//` 开头的行跳过。
 
@@ -400,7 +400,7 @@ rule-sets:
 | `DOMAIN-WILDCARD` | `domain-wildcard` | 末尾有点、有 `[a-z0-9-_.*?]` 以外的字符、非 ASCII |
 | `DOMAIN-REGEX` | `domain-regex` | 超过 2 KiB；Rust 正则不支持的写法（环视、反向引用、`\p{…}`、原子组）；字符类减法 `[a-z-[aeiou]]`（.NET 风格的正则里是减法，Rust 正则里是并集） |
 | `IP-CIDR`、`IP-CIDR6` | `ip-cidr` | 地址、前缀长度不合法（同 3.1 的严格写法）；整个落在 IPv4 映射地址 `::ffff:0:0/96` 里的（永远不会命中；内核加载时也跳过，3.3） |
-| 裸网段（ASN） | `ip-cidr` | 裸地址补 `/32`、`/128` |
+| 裸网段 | `ip-cidr` | 裸地址补 `/32`、`/128` |
 | 其他类型（`PROCESS-NAME`、`DST-PORT`、`AND`……） | — | 全部跳过，按类型计数 |
 
 **输出**：`rule-set-version: 1` 和 `entries:`，每个字段只写一次，用比字段更深缩进的块列表，**所有值都加单引号**（`'` 写成 `''`，反斜杠原样）。开头的注释写跳过的汇总（按类型计数，写错的给出第一处的上游行号和原因，限长），响应头 `X-Scepter-Skipped` 是同样内容的简短 ASCII 版。按生成出来的 UTF-8 字节检查 4 KiB 行长和 8 MiB 文件上限（超出返回 422）。一条能用的都没有时返回 422，不输出空名单。
