@@ -18,10 +18,10 @@ Scepter routes TCP and UDP traffic by rule. It runs from the command line on Lin
 
 ## Features
 
-- **Outbounds**: Trojan, VLESS, Hysteria 2, SOCKS5 and direct, plus WireGuard endpoints. TLS, WebSocket and gRPC layers where the protocol allows.
-- **Inbounds**: SOCKS5, TUN, port forwarding, and TPROXY on Linux.
-- **Routing**: match by domain, IP, port or rule set. TLS, HTTP and QUIC sniffing recovers the target domain.
-- **DNS**: separate resolution for client queries, routing, direct dials and node addresses. UDP, TCP, DoT and DoH upstreams, with Fake-IP.
+- **Multi-protocol**: common proxy protocols and tunnels, with a choice of transport layers.
+- **Inbounds**: local proxy, TUN, port forwarding, and transparent proxying on Linux.
+- **Routing**: match by domain, IP, port or rule set. Protocol sniffing recovers the target domain.
+- **DNS**: separate resolution for client queries, routing, direct dials and node addresses. Plain and encrypted upstreams, with Fake-IP.
 - **Groups**: manual selection, lowest latency, fallback and load balancing.
 - **Full-cone UDP**: one source keeps the same external address across destinations when it uses the same outbound.
 - **Control API**: manage a running core over HTTP, or use the [web panel](panel/).
