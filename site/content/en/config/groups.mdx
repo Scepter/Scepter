@@ -249,7 +249,7 @@ Members can be groups, nested up to 16 levels, without cycles. An automatic grou
 | `members: []` | `分组 proxy 的 members 不能为空` | The group `proxy` has no members. |
 | `members: [hk, jp, hk]` | ``分组 proxy 的成员 `hk` 重复`` | Member `hk` of group `proxy` is listed twice. |
 | A group with the same tag as a node | ``tag `hk` 重复（节点、端点、分组共用一个名字空间）`` | Tag `hk` is used twice; nodes, endpoints and groups share one namespace. |
-| A group in `outbounds` | ``unknown variant `selector`, expected one of `direct`, `socks`, `trojan`, `hysteria2` `` | Groups go in `groups`, not `outbounds`. |
+| A group in `outbounds` | ``unknown variant `selector`, expected one of `direct`, `socks`, `trojan`, `vless`, `hysteria2` `` | Groups go in `groups`, not `outbounds`. |
 | A member that does not exist | ``分组 proxy 的成员 `us` 不存在`` | Member `us` of group `proxy` does not exist. |
 | Groups referencing each other | `分组成环：proxy → auto → proxy` | The groups form a cycle. |
 | `default` is not a direct member | ``default `us` 不是这个分组的成员`` | `us` is not a member of this group. |

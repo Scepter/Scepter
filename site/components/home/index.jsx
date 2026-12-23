@@ -14,7 +14,7 @@ const COPY = {
     features: [
       {
         title: '代理协议',
-        body: 'Trojan、Hysteria 2、WireGuard、SOCKS5 出站，可叠加 TLS 与 WebSocket 传输。'
+        body: 'Trojan、VLESS、Hysteria 2、WireGuard、SOCKS5 出站，可叠加 TLS 与 WebSocket 传输。'
       },
       {
         title: 'TUN 透明代理',
@@ -47,7 +47,7 @@ const COPY = {
     features: [
       {
         title: 'Proxy protocols',
-        body: 'Trojan, Hysteria 2, WireGuard and SOCKS5 outbounds, with optional TLS and WebSocket transports.'
+        body: 'Trojan, VLESS, Hysteria 2, WireGuard and SOCKS5 outbounds, with optional TLS and WebSocket transports.'
       },
       {
         title: 'TUN transparent proxy',

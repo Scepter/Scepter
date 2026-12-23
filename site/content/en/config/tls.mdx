@@ -2,7 +2,7 @@ import { Callout } from 'nextra/components'
 
 # TLS
 
-The `tls` block configures client-side TLS: the server name, application protocol negotiation, how the server is authenticated, the ClientHello style and ECH. It appears in `socks`, `trojan` and `hysteria2` outbounds and in `tls://` and `https://` DNS servers. Each field means the same thing everywhere, but which fields are allowed depends on where the block is used; see [Where each field applies](#where-each-field-applies).
+The `tls` block configures client-side TLS: the server name, application protocol negotiation, how the server is authenticated, the ClientHello style and ECH. It appears in `socks`, `trojan`, `vless` and `hysteria2` outbounds and in `tls://` and `https://` DNS servers. Each field means the same thing everywhere, but which fields are allowed depends on where the block is used; see [Where each field applies](#where-each-field-applies).
 
 ## Structure
 
@@ -31,14 +31,14 @@ tls:
 
 ### enabled
 
-**Type**: boolean · **Default**: see the table · ***Required**: for `trojan` nodes, and for `socks` nodes that have a `tls` block
+**Type**: boolean · **Default**: see the table · ***Required**: for `trojan` and `vless` nodes, and for `socks` nodes that have a `tls` block
 
 Whether TLS is used.
 
 | Context | No `tls` block | With a `tls` block |
 |---|---|---|
 | `socks` nodes | Plaintext | `enabled` is required; when `false`, no other field may be set |
-| `trojan` nodes | Not allowed: `tls` is required | `enabled` is required; when `false`, no other field may be set |
+| `trojan`, `vless` nodes | Not allowed: `tls` is required | `enabled` is required; when `false`, no other field may be set |
 | `hysteria2` nodes | TLS | May be omitted; cannot be `false` |
 | DNS `tls://`, `https://` | TLS | May be omitted; cannot be `false` |
 
@@ -109,13 +109,13 @@ The style of the ClientHello.
 | `default` | The TLS library's (BoringSSL) own ClientHello |
 | `chrome` | Modeled on the ClientHello Chrome sends when it opens a `wss://` connection |
 
-`chrome` also changes the TLS 1.2 cipher suites and the accepted signature algorithms: servers with Ed25519 or P-521 certificates cannot be reached. Allowed only for `socks` and `trojan` nodes.
+`chrome` also changes the TLS 1.2 cipher suites and the accepted signature algorithms: servers with Ed25519 or P-521 certificates cannot be reached. Allowed only for `socks`, `trojan` and `vless` nodes.
 
 ### ech
 
 **Type**: mapping · **Default**: unset, ECH not used · **Required**: no
 
-Encrypted Client Hello: the real SNI in the ClientHello is encrypted, and only a public name is visible on the network. Allowed only for `socks` and `trojan` nodes.
+Encrypted Client Hello: the real SNI in the ClientHello is encrypted, and only a public name is visible on the network. Allowed only for `socks`, `trojan` and `vless` nodes.
 
 `ech.enabled: true` is strict. If no ECH configuration can be obtained, the configuration is unusable, the outer certificate fails verification, or the server does not accept ECH, the connection fails; it never falls back to plain TLS. If the server rejects ECH and supplies a new configuration, the core opens a new TCP connection and retries once with it, as part of the same connection attempt.
 
@@ -256,7 +256,7 @@ With a fingerprint, an expired certificate still passes. When the certificate (o
 
 ### Where each field applies
 
-| Field | `socks`, `trojan` | `hysteria2` | DNS `tls://` | DNS `https://` |
+| Field | `socks`, `trojan`, `vless` | `hysteria2` | DNS `tls://` | DNS `https://` |
 |---|---|---|---|---|
 | `enabled` | Required with `tls` | Optional, not `false` | Same | Same |
 | `server-name` | Yes | Yes | Yes | Yes |
@@ -272,7 +272,7 @@ Errors state whether a field is rejected as a protocol limit (`协议限制`, th
 
 | Config | Error | Meaning |
 |---|---|---|
-| `tls` on `trojan` without `enabled` | `写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密` | A `tls` block needs `enabled`; the core does not decide whether to encrypt. |
+| `tls` on `trojan` or `vless` without `enabled` | `写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密` | A `tls` block needs `enabled`; the core does not decide whether to encrypt. |
 | `enabled: false` with other fields | `tls.enabled 是 false，不能再写别的 TLS 设置` | No other TLS field may be set when `enabled` is `false`. |
 | Two authentication methods | `trusted-certificate 和 certificate-sha256 只能写一个（服务器身份四选一：……）` | Only one of the four authentication methods is allowed. |
 | A malformed fingerprint | ``certificate-sha256: `…` 不是 SHA-256：要 64 个十六进制字符（字节之间可以用 : - 空格分隔），或者 44 个字符的标准 base64`` | Not a SHA-256: use 64 hex characters or 44 base64 characters. |

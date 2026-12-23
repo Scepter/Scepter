@@ -130,7 +130,13 @@ struct Strict {
 }
 
 /// 值是机密的字段（[`Secret`]）。
-const SECRET_KEYS: &[&str] = &["password", "private-key", "pre-shared-key", "secret"];
+const SECRET_KEYS: &[&str] = &[
+    "password",
+    "private-key",
+    "pre-shared-key",
+    "secret",
+    "uuid",
+];
 
 impl Strict {
     /// serde_yaml 自己解析内置标签（`!!int x`）出错时，错误里带着原值（可能是口令）：这类错误只留字段路径和位置。
@@ -512,6 +518,8 @@ pub enum NodeConfig {
     Socks(Box<SocksOutboundConfig>),
     /// trojan，可以叠 WebSocket，见 docs/design/trojan.md。
     Trojan(Box<TrojanOutboundConfig>),
+    /// vless，见 docs/design/vless.md。
+    Vless(Box<VlessOutboundConfig>),
     /// Hysteria 2（QUIC），见 docs/design/hysteria2.md。
     Hysteria2(Box<Hysteria2OutboundConfig>),
 }
@@ -613,6 +621,7 @@ impl NodeConfig {
             NodeConfig::Direct(c) => &c.tag,
             NodeConfig::Socks(c) => &c.tag,
             NodeConfig::Trojan(c) => &c.tag,
+            NodeConfig::Vless(c) => &c.tag,
             NodeConfig::Hysteria2(c) => &c.tag,
         }
     }
@@ -623,6 +632,7 @@ impl NodeConfig {
             NodeConfig::Direct(_) => "direct",
             NodeConfig::Socks(_) => "socks",
             NodeConfig::Trojan(_) => "trojan",
+            NodeConfig::Vless(_) => "vless",
             NodeConfig::Hysteria2(_) => "hysteria2",
         }
     }
@@ -820,6 +830,43 @@ pub struct TrojanOutboundConfig {
     /// 不写就直接跑在（TLS 或裸的）流上。
     #[serde(default, deserialize_with = "present_map")]
     pub transport: Option<TransportConfig>,
+}
+
+/// vless 出站，见 docs/design/vless.md 第 1 节。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct VlessOutboundConfig {
+    pub tag: String,
+    pub server: String,
+    /// 同 trojan：`server` 是域名时用哪个 DNS 服务器解析它，不写时按分流表选。
+    #[serde(default)]
+    pub server_resolver: Option<String>,
+    /// 用户的 UUID，相当于密码。
+    pub uuid: Secret,
+    /// 不写就是普通的 vless。写了要开 TLS，不能有 `transport`。
+    /// 写成 `null` 报错（不当成没写）。
+    #[serde(default)]
+    pub flow: Option<VlessFlow>,
+    /// 是否经过它转发 UDP。
+    #[serde(default = "yes")]
+    pub udp: bool,
+    /// 经过哪个出站连到 `server`，不写是本机直接连。见 docs/design/layers.md。
+    /// 写成 `null` 报错：不能悄悄变成直连。
+    #[serde(default)]
+    pub detour: Option<String>,
+    /// 必须写，`enabled` 也要写，理由同 trojan：vless 自己不加密。
+    #[serde(deserialize_with = "mapping")]
+    pub tls: TlsConfig,
+    /// 不写就直接跑在（TLS 或裸的）流上。
+    #[serde(default, deserialize_with = "present_map")]
+    pub transport: Option<TransportConfig>,
+}
+
+/// vless 的 `flow`，名字是协议规定的。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum VlessFlow {
+    #[serde(rename = "xtls-rprx-vision")]
+    Vision,
 }
 
 /// hysteria2 出站，见 docs/design/hysteria2.md 第 1 节。
@@ -1689,6 +1736,7 @@ outbounds:
     password: S-TROJAN
     tls: { enabled: false }
     transport: { type: ws, path: '/ws?token=S-PATH', headers: { X-Key: S-HEADER } }
+  - { tag: v, type: vless, server: '1.2.3.4:443', uuid: S-VLESS, tls: { enabled: false } }
   - { tag: h, type: hysteria2, server: '1.2.3.4:443', password: S-HY2,
       obfs: { type: salamander, password: S-OBFS } }
 groups:

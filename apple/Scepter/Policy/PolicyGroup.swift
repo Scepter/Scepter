@@ -69,6 +69,7 @@ struct PolicyNode: Identifiable {
         case "direct": return "Direct"
         case "socks": return "SOCKS5"
         case "trojan": return "Trojan"
+        case "vless": return "VLESS"
         default: return type
         }
     }

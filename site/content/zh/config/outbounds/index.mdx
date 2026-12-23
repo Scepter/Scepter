@@ -27,13 +27,14 @@ import { Callout } from 'nextra/components'
 | `direct` | 直接连接目标。见[直连](/zh/config/outbounds/direct) | 支持 | 支持 |
 | `socks` | 经上游 SOCKS5 代理。见 [SOCKS5](/zh/config/outbounds/socks) | 支持 | 不支持 |
 | `trojan` | Trojan 协议，基于 TLS（或明文），可叠加 WebSocket。见 [Trojan](/zh/config/outbounds/trojan) | 支持，可关闭 | 不支持 |
+| `vless` | VLESS 协议，基于 TLS（或明文），可叠加 WebSocket 或 gRPC，支持 `flow`。见 [VLESS](/zh/config/outbounds/vless) | 支持，可关闭 | 不支持 |
 | `hysteria2` | 基于 QUIC 的 Hysteria 2 协议。见 [Hysteria 2](/zh/config/outbounds/hysteria2) | 支持，可关闭 | 不支持 |
 
 “ping”指 TUN 入站收到的 ICMP Echo。路由到不支持 ping 的节点时，客户端收到“主机不可达”。WireGuard 端点支持 ping。经过分组时，是否支持 UDP 和 ping 取决于选中的成员。
 
 ## 代理节点的共同字段
 
-代理节点 `socks`、`trojan`、`hysteria2` 共用下列四个字段，含义在各类型中相同。`direct` 节点只有其中的 `tag`，另有自己的 `resolve`，见[直连](/zh/config/outbounds/direct)。
+代理节点 `socks`、`trojan`、`vless`、`hysteria2` 共用下列四个字段，含义在各类型中相同。`direct` 节点只有其中的 `tag`，另有自己的 `resolve`，见[直连](/zh/config/outbounds/direct)。
 
 ```yaml
 outbounds:
@@ -64,7 +65,7 @@ outbounds:
 
 不写时查询 [DNS 分流表](/zh/config/dns/rules)，查询用途为 `purpose: node`，`outbound` 为本节点的 tag，没有入站。分流表加载后不变，因此每个节点使用的服务器在加载时确定。
 
-`socks`、`trojan` 开启动态 ECH（`tls.ech.enabled: true` 且未写 `tls.ech.config`）而未写 `tls.ech.resolver` 时，ECH 配置的查询使用**显式写出的** `server-resolver`，`server` 为 IP 时同样如此。两者都未写时，ECH 查询按 `tls.ech.query-name` 单独查分流表，不沿用为 `server` 选出的服务器。见 [TLS](/zh/config/tls)。
+`socks`、`trojan`、`vless` 开启动态 ECH（`tls.ech.enabled: true` 且未写 `tls.ech.config`）而未写 `tls.ech.resolver` 时，ECH 配置的查询使用**显式写出的** `server-resolver`，`server` 为 IP 时同样如此。两者都未写时，ECH 查询按 `tls.ech.query-name` 单独查分流表，不沿用为 `server` 选出的服务器。见 [TLS](/zh/config/tls)。
 
 连接的**目标**域名不在本地解析，原样交给代理服务器。
 
@@ -75,11 +76,11 @@ outbounds:
 经另一个出站（节点、分组或端点）连接到 `server`，用于链式代理。
 
 - 本节点的 `server` 仍在本机解析，交给下一跳的是 IP。
-- `trojan` 经 `detour` 建立 TCP 连接，UDP 也封装在这条连接里。
+- `trojan`、`vless` 经 `detour` 建立 TCP 连接，UDP 也封装在这条连接里。
 - `socks` 的控制连接经 `detour` 建立 TCP 连接，UDP 中继的数据包经 `detour` 的 UDP 通道发出；`detour` 不能转发 UDP 时，本节点的 UDP 不可用。
 - `hysteria2` 和 WireGuard 的外层是 UDP，数据包经 `detour` 的 UDP 通道发出，`detour` 必须能转发 UDP。
 - 加载时按上面的要求检查：`detour` 的所有路径都满足不了（例如 `hysteria2` 经 `udp: false` 的 `trojan`）时报错；`detour` 是分组、只有部分成员满足不了时记警告，选到它们时连接失败。
-- `detour` 是分组时：`socks`、`trojan` 每次建立连接按分组当时的选择决定路径；WireGuard 在一次运行（从握手建立到外层断开或换网）中固定使用当时选定的路径，分组切换只影响下一次运行。
+- `detour` 是分组时：`socks`、`trojan`、`vless` 每次建立连接按分组当时的选择决定路径；WireGuard 在一次运行（从握手建立到外层断开或换网）中固定使用当时选定的路径，分组切换只影响下一次运行。
 - 一条依赖链最多经过 8 层 `detour`。
 - 不能写成 `null`：`detour: null` 报错，不会被当作直接连接。
 

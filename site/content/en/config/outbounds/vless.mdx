@@ -1,0 +1,181 @@
+import { Callout } from 'nextra/components'
+
+# VLESS
+
+An outbound with `type: vless` connects to a proxy server over the VLESS protocol, over TLS (or plaintext) and optionally WebSocket or gRPC. It is listed under `outbounds`.
+
+## Structure
+
+```yaml
+outbounds:
+  - tag: hk                            # string, required
+    type: vless                        # required
+    server: hk.example.com:443         # host:port, required
+    server-resolver: local             # DNS server tag; default chosen by the DNS rules
+    uuid: 11111111-2222-3333-4444-555555555555  # required
+    flow: xtls-rprx-vision             # default none; cannot be combined with transport
+    udp: true                          # boolean; default true
+    detour: jp                         # outbound tag; default dials from this host
+    tls:                               # mapping, required, see TLS
+      enabled: true                    #   boolean, required; false for plaintext VLESS
+      server-name: hk.example.com      #   default: host of server
+      certificate-sha256: ...          #   server identity and other fields: see the TLS page
+    transport:                         # mapping; default none, see Transport
+      type: ws                         #   required
+      path: /                          #   default /
+```
+
+All fields of `tls` and `transport` are described in [TLS](/en/config/tls) and [Transport](/en/config/transport).
+
+## Fields
+
+### tag
+
+**Type**: string · **Default**: none · **Required**: yes
+
+Name of the outbound. See [Outbounds · tag](/en/config/outbounds#tag).
+
+### server
+
+**Type**: `host:port` · **Default**: none · **Required**: yes
+
+Address of the VLESS server. See [Outbounds · server](/en/config/outbounds#server).
+
+### server-resolver
+
+**Type**: DNS server tag · **Default**: chosen by the DNS rules · **Required**: no
+
+DNS server used to resolve `server` when it is a domain name. With dynamic ECH and no `tls.ech.resolver`, the ECH configuration is also queried through this field (only when written explicitly; also when `server` is an IP address). If this field is omitted as well, the ECH query looks up the DNS rules separately for `tls.ech.query-name`. See [Outbounds · server-resolver](/en/config/outbounds#server-resolver).
+
+### uuid
+
+**Type**: UUID · **Default**: none · **Required**: yes
+
+UUID of the user on the server; it plays the role of a password. Write it in the standard form; the hyphens may be left out. Loading fails if it is not valid, and the error message does not contain the value.
+
+### flow
+
+**Type**: `xtls-rprx-vision` · **Default**: none · **Required**: no
+
+Must match the setting of this user on the server. `xtls-rprx-vision` pads the start of a connection to hide the length pattern of the inner TLS handshake. Once the inner connection is known to be TLS 1.3, the data that follows is no longer encrypted a second time by the outer TLS.
+
+Requires `tls.enabled: true` and a server that supports TLS 1.3, and cannot be combined with `transport`.
+
+### udp
+
+**Type**: boolean · **Default**: `true` · **Required**: no
+
+Whether UDP is forwarded through this node. When `false`, UDP flows (a series of UDP packets from one source to one destination; see [Limits](/en/config/limits#udp-mappings-flows-and-channels)) routed to this node fail immediately, without a handshake with the server.
+
+### detour
+
+**Type**: outbound tag · **Default**: dial from this host · **Required**: no
+
+Connects to `server` through another outbound. See [Outbounds · detour](/en/config/outbounds#detour).
+
+### tls
+
+***Type**: mapping · **Default**: none · **Required**: yes
+
+TLS client settings. Both `tls` and `tls.enabled` are required, so whether the connection is encrypted is always written out. With `tls: { enabled: false }` the node speaks plaintext VLESS, and neither the UUID nor the traffic is encrypted; no other TLS field is allowed then.
+
+- `tls.server-name` defaults to the host of `server`. When `server` is an IP address, the certificate is verified against the IP and no SNI is sent.
+- With WebSocket, `tls.alpn` defaults to `http/1.1` and can only be `http/1.1`; with gRPC it defaults to `h2`.
+- Only one way of verifying the server can be chosen: built-in root certificates, `trusted-certificate`, one of the two fingerprints, or `insecure`.
+
+See [TLS](/en/config/tls) for all fields.
+
+### transport
+
+**Type**: mapping · **Default**: none · **Required**: no
+
+Adds a WebSocket (`type: ws`) or gRPC (`type: grpc`) layer between VLESS and TLS (or plain TCP). If `host` is omitted it falls back to `tls.server-name`, then to the host of `server`. See [Transport](/en/config/transport) for all fields.
+
+## Examples
+
+### TLS
+
+```yaml
+outbounds:
+  - tag: hk
+    type: vless
+    server: hk.example.com:443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: { enabled: true }
+```
+
+The certificate of `hk.example.com` is verified with the built-in root certificates.
+
+### Through a CDN (TLS + WebSocket)
+
+```yaml
+outbounds:
+  - tag: hk
+    type: vless
+    server: 203.0.113.10:443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls:
+      enabled: true
+      server-name: hk.example.com
+    transport:
+      type: ws
+      path: /ws
+```
+
+`server` is the IP address of a CDN edge and `server-name` is the site's domain name. The TLS SNI, certificate verification and the WebSocket `Host` header all use `server-name`.
+
+### With flow
+
+```yaml
+outbounds:
+  - tag: hk
+    type: vless
+    server: hk.example.com:443
+    uuid: 11111111-2222-3333-4444-555555555555
+    flow: xtls-rprx-vision
+    tls: { enabled: true }
+```
+
+### TCP only
+
+```yaml
+outbounds:
+  - tag: hk
+    type: vless
+    server: hk.example.com:443
+    uuid: 11111111-2222-3333-4444-555555555555
+    udp: false
+    tls: { enabled: true }
+```
+
+## Notes
+
+A connection is built from these layers:
+
+```text
+ VLESS protocol    uuid, flow, udp
+ WebSocket/gRPC    transport (optional)
+ TLS               tls (enabled: false skips this layer)
+ TCP               to server, or through detour
+```
+
+UDP packets are carried inside a VLESS connection in the XUDP format; one connection carries the packets from one source to many destinations. A UDP packet can hold at most 8192 bytes of data; larger packets are dropped.
+
+REALITY, `encryption`, mux and other UDP encodings are not supported; loading fails when these fields are written.
+
+<Callout type="warning">
+With `tls: { enabled: false }` the node speaks plaintext VLESS. Use it only inside a channel that is already encrypted, for example when `detour` leads into another tunnel. A typical VLESS server needs `tls: { enabled: true }`.
+</Callout>
+
+## Load errors
+
+| Config | Error | Meaning |
+|---|---|---|
+| `tls` omitted | ``missing field `tls` `` | `tls` is required |
+| `uuid: my-password` | `uuid 不是合法的 UUID，这里不显示它的值` | Not a valid UUID; the value is not shown |
+| `flow` together with `transport` | `flow 要直接跑在 TLS 上，不能和 transport 一起写` | `flow` runs directly on TLS |
+| `flow` with `tls.enabled: false` | `flow 要在 TLS 上才能用，tls.enabled 要是 true` | `flow` needs TLS |
+| `tls: { server-name: hk.example.com }` | `写了 tls 就要写 enabled（true 或 false）：不替你决定加不加密` | `tls` requires `enabled`; encryption is never decided implicitly |
+| `tls: { enabled: false, server-name: hk.example.com }` | `tls.enabled 是 false，不能再写别的 TLS 设置` | With `enabled: false`, no other TLS field is allowed |
+| `transport: { type: ws }` with `tls.alpn: h2` | ``alpn 里的 `h2` 用不了：WebSocket 现在只能跑在 http/1.1 上（HTTP/2 上的 WebSocket 暂不支持）`` | WebSocket runs only over HTTP/1.1; WebSocket over HTTP/2 is not supported |
+| `tls: null` | `不能写成 null，不要这一项就别写` | `tls` is required and must be a mapping |

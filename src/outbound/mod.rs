@@ -10,6 +10,7 @@
 //! UDP 返回的是 [`Packet`]，和流分开：要保留报文边界，每个包都带地址。
 
 mod direct;
+mod framed;
 mod group;
 mod grpc;
 mod hysteria2;
@@ -18,6 +19,8 @@ mod server;
 mod socks;
 mod stack;
 mod trojan;
+mod vision;
+mod vless;
 pub mod wgaccept;
 mod wgstack;
 pub mod wireguard;
@@ -40,6 +43,7 @@ pub use ping::EchoBackend;
 pub use server::{DnsDep, How, Lookup, Via};
 pub use socks::Socks;
 pub use trojan::Trojan;
+pub use vless::Vless;
 pub use wireguard::WireGuard;
 
 /// 路由的结果、分组的成员都是它。clone 只是复制一个 `Arc`。
@@ -199,6 +203,7 @@ enum Kind {
     Direct(Direct),
     Socks(Socks),
     Trojan(Trojan),
+    Vless(Vless),
     Hysteria2(Arc<Hysteria2>),
     WireGuard(Arc<WireGuard>),
 }
@@ -228,8 +233,18 @@ impl Node {
                 Direct::new(&c.resolve, dns, dialer).map(Kind::Direct),
                 &None,
             ),
-            NodeConfig::Socks(c) => (Socks::new(c, dns, dialer, limits).map(Kind::Socks), &c.detour),
-            NodeConfig::Trojan(c) => (Trojan::new(c, dns, dialer, limits).map(Kind::Trojan), &c.detour),
+            NodeConfig::Socks(c) => (
+                Socks::new(c, dns, dialer, limits).map(Kind::Socks),
+                &c.detour,
+            ),
+            NodeConfig::Trojan(c) => (
+                Trojan::new(c, dns, dialer, limits).map(Kind::Trojan),
+                &c.detour,
+            ),
+            NodeConfig::Vless(c) => (
+                Vless::new(c, dns, dialer, limits).map(Kind::Vless),
+                &c.detour,
+            ),
             NodeConfig::Hysteria2(c) => (
                 Hysteria2::new(c, dns, dialer, limits, budget)
                     .map(|h| Kind::Hysteria2(Arc::new(h))),
@@ -315,19 +330,22 @@ impl Node {
             Kind::Direct(o) => Ok(Box::new(o.connect(&self.tag, dial, dns).await?)),
             Kind::Socks(o) => o.connect(via, dial.dst, dns).await,
             Kind::Trojan(o) => o.connect(via, dial.dst, dns).await,
+            Kind::Vless(o) => o.connect(via, dial.dst, dns).await,
             Kind::Hysteria2(o) => o.connect(via, dial.dst, dns).await,
             // 字节流来源（socks、direct 入站、DNS、健康检查）走用户态协议栈；TUN 的 TCP 走包级直通
             Kind::WireGuard(o) => Ok(Box::new(o.connect_tcp(via, dial, dns).await?)),
         }
     }
 
-    /// 能 ping（承载 ICMP Echo）的话是它的后端，不能的话是原因。代理协议（socks、trojan）不能
+    /// 能 ping（承载 ICMP Echo）的话是它的后端，不能的话是原因。代理协议（socks、trojan、vless）不能
     /// （docs/design/icmp.md 第 3 节）。
     pub fn echo(&self) -> Result<Arc<dyn EchoBackend>, &'static str> {
         match &self.kind {
             Kind::Direct(o) => o.pinger(),
             Kind::WireGuard(o) => Ok(o.clone()),
-            Kind::Socks(_) | Kind::Trojan(_) | Kind::Hysteria2(_) => Err("代理协议不能承载 ICMP"),
+            Kind::Socks(_) | Kind::Trojan(_) | Kind::Vless(_) | Kind::Hysteria2(_) => {
+                Err("代理协议不能承载 ICMP")
+            }
         }
     }
 
@@ -339,6 +357,7 @@ impl Node {
             // 有 grpc 传输层时是它的连接池
             Kind::Socks(o) => o.stack().runtime(),
             Kind::Trojan(o) => o.stack().runtime(),
+            Kind::Vless(o) => o.stack().runtime(),
             Kind::Direct(_) | Kind::WireGuard(_) => None,
         }
     }
@@ -351,6 +370,7 @@ impl Node {
             Kind::Socks(_) => (Lower::STREAM, Some(Lower::BOTH)),
             // UDP 也封在流里
             Kind::Trojan(o) => (Lower::STREAM, o.udp().then_some(Lower::STREAM)),
+            Kind::Vless(o) => (Lower::STREAM, o.udp().then_some(Lower::STREAM)),
             // 都在 QUIC 上，关了 UDP 也一样要报文
             Kind::Hysteria2(o) => (Lower::PACKET, o.udp().then_some(Lower::PACKET)),
             Kind::WireGuard(_) => (Lower::PACKET, Some(Lower::PACKET)),
@@ -390,10 +410,12 @@ impl Node {
                 o.prepare(dns).await?;
                 o.echo_target(dial, dns, v6).await
             }
-            Kind::Socks(_) | Kind::Trojan(_) | Kind::Hysteria2(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("出站 {} 不支持 ICMP", self.tag),
-            )),
+            Kind::Socks(_) | Kind::Trojan(_) | Kind::Vless(_) | Kind::Hysteria2(_) => {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("出站 {} 不支持 ICMP", self.tag),
+                ))
+            }
         }
     }
 
@@ -404,6 +426,7 @@ impl Node {
             Kind::Direct(_) => Vec::new(),
             Kind::Socks(o) => o.stack().dns_deps(),
             Kind::Trojan(o) => o.stack().dns_deps(),
+            Kind::Vless(o) => o.stack().dns_deps(),
             Kind::Hysteria2(o) => o.dns_deps(),
             Kind::WireGuard(o) => o.dns_deps(),
         }
@@ -411,7 +434,7 @@ impl Node {
 
     /// 建一个 UDP 报文通道。同一个来源经过这个出站的所有 flow 共用它（见 tunnel/udp/mapping.rs）。
     /// - `to`：通道只给一个 flow 用时它发往的地址，直连按它挑出站的网卡（见 [`Dialer::udp_unconnected`](crate::dial::Dialer::udp_unconnected)）；
-    /// - `first`：建通道的那个 flow 的目标，trojan 写进请求头（有的服务器会看它）；
+    /// - `first`：建通道的那个 flow 的目标，trojan、vless 发给服务器（有的会看它）；
     /// - `budget`：`limits.udp-buffer`。流上的通道读到大的帧时，先按它申请额度再收。
     pub async fn connect_packet(
         &self,
@@ -427,6 +450,7 @@ impl Node {
             Kind::Direct(o) => o.connect_packet(to).await,
             Kind::Socks(o) => o.connect_packet(via, dns, budget).await,
             Kind::Trojan(o) => o.connect_packet(via, dns, first, budget).await,
+            Kind::Vless(o) => o.connect_packet(via, dns, first, budget).await,
             Kind::Hysteria2(o) => o.connect_packet(via, dns, budget).await,
             Kind::WireGuard(o) => o.connect_packet(via, dns).await,
         }
@@ -440,7 +464,9 @@ impl Node {
         match &self.kind {
             Kind::Direct(o) => o.packet_targets(&self.tag, dial, dns).await,
             // 代理原样把域名交给上游
-            Kind::Socks(_) | Kind::Trojan(_) | Kind::Hysteria2(_) => Ok(vec![dial.dst.clone()]),
+            Kind::Socks(_) | Kind::Trojan(_) | Kind::Vless(_) | Kind::Hysteria2(_) => {
+                Ok(vec![dial.dst.clone()])
+            }
             Kind::WireGuard(o) => {
                 let ip = o.resolve_target(dial, dns, None).await?;
                 Ok(vec![Address::from_ip(ip, dial.dst.port())])

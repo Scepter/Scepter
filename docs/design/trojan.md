@@ -63,6 +63,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolver → Happy Eyeballs，
 | `transport/tls.rs` | build 时建好 `SSL_CTX`（按信任方式和 ALPN），连接时 `connect(stream)`。健康检查的 https 也用它，见 [tls.md](tls.md) |
 | `transport/ws.rs` | 自己写的最小客户端（见 3.2） |
 | `protocol/trojan.rs` | 只编解码，不碰网络 |
+| `outbound/framed.rs` | 流上的 UDP 通道（3.3），和 vless 共用 |
 | `outbound/trojan.rs` | `Kind::Trojan`：串起上面几层，实现 `connect`、`connect_packet`、`packet_targets` |
 
 依赖：
@@ -137,7 +138,7 @@ Node(trojan) ─ server.rs: 连到节点（server-resolver → Happy Eyeballs，
 2. **读和写各自推进。** 底层写满（`Pending`）时同一次 poll 照样读：两边发送缓冲都满时，收包还要继续，对方才腾得出地方。反过来，每次 `ready()` 先写再读，持续下行时上行也能发出去。每次最多写 32 个帧（扔掉的帧也最多 32 个），到了就先唤醒自己再让出。只有完整的帧到了 `ready()` 才返回，只有写有进展时不报"有包"。
 3. **进度只存一份。** 正在写的包和写到哪、要不要 flush、读了一半的帧、要扔掉多少字节都在接收端上，`ready()` 被取消后下一次从这里接着来。
 
-测试（`outbound/trojan.rs`）对应这三条：对方不说话时只靠入队叫醒、写堵住时照样收包、持续下行时上行包能发出、每到一个字节取消一次 `ready()` 正好收到一次。
+测试（`outbound/framed.rs`）对应这三条：对方不说话时只靠入队叫醒、写堵住时照样收包、持续下行时上行包能发出、每到一个字节取消一次 `ready()` 正好收到一次。
 | 出错 | 帧格式不对、帧中间 EOF：通道坏了。整条流 EOF：通道关闭。都走 `ready()` / `try_recv` 的错误，映射删通道、下一个包重建 |
 | 代价 | 每个通道一次 TCP + TLS（+ ws）握手、一条连接、TLS 库的缓冲（几十 KiB），还有 TCP 的队头阻塞。iOS 上能放多少要真机测，必要时调小 `udp-channels` |
 

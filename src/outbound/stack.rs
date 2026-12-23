@@ -22,6 +22,7 @@ use crate::config::{
 use crate::dial::{Dialer, Stream};
 use crate::dns::{Dns, Purpose, Query};
 use crate::transport::grpc as h2;
+use crate::transport::tls::TlsStream;
 use crate::transport::tls_config::{self, Carrier, Scene};
 use crate::transport::{tls, ws};
 
@@ -200,28 +201,49 @@ impl Stack {
         Ok((stream, addr))
     }
 
+    /// 同 [`open`](Self::open)，但交出 TLS 流本身，什么都不写：给要绕过 TLS 直通的协议用（vless 的 `flow`）。
+    /// 只在开了 TLS、没有传输层时能用，由协议在加载配置时检查。
+    pub async fn open_tls(&self, via: Via<'_>, dns: &Dns) -> io::Result<TlsStream<Opaque>> {
+        let (Some(tls), Transport::None) = (&self.tls, &self.transport) else {
+            return Err(io::Error::other("节点没有开 TLS，或者有传输层"));
+        };
+        Ok(self.secure(tls, via, dns).await?.0)
+    }
+
     /// 连到服务器、握完 TLS（没开就是裸的流）：传输层下面的部分。
     async fn lower(&self, via: Via<'_>, dns: &Dns) -> io::Result<(Stream, SocketAddr)> {
+        match &self.tls {
+            None => self.server.connect(via, dns).await,
+            Some(tls) => {
+                let (stream, addr) = self.secure(tls, via, dns).await?;
+                Ok((Box::new(stream), addr))
+            }
+        }
+    }
+
+    /// 连到服务器、握完 TLS。
+    async fn secure(
+        &self,
+        tls: &NodeTls,
+        via: Via<'_>,
+        dns: &Dns,
+    ) -> io::Result<(TlsStream<Opaque>, SocketAddr)> {
         let server = &self.server;
-        let lower: (Stream, _) = match &self.tls {
-            None => server.connect(via, dns).await?,
-            Some(tls) => match &tls.ech {
-                None => {
-                    let (stream, addr) = server.connect(via, dns).await?;
-                    (Box::new(tls.connector.connect(Opaque(stream)).await?), addr)
-                }
-                Some(source) => {
-                    // 连节点和查 ECH 配置同时进行；两个都好了才握手（ECH 的 ClientHello 要等配置）
-                    let ((stream, addr), configs) = tokio::try_join!(
-                        server.connect(via, dns),
-                        ech_configs(source, server, &tls.connector, &tls.alpn, dns)
-                    )?;
-                    let stream = connect_ech(tls, server, via, dns, stream, addr, &configs).await?;
-                    (Box::new(stream), addr)
-                }
-            },
-        };
-        Ok(lower)
+        match &tls.ech {
+            None => {
+                let (stream, addr) = server.connect(via, dns).await?;
+                Ok((tls.connector.connect(Opaque(stream)).await?, addr))
+            }
+            Some(source) => {
+                // 连节点和查 ECH 配置同时进行；两个都好了才握手（ECH 的 ClientHello 要等配置）
+                let ((stream, addr), configs) = tokio::try_join!(
+                    server.connect(via, dns),
+                    ech_configs(source, server, &tls.connector, &tls.alpn, dns)
+                )?;
+                let stream = connect_ech(tls, server, via, dns, stream, addr, &configs).await?;
+                Ok((stream, addr))
+            }
+        }
     }
 }
 
@@ -236,7 +258,7 @@ async fn connect_ech(
     stream: Stream,
     addr: SocketAddr,
     configs: &[u8],
-) -> io::Result<tls::TlsStream<Opaque>> {
+) -> io::Result<TlsStream<Opaque>> {
     let retry = match tls.connector.connect_ech(Opaque(stream), configs).await {
         Ok(stream) => return Ok(stream),
         Err(tls::EchError::Fatal(e)) => return Err(e),

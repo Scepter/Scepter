@@ -27,13 +27,14 @@ When a route rule selects a group, a member is chosen once for each new TCP conn
 | `direct` | Connects to the destination directly. See [Direct](/en/config/outbounds/direct) | yes | yes |
 | `socks` | Through an upstream SOCKS5 proxy. See [SOCKS5](/en/config/outbounds/socks) | yes | no |
 | `trojan` | Trojan protocol over TLS (or plaintext), optionally with WebSocket. See [Trojan](/en/config/outbounds/trojan) | yes, can be disabled | no |
+| `vless` | VLESS protocol over TLS (or plaintext), optionally with WebSocket or gRPC, with `flow` support. See [VLESS](/en/config/outbounds/vless) | yes, can be disabled | no |
 | `hysteria2` | Hysteria 2 protocol over QUIC. See [Hysteria 2](/en/config/outbounds/hysteria2) | yes, can be disabled | no |
 
 "ping" refers to ICMP Echo received on a TUN inbound. When ping is routed to a node that does not support it, the client receives "host unreachable". WireGuard endpoints support ping. Through a group, UDP and ping support depend on the member selected.
 
 ## Common fields of proxy nodes
 
-The proxy nodes `socks`, `trojan` and `hysteria2` share the four fields below, with the same meaning in each type. A `direct` node has only `tag` of these, plus its own `resolve`; see [Direct](/en/config/outbounds/direct).
+The proxy nodes `socks`, `trojan`, `vless` and `hysteria2` share the four fields below, with the same meaning in each type. A `direct` node has only `tag` of these, plus its own `resolve`; see [Direct](/en/config/outbounds/direct).
 
 ```yaml
 outbounds:
@@ -64,7 +65,7 @@ DNS server used to resolve `server` when it is a domain name. It must exist and 
 
 If omitted, the [DNS rules](/en/config/dns/rules) are queried with `purpose: node`, `outbound` set to this node's tag, and no inbound. The DNS rules do not change after loading, so each node's server is fixed at load time.
 
-For `socks` and `trojan` with dynamic ECH (`tls.ech.enabled: true` without `tls.ech.config`) and no `tls.ech.resolver`, the ECH configuration is queried through an **explicitly written** `server-resolver`, also when `server` is an IP address. If neither is written, the ECH query looks up the DNS rules separately for `tls.ech.query-name` instead of reusing the server chosen for `server`. See [TLS](/en/config/tls).
+For `socks`, `trojan` and `vless` with dynamic ECH (`tls.ech.enabled: true` without `tls.ech.config`) and no `tls.ech.resolver`, the ECH configuration is queried through an **explicitly written** `server-resolver`, also when `server` is an IP address. If neither is written, the ECH query looks up the DNS rules separately for `tls.ech.query-name` instead of reusing the server chosen for `server`. See [TLS](/en/config/tls).
 
 The **destination** domain of a connection is not resolved locally; it is passed to the proxy server as is.
 
@@ -75,11 +76,11 @@ The **destination** domain of a connection is not resolved locally; it is passed
 Connects to `server` through another outbound (node, group or endpoint), which chains proxies.
 
 - This node's `server` is still resolved locally; the next hop receives an IP address.
-- `trojan` opens a TCP connection through `detour`, and its UDP is carried inside that connection.
+- `trojan` and `vless` open a TCP connection through `detour`, and their UDP is carried inside that connection.
 - `socks` opens its control connection through `detour` over TCP and sends the packets of its UDP relay through the UDP channel of `detour`. If `detour` cannot carry UDP, UDP through this node is unavailable.
 - The outer layer of `hysteria2` and WireGuard is UDP; their packets go through the UDP channel of `detour`, which must be able to carry UDP.
 - These requirements are checked at load time: if no path of `detour` can meet them (for example `hysteria2` through a `trojan` with `udp: false`), loading fails; if `detour` is a group and only some members fall short, a warning is logged and connections fail when those members are selected.
-- When `detour` is a group, `socks` and `trojan` follow the group's current choice each time they connect. WireGuard keeps the path chosen at the start of a run (from handshake until the outer layer breaks or the network changes); switching the group affects only the next run.
+- When `detour` is a group, `socks`, `trojan` and `vless` follow the group's current choice each time they connect. WireGuard keeps the path chosen at the start of a run (from handshake until the outer layer breaks or the network changes); switching the group affects only the next run.
 - A dependency chain can pass through at most 8 levels of `detour`.
 - `detour: null` is an error; it is not treated as dialing from this host.
 

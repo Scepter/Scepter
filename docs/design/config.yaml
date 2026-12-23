@@ -160,8 +160,10 @@ outbounds:
                                 #   never：总是重新解析
 
   - tag: proxy-a
-    type: vless
-    server: a.example.com
+    type: vless                 # 字段见 vless.md 第 1 节
+    server: a.example.com:443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: { enabled: true }
     server-resolver: local       # 节点自己的域名用哪个 DNS 解析。可以不写：按分流表选（purpose=node）
                                 # 加载时检查 DNS 和出站之间的拨号依赖有没有环（README 4.6）
     target: remote              # remote：把目标域名原样发给远端，由远端解析

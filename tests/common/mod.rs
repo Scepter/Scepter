@@ -3,6 +3,7 @@
 
 pub mod hysteria2;
 pub mod trojan;
+pub mod vless;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;

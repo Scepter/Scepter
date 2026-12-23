@@ -69,6 +69,8 @@ pub struct Coalesce<S> {
     batch: usize,
     /// 发的时候出过错：之后的读没有进展时报告它（不然只读的调用方可能一直等），写都直接报它。
     error: Option<(io::ErrorKind, String)>,
+    /// 写方向已经绕过 TLS（[`TlsStream::bypass_write`]）：TLS 再要写的都丢掉。
+    bypassed: bool,
 }
 
 impl<S: fmt::Debug> fmt::Debug for Coalesce<S> {
@@ -85,6 +87,7 @@ impl<S: AsyncWrite + Unpin> Coalesce<S> {
             pos: 0,
             batch: 0,
             error: None,
+            bypassed: false,
         }
     }
 
@@ -161,6 +164,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Coalesce<S> {
         if let Some(e) = this.error() {
             return Poll::Ready(Err(e));
         }
+        if this.bypassed {
+            return Poll::Ready(Ok(data.len()));
+        }
         // 没发的后面放不下：先发完再追加，没发的不挪。发不完就 Pending（BoringSSL 会拿同样的内容重试）
         if this.pos < this.buf.len() && !this.fits(data.len()) {
             ready!(this.poll_drain(cx))?;
@@ -195,6 +201,53 @@ impl<S: AsyncWrite + Unpin> TlsStream<S> {
     /// 试着把合并层里的发出去。发不完不算错（留着下次发，已经登记了可写的唤醒）；出错记在合并层里。
     fn try_drain(&mut self, cx: &mut TaskContext<'_>) {
         let _ = self.0.get_mut().poll_drain(cx);
+    }
+}
+
+/// 绕过 TLS，直接用下面的流：双方在 TLS 里约好之后切换（docs/design/vless.md 第 4 节）。
+/// 两个方向各自切换，切了就不能再换回来；`poll_flush` 切换前后都用 [`AsyncWrite`] 的那个。
+///
+/// 读能这样切，是因为 BoringSSL 每次只从下面读一条记录需要的字节，不预读：
+/// 已经解出来的读完以后，下面的流正好停在下一条记录的开头。
+impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
+    /// 先交出 TLS 里已经解出来的，再直接读下面的流。那里的 EOF 就是 EOF，没有 close_notify。
+    pub fn poll_read_raw(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.ssl().pending() > 0 {
+            return Pin::new(self).poll_read(cx, buf);
+        }
+        // 写方向的错误什么时候报，同 poll_read
+        self.try_drain(cx);
+        let lower = self.0.get_mut();
+        match Pin::new(&mut lower.inner).poll_read(cx, buf) {
+            Poll::Pending => lower.error().map_or(Poll::Pending, |e| Poll::Ready(Err(e))),
+            ready => ready,
+        }
+    }
+
+    /// 从现在起写方向绕过 TLS：之前写的记录照常发完，之后 TLS 自己要写的都丢掉。读方向还在 TLS 里时，
+    /// BoringSSL 读到坏记录会马上写一个 alert，不挡住就混进了直通的数据。
+    pub fn bypass_write(&mut self) {
+        self.0.get_mut().bypassed = true;
+    }
+
+    /// 之前写的记录都交给下面的流以后，直接写它。先要 [`bypass_write`](Self::bypass_write)。
+    pub fn poll_write_raw(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let lower = self.0.get_mut();
+        ready!(lower.poll_drain(cx))?;
+        Pin::new(&mut lower.inner).poll_write(cx, data)
+    }
+
+    /// 只关下面的流，不发 close_notify：对方这时读的已经不是 TLS 了。
+    pub fn poll_shutdown_raw(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.0.get_mut()).poll_shutdown(cx)
     }
 }
 

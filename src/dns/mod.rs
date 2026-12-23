@@ -61,6 +61,7 @@ use crate::config::{
 };
 use crate::dial::{Budget, Dialer};
 use crate::outbound::{Outbound, WeakOutbound};
+use crate::protocol::vless;
 use crate::rule::{Common, any_of};
 use crate::ruleset::{RuleSet, RuleSets};
 use crate::session::Address;
@@ -81,9 +82,9 @@ const MAX_UDP_ANSWER: usize = 65000;
 /// 用 UDP 发给上游的查询最长多少字节（IPv4 的 UDP 载荷上限），加 ECS 后超过的不加。
 const MAX_UDP_PAYLOAD: usize = 65507;
 
-/// 经过代理发的 UDP 查询给代理协议的包头留多少字节：每层最多 26 字节（IPv6 目标的 socks5 头 22 字节、trojan 帧头 22 + 4），
-/// 最多 9 层（节点和它最多 8 个 detour）。
-const DETOUR_UDP_OVERHEAD: usize = 26 * 9;
+/// 同上，经过代理时。代理协议里单个包放得最少的是 vless（8192 字节），再给包头留地方：每层最多 28 字节
+/// （IPv6 目标的 vless 帧头，socks5、trojan 的更短），最多 9 层（节点和它最多 8 个 detour）。
+const MAX_DETOUR_PAYLOAD: usize = vless::MAX_UDP - 28 * 9;
 
 /// 区传送（AXFR、IXFR）：在 TCP 上应答是好几个报文，不转发，本地回 NOTIMP。
 const QTYPE_IXFR: u16 = 251;
@@ -718,10 +719,10 @@ impl Dns {
         // 加不加 ECS 先定下来（Some：加了，里面是 OPT 是不是也是我们加的），只看不复制；转发的报文拿到名额以后再构造：
         // 排队的查询不多拿一份报文（docs/design/dns-transport.md 4.3）。UDP 发出去的不能超过 UDP 的上限
         let limit = if server.over_udp(via) {
-            // 经过代理的 UDP 还要加代理协议的包头（socks5、trojan 每层最多 22 + 4 字节）。节点还可能经过 detour，
+            // 经过代理的 UDP 还要加代理协议的包头，单个包也可能放得更少。节点还可能经过 detour，
             // 一层层地加（docs/design/layers.md），按最长的链（节点 + 8 个 detour）留够
             match server.detour {
-                Some(_) => MAX_UDP_PAYLOAD - DETOUR_UDP_OVERHEAD,
+                Some(_) => MAX_DETOUR_PAYLOAD,
                 None => MAX_UDP_PAYLOAD,
             }
         } else {

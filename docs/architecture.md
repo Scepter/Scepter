@@ -93,13 +93,13 @@ src/
 │       ├── mod.rs    UdpSession：按来源分给映射，收回包；缓冲预算
 │       └── mapping.rs  一个来源的映射：按 flow 路由、按实际节点共用通道
 ├── dial.rs           所有向外的 socket 都从这里建；Happy Eyeballs；通用流类型 Stream、报文通道 Packet（PacketSend / PacketRecv）、排队的包 Held
-├── protocol/         协议编解码，入站和出站共用（socks5、trojan、hysteria2、h3）
+├── protocol/         协议编解码，入站和出站共用（socks5、trojan、vless、hysteria2、h3）
 ├── transport/        叠在任意流上的传输层：TLS（BoringSSL，tls_config 是共用的 tls 块）、WebSocket 客户端、gRPC（HTTP/2）客户端；quic/ 是 hysteria2 用的 QUIC 部件
 ├── platform/         跟操作系统打交道：TunDevice（收发 IP 包的网卡）、打开网卡、自动路由和系统 DNS、防回环（Network）、默认网卡监控
 ├── inbound/          入站：`bind` 按配置监听；握手、交给 Tunnel（socks；direct 不握手，当 DNS 服务器用）
 │   ├── tun/          把 IP 包变成连接和包；TCP 在 SYN 上判决（judge）、直通 WireGuard（through）、分片重组（frag）
 │   └── tproxy/       Linux 透明代理：透明 socket、UDP 原目标（orig）、伪造源地址的回包（design/tproxy.md）
-├── outbound/         出站：节点（direct、socks、trojan、hysteria2、wireguard）、连到代理节点（server.rs）、
+├── outbound/         出站：节点（direct、socks、trojan、vless、hysteria2、wireguard）、连到代理节点（server.rs）、
 │                     节点的流（stack.rs：服务器 → TLS → 传输层）、分组（group.rs）、direct 的 ping（ping.rs）；
 │                     WireGuard 的用户态 TCP（wgstack.rs）、对端主动访问（wgaccept.rs）
 ├── health/           分组的健康检查：健康表、HTTP / HTTPS 测试（probe.rs）、调度器（scheduler.rs）
@@ -148,7 +148,7 @@ src/
 | 问题 | 设计 |
 |---|---|
 | detour | 已经实现（[design/layers.md](design/layers.md) 第 4 节）：`Packet` 不用改；socks 的控制连接和发往中继的 UDP 都接到下一跳上，中继地址是 `0.0.0.0` 时用这次连上的服务器地址补全 |
-| 流上的通道（UDP over TCP 等） | trojan 已经实现，做法见 [design/trojan.md](design/trojan.md) 3.3：接收端拥有整条流，`ready()` 同时推进写队列和读帧，不另起写任务；排队的包带着自己的预算（`Held`）；读了一半的帧存在接收端上。以后的 vless、UDP over TCP 照这个做 |
+| 流上的通道（UDP over TCP 等） | trojan、vless 共用 `outbound/framed.rs`，做法见 [design/trojan.md](design/trojan.md) 3.3：接收端拥有整条流，`ready()` 同时推进写队列和读帧，不另起写任务；排队的包带着自己的预算（`Held`）；读了一半的帧存在接收端上。以后的 UDP over TCP 照这个做，只要另写帧头的编解码 |
 
 ### 5.2 分组
 

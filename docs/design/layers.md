@@ -3,14 +3,14 @@
 [trojan.md](trojan.md) 第一版把"连节点 → TLS → ws → trojan"写死在 `outbound/trojan.rs` 的 `open` 里：trojan 一定走 TLS，
 socks 不能加 TLS、不能加传输层，任何节点都只能从本机直接连。这篇把这几层拆开，在配置和代码里都正交：
 
-- 任何流式代理协议（socks、trojan，以后的 vless、vmess、http……）都能**选择**套不套 TLS、套不套传输层；
+- 任何流式代理协议（socks、trojan、vless，以后的 vmess、http……）都能**选择**套不套 TLS、套不套传输层；
 - 有服务器的流式代理节点都能经过另一个出站（节点或分组）连到自己的服务器（`detour`，链式代理），也能不经过。
 
 ---
 
 ## 1. 配置
 
-有服务器的流式出站（现在是 socks、trojan）在顶层多三个字段，和 `server` 同级，各协议含义相同：
+有服务器的流式出站（现在是 socks、trojan、vless）在顶层多三个字段，和 `server` 同级，各协议含义相同：
 
 ```yaml
 outbounds:
@@ -37,7 +37,7 @@ outbounds:
 
 | 字段 | 规则 | 理由 |
 |---|---|---|
-| `tls` | socks 不写就是不套 TLS；trojan 必须写。写了就必须写 `enabled`。`enabled: false` 时不能再写别的 TLS 字段（证书、ECH、指纹、ALPN……），写了报错 | 内核不替用户决定加不加密；`enabled` 显式写出，避免"写了 server-name 以为开了"。trojan 见下 |
+| `tls` | socks 不写就是不套 TLS；trojan、vless 必须写。写了就必须写 `enabled`。`enabled: false` 时不能再写别的 TLS 字段（证书、ECH、指纹、ALPN……），写了报错 | 内核不替用户决定加不加密；`enabled` 显式写出，避免"写了 server-name 以为开了"。trojan 见下 |
 | `tls.*` | 其余字段见 [tls.md](tls.md) 第 6 节（所有场景共用） | |
 | `transport` | 不写就是协议直接跑在（TLS 或裸的）流上。`ws` 或 `grpc`（[grpc.md](grpc.md)）。明文 ws 直接做 HTTP Upgrade；有 TLS 时 ws 的 ALPN 默认 `[http/1.1]`、也只能写它，grpc 默认 `[h2]` | 传输层和 TLS 无关 |
 | `transport.host` | 默认：`tls.server-name`（开了 TLS 才有），再默认 server 的主机名 | 和原来一样 |
@@ -64,7 +64,8 @@ Node(socks/trojan/…) ─ 协议：只管自己的握手、请求头、UDP 分�
 |---|---|
 | `outbound/server.rs` | 节点的 `host:port` 和解析策略不变。`connect(via, dns)` 返回 `(Stream, 连上的地址)`：本机时 Happy Eyeballs；经 detour 时按解析出的地址**依次**试，先试先到的那种地址族，都不行再等另一种（`Late`）。下一跳报错（拒绝、连不上）才换下一个地址；经过 trojan 这类没有应答的协议时"连上"不代表通了，所以不竞速、不在发出数据后重放。所有尝试共用调用方的时限。`redial(via, addr)` 经同一条路径重连同一个地址（ECH 重试） |
 | `outbound/stack.rs` | `Stack { server, tls: Option<NodeTls>, transport }`，从配置建。`open(server, via, dns, prefix) -> (Stream, 连上的地址)`：连服务器 → TLS（开了 ECH 时和连接并行查配置，只有服务器拒绝并给了新配置时才 `redial` **同一个地址**重试一次）→ ws。early data 时把 `prefix` 交给 `EarlyStream` 后**直接返回**（首段和第一次写一起进 Upgrade，不另写）；其余情况 `prefix` 非空就写出并 flush。`prefix` 是协议给的首段（trojan 的请求头；socks 是空的，之后自己多轮协商，greeting 就是 early data） |
-| `outbound/trojan.rs` | 只剩 key、请求头、流上的 UDP 帧 |
+| `outbound/trojan.rs`、`outbound/vless.rs` | 只剩请求头（vless 还有应答头和 `flow`，[vless.md](vless.md)） |
+| `outbound/framed.rs` | 流上的 UDP 通道，协议只给帧头的编解码 |
 | `outbound/socks.rs` | 控制连接用 `Stack::open`；握手每轮写完、读应答前 flush（下面可能是 TLS、ws）。UDP 中继见第 4 节 |
 
 节点的域名**由节点自己解析**（`server-resolver`，或按分流表 `purpose=node` 选出的服务器），经 detour 时交给下一跳的是 IP：
@@ -120,7 +121,7 @@ SNI、证书校验名、ws 的 Host 仍按本节点的配置，和经不经过 d
 |---|---|---|
 | direct | — | — |
 | socks | 流 | 流和报文 |
-| trojan | 流 | 流（关了 `udp` 时不转发 UDP） |
+| trojan、vless | 流 | 流（关了 `udp` 时不转发 UDP） |
 | hysteria2 | 报文 | 报文（关了 `udp` 也一样：QUIC 本身要报文） |
 | WireGuard | 报文 | 报文 |
 
@@ -184,7 +185,7 @@ DNS 服务器经 detour 同样检查：`udp://` 要报文，其余要流。服�
 - 健康记录按路径分开：结果还是记在被测节点名下。探测结束时核对一次路径（第 3 节），挡不住记下之后 detour 再切换；
   fallback 的"连续两次成功"可能分别来自经过 B 和经过 C 的两次探测。被动复测（业务连接失败触发）也只测业务节点和
   顶层的自动分组，不按失败时实际经过的 detour 分组复测。要做的话被动请求带上失败时的路径，记录带上路径键。
-- DNS 给经 detour 的 UDP 查询加 ECS 时按最长的链（9 层、每层 26 字节）留包头的地方，不按实际选中的路径算。
+- DNS 给经 detour 的 UDP 查询加 ECS 时按放得最少的协议（vless，8192 字节）和最长的链（9 层、每层 28 字节）算上限，不按实际选中的路径算。
 
 ---
 

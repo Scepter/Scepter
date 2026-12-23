@@ -13,7 +13,7 @@ use std::io;
 
 use sha2::{Digest, Sha224};
 
-use super::socks5;
+use super::{UdpFraming, UdpFrom, UdpHead, socks5};
 use crate::session::Address;
 
 pub const CMD_CONNECT: u8 = 1;
@@ -58,11 +58,13 @@ pub fn write_header(
     Ok(())
 }
 
-/// UDP 帧头（`地址 Length CRLF`）最长多少字节。
-pub const MAX_UDP_HEAD: usize = (1 + 1 + 255 + 2) + 2 + 2;
+pub static UDP: UdpFraming = UdpFraming {
+    write_head: write_udp_head,
+    decode_head: decode_udp_head,
+};
 
-/// 把发往 `to`、长 `len` 的 UDP 帧的帧头追加到 `buf` 后面。数据超过 [`MAX_PAYLOAD`] 时报错，`buf` 不变。
-pub fn write_udp_head(buf: &mut Vec<u8>, to: &Address, len: usize) -> io::Result<()> {
+/// 把发往 `to`、长 `len` 的 UDP 帧的帧头追加到 `buf` 后面。数据超过 65535 字节时报错，`buf` 不变。
+fn write_udp_head(buf: &mut Vec<u8>, to: &Address, len: usize) -> io::Result<()> {
     let len = u16::try_from(len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "UDP 包太大，trojan 帧放不下"))?;
     let start = buf.len();
@@ -83,21 +85,8 @@ pub fn write_udp(buf: &mut Vec<u8>, to: &Address, data: &[u8]) -> io::Result<()>
     Ok(())
 }
 
-/// 解析出的 UDP 帧头。
-#[derive(Debug, PartialEq, Eq)]
-pub struct UdpHead {
-    /// 发送方（服务端发来的）或者目标（客户端发来的）。
-    pub addr: Address,
-    /// 帧头占几个字节，数据从这里开始。
-    pub size: usize,
-    /// 数据有多长。
-    pub len: usize,
-}
-
-/// 从 `buf` 开头解析一个 UDP 帧头，每个帧只需要解析一次，之后按长度收数据。
-/// 还不完整时返回 `Ok(Err(needed))`：至少要有多少字节才能再往下解析（含已有的）；
-/// 格式错误返回错误（这条流没法再同步，只能关掉）。
-pub fn decode_udp_head(buf: &[u8]) -> io::Result<Result<UdpHead, usize>> {
+/// 见 [`UdpFraming::decode_head`]。
+fn decode_udp_head(buf: &[u8]) -> io::Result<Result<UdpHead, usize>> {
     // 地址：先确定地址有多长，不完整时不交给 decode_addr（它会报 UnexpectedEof）
     let addr_len = match buf.first() {
         None => return Ok(Err(1)),
@@ -127,7 +116,7 @@ pub fn decode_udp_head(buf: &[u8]) -> io::Result<Result<UdpHead, usize>> {
     let (addr, _) = socks5::decode_addr(&buf[..addr_len])?;
     let len = usize::from(u16::from_be_bytes([buf[addr_len], buf[addr_len + 1]]));
     Ok(Ok(UdpHead {
-        addr,
+        from: UdpFrom::Addr(addr),
         size: head,
         len,
     }))
@@ -172,13 +161,13 @@ mod tests {
             assert!(needed > n && needed <= head_len, "{n}: {needed}");
         }
         let head = decode_udp_head(&buf).unwrap().unwrap();
-        assert_eq!(head.addr, to);
+        assert_eq!(head.from, UdpFrom::Addr(to.clone()));
         assert_eq!((head.size, head.len), (head_len, 5));
         assert_eq!(&buf[head.size..head.size + head.len], b"hello");
         assert_eq!(head.size + head.len, first);
 
         let head = decode_udp_head(&buf[first..]).unwrap().unwrap();
-        assert_eq!(head.addr, domain);
+        assert_eq!(head.from, UdpFrom::Addr(domain));
         assert_eq!(head.len, 0);
         assert_eq!(first + head.size, buf.len());
 

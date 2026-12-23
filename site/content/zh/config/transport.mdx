@@ -2,7 +2,7 @@ import { Callout } from 'nextra/components'
 
 # 传输层
 
-`transport` 块，在代理协议和 TLS（或裸 TCP）之间加一层传输，写在 `socks`、`trojan` 出站里。两种类型：
+`transport` 块，在代理协议和 TLS（或裸 TCP）之间加一层传输，写在 `socks`、`trojan`、`vless` 出站里。两种类型：
 
 - `type: ws`（WebSocket）：每条代理连接单独建立一条连接。
 - `type: grpc`（gRPC）：多条代理连接共用一条 HTTP/2 连接，新的代理连接不必重新握手。字段见 [gRPC](#grpc)。
@@ -65,7 +65,7 @@ early data 的最大字节数，0 到 4096，`0` 表示不使用。开启后，W
 
 | 出站 | 随握手请求发出 | WebSocket 握手何时完成 |
 |---|---|---|
-| `trojan` | Trojan 请求头和客户端的第一段数据 | 第一次写入数据时（推迟） |
+| `trojan`、`vless` | 协议的请求头和客户端的第一段数据 | 第一次写入数据时（推迟） |
 | `socks` | SOCKS5 的认证协商包，不含客户端数据 | 建立连接时，SOCKS5 握手完成之前 |
 
 开启后，整个握手请求（按最长的 early data 计算）不能超过 8 KiB。
@@ -159,10 +159,10 @@ transport:
 ### early data 的影响
 
 <Callout type="warning">
-early data 放在路径中时，其中包含代理协议的请求头（Trojan 的请求头含有由密码导出的认证信息），会出现在 CDN 等中间服务器的访问日志里。
+early data 放在路径中时，其中包含代理协议的请求头（Trojan 的含有由密码导出的认证信息，VLESS 的含有 UUID），会出现在 CDN 等中间服务器的访问日志里。
 </Callout>
 
-- 仅对 `trojan` 出站：开启 early data 后，连接在第一次写入数据时才完成 WebSocket 握手。此时 SOCKS5 入站已先向客户端回复连接成功，握手失败（例如服务器返回 403）时再关闭连接。推迟的握手单独限时 10 秒。
+- 仅对 `trojan`、`vless` 出站：开启 early data 后，连接在第一次写入数据时才完成 WebSocket 握手。此时 SOCKS5 入站已先向客户端回复连接成功，握手失败（例如服务器返回 403）时再关闭连接。推迟的握手单独限时 10 秒。
 - `socks` 出站在建立连接时完成 WebSocket 握手和 SOCKS5 握手，与不开 early data 时一样。
 
 ## 加载时报错的写法

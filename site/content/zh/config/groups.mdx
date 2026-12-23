@@ -249,7 +249,7 @@ groups:
 | `members: []` | `分组 proxy 的 members 不能为空` |
 | `members: [hk, jp, hk]` | ``分组 proxy 的成员 `hk` 重复`` |
 | 分组与节点同名 | ``tag `hk` 重复（节点、端点、分组共用一个名字空间）`` |
-| 分组写在 `outbounds` 里 | ``unknown variant `selector`, expected one of `direct`, `socks`, `trojan`, `hysteria2` `` |
+| 分组写在 `outbounds` 里 | ``unknown variant `selector`, expected one of `direct`, `socks`, `trojan`, `vless`, `hysteria2` `` |
 | 成员不存在 | ``分组 proxy 的成员 `us` 不存在`` |
 | 分组互相引用 | `分组成环：proxy → auto → proxy` |
 | `default` 不是直接成员 | ``default `us` 不是这个分组的成员`` |

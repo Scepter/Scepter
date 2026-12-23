@@ -2,7 +2,7 @@ import { Callout } from 'nextra/components'
 
 # Transport
 
-The `transport` block adds a transport layer between the proxy protocol and TLS (or plain TCP). It appears in `socks` and `trojan` outbounds. There are two types:
+The `transport` block adds a transport layer between the proxy protocol and TLS (or plain TCP). It appears in `socks`, `trojan` and `vless` outbounds. There are two types:
 
 - `type: ws` (WebSocket): each proxied connection opens its own connection.
 - `type: grpc` (gRPC): proxied connections share an HTTP/2 connection, so new ones skip the handshakes. See [gRPC](#grpc) for its fields.
@@ -65,7 +65,7 @@ The maximum size of early data in bytes, 0–4096; `0` turns it off. With early 
 
 | Outbound | Sent with the handshake request | When the WebSocket handshake completes |
 |---|---|---|
-| `trojan` | The Trojan request header and the client's first data | On the first write (deferred) |
+| `trojan`, `vless` | The protocol's request header and the client's first data | On the first write (deferred) |
 | `socks` | The SOCKS5 authentication negotiation only, no client data | While connecting, before the SOCKS5 handshake finishes |
 
 With early data on, the whole handshake request, sized for the longest possible early data, must fit in 8 KiB.
@@ -159,10 +159,10 @@ Without `tls`, WebSocket runs directly over TCP:
 ### Effects of early data
 
 <Callout type="warning">
-When early data goes in the path, it contains the proxy protocol's request header (for Trojan, authentication data derived from the password) and ends up in the access logs of CDNs and other intermediaries.
+When early data goes in the path, it contains the proxy protocol's request header (for Trojan, authentication data derived from the password; for VLESS, the UUID) and ends up in the access logs of CDNs and other intermediaries.
 </Callout>
 
-- `trojan` only: with early data on, the WebSocket handshake completes on the first write. By then the SOCKS5 inbound has already told the client that the connection succeeded, so a failed handshake (for example a 403 from the server) closes the connection afterwards. The deferred handshake has its own 10-second limit.
+- `trojan` and `vless` only: with early data on, the WebSocket handshake completes on the first write. By then the SOCKS5 inbound has already told the client that the connection succeeded, so a failed handshake (for example a 403 from the server) closes the connection afterwards. The deferred handshake has its own 10-second limit.
 - `socks` outbounds complete the WebSocket and SOCKS5 handshakes while connecting, the same as without early data.
 
 ## Load errors
