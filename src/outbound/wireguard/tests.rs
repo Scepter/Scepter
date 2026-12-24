@@ -515,7 +515,7 @@ route: {route}",
     let config = Config::parse(&text).unwrap();
     let tunnel = Arc::new(crate::build::build(&config, &Default::default()).unwrap());
     let wg = tunnel.endpoints()[0].clone();
-    let serving = tokio::spawn(super::super::wgaccept::serve(wg.clone(), tunnel.clone()));
+    let serving = tokio::spawn(crate::inbound::endpoint::serve(wg.clone(), tunnel.clone()));
     // 让系统分配端口，直接读实际监听地址，不先占一个端口再放开。
     let port = tokio::time::timeout(Duration::from_secs(2), async {
         loop {

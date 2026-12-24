@@ -31,7 +31,7 @@ pub use self::shared::Shared;
 #[cfg(test)]
 pub use self::tcp::DROP_WAIT;
 pub use self::tcp::needs_reset;
-pub use self::udp::{Reply, ReplyKind, UdpSession, unreachable_allowed};
+pub use self::udp::{Reply, ReplyKind, UdpSession};
 
 use std::sync::Arc;
 use std::time::Duration;

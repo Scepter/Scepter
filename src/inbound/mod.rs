@@ -1,6 +1,7 @@
 //! 入站：接收客户端连接，弄清楚"它想去哪"，然后交给 Tunnel。
 
 pub mod direct;
+pub mod endpoint;
 pub mod socks;
 pub mod tproxy;
 pub mod tun;

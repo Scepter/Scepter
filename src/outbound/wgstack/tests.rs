@@ -6,10 +6,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::*;
 use crate::config::Config as ScepterConfig;
 use crate::dial::Dialer;
-use crate::inbound::tun::packet;
 use crate::outbound::Runtime;
 use crate::outbound::server::Via;
 use crate::outbound::wireguard::fake;
+use crate::packet;
 use crate::session::{Address, Dial};
 
 const LOCAL: [u8; 4] = [10, 0, 0, 2];

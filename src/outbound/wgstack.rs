@@ -312,7 +312,7 @@ impl Stack {
 }
 
 impl Stack {
-    /// 在 `local:port` 上开一个监听的 socket（对端主动连过来，wgaccept.rs）。同一个端口可以有多个在监听的。
+    /// 在 `local:port` 上开一个监听的 socket（对端主动连过来，inbound/endpoint.rs）。同一个端口可以有多个在监听的。
     /// 返回的 `WgStream` 拿着这个监听的 socket：没连上就被丢掉（任务取消）时跟着关掉，不留在协议栈里。
     pub fn listen(
         self: &Arc<Self>,

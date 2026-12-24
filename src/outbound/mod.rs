@@ -21,8 +21,7 @@ mod stack;
 mod trojan;
 mod vision;
 mod vless;
-pub mod wgaccept;
-mod wgstack;
+pub mod wgstack;
 pub mod wireguard;
 
 use std::io;

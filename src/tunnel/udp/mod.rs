@@ -17,7 +17,7 @@
 mod mapping;
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ use super::connections::Handle;
 use super::{Reject, Tunnel};
 use crate::dial::Held;
 use crate::dns::Via;
+use crate::packet::unreachable_allowed;
 use crate::session::Address;
 
 /// 每个映射最多排多少个还没处理的包，满了就丢。
@@ -259,23 +260,6 @@ fn dns_done(done: Result<(), tokio::task::JoinError>) {
 /// ICMP 端口不可达最多引用多少字节载荷：IPv6 的错误包总长 1280 减去 IPv6 头、ICMPv6 头、被引用的 IPv6 和 UDP 或 ICMP Echo 头。
 /// 多的不留着：排队时只占用得上的预算。
 pub(super) const UNREACHABLE_PAYLOAD: usize = 1280 - 40 - 8 - 40 - 8;
-
-/// 能不能为发往 `from` 的包给 `to` 回 ICMP 错误（RFC 1122 3.2.2）：两边都得是普通的单播地址，
-/// 不是未指定、组播、广播、环回、IPv4 映射的 IPv6 地址。TUN 构包时还会排除网卡网段的定向广播。
-pub fn unreachable_allowed(from: IpAddr, to: IpAddr) -> bool {
-    let ok = |ip: IpAddr| match ip {
-        IpAddr::V4(ip) => {
-            !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || ip.is_loopback())
-        }
-        IpAddr::V6(ip) => {
-            !(ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_loopback()
-                || ip.to_ipv4_mapped().is_some())
-        }
-    };
-    from.is_ipv4() == to.is_ipv4() && ok(from) && ok(to)
-}
 
 /// 每个会话（一块 TUN 网卡一个）每秒最多回几个 ICMP 端口不可达（docs/design/reject.md 第 5 节）。
 const UNREACHABLE_PER_SECOND: u32 = 64;

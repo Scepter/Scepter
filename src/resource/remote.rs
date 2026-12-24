@@ -487,6 +487,22 @@ pub(crate) fn prepare_local(
     Ok(tunnel)
 }
 
+impl Inputs {
+    /// 更新远程规则集（docs/design/rule-set.md 7.5）：不需要实例、不开隧道也行，下载的只写成候选版本，
+    /// 下次启动的本地准备再换上。必须在 tokio 运行时里调用。
+    pub async fn update_resources(
+        &self,
+        request: UpdateRequest<'_>,
+    ) -> anyhow::Result<UpdateReport> {
+        update(self, request).await
+    }
+
+    /// 远程规则集的状态（磁盘上的版本），不联网。
+    pub fn resource_status(&self) -> anyhow::Result<Vec<SetStatus>> {
+        status(self)
+    }
+}
+
 /// 一份名单这次下载的结果。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ItemResult {
@@ -785,7 +801,7 @@ fn bootstrap_dialer(config: &Config) -> Dialer {
     if config
         .inbounds
         .iter()
-        .any(crate::instance::protects_sockets)
+        .any(crate::config::InboundConfig::protects_sockets)
     {
         return Dialer::new(std::sync::Arc::new(crate::platform::Marker));
     }

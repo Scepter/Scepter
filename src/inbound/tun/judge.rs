@@ -32,12 +32,12 @@ use tokio::time::{Instant, Sleep};
 
 use super::super::Throttle;
 use super::nat::Flow;
-use super::packet::{self, Packet};
 use super::through::{Client, Open, Through};
 use super::{Side, Stack};
 use crate::dns::Lease;
 use crate::mode::Mode;
 use crate::outbound::WireGuard;
+use crate::packet::{self, Packet};
 use crate::route::RejectMethod;
 use crate::session::{Address, Metadata, Network};
 use crate::tunnel::{CONNECT_TIMEOUT, Reason, Registration, Reject, Target, Tunnel};
@@ -639,7 +639,7 @@ impl Drop for Judge {
 
 /// 回一个 RST|ACK 拒绝这个 SYN（`syn` 是没改写的原包）。客户端地址不该回应时不回。
 fn rst(stack: &Stack, syn: &[u8], p: &Packet) -> Out {
-    if !crate::tunnel::unreachable_allowed(p.dst.ip(), p.src.ip()) || stack.is_broadcast(p.src.ip())
+    if !crate::packet::unreachable_allowed(p.dst.ip(), p.src.ip()) || stack.is_broadcast(p.src.ip())
     {
         return Out::Drop;
     }

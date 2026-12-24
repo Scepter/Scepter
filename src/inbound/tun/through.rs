@@ -25,10 +25,10 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio::time::Instant;
 
 use super::nat::Flow;
-use super::packet::{self, Packet};
 use crate::dns::Lease;
 use crate::outbound::WireGuard;
 use crate::outbound::wireguard::Run;
+use crate::packet::{self, Packet};
 use crate::tunnel::{Reason, Registration};
 
 /// 握手（从第一个 SYN 起）最多等多久。

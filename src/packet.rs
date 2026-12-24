@@ -1,8 +1,8 @@
-//! 网卡上的 IP 包：解析出 TCP/UDP 的地址和 ping（ICMP Echo Request），原地改写 TCP 包的地址和端口，
+//! IP 包的解析和构造，TUN 入站和 WireGuard 端点共用：解析出 TCP/UDP 的地址和 ping（ICMP Echo Request），原地改写 TCP 包的地址和端口，
 //! 构造 UDP 回包、Echo Reply 和 ICMP 不可达。
 //!
 //! 只认不分片的 TCP/UDP 包，IPv6 的逐跳选项、路由、目的选项扩展头跳过；其他的包（包括格式不对的、
-//! UDP 校验和不对的）解析不出来，由调用方丢掉。分片由 [`super::frag`] 先重组。
+//! UDP 校验和不对的）解析不出来，由调用方丢掉。分片由 TUN 的 [`frag`](crate::inbound::tun) 先重组。
 //!
 //! UDP 的内容直接交出去，所以校验和在这里验；TCP 包只改写地址，校验和增量更新，坏包照样是坏的，
 //! 由系统协议栈丢掉。
@@ -24,7 +24,7 @@ const HOP_BY_HOP: u8 = 0;
 const ROUTING: u8 = 43;
 const DEST_OPTS: u8 = 60;
 /// IPv6 分片头。
-pub(super) const FRAGMENT: u8 = 44;
+pub(crate) const FRAGMENT: u8 = 44;
 /// 最多跳过几个扩展头。正常的包只有一两个。
 const MAX_EXTENSIONS: usize = 8;
 /// 构造回包用的 TTL。
@@ -352,7 +352,7 @@ pub fn tcp_rst_seq(from: SocketAddr, to: SocketAddr, seq: u32) -> Option<Vec<u8>
 /// IPv6 是 Packet Too Big（type 2）。引用原包的前面（576 / 1280 字节以内）。发送方地址不该回应时返回 None。
 pub fn too_big(original: &[u8], mtu: usize) -> Option<Vec<u8>> {
     let p = parse(original)?;
-    if !crate::tunnel::unreachable_allowed(p.dst.ip(), p.src.ip()) {
+    if !unreachable_allowed(p.dst.ip(), p.src.ip()) {
         return None;
     }
     too_big_quoting(
@@ -565,7 +565,7 @@ pub fn unreachable(
     payload: &[u8],
 ) -> Option<Vec<u8>> {
     use etherparse::{Icmpv4Type, Icmpv6Type, icmpv4, icmpv6};
-    if !crate::tunnel::unreachable_allowed(from, to) {
+    if !unreachable_allowed(from, to) {
         return None;
     }
     // 引用的部分：包头在前，载荷截断到总长上限
@@ -607,7 +607,7 @@ pub fn unreachable(
 
 /// 跳过 IPv6 包里能跳过的扩展头，返回（下一个头的类型，它在包里的位置，写着这个类型的字段的位置）。
 /// `buf` 是整个包，不含尾部填充。
-pub(super) fn ipv6_next(buf: &[u8]) -> Option<(u8, usize, usize)> {
+pub(crate) fn ipv6_next(buf: &[u8]) -> Option<(u8, usize, usize)> {
     let (mut next, mut at, mut field) = (buf[6], 40, 6);
     for _ in 0..=MAX_EXTENSIONS {
         if !matches!(next, HOP_BY_HOP | ROUTING | DEST_OPTS) {
@@ -653,7 +653,7 @@ fn options_ok(mut options: &[u8]) -> bool {
     true
 }
 
-pub(super) fn u16_at(buf: &[u8], at: usize) -> u16 {
+pub(crate) fn u16_at(buf: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([buf[at], buf[at + 1]])
 }
 
@@ -683,14 +683,14 @@ fn l4_checksum_ok(buf: &[u8], proto: u8, segment: &[u8]) -> bool {
 }
 
 /// 按 16 位累加，最后不满 16 位的补 0。
-pub(super) fn sum(data: &[u8], mut acc: u32) -> u32 {
+pub(crate) fn sum(data: &[u8], mut acc: u32) -> u32 {
     for c in data.chunks(2) {
         acc += u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]));
     }
     acc
 }
 
-pub(super) fn fold(mut acc: u32) -> u16 {
+pub(crate) fn fold(mut acc: u32) -> u16 {
     while acc > 0xffff {
         acc = (acc & 0xffff) + (acc >> 16);
     }
@@ -709,6 +709,23 @@ pub fn checksums_ok(buf: &[u8]) -> bool {
     };
     let ip_ok = !p.src.is_ipv4() || fold(sum(&buf[..p.l4], 0)) == 0xffff;
     ip_ok && l4_checksum_ok(buf, proto, &buf[p.l4..p.len])
+}
+
+/// 能不能为发往 `from` 的包给 `to` 回 ICMP 错误（RFC 1122 3.2.2）：两边都得是普通的单播地址，
+/// 不是未指定、组播、广播、环回、IPv4 映射的 IPv6 地址。TUN 构包时还会排除网卡网段的定向广播。
+pub fn unreachable_allowed(from: IpAddr, to: IpAddr) -> bool {
+    let ok = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => {
+            !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || ip.is_loopback())
+        }
+        IpAddr::V6(ip) => {
+            !(ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_loopback()
+                || ip.to_ipv4_mapped().is_some())
+        }
+    };
+    from.is_ipv4() == to.is_ipv4() && ok(from) && ok(to)
 }
 
 #[cfg(test)]

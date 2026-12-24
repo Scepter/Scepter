@@ -24,13 +24,14 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, Sleep};
 
 use super::connections::{Reason, Registration};
-use super::udp::{UNREACHABLE_PAYLOAD, UnreachableLimit, unreachable_allowed};
+use super::udp::{UNREACHABLE_PAYLOAD, UnreachableLimit};
 use super::{CONNECT_TIMEOUT, Target, Tunnel};
 use crate::dial::Held;
 use crate::dns::Lease;
 use crate::mode::Mode;
 use crate::outbound::EchoBackend;
 use crate::outbound::ping::{ECHO_TIMEOUT, EchoBackendReply, EchoReplyTo};
+use crate::packet::unreachable_allowed;
 use crate::route::RejectMethod;
 use crate::session::{Address, Metadata, Network};
 

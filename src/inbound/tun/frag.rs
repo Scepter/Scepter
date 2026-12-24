@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::packet::{self, FRAGMENT, fold, sum, u16_at};
+use crate::packet::{self, FRAGMENT, fold, sum, u16_at};
 
 /// 同时在重组的包最多几个。分片只会来自本机，正常情况下同时没收齐的包很少。
 const MAX_PENDING: usize = 64;

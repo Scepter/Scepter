@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::packet::Packet;
+use crate::packet::Packet;
 
 /// 没看到完整收尾的连接结束（或者一直没被接受）后，端口至少空闲这么久才换给别的连接：
 /// 比各系统 TIME_WAIT 最长的 4 分钟还长，旧连接迟到的包不会被当成新连接的。

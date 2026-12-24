@@ -186,4 +186,25 @@ impl InboundConfig {
             | InboundConfig::Tproxy { tag, .. } => tag,
         }
     }
+
+    /// 监听端口的入站（socks、direct、tproxy）在配置里写的地址：direct 出站不连它们，
+    /// 见 [`Dialer::own_listener`](crate::dial::Dialer::own_listener)。
+    pub(crate) fn listen(&self) -> Option<SocketAddr> {
+        match self {
+            InboundConfig::Socks { listen, .. }
+            | InboundConfig::Direct { listen, .. }
+            | InboundConfig::Tproxy { listen, .. } => Some(*listen),
+            InboundConfig::Tun(_) => None,
+        }
+    }
+
+    /// 要不要内核自己的 socket 防回环（`platform::Network`）：开了 auto-route 的 TUN，tproxy。
+    #[cfg(desktop)]
+    pub(crate) fn protects_sockets(&self) -> bool {
+        match self {
+            InboundConfig::Tun(tun) => tun.auto_route,
+            InboundConfig::Tproxy { .. } => cfg!(target_os = "linux"),
+            _ => false,
+        }
+    }
 }

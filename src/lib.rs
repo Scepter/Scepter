@@ -34,6 +34,7 @@ mod instance;
 pub mod logs;
 mod mode;
 mod outbound;
+mod packet;
 mod platform;
 mod protocol;
 mod resource;

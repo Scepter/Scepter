@@ -218,20 +218,6 @@ impl Inputs {
         store.commit(choice)?;
         Ok(Preselected::Saved)
     }
-
-    /// 更新远程规则集（docs/design/rule-set.md 7.5）：不需要实例、不开隧道也行，下载的只写成候选版本，
-    /// 下次启动的本地准备再换上。必须在 tokio 运行时里调用。
-    pub async fn update_resources(
-        &self,
-        request: crate::resource::UpdateRequest<'_>,
-    ) -> anyhow::Result<crate::resource::UpdateReport> {
-        crate::resource::update(self, request).await
-    }
-
-    /// 远程规则集的状态（磁盘上的版本），不联网。
-    pub fn resource_status(&self) -> anyhow::Result<Vec<crate::resource::SetStatus>> {
-        crate::resource::status(self)
-    }
 }
 
 #[cfg(test)]

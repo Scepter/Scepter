@@ -102,7 +102,7 @@ pub struct WireGuard {
     id: u64,
     /// 外层监听的端口（对端能主动握手）。
     listen_port: Option<u16>,
-    /// 允许对端主动新建的 flow（wgaccept.rs）。
+    /// 允许对端主动新建的 flow（inbound/endpoint.rs）。
     accept: Vec<crate::config::AcceptConfig>,
     /// 配置里的 `detour`，和它绑定的出站（同 [`Node`](super::Node) 的，建完所有出站后绑定）。
     detour: Option<String>,
@@ -281,9 +281,9 @@ struct Shared {
     udp: Mutex<HashMap<u16, UdpInbox>>,
     next_port: Mutex<u16>,
     /// TCP（TUN 的包级直通、用户态栈）：本地端口 →（交给谁，远端）。不是这个远端发来的不交；
-    /// 远端是 None 的是在监听的端口（对端主动连过来，wgaccept.rs），谁发来的都交。
+    /// 远端是 None 的是在监听的端口（对端主动连过来，inbound/endpoint.rs），谁发来的都交。
     tcp: Mutex<HashMap<u16, (TcpReturn, Option<SocketAddr>)>>,
-    /// 发给本端、没有去处的包（对端主动新建的 flow）交给这里（wgaccept.rs），没有就丢。
+    /// 发给本端、没有去处的包（对端主动新建的 flow）交给这里（inbound/endpoint.rs），没有就丢。
     inbound: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     next_tcp_port: Mutex<u16>,
     echo: Mutex<EchoTable>,
@@ -952,7 +952,7 @@ impl WireGuard {
         Err(would_block("WireGuard 的本地 TCP 端口用完了"))
     }
 
-    /// 监听一个本地 TCP 端口（对端主动连过来，wgaccept.rs）：谁发来的包都交给 `back`。端口被占着时返回 false。
+    /// 监听一个本地 TCP 端口（对端主动连过来，inbound/endpoint.rs）：谁发来的包都交给 `back`。端口被占着时返回 false。
     pub fn listen_tcp(&self, port: u16, back: TcpReturn) -> bool {
         let mut tcp = self.shared.tcp.lock().unwrap_or_else(|e| e.into_inner());
         match tcp.entry(port) {
@@ -1489,7 +1489,7 @@ impl Shared {
                 // 先比对远端再拷贝：不是这条连接的远端发来的不收
                 let new_connection = tcp.syn() && !tcp.ack() && !tcp.rst();
                 match back {
-                    // 在监听的端口上的新连接：也要过准入（wgaccept.rs 给它开监听的 socket 再交给协议栈）
+                    // 在监听的端口上的新连接：也要过准入（inbound/endpoint.rs 给它开监听的 socket 再交给协议栈）
                     Some((_, None)) if new_connection => self.inbound(packet),
                     Some((back, remote))
                         if remote.is_none_or(|r| r == SocketAddr::new(src, tcp.source_port())) =>
@@ -1519,7 +1519,7 @@ impl Shared {
     /// TCP 连接，交给它的去处（TUN 直通换回客户端的样子写回网卡；用户态栈的 smoltcp 不认，忽略）。
     /// 引用的源必须是本端地址、登记的远端必须就是引用的目标（在监听的端口不收）。
     fn path_mtu(&self, packet: &[u8], local: IpAddr) {
-        use crate::inbound::tun::packet as ip;
+        use crate::packet as ip;
         let Some((_, quote)) = ip::path_mtu_error(packet) else {
             return;
         };

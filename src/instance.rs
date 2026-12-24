@@ -51,7 +51,7 @@ impl Prepared {
         let config = &inputs.config;
         // 开了 auto-route，系统的默认路由会指向 TUN，内核自己的 socket 要绑定物理网卡才不会绕回来；
         // 有 tproxy 入站时内核自己的 socket 打标记，用户的防火墙规则按它放过（docs/design/tproxy.md 3.1）
-        let (network, dialer) = if config.inbounds.iter().any(protects_sockets) {
+        let (network, dialer) = if config.inbounds.iter().any(InboundConfig::protects_sockets) {
             let network = Arc::new(platform::Network::new()?);
             (Some(network.clone()), Dialer::new(network))
         } else {
@@ -62,7 +62,13 @@ impl Prepared {
             crate::config::ControlListen::Tcp(addr) => Some(addr),
             crate::config::ControlListen::Unix(_) => None,
         });
-        let dialer = dialer.listening(listens(&config.inbounds).chain(api));
+        let dialer = dialer.listening(
+            config
+                .inbounds
+                .iter()
+                .filter_map(InboundConfig::listen)
+                .chain(api),
+        );
         let tunnel = crate::resource::prepare_local(&inputs, &dialer, false, &Default::default())?;
         // 接受对端主动访问的 WireGuard 端点也是入站
         if config.inbounds.is_empty() && !tunnel.endpoints().iter().any(|wg| wg.wants_inbound()) {
@@ -102,7 +108,13 @@ impl HostedPrepared {
     ) -> anyhow::Result<Self> {
         let inputs = inputs.into();
         inputs.log_problems();
-        let dialer = Dialer::default().listening(listens(&inputs.config.inbounds));
+        let dialer = Dialer::default().listening(
+            inputs
+                .config
+                .inbounds
+                .iter()
+                .filter_map(InboundConfig::listen),
+        );
         let tunnel = crate::resource::prepare_local(&inputs, &dialer, true, cancel)?;
         Ok(HostedPrepared {
             settings: inputs.config.hosted_tun(),
@@ -253,26 +265,6 @@ fn writer(files: Option<&FileSource>) -> PolicyWriter {
     PolicyWriter::new(files.map(FileSource::policy))
 }
 
-/// 这个入站要不要内核自己的 socket 防回环（[`platform::Network`]）：开了 auto-route 的 TUN，tproxy。
-#[cfg(desktop)]
-pub(crate) fn protects_sockets(inbound: &InboundConfig) -> bool {
-    match inbound {
-        InboundConfig::Tun(tun) => tun.auto_route,
-        InboundConfig::Tproxy { .. } => cfg!(target_os = "linux"),
-        _ => false,
-    }
-}
-
-/// 监听端口的入站（socks、direct、tproxy）在配置里写的地址：direct 出站不连它们，见 [`Dialer::own_listener`]。
-fn listens(inbounds: &[InboundConfig]) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
-    inbounds.iter().filter_map(|inbound| match inbound {
-        InboundConfig::Socks { listen, .. }
-        | InboundConfig::Direct { listen, .. }
-        | InboundConfig::Tproxy { listen, .. } => Some(*listen),
-        InboundConfig::Tun(_) => None,
-    })
-}
-
 /// 入站都监听好之后才开始健康检查和远程规则集的刷新：`build` 不起任务（预检也会 build）。
 /// 没有分组时不起健康检查（也就没有可测的），没有远程规则集时不起刷新。
 fn start_scheduler(tunnel: &Arc<Tunnel>) -> JoinSet<()> {
@@ -301,7 +293,7 @@ fn spawn(tunnel: &Arc<Tunnel>, servers: Vec<Server>) -> JoinSet<anyhow::Result<(
             tasks.spawn(
                 tunnel
                     .shared()
-                    .track(crate::outbound::wgaccept::serve(wg.clone(), tunnel.clone())),
+                    .track(inbound::endpoint::serve(wg.clone(), tunnel.clone())),
             );
         }
     }

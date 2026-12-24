@@ -26,7 +26,6 @@
 mod frag;
 mod judge;
 mod nat;
-pub(crate) mod packet;
 mod through;
 
 use std::io;
@@ -46,8 +45,8 @@ use tokio::time::Instant;
 use self::frag::{Push, Reassembler};
 use self::judge::{Handoff, Judge};
 use self::nat::{Flow, Nat, Segment};
-use self::packet::Proto;
 use crate::config::{TunConfig, tun_peer};
+use crate::packet::{self, Proto};
 use crate::platform::{self, TunDevice};
 use crate::session::Address;
 use crate::tunnel::{EchoEvent, EchoRequest, EchoSession, Reply, ReplyKind, Tunnel, UdpSession};
@@ -641,7 +640,7 @@ impl<D: TunDevice> Engine<'_, D> {
             Proto::Echo { id, seq } => {
                 // 源地址也要能回应（不是组播、广播、环回……），否则会替一个回不去的地址发真实的探测
                 if !stack.allowed(p.dst)
-                    || !crate::tunnel::unreachable_allowed(p.src.ip(), p.src.ip())
+                    || !crate::packet::unreachable_allowed(p.src.ip(), p.src.ip())
                     || stack.is_broadcast(p.src.ip())
                 {
                     return;
