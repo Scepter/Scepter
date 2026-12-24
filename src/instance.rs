@@ -69,7 +69,7 @@ impl Prepared {
                 .filter_map(InboundConfig::listen)
                 .chain(api),
         );
-        let tunnel = crate::resource::prepare_local(&inputs, &dialer, false, &Default::default())?;
+        let tunnel = crate::prepare::prepare_local(&inputs, &dialer, false, &Default::default())?;
         // 接受对端主动访问的 WireGuard 端点也是入站
         if config.inbounds.is_empty() && !tunnel.endpoints().iter().any(|wg| wg.wants_inbound()) {
             anyhow::bail!("没有配置任何入站");
@@ -115,7 +115,7 @@ impl HostedPrepared {
                 .iter()
                 .filter_map(InboundConfig::listen),
         );
-        let tunnel = crate::resource::prepare_local(&inputs, &dialer, true, cancel)?;
+        let tunnel = crate::prepare::prepare_local(&inputs, &dialer, true, cancel)?;
         Ok(HostedPrepared {
             settings: inputs.config.hosted_tun(),
             tunnel,
@@ -272,12 +272,12 @@ fn start_scheduler(tunnel: &Arc<Tunnel>) -> JoinSet<()> {
     if !tunnel.groups().is_empty() {
         scheduler.spawn(tunnel.shared().track(crate::health::run(tunnel.clone())));
     }
-    if tunnel.remotes().is_some() {
-        scheduler.spawn(
-            tunnel
-                .shared()
-                .track(crate::resource::refresh(tunnel.clone())),
-        );
+    if let Some(remotes) = tunnel.remotes() {
+        scheduler.spawn(tunnel.shared().track(crate::resource::refresh(
+            remotes.clone(),
+            tunnel.dns_arc().clone(),
+            tunnel.shared().reset_receiver(),
+        )));
     }
     scheduler
 }

@@ -9,10 +9,9 @@ use tokio::net::UdpSocket;
 
 use super::server::{Via, packet_picked, target_error};
 use super::stack::{Stack, StackConfig};
+use crate::budget::{Budget, Held};
 use crate::config::{LimitsConfig, Secret, SocksOutboundConfig};
-use crate::dial::{
-    self, Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Stream,
-};
+use crate::dial::{self, Dialer, Packet, PacketFuture, PacketRecv, PacketSend, Stream};
 use crate::dns::Dns;
 use crate::protocol::socks5;
 use crate::session::Address;

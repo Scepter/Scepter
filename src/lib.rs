@@ -21,6 +21,7 @@
 //! C 接口和 staticlib 在单独的 `ffi/` crate 里，不放进内核。
 
 pub mod api;
+mod budget;
 mod build;
 mod clock;
 pub mod config;
@@ -31,11 +32,14 @@ mod domain;
 mod health;
 mod inbound;
 mod instance;
+#[cfg(test)]
+mod layers;
 pub mod logs;
 mod mode;
 mod outbound;
 mod packet;
 mod platform;
+mod prepare;
 mod protocol;
 mod resource;
 mod route;
@@ -48,7 +52,7 @@ mod transport;
 mod tunnel;
 mod udp_stats;
 
-pub use crate::build::{GroupPreview, MemberPreview};
+pub use crate::build::{GroupPreview, MemberPreview, Preselected, Preview};
 pub use crate::config::{Config, Defaults, HostedTun};
 pub use crate::control::{
     ConnectionInfo, ConnectionPage, Control, GroupInfo, MemberInfo, Stats, TrafficPage,
@@ -59,8 +63,8 @@ pub use crate::instance::{HostedPrepared, Instance};
 pub use crate::mode::{Mode, ModeInfo};
 #[cfg(target_vendor = "apple")]
 pub use crate::platform::{PacketFlowStats, Packets, TunHost, TunInput, TunPort, TunStatus};
-pub use crate::resource::{ItemResult, SetStatus, UpdateReport, UpdateRequest, VersionStatus};
+pub use crate::prepare::{SetStatus, UpdateReport, UpdateRequest, VersionStatus};
+pub use crate::resource::ItemResult;
 pub use crate::storage::{
-    Access, Choice, FileSource, Inputs, LockGate, Persistence, PolicyProblems, Preselected,
-    Preview, Selections, Stopped,
+    Access, Choice, FileSource, Inputs, LockGate, Persistence, PolicyProblems, Selections, Stopped,
 };

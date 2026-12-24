@@ -1,5 +1,7 @@
+use super::upstream::IpResult;
 use super::*;
 use crate::config::Config;
+use std::time::Duration;
 
 fn dns(yaml: &str) -> Dns {
     let text = format!("{yaml}\ninbounds: []\noutbounds: []\nroute: {{ final: x }}");

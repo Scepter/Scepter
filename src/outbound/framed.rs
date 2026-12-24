@@ -12,7 +12,8 @@ use tokio::io::AsyncWrite;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::io::poll_read_buf;
 
-use crate::dial::{Budget, Held, Packet, PacketFuture, PacketRecv, PacketSend, Permit, Stream};
+use crate::budget::{Budget, Held, Permit};
+use crate::dial::{Packet, PacketFuture, PacketRecv, PacketSend, Stream};
 use crate::protocol::{UdpFraming, UdpFrom, UdpHead};
 use crate::session::Address;
 

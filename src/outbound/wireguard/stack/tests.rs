@@ -430,7 +430,7 @@ outbounds: [{{ tag: direct, type: direct }}]
         tunnel.dns(),
         &Dialer::default(),
         limits,
-        &Arc::new(crate::dial::ByteBudget::new(1 << 20)),
+        &Arc::new(crate::budget::ByteBudget::new(1 << 20)),
     )
     .unwrap();
     (Arc::new(wg), tunnel)

@@ -1,6 +1,7 @@
 //! 上游传输的端到端测试（docs/design/dns-transport.md 第 8 节）：本机的 UDP + TCP 假上游，
 //! rustls 做的 DoT、DoH 服务端（独立于我们用的 BoringSSL），手写的 HTTP/1.1。
 
+use crate::dns::message::Edns;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;

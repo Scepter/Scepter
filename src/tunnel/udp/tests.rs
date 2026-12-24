@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use super::*;
-use crate::dial;
 
 fn addr() -> SocketAddr {
     "127.0.0.1:1".parse().unwrap()
@@ -10,8 +9,8 @@ fn addr() -> SocketAddr {
 /// 预算按字节算（小包最少按 MIN_PACKET_CHARGE 算），包丢掉时还回去。
 #[test]
 fn budget_is_returned() {
-    let min = dial::MIN_PACKET_CHARGE;
-    let budget = Arc::new(dial::ByteBudget::new(2 * min + 100));
+    let min = crate::budget::MIN_PACKET_CHARGE;
+    let budget = Arc::new(crate::budget::ByteBudget::new(2 * min + 100));
     let small = Held::new(&budget, &[0; 8]).unwrap();
     assert_eq!(budget.available(), min + 100, "空包、小包也占预算");
     let big = Held::new(&budget, &vec![0; min + 50]).unwrap();
@@ -65,7 +64,7 @@ fn deliver_never_waits() {
     let from = Address::Ip(addr());
     deliver(&tx, &tunnel, addr(), from.clone(), &[1; 100]);
     deliver(&tx, &tunnel, addr(), from.clone(), &[2; 100]);
-    assert_eq!(tunnel.stats().udp_buffer, dial::MIN_PACKET_CHARGE);
+    assert_eq!(tunnel.stats().udp_buffer, crate::budget::MIN_PACKET_CHARGE);
     assert_eq!(tunnel.stats().udp_reply_queue_rejects, 1);
     assert_eq!(rx.try_recv().unwrap().data(), [1; 100]);
     assert!(rx.try_recv().is_err());
@@ -182,7 +181,7 @@ route: {{ final: direct }}",
     session.submit_dns(addr(), "172.19.0.2:53".parse().unwrap(), &query);
     assert_eq!(
         tunnel.stats().udp_buffer,
-        query.len().max(dial::MIN_PACKET_CHARGE)
+        query.len().max(crate::budget::MIN_PACKET_CHARGE)
     );
     assert_eq!(
         tunnel.stats().upload,

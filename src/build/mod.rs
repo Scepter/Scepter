@@ -5,10 +5,12 @@
 
 mod graph;
 mod plan;
+mod preview;
 mod rules;
 mod tun;
 
 pub use plan::{GroupPreview, MemberPreview};
+pub use preview::{Preselected, Preview};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -17,8 +19,9 @@ use anyhow::{Context, bail};
 
 use self::rules::{build_rule, system_dns_rule};
 use self::tun::{check_fake_ip, check_tproxy, check_tun};
+use crate::budget::Budget;
 use crate::config::{ActionConfig, Config, DirectConfig, InboundConfig, NodeConfig};
-use crate::dial::{Budget, Dialer};
+use crate::dial::Dialer;
 use crate::dns::Dns;
 use crate::health::{Checker, Condition};
 use crate::outbound::{Group, GroupSpec, Node, Outbound};
@@ -196,7 +199,7 @@ fn build_from(
         endpoints: nodes()
             .filter_map(|node| node.wireguard().cloned())
             .collect(),
-        remotes,
+        remotes: remotes.map(Arc::new),
     };
     Ok(Tunnel::new(parts, &config.limits, shared))
 }

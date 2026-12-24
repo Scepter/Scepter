@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::dial::ByteBudget;
+use crate::budget::ByteBudget;
 
 fn budget(bytes: usize) -> Budget {
     Arc::new(ByteBudget::new(bytes))

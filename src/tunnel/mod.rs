@@ -70,7 +70,7 @@ pub struct Parts {
     /// 所有 WireGuard 端点（要接受对端主动访问的，实例启动时起它们的接受任务）。
     pub endpoints: Vec<Arc<WireGuard>>,
     /// 远程规则集的下载绑定，运行中的刷新用（docs/design/rule-set.md 7.4）。
-    pub remotes: Option<Remotes>,
+    pub remotes: Option<Arc<Remotes>>,
 }
 
 pub struct Tunnel {
@@ -83,7 +83,7 @@ pub struct Tunnel {
     checker: Arc<Checker>,
     runtimes: Runtimes,
     endpoints: Vec<Arc<WireGuard>>,
-    remotes: Option<Remotes>,
+    remotes: Option<Arc<Remotes>>,
     /// 同时最多几个健康检查（`limits.probes`）。
     probe_limit: usize,
     udp_timeout: Duration,
@@ -181,7 +181,7 @@ impl Tunnel {
         &self.endpoints
     }
 
-    pub(crate) fn remotes(&self) -> Option<&Remotes> {
+    pub(crate) fn remotes(&self) -> Option<&Arc<Remotes>> {
         self.remotes.as_ref()
     }
 
@@ -211,7 +211,6 @@ impl Tunnel {
         &self.dns
     }
 
-    #[cfg(test)]
     pub(crate) fn dns_arc(&self) -> &Arc<Dns> {
         &self.dns
     }

@@ -27,7 +27,7 @@ use tokio::task::JoinSet;
 use self::mapping::Mapping;
 use super::connections::Handle;
 use super::{Reject, Tunnel};
-use crate::dial::Held;
+use crate::budget::Held;
 use crate::dns::Via;
 use crate::packet::unreachable_allowed;
 use crate::session::Address;
@@ -119,7 +119,7 @@ impl UdpSession {
     }
 
     /// 同 [`submit`](Self::submit)，带上收到这个包时的原始包头（IP 头到 UDP 头末尾）：规则拒绝时
-    /// 用它回 ICMP 端口不可达（[`ReplyKind::Unreachable`]）。空的、放不下的（超过 [`crate::dial::HEADROOM`]）就不回。
+    /// 用它回 ICMP 端口不可达（[`ReplyKind::Unreachable`]）。空的、放不下的（超过 [`crate::budget::HEADROOM`]）就不回。
     pub fn submit_quoted(
         &mut self,
         source: SocketAddr,

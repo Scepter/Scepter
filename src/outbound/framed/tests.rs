@@ -1,5 +1,5 @@
 use super::*;
-use crate::dial::ByteBudget;
+use crate::budget::ByteBudget;
 use crate::protocol::trojan;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +28,7 @@ fn rejected() -> u64 {
 }
 
 fn held(budget: &Arc<ByteBudget>, data: &[u8]) -> Held {
-    Held::with_headroom(budget, data, crate::dial::HEADROOM).unwrap()
+    Held::with_headroom(budget, data, crate::budget::HEADROOM).unwrap()
 }
 
 fn frame(from: &str, data: &[u8]) -> Vec<u8> {

@@ -14,7 +14,7 @@ use boring::hkdf::HkdfSuite;
 use boring::symm::{Cipher, Crypter, Mode};
 
 use super::{Found, Parsed, Protocol, Sniffed, tls};
-use crate::dial::{Budget, Permit};
+use crate::budget::{Budget, Permit};
 
 const V1: u32 = 0x0000_0001;
 const V2: u32 = 0x6b33_43cf;

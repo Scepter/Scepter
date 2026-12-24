@@ -34,10 +34,9 @@ use tokio::time::Instant;
 
 use super::server::{DnsDep, Server, Via, outer_path, packet_picked, target_error};
 use super::{Picked, Runtime};
+use crate::budget::{Budget, Held, Permit};
 use crate::config::{Hysteria2OutboundConfig, LimitsConfig, ObfsConfig, Secret, TlsConfig};
-use crate::dial::{
-    self, Budget, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend, Permit, Stream,
-};
+use crate::dial::{self, Dialer, Packet, PacketFuture, PacketRecv, PacketSend, Stream};
 use crate::dns::Dns;
 use crate::protocol::h3;
 use crate::protocol::hysteria2::{
@@ -1620,7 +1619,7 @@ mod tests {
     /// 重组中的分片占着预算；换包、来源不对、重复都不多占，拼完转给整个包。
     #[test]
     fn reassembly_budget() {
-        let budget = Arc::new(dial::ByteBudget::new(10_000));
+        let budget = Arc::new(crate::budget::ByteBudget::new(10_000));
         let a = Address::parse("1.1.1.1:53").unwrap();
         let b = Address::parse("2.2.2.2:53").unwrap();
         let head = |packet, frag| UdpHead {
@@ -1655,7 +1654,7 @@ mod tests {
         r.expire(Instant::now() + REASSEMBLY_TIMEOUT);
         assert_eq!(budget.available(), 10_000);
         // 一片收不下：已经收的也丢掉
-        let small = Arc::new(dial::ByteBudget::new(500));
+        let small = Arc::new(crate::budget::ByteBudget::new(500));
         assert!(r.feed(&head(4, 0), &a, &[0; 400], &small).is_none());
         assert!(r.feed(&head(4, 1), &a, &[0; 400], &small).is_none());
         assert!(!r.defrag.active());
@@ -1700,7 +1699,7 @@ mod tests {
             session: 7,
             ..Default::default()
         };
-        let budget = Arc::new(dial::ByteBudget::new(1024));
+        let budget = Arc::new(crate::budget::ByteBudget::new(1024));
         let (mut tx, _rx) = session(&budget);
         for addr in [
             "1.2.3.4:53",
@@ -1734,7 +1733,7 @@ mod tests {
 
     #[test]
     fn full_session_drops_complete_packets_only() {
-        let budget = Arc::new(dial::ByteBudget::new(1 << 20));
+        let budget = Arc::new(crate::budget::ByteBudget::new(1 << 20));
         let (tx, rx) = session(&budget);
         let mut sessions = HashMap::from([(1, tx)]);
         let packet = datagram(1, 0, 0, 1, b"x");
@@ -1759,7 +1758,7 @@ mod tests {
     /// 关了的会话迟到的包不会交给后来的会话（会话 ID 不重用）。
     #[test]
     fn dispatch_datagrams() {
-        let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
+        let budget = Arc::new(crate::budget::ByteBudget::new(1 << 20));
         let mut sessions = HashMap::new();
         let (tx1, mut rx1) = session(&budget);
         sessions.insert(1, tx1);

@@ -12,7 +12,8 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::{Replies, Reply, answer_dns, deliver, unreachable};
-use crate::dial::{self, Held, Packet, PacketRecv, PacketSend};
+use crate::budget::Held;
+use crate::dial::{self, Packet, PacketRecv, PacketSend};
 use crate::dns::Lease;
 use crate::mode::Mode;
 use crate::outbound::Picked;

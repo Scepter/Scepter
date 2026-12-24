@@ -1,4 +1,7 @@
+use crate::budget::Held;
 use etherparse::PacketHeaders;
+
+use etherparse::{SlicedPacket, TransportSlice};
 
 use super::*;
 use crate::config::Config;
@@ -25,7 +28,7 @@ async fn udp_through_tunnel() {
     let mut peer = fake::Peer::new().await;
     let (wg, tunnel) = endpoint(peer.addr()).await;
     let (mut send, mut recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
-    let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
+    let budget = Arc::new(crate::budget::ByteBudget::new(1 << 20));
     let to = Address::parse("10.77.0.9:53").unwrap();
     send.send_to(Held::new(&budget, b"question").unwrap(), &to)
         .unwrap();
@@ -124,7 +127,7 @@ async fn udp_queue_holds_budget() {
     let _used = bytes.try_take(bytes.available() - BUDGET).unwrap();
     let (mut send, mut recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
     let to = Address::parse("10.77.0.9:53").unwrap();
-    let outgoing = Arc::new(crate::dial::ByteBudget::new(1 << 20));
+    let outgoing = Arc::new(crate::budget::ByteBudget::new(1 << 20));
     send.send_to(Held::new(&outgoing, b"question").unwrap(), &to)
         .unwrap();
     let inner = tokio::time::timeout(Duration::from_secs(5), peer.recv())
@@ -204,7 +207,7 @@ async fn reset_and_resolve() {
     assert!(closed.is_err(), "通道关了");
     assert!(wg.send_ip(&[0x45; 20]).is_err(), "运行停了");
     let (mut send, _recv) = wg.connect_packet(Via::Local, tunnel.dns()).await.unwrap();
-    let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
+    let budget = Arc::new(crate::budget::ByteBudget::new(1 << 20));
     let to = Address::parse("10.77.0.9:53").unwrap();
     send.send_to(Held::new(&budget, b"again").unwrap(), &to)
         .unwrap();
@@ -351,7 +354,7 @@ route: {{ final: wg }}",
         .connect_packet(Via::Detour(&picked), tunnel.dns())
         .await
         .unwrap();
-    let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
+    let budget = Arc::new(crate::budget::ByteBudget::new(1 << 20));
     let to = Address::parse("10.77.0.9:53").unwrap();
     send.send_to(Held::new(&budget, b"question").unwrap(), &to)
         .unwrap();
@@ -411,7 +414,7 @@ outbounds: [{{ tag: direct, type: direct }}]
     .unwrap();
     let crate::config::EndpointConfig::Wireguard(c) = &config.endpoints[0];
     let tunnel = crate::build::build(&config, &Default::default()).unwrap();
-    let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
+    let budget = Arc::new(crate::budget::ByteBudget::new(1 << 20));
     let with = |limits: &LimitsConfig| {
         WireGuard::new(c, tunnel.dns(), &Dialer::default(), limits, &budget)
             .unwrap()
@@ -653,7 +656,7 @@ async fn echo_through_tunnel() {
     let (wg, tunnel) = endpoint(peer.addr()).await;
     wg.prepare(tunnel.dns()).await.unwrap();
     let (tx, mut rx) = mpsc::channel(4);
-    let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
+    let budget = Arc::new(crate::budget::ByteBudget::new(1 << 20));
     let reply = EchoReplyTo {
         tx,
         flow: 1,

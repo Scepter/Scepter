@@ -13,8 +13,8 @@ use tokio_util::task::task_tracker::TrackedFuture;
 
 use super::connections::{Connections, Registration};
 use super::rejects::{Reject, Rejects};
+use crate::budget::{Budget, ByteBudget};
 use crate::config::LimitsConfig;
-use crate::dial::{Budget, ByteBudget};
 use crate::route::RejectMethod;
 use crate::session::Metadata;
 use crate::udp_stats::UdpCounters;

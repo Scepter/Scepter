@@ -134,11 +134,7 @@ route:
 #[tokio::test]
 async fn forward_ignores_other_senders() {
     let dns = server(fake_dns).await;
-    // 同一个端口号的 TCP 也占着：free_port 只避开 TCP 占着的端口
-    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let backend = UdpSocket::bind(reserved.local_addr().unwrap())
-        .await
-        .unwrap();
+    let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = free_port().await;
     let text = format!(
         "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}

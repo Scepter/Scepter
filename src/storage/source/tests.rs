@@ -1,4 +1,5 @@
 use super::*;
+use crate::Preselected;
 use crate::mode::Mode;
 use crate::storage::{LockGate, Persistence, PolicyWriter, Stopped};
 use std::sync::Arc;

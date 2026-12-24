@@ -1,4 +1,6 @@
 use super::*;
+use crate::logs::scepter_logs;
+use crate::logs::scepter_set_logger;
 
 const CONFIG: &str = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
 inbounds: [{ tag: t, type: tun, system-dns: true, mtu: 1500, auto-route: true, route-exclude: [192.168.0.0/16, 'fd00::/8'] }]

@@ -11,9 +11,8 @@ use anyhow::{Context, bail};
 
 use crate::config::{AutoGroupConfig, Config, GroupConfig, GroupUi, NodeConfig, Target};
 use crate::health::{Condition, TestUrl};
-use crate::mode::ModeInfo;
 use crate::outbound::GroupKind;
-use crate::storage::{SavedPolicy, Selections};
+use crate::storage::Selections;
 
 /// 分组最多嵌套几层（只有节点的分组是 1 层）。实际配置很少超过 3 层；限制它是为了建分组的递归不会耗尽栈：
 /// 准备（`HostedPrepared`）、预览也走这里，栈溢出没法当成配置错误返回给 App。
@@ -392,28 +391,4 @@ pub(crate) fn mode_targets<'a>(index: &Index<'a>) -> anyhow::Result<ModeTargets<
         }),
     };
     Ok(ModeTargets { global, direct })
-}
-
-impl Config {
-    /// 启动时各分组的状态（按书写顺序）和出站模式，见 [`Inputs::preview`](crate::Inputs::preview)。
-    pub(crate) fn preview(
-        &self,
-        saved: &SavedPolicy,
-    ) -> anyhow::Result<(Vec<GroupPreview>, ModeInfo)> {
-        let index = index(self)?;
-        let plan = plan(&index, &saved.selections)?;
-        let kinds = self.targets().map(|c| (c.tag(), c.kind())).collect();
-        let groups = plan
-            .listing
-            .iter()
-            .map(|&i| GroupPreview::new(&plan.groups[i], &kinds))
-            .collect();
-        let targets = mode_targets(&index)?;
-        let mode = ModeInfo {
-            mode: saved.mode.unwrap_or(self.route.default_mode),
-            global: targets.global.to_string(),
-            direct: targets.direct_tag().to_string(),
-        };
-        Ok((groups, mode))
-    }
 }

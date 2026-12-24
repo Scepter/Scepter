@@ -7,11 +7,7 @@ use sha2::{Digest, Sha256};
 
 use super::fs::Access;
 use super::policy::{Choice, PolicyProblems, PolicyStore, SavedPolicy};
-use crate::mode::ModeInfo;
-use crate::{
-    build::GroupPreview,
-    config::{Config, Defaults},
-};
+use crate::config::{Config, Defaults};
 
 /// 内核的文件在哪。只能由宿主给，配置里不能写。路径在构造时定下来，之后换工作目录不影响。
 #[derive(Debug, Clone)]
@@ -102,6 +98,28 @@ impl FileSource {
         }))
     }
 
+    /// 实例没在运行时保存一次选择：持锁确认配置文件还是摘要为 `digest` 的那一份才写，不是就返回 false。
+    /// 会阻塞（等锁、写盘）。
+    pub(crate) fn save_if_unchanged(
+        &self,
+        choice: &Choice,
+        digest: Option<[u8; 32]>,
+        access: Access<'_>,
+    ) -> anyhow::Result<bool> {
+        // 持着锁重读管道会一直卡住
+        if std::fs::metadata(&self.config).is_ok_and(|m| !m.is_file()) {
+            bail!("配置不是普通文件，不能预选");
+        }
+        let store = self.policy();
+        let _lock = store.lock_for_write(access)?;
+        let now = self.read_config()?.map(|b| Sha256::digest(&b).into());
+        if now != digest {
+            return Ok(false);
+        }
+        store.commit(choice)?;
+        Ok(true)
+    }
+
     /// 位置是宿主给的：可以是符号链接，也可以是管道。
     fn read_config(&self) -> anyhow::Result<Option<Vec<u8>>> {
         match std::fs::read(&self.config) {
@@ -121,8 +139,8 @@ pub struct Inputs {
     pub(crate) config: Config,
     pub(crate) files: Option<FileSource>,
     pub(crate) saved: SavedPolicy,
-    digest: Option<[u8; 32]>,
-    problems: PolicyProblems,
+    pub(crate) digest: Option<[u8; 32]>,
+    pub(crate) problems: PolicyProblems,
 }
 
 impl From<Config> for Inputs {
@@ -135,22 +153,6 @@ impl From<Config> for Inputs {
             problems: PolicyProblems::default(),
         }
     }
-}
-
-/// 启动时会是什么样：各分组（按书写顺序）和出站模式。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct Preview {
-    pub groups: Vec<GroupPreview>,
-    pub mode: ModeInfo,
-    pub problems: PolicyProblems,
-}
-
-/// [`Inputs::preselect`] 的结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Preselected {
-    Saved,
-    /// 配置文件已经不是这一份：没有写。
-    ConfigChanged,
 }
 
 impl Inputs {
@@ -171,52 +173,6 @@ impl Inputs {
         {
             tracing::warn!("{problem}");
         }
-    }
-
-    /// 不需要实例，也不建任何运行时对象、不读名单、不联网：给 App 在隧道没运行时显示、预选
-    /// （docs/design/groups.md 7.1）。规则和启动时完全相同（同一份代码），但只检查分组和模式的目标，
-    /// 路由、DNS、TUN 的错误要到启动时才报。
-    pub fn preview(&self) -> anyhow::Result<Preview> {
-        let (groups, mode) = self.config.preview(&self.saved)?;
-        Ok(Preview {
-            groups,
-            mode,
-            problems: self.problems.clone(),
-        })
-    }
-
-    /// 实例没在运行时预先选好，下次启动生效。按这一份配置检查，持锁确认配置文件还是这一份才写。
-    /// 会阻塞（等锁、写盘）。
-    pub fn preselect(&self, choice: &Choice, access: Access<'_>) -> anyhow::Result<Preselected> {
-        let Some(files) = &self.files else {
-            bail!("没有文件来源（只给了配置文本），不能保存");
-        };
-        // 模式的目标也在这里检查
-        let (groups, _) = self.config.preview(&self.saved)?;
-        if let Choice::Member { group, member } = choice {
-            let found = groups
-                .iter()
-                .find(|g| &g.tag == group)
-                .with_context(|| format!("分组 `{group}` 不存在"))?;
-            if found.kind != "selector" {
-                bail!("分组 {group} 是自动选择的，只有 selector 能手动切换");
-            }
-            if !found.members.iter().any(|m| &m.tag == member) {
-                bail!("`{member}` 不是分组 {group} 的成员");
-            }
-        }
-        // 持着锁重读管道会一直卡住
-        if std::fs::metadata(&files.config).is_ok_and(|m| !m.is_file()) {
-            bail!("配置不是普通文件，不能预选");
-        }
-        let store = files.policy();
-        let _lock = store.lock_for_write(access)?;
-        let now = files.read_config()?.map(|b| Sha256::digest(&b).into());
-        if now != self.digest {
-            return Ok(Preselected::ConfigChanged);
-        }
-        store.commit(choice)?;
-        Ok(Preselected::Saved)
     }
 }
 

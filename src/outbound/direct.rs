@@ -10,9 +10,10 @@ use futures_util::task::AtomicWaker;
 use socket2::SockRef;
 use tokio::net::{TcpStream, UdpSocket};
 
+use crate::budget::Held;
 use crate::config::{DirectResolveConfig, POLICY, Reuse};
-use crate::dial::{self, Dialer, Held, Packet, PacketFuture, PacketRecv, PacketSend};
-use crate::dns::{self, Dns, Late, Purpose, Query, Server};
+use crate::dial::{self, Dialer, Late, Packet, PacketFuture, PacketRecv, PacketSend};
+use crate::dns::{self, Dns, Purpose, Query, Server};
 use crate::outbound::EchoBackend;
 #[cfg(unix)]
 use crate::outbound::ping::Pinger;

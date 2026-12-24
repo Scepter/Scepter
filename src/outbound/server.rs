@@ -14,7 +14,8 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 
 use super::Picked;
-use crate::dial::{Budget, Dialer, Packet, Stream};
+use crate::budget::Budget;
+use crate::dial::{Dialer, Packet, Stream};
 use crate::dns::{Dns, Purpose, Query, Server as DnsServer};
 use crate::session::{Address, Dial};
 

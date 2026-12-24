@@ -54,8 +54,8 @@ route: { final: x }";
     Direct::new(&DirectResolveConfig::default(), &dns, &Dialer::default()).unwrap()
 }
 
-fn budget() -> Arc<dial::ByteBudget> {
-    Arc::new(dial::ByteBudget::new(1 << 20))
+fn budget() -> Arc<crate::budget::ByteBudget> {
+    Arc::new(crate::budget::ByteBudget::new(1 << 20))
 }
 
 async fn bind(at: &str) -> UdpSocket {

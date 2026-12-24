@@ -13,16 +13,14 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, bail};
 
-mod cache;
-mod http;
+pub(crate) mod cache;
+pub(crate) mod fetch;
+pub(crate) mod http;
 mod remote;
 
 pub use cache::{Cache, Version};
-pub(crate) use remote::prepare_local;
-pub use remote::{
-    ItemResult, RemoteSet, RemoteUrl, Remotes, SetStatus, UpdateReport, UpdateRequest,
-    VersionStatus, check_interval, lock_path, refresh,
-};
+pub use fetch::ItemResult;
+pub use remote::{RemoteSet, RemoteUrl, Remotes, check_interval, lock_path, refresh};
 
 /// 本地的资源来源（`url` 的见 [`remote`]）。
 pub enum ResourceSource<'a> {

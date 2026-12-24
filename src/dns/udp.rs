@@ -7,7 +7,8 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 
 use super::message;
-use crate::dial::{self, Budget, Dialer, Packet, PacketRecv, PacketSend};
+use crate::budget::Budget;
+use crate::dial::{self, Dialer, Packet, PacketRecv, PacketSend};
 use crate::session::Address;
 
 /// 每次尝试（发送加等应答）最多多久。UDP 可能丢包，超时就重发。
@@ -194,7 +195,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::dial::{Held, PacketFuture, PacketRecv, PacketSend};
+    use crate::budget::Held;
+    use crate::dial::{PacketFuture, PacketRecv, PacketSend};
     use crate::dns::message::{RecordType, encode_query};
 
     /// 内存里的报文通道：发出去的记下来，收的从 channel 来。
@@ -232,7 +234,7 @@ mod tests {
     }
 
     fn budget(bytes: usize) -> Budget {
-        Arc::new(crate::dial::ByteBudget::new(bytes))
+        Arc::new(crate::budget::ByteBudget::new(bytes))
     }
 
     fn reply(query: &[u8]) -> Vec<u8> {

@@ -6,57 +6,56 @@
 //! - 发出去的内层包按目标 IP 在所有对端的 `allowed-ips` 里做最长前缀匹配选对端；没有匹配的对端就是没有路由，
 //!   不退到 direct。收到的内层包，源地址按同样的规则匹配到的对端必须就是认证了这个包的对端。
 //! - UDP、ping 不需要用户态协议栈：节点自己构造内层的 IP/UDP、IP/ICMP 包（本端地址 + 自己分的端口 / Echo ID），
-//!   回包按端口 / ID 分回去。TUN 的 TCP 走包级直通（inbound/tun/judge.rs）；别的来源的 TCP 用用户态栈（wgstack.rs）。
+//!   回包按端口 / ID 分回去。TUN 的 TCP 走包级直通（inbound/tun/judge.rs）；别的来源的 TCP 用用户态栈（wireguard/stack.rs）。
 //!
 //! 运行状态（socket、对端的会话）在换网（[`EchoBackend::reset`]）时整个丢掉，下一次用时重新握手。
 //!
 //! 写了 `detour` 时外层不是本机 socket，而是经 detour 的一个报文通道（发往所有对端，每个包带地址），
 //! 见 docs/design/layers.md 第 8 节。detour 路径一次运行选一次（[`WireGuard::detour_path`]），整次运行都走它。
 
-use std::collections::{HashMap, VecDeque};
+mod dispatch;
+mod running;
+pub mod stack;
+mod udp;
+
+pub use self::dispatch::TcpReturn;
+pub use self::running::Run;
+
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use base64::Engine;
-use boringtun::noise::handshake::parse_handshake_anon;
+use boringtun::noise::Tunn;
 use boringtun::noise::rate_limiter::RateLimiter;
-use boringtun::noise::{Packet as Noise, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use etherparse::{
-    IcmpEchoHeader, Icmpv4Type, Icmpv6Type, NetSlice, PacketBuilder, SlicedPacket, TransportSlice,
-};
+use etherparse::{IcmpEchoHeader, Icmpv4Type, Icmpv6Type, PacketBuilder};
 use ipnet::IpNet;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use self::dispatch::{EchoSlot, Inbox, Shared};
+use self::running::{OVERHEAD, Outer, Peer, Running, receive, timers};
+use self::stack::{Stack, WgStream};
+use self::udp::{CHANNEL_QUEUE, PortOwner, UdpRecv, UdpSend};
 use super::ping::{EchoBackend, EchoReplyTo, would_block};
 use super::server::{DnsDep, Server, Via, outer_path, packet_picked};
-use super::wgstack::{Stack, WgStream};
 use super::{Picked, WeakOutbound};
+use crate::budget::Budget;
 use crate::config::{LimitsConfig, WireGuardConfig};
-use crate::dial::{
-    self, Budget, Dialer, Held, OuterRecv, OuterSend, Packet, PacketFuture, PacketRecv, PacketSend,
-};
+use crate::dial::{self, Dialer, Packet};
 use crate::dns::{Dns, Purpose, Query};
 use crate::session::{Address, Dial};
-use crate::udp_stats::UdpCounters;
 
 /// 不写 `mtu` 时内层包最大多大。
 const DEFAULT_MTU: u16 = 1420;
-/// 计时器多久推一次（boringtun 建议 100-250 毫秒）。
-const TIMER_TICK: Duration = Duration::from_millis(250);
-/// 外层 WireGuard 包比内层多多少字节（头 16 + 认证标签 16，再留点余量给握手包）。
-const OVERHEAD: usize = 32;
-/// 每个 UDP 通道最多排几个还没取走的回包，满了丢。排着的包还占 `udp-buffer` 预算（[`Shared::deliver_udp`]），
-/// 所有通道加起来有界；不排得更深：预算是所有通道共用的，一个卡住的通道排得越多，别的通道越容易拿不到预算。
-const CHANNEL_QUEUE: usize = 64;
 /// 内层 UDP 用的本地端口范围。
 const PORTS: Range<u16> = 32768..61000;
 /// 同时在途的 ping 最多几个（整个端点）。
@@ -131,66 +130,6 @@ struct PeerSpec {
     allowed: Vec<IpNet>,
 }
 
-/// 一次运行：外层 socket、各对端的会话、收包和计时器任务。
-struct Running {
-    outer: Outer,
-    counters: Arc<UdpCounters>,
-    /// 外层经过的 detour 路径（[`Picked::path`]），没写 detour 是空的。业务按它核对自己选出的路径。
-    path: Vec<String>,
-    peers: Vec<Peer>,
-    /// 对端公钥 → 下标：对端主动握手时认人（不挨个试）。
-    by_key: HashMap<[u8; 32], usize>,
-    /// 本端密钥（认对端主动握手里的公钥用）。
-    private: StaticSecret,
-    public: PublicKey,
-    /// 所有握手包先过它（MAC1；负载高时验 MAC2、回 cookie），整个运行共用一个，计时器每秒清零。
-    /// 各对端的 `Tunn` 共用另一个永不算负载的，只为让它内部的第二次校验只验 MAC1、不再计数。
-    limiter: Arc<RateLimiter>,
-    /// 内层包最大多大（补齐长度时不超过它）。
-    mtu: usize,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// 收包出了致命错误：下一次用时重新启动。
-    dead: AtomicBool,
-    /// 非 TUN 来源的 TCP 用的用户态协议栈（wgstack.rs），第一次用时才建，随这次运行一起结束。
-    stack: Mutex<Option<Arc<Stack>>>,
-}
-
-/// 一次运行（[`WireGuard::prepare_for`] 核对过路径的那一次）。已经选定在这次运行上的数据路径（TUN 直通的连接、
-/// 用户态协议栈、UDP 通道）都经它发包：运行结束（换网、停止、外层断了）以后发不出去，不会悄悄发进之后新启动的运行
-/// （那次运行的 detour 路径可能不一样，连接表、回环检查都没按它判断过）。只拿弱引用，不让结束的运行一直占着 socket。
-#[derive(Clone)]
-pub struct Run(Weak<Running>);
-
-impl Run {
-    /// 经这次运行发一个内层 IP 包（已经是本端地址发出的）。运行已经结束时返回错误。
-    pub fn send_ip(&self, packet: &[u8]) -> io::Result<()> {
-        self.running()?.send_ip(packet)
-    }
-
-    /// 这次运行还在。
-    pub fn is_alive(&self) -> bool {
-        self.running().is_ok()
-    }
-
-    /// 一次已经结束的运行（测试里不起端点用协议栈）。
-    #[cfg(test)]
-    pub(crate) fn ended() -> Run {
-        Run(Weak::new())
-    }
-
-    fn running(&self) -> io::Result<Arc<Running>> {
-        self.0
-            .upgrade()
-            .filter(|r| !r.dead.load(Ordering::Relaxed))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "WireGuard 的这次运行已经结束（换网、停止或者外层断了）",
-                )
-            })
-    }
-}
-
 /// 定下的 detour 路径（[`WireGuard::detour_path`]）。
 struct Plan {
     /// 清掉时核对：启动失败只清自己用的那份，不清换网后别人新定的。
@@ -204,105 +143,6 @@ struct Plan {
 const PLAN_TTL: Duration = Duration::from_secs(15);
 /// 启动一次运行（解析对端、经 detour 建外层）的时限：卡住时不能一直占着启动锁。
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// 外层的发送端：本机 socket，或者经 detour 的报文通道。
-enum Outer {
-    /// `dual_stack`：IPv6 的双栈 socket，发往 IPv4 要写成映射地址。
-    Udp {
-        socket: Arc<UdpSocket>,
-        dual_stack: bool,
-    },
-    Channel(Mutex<OuterSend>),
-}
-
-/// 外层的接收端，归收包任务。
-enum Inbox {
-    Udp(Arc<UdpSocket>),
-    Channel(OuterRecv),
-}
-
-struct Peer {
-    /// 会话。只在加解密、推计时器时拿着，发包（系统调用）的时候不拿：加密进线程自己的缓冲（[`SEAL`]）再发。
-    session: Mutex<Tunn>,
-    /// 对端的外层地址：启动时解析好的，认证通过的包从别的地址来时跟过去（对端换了网络）。
-    /// 没写 `server` 的对端连过来之前是 None。
-    addr: Mutex<Option<SocketAddr>>,
-    allowed: Vec<IpNet>,
-}
-
-impl Peer {
-    fn addr(&self) -> io::Result<SocketAddr> {
-        self.addr
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "对端还没连过来"))
-    }
-
-    fn set_addr(&self, addr: SocketAddr) {
-        *self.addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr);
-    }
-}
-
-thread_local! {
-    /// 加密用的缓冲，每个线程一份：在对端会话的锁里补零、加密进来，放了锁再发。用时整个取出来、用完放回去：
-    /// 外层经另一个 WireGuard 端点 detour 时发送会嵌套，嵌套的那一层拿到的是空的，自己分配。
-    static SEAL: std::cell::RefCell<Seal> = std::cell::RefCell::default();
-}
-
-/// 见 [`SEAL`]。
-#[derive(Default)]
-struct Seal {
-    /// 补零后的明文（短包补到 16 字节的倍数）。
-    pad: Vec<u8>,
-    /// 加密后的外层包。
-    out: Vec<u8>,
-}
-
-/// TUN 直通的 TCP 回包交给谁（inbound/tun/through.rs）：TUN 的收包循环。消息是（端点编号，本地端口，内层包）。
-pub type TcpReturn = mpsc::Sender<(u64, u16, Vec<u8>)>;
-
-/// UDP 通道收包的一端。
-type UdpInbox = mpsc::Sender<Inbound>;
-
-/// UDP 通道里排着的一个回包，带着它占的 `udp-buffer` 预算，取走时还回去。
-struct Inbound {
-    from: SocketAddr,
-    data: Vec<u8>,
-    _budget: dial::Permit,
-}
-
-/// 内层包的去处。
-struct Shared {
-    /// 端点编号，见 [`TcpReturn`]。
-    id: u64,
-    /// `limits.udp-buffer`：UDP 通道里排着的回包按它占预算。
-    budget: Budget,
-    /// UDP：本地端口 → 通道。
-    udp: Mutex<HashMap<u16, UdpInbox>>,
-    next_port: Mutex<u16>,
-    /// TCP（TUN 的包级直通、用户态栈）：本地端口 →（交给谁，远端）。不是这个远端发来的不交；
-    /// 远端是 None 的是在监听的端口（对端主动连过来，inbound/endpoint.rs），谁发来的都交。
-    tcp: Mutex<HashMap<u16, (TcpReturn, Option<SocketAddr>)>>,
-    /// 发给本端、没有去处的包（对端主动新建的 flow）交给这里（inbound/endpoint.rs），没有就丢。
-    inbound: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
-    next_tcp_port: Mutex<u16>,
-    echo: Mutex<EchoTable>,
-}
-
-/// 在途的 ping：线上的 Echo ID 由这里分（端点里唯一），占到期限。
-#[derive(Default)]
-struct EchoTable {
-    by_id: HashMap<u16, EchoSlot>,
-    order: VecDeque<(u16, Instant, u64)>,
-    next_id: u16,
-    next_epoch: u64,
-}
-
-struct EchoSlot {
-    epoch: u64,
-    dst: IpAddr,
-    reply: Option<EchoReplyTo>,
-}
 
 impl WireGuard {
     pub fn new(
@@ -517,7 +357,7 @@ impl WireGuard {
         self.mtu
     }
 
-    /// 用户态 TCP（wgstack.rs）每条连接的收发缓冲最大多大：`limits.relay-buffer` 的 [`TCP_BUFFER_PER_RELAY`] 倍，
+    /// 用户态 TCP（wireguard/stack.rs）每条连接的收发缓冲最大多大：`limits.relay-buffer` 的 [`TCP_BUFFER_PER_RELAY`] 倍，
     /// 不超过 [`MAX_TCP_BUFFER`]（桌面 1 MiB，受限环境 256 KiB）。实际给多大还看栈里有多少连接。
     pub fn tcp_buffer(&self) -> usize {
         self.tcp_buffer
@@ -1131,468 +971,6 @@ impl super::Runtime for WireGuard {
     }
 }
 
-impl EchoTable {
-    fn expire(&mut self, now: Instant) {
-        while let Some(&(id, deadline, epoch)) = self.order.front() {
-            if deadline > now {
-                break;
-            }
-            self.order.pop_front();
-            if self.by_id.get(&id).is_some_and(|s| s.epoch == epoch) {
-                self.by_id.remove(&id);
-            }
-        }
-    }
-}
-
-impl Running {
-    /// 停掉收包、计时器任务，返回它们。
-    fn abort(&self) -> Vec<JoinHandle<()>> {
-        self.dead.store(true, Ordering::Relaxed);
-        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
-        for task in &tasks {
-            task.abort();
-        }
-        tasks
-    }
-
-    /// 选对端（目标 IP 最长前缀），加密，发出去。
-    fn send_ip(&self, packet: &[u8]) -> io::Result<()> {
-        let dst = destination(packet)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "不是 IP 包"))?;
-        let peer = self.owner(dst).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NetworkUnreachable,
-                format!("没有对端承载 {dst}"),
-            )
-        })?;
-        let peer = &self.peers[peer];
-        // 先看有没有地址：没写 server、还没连过来的对端，包不要排进会话（发不出去还报成功）
-        let to = peer.addr()?;
-        let mut seal = SEAL.take();
-        let sent = self.seal_and_send(peer, packet, to, &mut seal);
-        SEAL.set(seal);
-        sent
-    }
-
-    /// 补零、加密进 `seal`，放了会话的锁再发出去。
-    fn seal_and_send(
-        &self,
-        peer: &Peer,
-        packet: &[u8],
-        to: SocketAddr,
-        seal: &mut Seal,
-    ) -> io::Result<()> {
-        let Seal { pad, out } = seal;
-        // 明文补零到 16 字节的倍数（WireGuard 白皮书 5.4.6），不暴露内层包长。
-        // 不超过 MTU；接收方按 IP 头里的长度截掉。超过 MTU 的（调用方该拦住的）原样发
-        let n = packet.len();
-        let padded = if n < self.mtu {
-            n.div_ceil(16).saturating_mul(16).min(self.mtu)
-        } else {
-            n
-        };
-        let input: &[u8] = if padded > n {
-            pad.clear();
-            pad.extend_from_slice(packet);
-            pad.resize(padded, 0);
-            pad
-        } else {
-            packet
-        };
-        if out.len() < input.len() + OVERHEAD + 128 {
-            out.resize(input.len() + OVERHEAD + 128, 0);
-        }
-        // 只在加密时拿着会话的锁（结果借用的是 out）：发出去的时候收包任务能接着解这个对端的包
-        let sealed = peer
-            .session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .encapsulate(input, out);
-        match sealed {
-            TunnResult::WriteToNetwork(data) => self.send_outer(data, to),
-            // 还在握手：包已经排进 Tunn 自己的队列，握手完成后发
-            TunnResult::Done => Ok(()),
-            TunnResult::Err(e) => Err(io::Error::other(format!("WireGuard 加密失败: {e:?}"))),
-            TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..) => Ok(()),
-        }
-    }
-
-    /// 在所有对端的 allowed-ips 里按最长前缀找 `ip` 的对端。
-    fn owner(&self, ip: IpAddr) -> Option<usize> {
-        self.peers
-            .iter()
-            .enumerate()
-            .flat_map(|(i, p)| p.allowed.iter().map(move |net| (i, net)))
-            .filter(|(_, net)| net.contains(&ip))
-            .max_by_key(|(_, net)| net.prefix_len())
-            .map(|(i, _)| i)
-    }
-
-    fn send_outer(&self, data: &[u8], to: SocketAddr) -> io::Result<()> {
-        let sent = self.try_send_outer(data, to);
-        self.counters.outer_send(sent.is_ok());
-        sent
-    }
-
-    fn try_send_outer(&self, data: &[u8], to: SocketAddr) -> io::Result<()> {
-        let (socket, dual_stack) = match &self.outer {
-            Outer::Udp { socket, dual_stack } => (socket, *dual_stack),
-            Outer::Channel(send) => {
-                let sent = send
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .send(data, to);
-                return match sent {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(would_block(
-                        "WireGuard 的外层经 detour 发不出去（队列或缓冲满了）",
-                    )),
-                    other => other,
-                };
-            }
-        };
-        let to = match to.ip() {
-            IpAddr::V4(ip) if dual_stack => {
-                SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), to.port())
-            }
-            _ => to,
-        };
-        match dial::udp_send_now(socket, data, Some(to)) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                Err(would_block("WireGuard 的 socket 发送缓冲满了"))
-            }
-            other => other,
-        }
-    }
-}
-
-/// 收包任务：解密，把内层包分给它的去处。
-async fn receive(
-    running: Arc<Running>,
-    mut inbox: Inbox,
-    wg: Weak<WireGuard>,
-    shared: Arc<Shared>,
-    local_v4: Option<Ipv4Addr>,
-    local_v6: Option<Ipv6Addr>,
-    mtu: usize,
-) {
-    let mut datagram = vec![0u8; dial::MAX_PACKET];
-    let mut out = vec![0u8; dial::MAX_PACKET];
-    let mut batch = 0;
-    loop {
-        // 报文通道一直有包时 recv 不会让出：收满一批让出一次，别的任务也有机会跑
-        batch += 1;
-        if batch == dial::READ_BATCH {
-            batch = 0;
-            tokio::task::yield_now().await;
-        }
-        let received = match &mut inbox {
-            Inbox::Udp(socket) => match socket.recv_from(&mut datagram).await {
-                Ok((n, from)) => Ok((0..n, from)),
-                Err(e) if dial::udp_reset(&e) => continue,
-                Err(e) => Err(e),
-            },
-            Inbox::Channel(recv) => recv.recv(&mut datagram).await,
-        };
-        let (range, from) = match received {
-            Ok(received) => received,
-            Err(e) => {
-                // 外层坏了（detour 断开、socket 出错）：整次运行作废，UDP 通道一起关掉，下一次用时重新选路、重新握手
-                tracing::debug!("WireGuard 收包失败: {e}");
-                running.dead.store(true, Ordering::Relaxed);
-                if let Some(wg) = wg.upgrade() {
-                    // 会取消这个任务自己：放到最后，之后马上返回
-                    drop(wg.invalidate(Some(&running)));
-                }
-                return;
-            }
-        };
-        running.counters.outer_received.inc();
-        // 双栈 socket 收到的 IPv4 是映射地址，换回来；原生 IPv6 保留整个地址（链路本地的 scope_id）
-        let from = match from {
-            SocketAddr::V6(v6) if let Some(v4) = v6.ip().to_ipv4_mapped() => {
-                SocketAddr::new(IpAddr::V4(v4), v6.port())
-            }
-            other => other,
-        };
-        let datagram = &datagram[range];
-        // 所有包先过共用的限速器：握手包验 MAC1，负载高时验 MAC2、没有就要求 cookie（回给完整的来源地址）
-        let parsed = match running
-            .limiter
-            .verify_packet(Some(from.ip()), datagram, &mut out)
-        {
-            Ok(parsed) => parsed,
-            Err(TunnResult::WriteToNetwork(cookie)) => {
-                let _ = running.send_outer(cookie, from);
-                continue;
-            }
-            Err(_) => {
-                running.counters.wg_decrypt_failures.inc();
-                continue;
-            }
-        };
-        let is_data = matches!(parsed, Noise::PacketData(_));
-        // 握手回应、cookie、数据包里有接收方的编号：boringtun 用（对端下标 << 8）当基数，直接找到对端；
-        // 对端主动的握手没有，解出它的静态公钥认人（不挨个对端试：每个对端会各自回 cookie）
-        let index = match parsed {
-            Noise::HandshakeInit(init) => {
-                parse_handshake_anon(&running.private, &running.public, &init)
-                    .ok()
-                    .and_then(|half| running.by_key.get(&half.peer_static_public).copied())
-            }
-            Noise::HandshakeResponse(p) => Some((p.receiver_idx >> 8) as usize),
-            Noise::PacketCookieReply(p) => Some((p.receiver_idx >> 8) as usize),
-            Noise::PacketData(p) => Some((p.receiver_idx >> 8) as usize),
-        };
-        let Some((i, peer)) = index.and_then(|i| Some((i, running.peers.get(i)?))) else {
-            running.counters.wg_decrypt_failures.inc();
-            continue;
-        };
-        // 只在解密时拿着会话的锁（结果借用的是 out）：回包、分派的时候不拿
-        let opened = peer
-            .session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .decapsulate(Some(from.ip()), datagram, &mut out);
-        let (packet, local) = match opened {
-            TunnResult::Err(_) => {
-                running.counters.wg_decrypt_failures.inc();
-                continue;
-            }
-            TunnResult::Done => {
-                // 认证过的空包（保活）：对端换了地址也跟过去
-                if is_data {
-                    peer.set_addr(from);
-                }
-                continue;
-            }
-            TunnResult::WriteToNetwork(reply) => {
-                // 回的是 cookie（各对端共用的内层限速器永不算负载，理论上不会）：只回它，不改地址、不发排着的包
-                let cookie = matches!(
-                    Tunn::parse_incoming_packet(reply),
-                    Ok(Noise::PacketCookieReply(_))
-                );
-                let _ = running.send_outer(reply, from);
-                if cookie {
-                    continue;
-                }
-                // 握手完成后排着的包要接着发：一次取一个，取的时候拿锁，发的时候不拿
-                loop {
-                    let queued = peer
-                        .session
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .decapsulate(None, &[], &mut out);
-                    let TunnResult::WriteToNetwork(queued) = queued else {
-                        break;
-                    };
-                    let _ = running.send_outer(queued, from);
-                }
-                peer.set_addr(from);
-                continue;
-            }
-            TunnResult::WriteToTunnelV4(packet, src) => {
-                (packet, (IpAddr::V4(src), local_v4.map(IpAddr::V4)))
-            }
-            TunnResult::WriteToTunnelV6(packet, src) => {
-                (packet, (IpAddr::V6(src), local_v6.map(IpAddr::V6)))
-            }
-        };
-        // 认证通过：对端换了地址就跟过去
-        peer.set_addr(from);
-        let (src, local) = local;
-        // 内层源地址要属于认证了这个包的对端；超过 MTU 的不收
-        if running.owner(src) == Some(i) && packet.len() <= mtu {
-            shared.dispatch(packet, local);
-        } else {
-            running.counters.wg_filtered.inc();
-        }
-    }
-}
-
-/// 计时器任务：重新握手、保活。运行坏了（收包出错、被停掉）就退出。
-async fn timers(running: Arc<Running>) {
-    let mut out = vec![0u8; 256];
-    let mut tick = tokio::time::interval(TIMER_TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tick.tick().await;
-        if running.dead.load(Ordering::Relaxed) {
-            return;
-        }
-        // 共用的限速器不归哪个 Tunn 管，自己清零（满 1 秒才真清）
-        running.limiter.reset_count();
-        for peer in &running.peers {
-            // 会话过期（很久没有新的密钥交换）不用管：下一个包会重新握手。发的时候不拿着会话的锁
-            let due = peer
-                .session
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .update_timers(&mut out);
-            if let TunnResult::WriteToNetwork(packet) = due
-                && let Ok(addr) = peer.addr()
-            {
-                let _ = running.send_outer(packet, addr);
-            }
-        }
-    }
-}
-
-impl Shared {
-    /// 一个解密出的内层包：发给本端地址（`local`）的 UDP 交给对应端口的通道，Echo Reply 交给在途的 ping。
-    /// 别的（主动发来的新连接、TCP 等）这一版丢掉。
-    fn dispatch(&self, packet: &[u8], local: Option<IpAddr>) {
-        let Ok(sliced) = SlicedPacket::from_ip(packet) else {
-            return;
-        };
-        let (src, dst) = match &sliced.net {
-            Some(NetSlice::Ipv4(ip)) => (
-                IpAddr::V4(ip.header().source_addr()),
-                IpAddr::V4(ip.header().destination_addr()),
-            ),
-            Some(NetSlice::Ipv6(ip)) => (
-                IpAddr::V6(ip.header().source_addr()),
-                IpAddr::V6(ip.header().destination_addr()),
-            ),
-            _ => return,
-        };
-        if Some(dst) != local {
-            return;
-        }
-        match &sliced.transport {
-            Some(TransportSlice::Udp(udp)) => {
-                let sender = self
-                    .udp
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&udp.destination_port())
-                    .cloned();
-                match sender {
-                    Some(sender) => {
-                        self.deliver_udp(
-                            &sender,
-                            SocketAddr::new(src, udp.source_port()),
-                            udp.payload(),
-                        );
-                    }
-                    None => self.inbound(packet),
-                }
-            }
-            Some(TransportSlice::Tcp(tcp)) => {
-                let port = tcp.destination_port();
-                let back = self
-                    .tcp
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&port)
-                    .cloned();
-                // 先比对远端再拷贝：不是这条连接的远端发来的不收
-                let new_connection = tcp.syn() && !tcp.ack() && !tcp.rst();
-                match back {
-                    // 在监听的端口上的新连接：也要过准入（inbound/endpoint.rs 给它开监听的 socket 再交给协议栈）
-                    Some((_, None)) if new_connection => self.inbound(packet),
-                    Some((back, remote))
-                        if remote.is_none_or(|r| r == SocketAddr::new(src, tcp.source_port())) =>
-                    {
-                        let _ = back.try_send((self.id, port, packet.to_vec()));
-                    }
-                    // 没有去处的新连接（对端主动连过来）
-                    None if new_connection => self.inbound(packet),
-                    _ => {}
-                }
-            }
-            Some(TransportSlice::Icmpv4(icmp)) => match icmp.icmp_type() {
-                Icmpv4Type::EchoReply(echo) => self.echo_reply(src, echo.id, icmp.payload()),
-                Icmpv4Type::EchoRequest(_) => self.inbound(packet),
-                _ => self.path_mtu(packet, dst),
-            },
-            Some(TransportSlice::Icmpv6(icmp)) => match icmp.icmp_type() {
-                Icmpv6Type::EchoReply(echo) => self.echo_reply(src, echo.id, icmp.payload()),
-                Icmpv6Type::EchoRequest(_) => self.inbound(packet),
-                _ => self.path_mtu(packet, dst),
-            },
-            _ => {}
-        }
-    }
-
-    /// 路径 MTU 错误（隧道后面的路由器发来的 Fragmentation Needed / Packet Too Big）：按引用的原包找到发它的
-    /// TCP 连接，交给它的去处（TUN 直通换回客户端的样子写回网卡；用户态栈的 smoltcp 不认，忽略）。
-    /// 引用的源必须是本端地址、登记的远端必须就是引用的目标（在监听的端口不收）。
-    fn path_mtu(&self, packet: &[u8], local: IpAddr) {
-        use crate::packet as ip;
-        let Some((_, quote)) = ip::path_mtu_error(packet) else {
-            return;
-        };
-        let Some(quoted) = ip::quoted_tcp(&packet[quote]) else {
-            return;
-        };
-        if quoted.src.ip() != local {
-            return;
-        }
-        let port = quoted.src.port();
-        let back = self
-            .tcp
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&port)
-            .cloned();
-        if let Some((back, Some(remote))) = back
-            && remote == quoted.dst
-        {
-            let _ = back.try_send((self.id, port, packet.to_vec()));
-        }
-    }
-
-    /// UDP 回包交给通道：先占队列里的位置、再拿 `udp-buffer` 预算（按载荷算，最少
-    /// [`dial::MIN_PACKET_CHARGE`]），都有了才复制载荷。队列满了丢；预算不够也丢，记一次拒绝（`udp_buffer_rejects`）。
-    fn deliver_udp(&self, sender: &UdpInbox, from: SocketAddr, payload: &[u8]) {
-        let slot = match sender.try_reserve() {
-            Ok(slot) => slot,
-            Err(mpsc::error::TrySendError::Full(())) => {
-                self.budget.counters.wg_queue_rejects.inc();
-                return;
-            }
-            Err(mpsc::error::TrySendError::Closed(())) => return,
-        };
-        let Some(budget) = self
-            .budget
-            .try_take(payload.len().max(dial::MIN_PACKET_CHARGE))
-        else {
-            return;
-        };
-        slot.send(Inbound {
-            from,
-            data: payload.to_vec(),
-            _budget: budget,
-        });
-    }
-
-    /// 交给对端主动新建 flow 的处理（没开就丢）。
-    fn inbound(&self, packet: &[u8]) {
-        let inbound = self
-            .inbound
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(inbound) = inbound {
-            let _ = inbound.try_send(packet.to_vec());
-        }
-    }
-
-    fn echo_reply(&self, from: IpAddr, id: u16, data: &[u8]) {
-        let reply = {
-            let mut table = self.echo.lock().unwrap_or_else(|e| e.into_inner());
-            match table.by_id.get_mut(&id) {
-                Some(slot) if slot.dst == from => slot.reply.take(),
-                _ => None,
-            }
-        };
-        if let Some(reply) = reply.filter(|r| Instant::now() < r.deadline) {
-            reply.deliver(data);
-        }
-    }
-}
-
 /// 绑在固定端口上的外层 socket（`listen-port`）：双栈（不行就只有 IPv4），受保护。
 fn listen(dialer: &Dialer, port: u16) -> io::Result<(UdpSocket, bool)> {
     use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -1632,23 +1010,6 @@ fn size_outer_buffers(socket: &UdpSocket) {
     }
 }
 
-/// 内层包的目标 IP。
-/// IP 头里写的长度超过实际长度的（截断了的）不算：补零后长度检查会被骗过去。
-fn destination(packet: &[u8]) -> Option<IpAddr> {
-    let declared = |at: usize, base: usize| {
-        base + usize::from(u16::from_be_bytes([packet[at], packet[at + 1]]))
-    };
-    match packet.first()? >> 4 {
-        4 if packet.len() >= 20 && declared(2, 0) <= packet.len() => {
-            Some(IpAddr::from(<[u8; 4]>::try_from(&packet[16..20]).ok()?))
-        }
-        6 if packet.len() >= 40 && declared(4, 40) <= packet.len() => {
-            Some(IpAddr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?))
-        }
-        _ => None,
-    }
-}
-
 /// base64 的 32 字节密钥。
 fn key(text: &str) -> anyhow::Result<[u8; 32]> {
     let bytes = base64::engine::general_purpose::STANDARD
@@ -1658,227 +1019,8 @@ fn key(text: &str) -> anyhow::Result<[u8; 32]> {
         .map_err(|_| anyhow::anyhow!("要 32 字节，是 {} 字节", bytes.len()))
 }
 
-/// 一个 UDP 通道占着的本地端口，两端都没了才还。
-struct PortOwner {
-    wg: Arc<WireGuard>,
-    port: u16,
-    /// 登记的通道（弱引用，不让它一直开着）：换网清表后端口可能分给了别人，不是自己的不删。
-    tx: mpsc::WeakSender<Inbound>,
-}
-
-impl Drop for PortOwner {
-    fn drop(&mut self) {
-        let mut udp = self.wg.shared.udp.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = self.tx.upgrade()
-            && udp.get(&self.port).is_some_and(|t| t.same_channel(&tx))
-        {
-            udp.remove(&self.port);
-        }
-    }
-}
-
-struct UdpSend {
-    wg: Arc<WireGuard>,
-    port: u16,
-    /// 登记时的那次运行：换网、外层断了以后这个端口不再归它（回包不会交回来），不再发，也不借之后新的运行发。
-    run: Run,
-    _owner: Arc<PortOwner>,
-}
-
-impl PacketSend for UdpSend {
-    fn send_to(&mut self, packet: Held, to: &Address) -> io::Result<()> {
-        // 域名在 packet_targets 里已经换成了 IP
-        let Address::Ip(to) = to else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("WireGuard 的 UDP 只能发往 IP，{to} 应该先解析"),
-            ));
-        };
-        let src = self.wg.local_for(to.ip()).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("WireGuard {} 没有这种 IP 的地址", self.wg.tag),
-            )
-        })?;
-        let builder = match (src, to.ip()) {
-            (IpAddr::V4(s), IpAddr::V4(d)) => PacketBuilder::ipv4(s.octets(), d.octets(), 64),
-            (IpAddr::V6(s), IpAddr::V6(d)) => PacketBuilder::ipv6(s.octets(), d.octets(), 64),
-            _ => unreachable!("local_for 按目标的种类选的"),
-        }
-        .udp(self.port, to.port());
-        let size = builder.size(packet.data().len());
-        // 内层包不分片：超过 MTU 的丢掉（QUIC、DNS 都会自己控制大小）
-        if size > self.wg.mtu {
-            return Err(would_block("UDP 包超过 WireGuard 的 MTU"));
-        }
-        let mut inner = Vec::with_capacity(size);
-        builder
-            .write(&mut inner, packet.data())
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        self.run.send_ip(&inner)
-    }
-}
-
-struct UdpRecv {
-    rx: mpsc::Receiver<Inbound>,
-    /// `ready` 取出来、还没被 `try_recv` 拿走的包。
-    next: Option<Inbound>,
-    _owner: Arc<PortOwner>,
-}
-
-impl PacketRecv for UdpRecv {
-    fn ready(&mut self) -> PacketFuture<'_, ()> {
-        Box::pin(async move {
-            if self.next.is_none() {
-                self.next = Some(self.rx.recv().await.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "WireGuard 通道关了")
-                })?);
-            }
-            Ok(())
-        })
-    }
-
-    fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(Range<usize>, Address)>> {
-        let Inbound { from, data, .. } = match self.next.take() {
-            Some(next) => next,
-            None => match self.rx.try_recv() {
-                Ok(next) => next,
-                Err(mpsc::error::TryRecvError::Empty) => {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "WireGuard 通道关了",
-                    ));
-                }
-            },
-        };
-        let n = data.len().min(buf.len());
-        buf[..n].copy_from_slice(&data[..n]);
-        Ok(Some((0..n, Address::from_ip(from.ip(), from.port()))))
-    }
-}
-
-/// 测试用的 WireGuard 对端：用 boringtun 从另一头解密、加密，收发内层 IP 包。
 #[cfg(test)]
-pub(crate) mod fake {
-    use super::*;
-
-    /// 两边的密钥（固定的，测试用）。
-    pub const OURS: [u8; 32] = [1; 32];
-    pub const THEIRS: [u8; 32] = [2; 32];
-
-    pub fn public_b64(private: [u8; 32]) -> String {
-        let public = PublicKey::from(&StaticSecret::from(private));
-        base64::engine::general_purpose::STANDARD.encode(public.as_bytes())
-    }
-
-    pub fn private_b64(private: [u8; 32]) -> String {
-        base64::engine::general_purpose::STANDARD.encode(private)
-    }
-
-    pub struct Peer {
-        pub socket: UdpSocket,
-        tunn: Tunn,
-        /// 最后一次收到包的来源（scepter 的外层地址）。
-        scepter: Option<SocketAddr>,
-    }
-
-    impl Peer {
-        pub async fn new() -> Self {
-            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let tunn = Tunn::new(
-                StaticSecret::from(THEIRS),
-                PublicKey::from(&StaticSecret::from(OURS)),
-                None,
-                None,
-                7,
-                None,
-            );
-            Peer {
-                socket,
-                tunn,
-                scepter: None,
-            }
-        }
-
-        pub fn addr(&self) -> SocketAddr {
-            self.socket.local_addr().unwrap()
-        }
-
-        /// 等下一个内层包（握手自己处理）。
-        pub async fn recv(&mut self) -> Vec<u8> {
-            let mut datagram = vec![0u8; 65535];
-            let mut out = vec![0u8; 65535];
-            loop {
-                let (n, from) = self.socket.recv_from(&mut datagram).await.unwrap();
-                self.scepter = Some(from);
-                let mut first = true;
-                loop {
-                    let input: &[u8] = if first { &datagram[..n] } else { &[] };
-                    first = false;
-                    match self.tunn.decapsulate(Some(from.ip()), input, &mut out) {
-                        TunnResult::WriteToNetwork(packet) => {
-                            self.socket.send_to(packet, from).await.unwrap();
-                        }
-                        TunnResult::WriteToTunnelV4(packet, _)
-                        | TunnResult::WriteToTunnelV6(packet, _) => return packet.to_vec(),
-                        _ => break,
-                    }
-                }
-            }
-        }
-
-        /// 主动连 scepter（它在 `addr` 监听）：之后 [`send`](Self::send) 的包先触发握手。
-        pub fn connect_to(&mut self, addr: SocketAddr) {
-            self.scepter = Some(addr);
-        }
-
-        /// 改掉认证标签的最后一位，外层包头和会话编号仍然有效。
-        pub async fn send_corrupted(&mut self, packet: &[u8]) {
-            let mut out = vec![0; packet.len() + 148];
-            let TunnResult::WriteToNetwork(data) = self.tunn.encapsulate(packet, &mut out) else {
-                panic!("还没握手");
-            };
-            *data.last_mut().unwrap() ^= 1;
-            self.socket
-                .send_to(data, self.scepter.unwrap())
-                .await
-                .unwrap();
-        }
-
-        /// 发一个内层包给 scepter（之前要收到过它的包）。
-        pub async fn send(&mut self, packet: &[u8]) {
-            // 握手发起包 148 字节：小包触发握手时缓冲也要放得下
-            let mut out = vec![0u8; packet.len().max(148) + 64];
-            if let TunnResult::WriteToNetwork(data) = self.tunn.encapsulate(packet, &mut out) {
-                self.socket
-                    .send_to(data, self.scepter.expect("先收到过包"))
-                    .await
-                    .unwrap();
-            }
-        }
-    }
-
-    /// 端点的配置：本端 10.77.0.2 / fd77::2，对端承载 10.77.0.0/24、fd77::/64。
-    pub fn endpoint(peer: SocketAddr) -> String {
-        format!(
-            "endpoints:
-  - tag: wg
-    type: wireguard
-    address: [10.77.0.2/32, 'fd77::2/128']
-    private-key: '{}'
-    peers:
-      - server: '{peer}'
-        public-key: '{}'
-        allowed-ips: [10.77.0.0/24, 'fd77::/64']
-",
-            private_b64(OURS),
-            public_b64(THEIRS)
-        )
-    }
-}
+pub(crate) mod fake;
 
 #[cfg(test)]
 mod tests;

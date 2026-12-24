@@ -334,8 +334,9 @@ pub struct Checker {
     base: Instant,
     notify: Notify,
     requests: Mutex<Requests>,
-    /// 被动测试每个（节点，条件）上次被受理的时间。
-    passive_at: Mutex<HashMap<Key, Instant>>,
+    /// 被动测试每个（节点 tag，条件）上次被受理的时间。只记 tag，不拿着节点：这里的记录一直留着，而节点可能
+    /// 拿着分组（WireGuard 定下的 detour 路径），分组又拿着这个 `Checker`，成了环就释放不掉。
+    passive_at: Mutex<HashMap<(String, Arc<Condition>), Instant>>,
     /// 调度器在运行（`Instance` 启动之后、停止之前）。`build` 不起任务，预检时它不在运行。
     /// 只在持 `requests` 锁时改：受理手动测试和调度器停止互斥（见 [`probe`](Self::probe)）。
     running: AtomicBool,
@@ -388,17 +389,22 @@ impl Checker {
 
     /// 正常流量拨 `key.node` 失败。同一个（节点，条件）[`PASSIVE_COOLDOWN`] 内只受理一次，
     /// 在这里就限频，不让请求在队列里堆积。
+    /// 调度器不在运行时不受理：没人来取，请求里的节点会一直留着。
     pub(crate) fn passive(&self, key: Key) {
+        if !self.is_running() {
+            return;
+        }
         let now = Instant::now();
         {
             let mut at = self.passive_at.lock().unwrap_or_else(|e| e.into_inner());
+            let id = (key.node.tag.clone(), key.condition.clone());
             if at
-                .get(&key)
+                .get(&id)
                 .is_some_and(|t| now.saturating_duration_since(*t) < PASSIVE_COOLDOWN)
             {
                 return;
             }
-            at.insert(key.clone(), now);
+            at.insert(id, now);
         }
         tracing::debug!("拨 {} 失败，测试它", key.node.tag);
         self.request(|r| {
@@ -427,14 +433,14 @@ impl Checker {
         self.running.store(true, Ordering::Relaxed);
     }
 
-    /// 调度器停了：不再受理手动测试，还没取走的通知中断（解锁后才调）。
+    /// 调度器停了：不再受理手动测试，还没取走的请求丢掉，其中手动测试的通知中断（解锁后才调）。
     fn stop(&self) {
-        let waiters = {
+        let requests = {
             let mut requests = self.lock_requests();
             self.running.store(false, Ordering::Relaxed);
-            std::mem::take(&mut requests.waiters)
+            std::mem::take(&mut *requests)
         };
-        drop(waiters);
+        drop(requests);
     }
 
     fn take_requests(&self) -> Requests {
@@ -449,6 +455,59 @@ impl Checker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 被动检查的记录不拿着节点：节点可能经 WireGuard 定下的 detour 路径拿着分组，分组又拿着健康表，
+    /// 成环的话实例停止后一整份配置都释放不掉。
+    #[test]
+    fn passive_records_do_not_hold_nodes() {
+        use crate::outbound::wireguard::fake;
+        let endpoint = fake::endpoint("127.0.0.1:9".parse().unwrap());
+        let text = format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: []
+{endpoint}    detour: inner
+outbounds: [{{ tag: direct, type: direct }}]
+groups:
+  - {{ tag: inner, type: selector, members: [direct] }}
+  - {{ tag: outer, type: url-test, members: [wg] }}
+route: {{ final: outer }}"
+        );
+        let config = crate::config::Config::parse(&text).unwrap();
+        let tunnel = crate::build::build(&config, &Default::default()).unwrap();
+        let checker = tunnel.checker().clone();
+        let outer = tunnel.groups().iter().find(|g| g.tag() == "outer").unwrap();
+        let picked = crate::outbound::Outbound::Group(outer.clone())
+            .pick()
+            .unwrap();
+        assert!(picked.via.is_some(), "detour 路径定下了，端点拿着 inner");
+        let key = || Key {
+            node: picked.node.clone(),
+            condition: outer.condition().clone(),
+        };
+        checker.start();
+        checker.passive(key());
+        assert_eq!(checker.lock_requests().passive.len(), 1);
+        checker.passive(key());
+        assert_eq!(
+            checker.passive_at.lock().unwrap().len(),
+            1,
+            "冷却期内只受理一次"
+        );
+        checker.stop();
+        checker.passive(key());
+        assert!(checker.lock_requests().passive.is_empty(), "停了就不再受理");
+
+        let node = Arc::downgrade(&picked.node);
+        let checker = {
+            let weak = Arc::downgrade(&checker);
+            drop(checker);
+            weak
+        };
+        drop(picked);
+        drop(tunnel);
+        assert!(node.upgrade().is_none(), "节点释放了");
+        assert!(checker.upgrade().is_none(), "健康表释放了");
+    }
 
     #[test]
     fn test_url() {

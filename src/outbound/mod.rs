@@ -21,7 +21,6 @@ mod stack;
 mod trojan;
 mod vision;
 mod vless;
-pub mod wgstack;
 pub mod wireguard;
 
 use std::io;
@@ -30,8 +29,9 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use anyhow::Context;
 
+use crate::budget::Budget;
 use crate::config::{EndpointConfig, LimitsConfig, NodeConfig};
-use crate::dial::{Budget, Dialer, Packet, Stream};
+use crate::dial::{Dialer, Packet, Stream};
 use crate::dns::Dns;
 use crate::session::{Address, Dial};
 

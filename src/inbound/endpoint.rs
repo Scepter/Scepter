@@ -2,7 +2,7 @@
 //! 过了 `accept` 准入后以端点的 tag 当入站进入路由（`inbound: <端点>` 的规则、`override` 都照常用）。
 //!
 //! - 准入在路由之前判断，出站模式不能扩大它；不在准入里的直接丢（TCP 不回 RST，和没开放一样）。
-//! - TCP：每个新的 SYN 在目标端口上开一个监听的 socket（wgstack.rs）再交给它；连上后按实际的对端地址
+//! - TCP：每个新的 SYN 在目标端口上开一个监听的 socket（wireguard/stack.rs）再交给它；连上后按实际的对端地址
 //!   再查一次准入，然后路由、转发。握手名额在握手结束（连上或者失败）时就还，不等转发完。
 //! - UDP：一个以端点 tag 为入站的 UDP 会话，回包（发送方换回端点的地址）构造好发回隧道。
 //! - ping 本端地址：本地回答（端点就是这个地址的主机）。
@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::config::AcceptConfig;
 use crate::outbound::WireGuard;
-use crate::outbound::wgstack::Stack;
+use crate::outbound::wireguard::stack::Stack;
 use crate::session::{Address, Metadata, Network};
 use crate::tunnel::{ReplyKind, Tunnel, needs_reset};
 

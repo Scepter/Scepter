@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::dial::{Budget, Held};
+use crate::budget::{Budget, Held};
 
 /// 一个 ping 请求的期限：过了还没回复，就不再等，回复来了也不交。
 pub const ECHO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -556,7 +556,7 @@ mod unix {
     mod tests {
         use std::sync::Arc;
 
-        use crate::dial::ByteBudget;
+        use crate::budget::ByteBudget;
 
         use super::*;
 

@@ -20,10 +20,25 @@ pub async fn start(text: &str) -> Instance {
     Instance::start(prepared).await.unwrap()
 }
 
-/// 拿一个当前空闲的端口。
+/// 一个 TCP、UDP 都空着的本地端口，交给被测的入站自己去监听。
+///
+/// 不用"绑 0 端口再放掉"：并行的测试随时在拿系统分配的临时端口，放掉之后、入站监听之前可能被抢走。
+/// 这里从临时端口范围（Linux 从 32768 起，macOS 从 49152 起）之外按顺序发，每个进程从不同的位置开始。
 pub async fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const FIRST: u32 = 20000;
+    const COUNT: u32 = 12000;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let start = std::process::id().wrapping_mul(97);
+    loop {
+        let n = start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = (FIRST + n % COUNT) as u16;
+        let tcp = TcpListener::bind(("127.0.0.1", port)).await;
+        let udp = UdpSocket::bind(("127.0.0.1", port)).await;
+        if tcp.is_ok() && udp.is_ok() {
+            return port;
+        }
+    }
 }
 
 /// 起一个 UDP 服务器，每收到一个包，用 `respond(数据, 发送方)` 的结果回复。

@@ -33,7 +33,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::wireguard::{Run, TcpReturn, WireGuard};
+use super::{Run, TcpReturn, WireGuard};
 
 /// 每条连接的收发缓冲最小多大（栈里连接多时新连接拿到的）。
 const MIN_BUFFER: usize = 32 << 10;
