@@ -25,7 +25,7 @@ pub enum Via<'a> {
     Detour(&'a Picked),
 }
 
-/// 节点建连要问的一台 DNS 服务器：拨号依赖图里"节点 → DNS 服务器"的一条边（config/graph.rs 查环）。
+/// 节点建连要问的一台 DNS 服务器：拨号依赖图里"节点 → DNS 服务器"的一条边（build/graph.rs 查环）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsDep {
     /// DNS 服务器的 tag。

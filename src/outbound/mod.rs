@@ -163,7 +163,7 @@ pub struct Node {
 }
 
 /// 节点能向上转发什么、转发时要下一跳（detour）提供什么（docs/design/layers.md 第 4 节）。
-/// 只看本地的实现和配置：服务器那边支不支持要到连上才知道。build 按它检查 detour 链（config/graph.rs）。
+/// 只看本地的实现和配置：服务器那边支不支持要到连上才知道。build 按它检查 detour 链（build/graph.rs）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Carriage {
     /// 转发 TCP 要下一跳提供什么。每个节点都能转发 TCP。
@@ -292,7 +292,7 @@ impl Node {
         self.detour.as_deref()
     }
 
-    /// 绑定 detour 指向的出站（建完所有出站、检查过拨号依赖图之后，见 config::build）。
+    /// 绑定 detour 指向的出站（建完所有出站、检查过拨号依赖图之后，见 build）。
     pub fn bind_detour(&self, target: &Outbound) {
         let _ = self.detour_target.set(target.downgrade());
         if let Kind::WireGuard(wg) = &self.kind {

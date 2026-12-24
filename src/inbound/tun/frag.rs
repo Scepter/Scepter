@@ -16,7 +16,7 @@ use super::packet::{self, FRAGMENT, fold, sum, u16_at};
 
 /// 同时在重组的包最多几个。分片只会来自本机，正常情况下同时没收齐的包很少。
 const MAX_PENDING: usize = 64;
-/// 一个包最多几片。按 1280 的最小 MTU 算（config::build 检查），64 KiB 的包也只有 50 多片。
+/// 一个包最多几片。按 1280 的最小 MTU 算（build 检查），64 KiB 的包也只有 50 多片。
 const MAX_FRAGMENTS: usize = 64;
 /// 从收到第一片算起，和 Linux 的 ipfrag_time 一样（RFC 8200 给 IPv6 的是 60 秒，这里统一用短的）。
 const TIMEOUT: Duration = Duration::from_secs(30);

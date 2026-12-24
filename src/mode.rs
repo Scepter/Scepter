@@ -1,7 +1,7 @@
 //! 出站模式：规则 / 全局 / 直连（docs/design/mode.md）。
 //!
 //! 这里只有模式本身和给宿主看的状态；模式怎么影响路由在 [`Router`](crate::route::Router)，
-//! 目标怎么从配置算出来在 config/plan.rs。
+//! 目标怎么从配置算出来在 build/plan.rs。
 
 use std::fmt;
 use std::str::FromStr;

@@ -8,7 +8,7 @@
 //! - UDP 不需要协议栈：直接解析，整个网卡共用一个 UdpSession，同一来源发往不同目标的包进同一个映射（EIM）；
 //!   回包以实际的发送方为源地址构造好写回网卡，没联系过的地址也照样写（EIF）。
 //! - 发往 `system-dns` 地址的 UDP 查询不建映射、不路由，直接交给 DNS 模块（[`UdpSession::submit_dns`]），
-//!   和 config::build 加在最前面的隐含 hijack-dns 规则效果一样；TCP 的查询照常经过那条规则。
+//!   和 build 加在最前面的隐含 hijack-dns 规则效果一样；TCP 的查询照常经过那条规则。
 //! - 收到的分片先重组（[`frag`]），超过 MTU 的 UDP 回包分片写回。ping（ICMP Echo）按路由规则处理
 //!   （docs/design/icmp.md），别的 ICMP 丢掉。
 //! - 写网卡就在收包的任务里写，不单独开写任务：网卡的写几乎不会等，单独的写任务要多一层队列、
@@ -63,11 +63,11 @@ pub struct Iface {
 }
 
 impl Iface {
-    /// `net` 已由 config::build 检查过。
+    /// `net` 已由 build 检查过。
     fn new(net: IpNet, listener: TcpListener) -> io::Result<Self> {
         let side = Side {
             net,
-            peer: tun_peer(&net).expect("config::build 检查过"),
+            peer: tun_peer(&net).expect("build 检查过"),
             port: listener.local_addr()?.port(),
             nat: Arc::new(Nat::new()),
         };
@@ -77,7 +77,7 @@ impl Iface {
 
 /// 打开网卡、在网卡地址上监听，再按配置改系统设置（路由、DNS、防火墙）。和 `serve` 分开，
 /// 是为了让"没有权限"这类错误在启动时就返回。中途失败时，已经做的修改随返回值撤销。
-/// `config` 已由 config::build 检查过；开了 `auto-route` 时 `network` 一定有。
+/// `config` 已由 build 检查过；开了 `auto-route` 时 `network` 一定有。
 #[cfg(desktop)]
 pub async fn open(
     config: &TunConfig,
@@ -112,7 +112,7 @@ pub async fn open(
 }
 
 /// 托管模式：网卡由系统按 App 的设置建好（Network Extension），路由、DNS 也由 App 设置，包经 App 的包流收发
-/// （`port`）。这里找到这块网卡，在网卡地址上监听转发来的 TCP。`config` 已由 config::build 按托管模式检查过。
+/// （`port`）。这里找到这块网卡，在网卡地址上监听转发来的 TCP。`config` 已由 build 按托管模式检查过。
 #[cfg(target_vendor = "apple")]
 pub async fn adopt(
     config: &TunConfig,

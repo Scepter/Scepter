@@ -1,6 +1,13 @@
+use std::net::IpAddr;
+
+use ipnet::IpNet;
+
+use super::tun::check_tun_address;
 use super::*;
-use crate::config::graph::MAX_DNS_DIAL_DEPTH;
-use crate::config::plan::MAX_GROUP_DEPTH;
+use crate::build::graph::MAX_DNS_DIAL_DEPTH;
+use crate::build::plan::MAX_GROUP_DEPTH;
+use crate::config::tun_peer;
+use crate::session::{Address, Network};
 
 /// tproxy 入站的检查（docs/design/tproxy.md 第 1 节）。
 #[test]
@@ -112,7 +119,7 @@ route: {route}"
 /// 根目录的 config.yaml 是范本，配置结构改了它也要跟着改。
 #[test]
 fn sample() {
-    let config = Config::parse(include_str!("../../../config.yaml")).unwrap();
+    let config = Config::parse(include_str!("../../config.yaml")).unwrap();
     build(&config, &Dialer::default()).unwrap();
 }
 
@@ -359,19 +366,19 @@ route: {{ final: direct }}"
 }
 
 /// 运行中的分组（`Control::groups` 列出的那份）投影成预览的样子。
-fn snapshot(tunnel: &Tunnel) -> Vec<crate::config::GroupPreview> {
+fn snapshot(tunnel: &Tunnel) -> Vec<GroupPreview> {
     tunnel
         .listing()
         .iter()
         .map(|g| {
             let info = g.info();
-            crate::config::GroupPreview {
+            GroupPreview {
                 tag: info.tag,
                 kind: info.kind,
                 members: info
                     .members
                     .into_iter()
-                    .map(|m| crate::config::MemberPreview {
+                    .map(|m| MemberPreview {
                         tag: m.tag,
                         kind: m.kind,
                     })

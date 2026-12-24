@@ -422,7 +422,7 @@ outbounds: [{{ tag: direct, type: direct }}]
         fake::endpoint(peer)
     );
     let config = ScepterConfig::parse(&text).unwrap();
-    let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+    let tunnel = Arc::new(crate::build::build(&config, &Default::default()).unwrap());
     let wg = WireGuard::new(
         match &config.endpoints[0] {
             crate::config::EndpointConfig::Wireguard(c) => c,

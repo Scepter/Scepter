@@ -414,7 +414,8 @@ fn describe(needs: Lower) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use crate::config::{Config, build::build};
+    use crate::build::build;
+    use crate::config::Config;
 
     /// `nodes` 是 outbounds 里的几项（每项一行，缩进两格），`servers` 是 dns.servers 里另加的几项。
     fn check(servers: &str, nodes: &str, groups: &str) -> anyhow::Result<()> {

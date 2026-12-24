@@ -7,8 +7,11 @@ use sha2::{Digest, Sha256};
 
 use super::fs::Access;
 use super::policy::{Choice, PolicyProblems, PolicyStore, SavedPolicy};
-use crate::config::{Config, Defaults, GroupPreview};
 use crate::mode::ModeInfo;
+use crate::{
+    build::GroupPreview,
+    config::{Config, Defaults},
+};
 
 /// 内核的文件在哪。只能由宿主给，配置里不能写。路径在构造时定下来，之后换工作目录不影响。
 #[derive(Debug, Clone)]

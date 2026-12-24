@@ -1,6 +1,6 @@
 //! 分组：从成员里挑一个，自己不拨号。见 docs/design/groups.md。
 //!
-//! 成员在 config::build 里展开好，运行时只做"从列表里选一个"。选中状态按下标记，
+//! 成员在 build 里展开好，运行时只做"从列表里选一个"。选中状态按下标记，
 //! 下标只在这一份 `Tunnel` 里有意义；对外（FFI、保存的选择）一律用 tag。
 //!
 //! `pick` 只读一个原子下标。自动分组（url-test、fallback）的下标由调度器在健康表更新后
@@ -522,7 +522,8 @@ impl fmt::Display for Picked {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, build::build};
+    use crate::build::build;
+    use crate::config::Config;
 
     /// 一路选到节点；切换只改变之后的 pick；只能切到直接成员。
     #[test]

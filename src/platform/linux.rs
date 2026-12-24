@@ -504,7 +504,7 @@ impl Dns {
     fn set(tun: &str, address: &[IpNet]) -> io::Result<Self> {
         let servers: Vec<String> = address
             .iter()
-            .map(|net| tun_peer(net).expect("config::build 检查过").to_string())
+            .map(|net| tun_peer(net).expect("build 检查过").to_string())
             .collect();
         let mut args = vec!["dns", tun];
         args.extend(servers.iter().map(String::as_str));

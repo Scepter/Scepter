@@ -21,6 +21,7 @@
 //! C 接口和 staticlib 在单独的 `ffi/` crate 里，不放进内核。
 
 pub mod api;
+mod build;
 mod clock;
 pub mod config;
 mod control;
@@ -46,7 +47,8 @@ mod transport;
 mod tunnel;
 mod udp_stats;
 
-pub use crate::config::{Config, Defaults, GroupPreview, HostedTun};
+pub use crate::build::{GroupPreview, MemberPreview};
+pub use crate::config::{Config, Defaults, HostedTun};
 pub use crate::control::{
     ConnectionInfo, ConnectionPage, Control, GroupInfo, MemberInfo, Stats, TrafficPage,
 };
@@ -58,6 +60,6 @@ pub use crate::mode::{Mode, ModeInfo};
 pub use crate::platform::{PacketFlowStats, Packets, TunHost, TunInput, TunPort, TunStatus};
 pub use crate::resource::{ItemResult, SetStatus, UpdateReport, UpdateRequest, VersionStatus};
 pub use crate::storage::{
-    Access, Choice, FileSource, Inputs, LockGate, Persistence, PolicyProblems, Preselected, Preview,
-    Selections, Stopped,
+    Access, Choice, FileSource, Inputs, LockGate, Persistence, PolicyProblems, Preselected,
+    Preview, Selections, Stopped,
 };

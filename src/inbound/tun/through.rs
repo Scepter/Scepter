@@ -487,7 +487,7 @@ outbounds: [{{ tag: direct, type: direct }}]
             fake::endpoint(peer.addr())
         ))
         .unwrap();
-        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let tunnel = Arc::new(crate::build::build(&config, &Default::default()).unwrap());
         let wg = tunnel.endpoints()[0].clone();
         let run = wg.prepare_for(Via::Local, tunnel.dns()).await.unwrap();
         let client: SocketAddr = "172.19.0.2:8000".parse().unwrap();

@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use super::cache::{self, Cache, Version};
 use super::http::{self, BodyBudget, Response};
-use crate::config::build::build_with;
+use crate::build::build_with;
 use crate::config::{Config, RuleSetConfig};
 use crate::dial::Dialer;
 use crate::dns::Dns;

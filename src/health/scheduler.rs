@@ -375,7 +375,8 @@ mod tests {
 
     use super::{Failure, Group, Key, Scheduler};
 
-    use crate::config::{Config, build::build};
+    use crate::build::build;
+    use crate::config::Config;
 
     /// future 还没运行就被 drop（比如启动后马上停止）时，也要改回"没在运行"。
     #[test]

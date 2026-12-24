@@ -1,4 +1,10 @@
+use std::net::IpAddr;
+use std::time::Duration;
+
+use ipnet::IpNet;
+
 use super::*;
+use crate::route::RejectMethod;
 
 /// 密码写成了不加引号的数字：加载失败，但错误里没有密码（错误会进日志）。
 /// 整份配置的调试输出不带机密和地址里可能的令牌（加载失败、调试日志都会格式化它）。
@@ -265,7 +271,7 @@ limits: { udp-mappings: 1024, udp-timeout: 3m }";
 /// 受限环境的默认值本身要能通过加载检查。
 #[test]
 fn constrained_limits_are_valid() {
-    build::check_limits(&LimitsConfig::constrained()).unwrap();
+    LimitsConfig::constrained().check().unwrap();
 }
 
 #[test]
@@ -317,7 +323,7 @@ route: {{ final: direct }}"
     );
     assert!(tun.routes.is_empty(), "没开 auto-route 时不装路由");
     let tun = hosted(config("[{ tag: t, type: tun }]")).unwrap();
-    assert_eq!(tun.address, default_tun_address());
+    assert_eq!(tun.address, inbound::default_tun_address());
     assert!(tun.dns.is_empty(), "没开 system-dns");
 
     // auto-route：只给 address 有的那种 IP 装默认路由，route-exclude 也只留这种 IP 的

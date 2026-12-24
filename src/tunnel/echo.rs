@@ -797,7 +797,7 @@ inbounds: []
 outbounds: [{ tag: direct, type: direct }]
 route: { final: direct }";
         let config = crate::config::Config::parse(text).unwrap();
-        let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+        let tunnel = Arc::new(crate::build::build(&config, &Default::default()).unwrap());
         let backend = Arc::new(Capture::default());
         tunnel.set_echo_backend(backend.clone());
         let mut session = tunnel.echo_session("tun".into(), Arc::default(), Arc::new(|_| true));

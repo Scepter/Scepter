@@ -2,7 +2,7 @@ use etherparse::PacketBuilder;
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::config::{self, Config, InboundConfig};
+use crate::config::{Config, InboundConfig};
 use crate::session::Network;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -181,7 +181,7 @@ limits: {limits}"
         let mut inputs = crate::Inputs::from(Config::parse(text).unwrap());
         // 假网卡由测试交给入站，和托管模式一样（桌面模式在 macOS 上不支持 system-dns）
         let tunnel = Arc::new(
-            config::build::build_with(&inputs, &Default::default(), true, &Default::default())
+            crate::build::build_with(&inputs, &Default::default(), true, &Default::default())
                 .unwrap(),
         );
         let Some(InboundConfig::Tun(config)) = inputs.config.inbounds.pop() else {

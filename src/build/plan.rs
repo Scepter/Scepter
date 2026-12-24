@@ -1,6 +1,6 @@
 //! 分组的规划：从配置算出每个分组的直接成员、启动时的选择和检查过的参数，不建任何运行时对象。
 //!
-//! 启动（[`build`](super::build)）和 App 的离线预览（[`Config::preview_groups`](super::Config::preview_groups)）
+//! 启动（[`build`](super::build)）和 App 的离线预览（[`Config::preview`]）
 //! 都从这里拿分组，规则只写这一份（docs/design/groups.md 第 8 节）。这里不能用到 `Node`、`Dns`、TLS：
 //! App 只链接预览这条路径，用到了就会把它们带进 App。
 
@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 
-use super::{AutoGroupConfig, Config, GroupConfig, GroupUi, NodeConfig, Target};
+use crate::config::{AutoGroupConfig, Config, GroupConfig, GroupUi, NodeConfig, Target};
 use crate::health::{Condition, TestUrl};
+use crate::mode::ModeInfo;
 use crate::outbound::GroupKind;
-use crate::storage::Selections;
+use crate::storage::{SavedPolicy, Selections};
 
 /// 分组最多嵌套几层（只有节点的分组是 1 层）。实际配置很少超过 3 层；限制它是为了建分组的递归不会耗尽栈：
 /// 准备（`HostedPrepared`）、预览也走这里，栈溢出没法当成配置错误返回给 App。
@@ -207,7 +208,7 @@ impl<'a> Planner<'a, '_> {
             GroupConfig::Selector(c) => {
                 let saved = self.selections.get(tag).map(String::as_str);
                 let selected = initial_selection(tag, &members, c.default.as_deref(), saved)?;
-                let interval = super::default_interval();
+                let interval = crate::config::default_interval();
                 (selected, GroupKind::Selector, None, interval, c.ui.as_ref())
             }
             GroupConfig::UrlTest(c) => {
@@ -355,7 +356,7 @@ impl GroupPreview {
 pub(crate) const IMPLICIT_DIRECT: &str = "/direct";
 
 /// 全局、直连两个模式交给谁，从 `route.global`、`route.direct` 和它们的默认值算出来，检查过引用。
-/// 启动和离线预览（[`Config::preview_mode`](super::Config::preview_mode)）共用。
+/// 启动和离线预览（[`Config::preview`]）共用。
 pub(crate) struct ModeTargets<'a> {
     /// 节点或分组。
     pub global: &'a str,
@@ -391,4 +392,28 @@ pub(crate) fn mode_targets<'a>(index: &Index<'a>) -> anyhow::Result<ModeTargets<
         }),
     };
     Ok(ModeTargets { global, direct })
+}
+
+impl Config {
+    /// 启动时各分组的状态（按书写顺序）和出站模式，见 [`Inputs::preview`](crate::Inputs::preview)。
+    pub(crate) fn preview(
+        &self,
+        saved: &SavedPolicy,
+    ) -> anyhow::Result<(Vec<GroupPreview>, ModeInfo)> {
+        let index = index(self)?;
+        let plan = plan(&index, &saved.selections)?;
+        let kinds = self.targets().map(|c| (c.tag(), c.kind())).collect();
+        let groups = plan
+            .listing
+            .iter()
+            .map(|&i| GroupPreview::new(&plan.groups[i], &kinds))
+            .collect();
+        let targets = mode_targets(&index)?;
+        let mode = ModeInfo {
+            mode: saved.mode.unwrap_or(self.route.default_mode),
+            global: targets.global.to_string(),
+            direct: targets.direct_tag().to_string(),
+        };
+        Ok((groups, mode))
+    }
 }

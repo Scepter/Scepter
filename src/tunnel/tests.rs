@@ -21,7 +21,7 @@ inbounds: []
 outbounds: [{ tag: direct, type: direct }]
 route: { final: direct }";
     let config = crate::config::Config::parse(text).unwrap();
-    let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+    let tunnel = Arc::new(crate::build::build(&config, &Default::default()).unwrap());
     let serve = |tunnel: Arc<Tunnel>| {
         let addr = "127.0.0.1:1".parse().unwrap();
         let mut meta = Metadata::new("in".into(), Network::Tcp, addr, Address::Ip(addr));
@@ -206,7 +206,7 @@ route:
   final: c"
     );
     let config = crate::config::Config::parse(&text).unwrap();
-    Arc::new(crate::config::build::build(&config, &Default::default()).unwrap())
+    Arc::new(crate::build::build(&config, &Default::default()).unwrap())
 }
 
 /// `host` 和入站收到的一样经过 [`Address::from_host`]（规范化大小写、末尾的点）。
@@ -343,7 +343,7 @@ route:
   final: c"
     );
     let config = crate::config::Config::parse(&text).unwrap();
-    Arc::new(crate::config::build::build(&config, &Default::default()).unwrap())
+    Arc::new(crate::build::build(&config, &Default::default()).unwrap())
 }
 
 /// 集合的域名条目先判：有一个集合命中就不解析（不管集合的顺序）；都没命中时才只为集合里有的地址族解析。
@@ -1142,7 +1142,7 @@ route:
   final: a"
     );
     let config = crate::config::Config::parse(&text).unwrap();
-    let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+    let tunnel = Arc::new(crate::build::build(&config, &Default::default()).unwrap());
     let addr = "127.0.0.1:1".parse().unwrap();
     let mut meta = Metadata::new(
         "in".into(),

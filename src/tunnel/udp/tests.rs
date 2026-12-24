@@ -30,7 +30,7 @@ route: {{ final: direct }}
 {extra}"
     );
     let config = crate::config::Config::parse(&text).unwrap();
-    Arc::new(crate::config::build::build(&config, &Default::default()).unwrap())
+    Arc::new(crate::build::build(&config, &Default::default()).unwrap())
 }
 
 /// 在同一轮塞满映射队列，任务还没机会取包。先拒绝排队，不再扣预算。
@@ -175,7 +175,7 @@ route: {{ final: direct }}",
         silent.local_addr().unwrap()
     );
     let config = crate::config::Config::parse(&text).unwrap();
-    let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+    let tunnel = Arc::new(crate::build::build(&config, &Default::default()).unwrap());
     let mut session = tunnel.udp_session("in".into());
     let mut query = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7];
     query.extend_from_slice(b"example\x03com\x00\x00\x01\x00\x01");
@@ -290,7 +290,7 @@ route: {{ rules: [{{ match: {{ port: 53 }}, action: {{ type: hijack-dns }} }}], 
         upstream.local_addr().unwrap()
     );
     let config = crate::config::Config::parse(&text).unwrap();
-    let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+    let tunnel = Arc::new(crate::build::build(&config, &Default::default()).unwrap());
     let mut session = tunnel.udp_session("in".into());
     let mut query = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7];
     query.extend_from_slice(b"example\x03com\x00\x00\x01\x00\x01");

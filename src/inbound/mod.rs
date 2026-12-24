@@ -60,7 +60,7 @@ pub async fn bind(
 }
 
 /// 托管模式：TUN 入站的包经 App 的包流（`port`）收发，不改系统设置；其他入站照常监听。
-/// 配置已由 config::build 按托管模式检查过（正好一个 TUN 入站）。
+/// 配置已由 build 按托管模式检查过（正好一个 TUN 入站）。
 #[cfg(target_vendor = "apple")]
 pub async fn bind_hosted(
     config: InboundConfig,

@@ -24,7 +24,7 @@ pub struct Takeover {
 }
 
 impl Takeover {
-    /// `network` 在开了 `auto-route` 时必须有。`system-dns` 在 config::build 里已经拒绝了。
+    /// `network` 在开了 `auto-route` 时必须有。`system-dns` 在 build 里已经拒绝了。
     pub fn new(
         device: &Arc<tun_rs::AsyncDevice>,
         config: &TunConfig,

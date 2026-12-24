@@ -117,7 +117,7 @@ impl Decision {
     }
 }
 
-/// 出站模式用到的东西，由 config::build 建好。
+/// 出站模式用到的东西，由 build 建好。
 pub struct Modes {
     /// 启动时的模式。
     pub initial: Mode,
@@ -147,7 +147,7 @@ pub struct Rule {
 }
 
 impl Router {
-    /// 规则里的引用已经由 config::build 解析好，这里不再查 tag。
+    /// 规则里的引用已经由 build 解析好，这里不再查 tag。
     pub fn new(rules: Vec<Rule>, final_outbound: Outbound, modes: Modes) -> Self {
         let scan = |network: Network| {
             rules
@@ -399,7 +399,7 @@ impl Context<'_> {
 
 impl Rule {
     /// `label` 是显示用的名字：用户的规则用 [`label`] 生成，内置的规则是它的名字（比如 `system-dns`）。
-    /// `sets` 是 `m.rule_set` 引用的集合，由 config::build 找好。
+    /// `sets` 是 `m.rule_set` 引用的集合，由 build 找好。
     pub fn new(
         m: &MatchConfig,
         sets: Vec<Arc<RuleSet>>,

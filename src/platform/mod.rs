@@ -111,7 +111,7 @@ impl<T: TunDevice> TunDevice for Arc<T> {
 }
 
 /// 桌面系统上自己创建网卡（要管理员 / root 权限；Windows 还要 wintun.dll 放在程序旁边）。
-/// `address` 已由 config::build 检查过：IPv4、IPv6 各最多一个。
+/// `address` 已由 build 检查过：IPv4、IPv6 各最多一个。
 #[cfg(desktop)]
 pub fn open_tun(address: &[IpNet], mtu: u16) -> io::Result<tun_rs::AsyncDevice> {
     let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);

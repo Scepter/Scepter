@@ -569,7 +569,7 @@ impl Dns {
     }
 
     /// 出站建好以后绑上 detour（docs/design/dns-detour.md 第 3 节），记下 DNS 自己。要先检查过拨号依赖没有环
-    /// （config::build 的 `check_dns_cycles`）。服务器只弱引用它的 detour，返回这些出站，由实例强持有
+    /// （build 的 `check_dns_cycles`）。服务器只弱引用它的 detour，返回这些出站，由实例强持有
     /// （只被 detour 引用的节点也要活着）。
     pub fn bind(
         self: &Arc<Self>,

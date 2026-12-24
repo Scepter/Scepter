@@ -55,7 +55,7 @@ pub struct Groups {
     pub listing: Vec<Arc<Group>>,
 }
 
-/// 按一份配置建好的对象，由 config::build 组装和校验，交给 [`Tunnel::new`]。
+/// 按一份配置建好的对象，由 build 组装和校验，交给 [`Tunnel::new`]。
 pub struct Parts {
     pub router: Router,
     pub dns: Arc<Dns>,

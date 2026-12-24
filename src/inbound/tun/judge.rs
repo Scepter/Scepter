@@ -652,7 +652,7 @@ fn rst(stack: &Stack, syn: &[u8], p: &Packet) -> Out {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{self, Config};
+    use crate::config::Config;
 
     /// 过了期限的交接条目：accept 时取不到，自己关账成"握手没完成"，不等后台清理；没过期的照常取走。
     #[tokio::test(start_paused = true)]
@@ -664,7 +664,7 @@ outbounds: [{ tag: direct, type: direct }]
 route: { final: direct }",
         )
         .unwrap();
-        let tunnel = config::build::build_with(
+        let tunnel = crate::build::build_with(
             &config.into(),
             &Default::default(),
             true,

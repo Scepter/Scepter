@@ -3,29 +3,28 @@
 //! 引用全部在这里变成对象（比如路由规则直接拿着出站的 `Arc`），运行时不再按字符串查找。
 //! 启动和以后的热更新都走这一条路径：先在旁边把新的对象图建好，成功了才替换。
 
+mod graph;
+mod plan;
+mod rules;
+mod tun;
+
+pub use plan::{GroupPreview, MemberPreview};
+
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, bail};
-use ipnet::IpNet;
-use tokio::sync::Semaphore;
 
-use super::{
-    ActionConfig, Config, DirectConfig, InboundConfig, LimitsConfig, MatchConfig, NodeConfig,
-    RuleConfig, SniffConfig, TunConfig, tun_peer,
-};
-use super::{graph, plan};
-use crate::dial::{self, Budget, Dialer};
+use self::rules::{build_rule, system_dns_rule};
+use self::tun::{check_fake_ip, check_tproxy, check_tun};
+use crate::config::{ActionConfig, Config, DirectConfig, InboundConfig, NodeConfig};
+use crate::dial::{Budget, Dialer};
 use crate::dns::Dns;
 use crate::health::{Checker, Condition};
 use crate::outbound::{Group, GroupSpec, Node, Outbound};
 use crate::resource::{RemoteSet, Remotes};
-use crate::route::{Action, Modes, Router, Rule};
+use crate::route::{Modes, Router, Rule};
 use crate::ruleset::{Overrides, RuleSets, Sources};
-use crate::session::Address;
-use crate::session::Network;
 use crate::storage::{FileSource, Inputs, SavedPolicy};
 use crate::tunnel::{Groups, Parts, Shared, Tunnel};
 
@@ -74,7 +73,7 @@ fn build_from(
     hosted: bool,
     overrides: &Overrides,
 ) -> anyhow::Result<Tunnel> {
-    check_limits(&config.limits)?;
+    config.limits.check()?;
     if let Some(api) = &config.control_api {
         api.check().context("control-api")?;
         if hosted {
@@ -304,20 +303,6 @@ fn tun_rules(config: &Config, dns: &Dns, hosted: bool) -> anyhow::Result<Vec<Rul
     Ok(rules)
 }
 
-/// 检查 tproxy 入站（docs/design/tproxy.md 第 1 节）。`linux`：是不是在 Linux 上（测试里两种都测）。
-fn check_tproxy(listen: std::net::SocketAddr, hosted: bool, linux: bool) -> anyhow::Result<()> {
-    if hosted {
-        bail!("托管模式下不支持 tproxy 入站");
-    }
-    if !linux {
-        bail!("tproxy 入站只支持 Linux");
-    }
-    if listen.port() == 0 {
-        bail!("listen 要写端口（防火墙规则按端口把流量交给它）");
-    }
-    Ok(())
-}
-
 fn build_remotes(
     config: &Config,
     files: Option<&FileSource>,
@@ -399,273 +384,6 @@ fn build_outbounds(
             listing,
         },
     ))
-}
-
-pub(super) fn check_limits(limits: &LimitsConfig) -> anyhow::Result<()> {
-    // 逐项解构（不用 `..`）：以后加了一项，这里编译不过，要决定它怎么检查。
-    // 结构、默认值和配置的读取（`LimitsInput`）也都逐项写全，加了一项而漏接哪一处都编译不过
-    let LimitsConfig {
-        udp_mappings,
-        udp_flows,
-        udp_timeout,
-        udp_buffer,
-        dns_cache,
-        dns_inflight,
-        tcp_connections,
-        udp_channels,
-        probes,
-        fake_ip,
-        reverse_mapping,
-        // 不能在配置里写，两份默认值都不是 0
-        connection_history: _,
-        quic_window,
-        relay_buffer,
-    } = *limits;
-    let counts = [
-        ("udp-mappings", udp_mappings),
-        ("udp-flows", udp_flows),
-        ("udp-buffer", udp_buffer),
-        ("dns-cache", dns_cache),
-        ("dns-inflight", dns_inflight),
-        ("tcp-connections", tcp_connections),
-        ("udp-channels", udp_channels),
-        ("probes", probes),
-        ("fake-ip", fake_ip),
-        ("reverse-mapping", reverse_mapping),
-    ];
-    for (name, n) in counts {
-        if n == 0 {
-            bail!("limits.{name} 不能是 0");
-        }
-        // 这些值大多用作信号量的名额数，超过它的上限会 panic
-        if n > Semaphore::MAX_PERMITS {
-            bail!("limits.{name} 太大");
-        }
-    }
-    // fake-ip 的代数数组一开始就按槽数分配（每个 8 字节），太大的话启动时（包括 App 的预检）就要占很多内存
-    if fake_ip > 1 << 20 {
-        bail!("limits.fake-ip 最多 1048576");
-    }
-    if udp_timeout < Duration::from_secs(2 * 60) {
-        bail!("limits.udp-timeout 不能少于 2m（RFC 4787 REQ-5）");
-    }
-    // 计时器按"现在 + 超时"算，太大会溢出 panic；再长的空闲也没有意义
-    if udp_timeout > Duration::from_secs(24 * 60 * 60) {
-        bail!("limits.udp-timeout 不能超过 24h");
-    }
-    if udp_buffer < dial::MAX_PACKET {
-        bail!("limits.udp-buffer 至少要 64KiB，否则大的 UDP 包永远排不进去");
-    }
-    // 单个流是它的四分之一，再小一个往返只能传几个包
-    if quic_window < 256 << 10 {
-        bail!("limits.quic-window 至少要 256KiB");
-    }
-    // 下限是起步的大小；上限防止写错单位（每条连接两个方向各一个）
-    if !(8 << 10..=1 << 20).contains(&relay_buffer) {
-        bail!("limits.relay-buffer 要在 8KiB 到 1MiB 之间");
-    }
-    Ok(())
-}
-
-/// TUN 的 `system-dns`：系统按设置把查询发给网卡的下一个地址，这些一定是 DNS 查询，
-/// 所以在所有路由规则前面隐含一条 hijack-dns 规则。`address` 已经过 [`check_tun_address`] 检查。
-fn system_dns_rule(tag: &str, address: &[IpNet]) -> anyhow::Result<Rule> {
-    let ip_cidr = address
-        .iter()
-        .map(|net| IpNet::from(tun_peer(net).expect("检查过")))
-        .collect();
-    let matcher = MatchConfig {
-        inbound: vec![tag.to_string()],
-        port: vec![53],
-        ip_cidr,
-        ..Default::default()
-    };
-    Rule::new(
-        &matcher,
-        Vec::new(),
-        None,
-        Some(Action::HijackDns),
-        "system-dns".into(),
-    )
-}
-
-/// 检查 TUN 入站的设置。`hosted`：托管模式，路由、DNS 由 App 按内核给的设置（[`HostedTun`](super::HostedTun)）装进系统。
-fn check_tun(tun: &TunConfig, hosted: bool) -> anyhow::Result<()> {
-    check_tun_address(&tun.address)?;
-    // 网卡接不住的流量不让走，NE 里要靠 includeAllNetworks 之类的开关，还没做
-    if hosted && tun.strict_route {
-        bail!("托管模式下还不支持 strict-route");
-    }
-    if !hosted && !cfg!(desktop) {
-        bail!("这个系统上内核不能自己打开 TUN 网卡，要由 App 打开后交给内核");
-    }
-    // IPv6 要求链路至少 1280；IPv4 也用这个下限，分片重组按它估算分片数
-    if tun.mtu() < 1280 {
-        bail!("mtu 至少要 1280");
-    }
-    if !tun.auto_route {
-        if !tun.route_exclude.is_empty() {
-            bail!("route-exclude 要和 auto-route 一起用");
-        }
-        if tun.strict_route {
-            bail!("strict-route 要和 auto-route 一起用");
-        }
-    }
-    // 托管模式下系统 DNS 由 App 设置（NEDNSSettings），内核只负责回答
-    if !hosted && cfg!(target_os = "macos") && tun.system_dns {
-        bail!("macOS 上还不支持 system-dns");
-    }
-    for net in &tun.route_exclude {
-        if tun.address.iter().any(|a| net.contains(&a.addr())) {
-            bail!("route-exclude 的 {net} 包含了网卡自己的地址");
-        }
-    }
-    Ok(())
-}
-
-/// fake-ip 地址池和 TUN 的关系（docs/design/tun.md 第 5 节）：发往假 IP 的流量必须进网卡，
-/// 地址池不能和网卡网段重叠（重叠的话系统把假 IP 当成本机地址）。
-fn check_fake_ip(fake: &[IpNet], tuns: &[&TunConfig], hosted: bool) -> anyhow::Result<()> {
-    let overlap = |a: &IpNet, b: &IpNet| a.contains(&b.network()) || b.contains(&a.network());
-    for net in fake {
-        for tun in tuns {
-            if let Some(a) = tun.address.iter().find(|a| overlap(&a.trunc(), net)) {
-                bail!(
-                    "fake-ip 地址池 {net} 和入站 {} 的网卡网段 {a} 重叠",
-                    tun.tag
-                );
-            }
-            if let Some(e) = tun.route_exclude.iter().find(|e| overlap(e, net)) {
-                bail!(
-                    "入站 {} 的 route-exclude {e} 和 fake-ip 地址池 {net} 重叠：发往假 IP 的流量必须进网卡",
-                    tun.tag
-                );
-            }
-        }
-        if net.addr().is_ipv6()
-            && !tuns.is_empty()
-            && !tuns
-                .iter()
-                .any(|t| t.address.iter().any(|a| a.addr().is_ipv6()))
-        {
-            tracing::warn!(
-                "fake-ip 有 IPv6 地址池 {net}，但 TUN 网卡没有 IPv6 地址：拿到假 IPv6 的应用连不上，只能退回 IPv4"
-            );
-        }
-    }
-    // 托管模式下没开 auto-route 时，地址池会加进网卡的路由（HostedTun）
-    if !fake.is_empty() && !hosted && !tuns.iter().any(|t| t.auto_route) {
-        tracing::warn!(
-            "配了 fake-ip，但没有 TUN 入站开 auto-route：发往假 IP 的流量要自己设置路由或防火墙，才能进内核"
-        );
-    }
-    Ok(())
-}
-
-/// 检查 TUN 网卡地址：至少一个，IPv4、IPv6 各最多一个，是普通的单播地址，
-/// 网段里要有网卡地址的下一个地址。
-fn check_tun_address(address: &[IpNet]) -> anyhow::Result<()> {
-    if address.is_empty() {
-        bail!("address 不能为空");
-    }
-    for (i, net) in address.iter().enumerate() {
-        if address[..i]
-            .iter()
-            .any(|n| n.addr().is_ipv4() == net.addr().is_ipv4())
-        {
-            bail!("address 里 IPv4、IPv6 各最多写一个");
-        }
-        let ip = net.addr();
-        // 链路本地地址也不行：发往网卡下一个地址的包会被当成链路本地的包丢掉。
-        // IPv4 映射的 IPv6 地址只在主机内部用（RFC 4291 2.5.5.2），不能当网卡地址
-        let special = match ip {
-            IpAddr::V4(a) => a.is_link_local(),
-            IpAddr::V6(a) => a.is_unicast_link_local() || a.to_ipv4_mapped().is_some(),
-        };
-        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || special {
-            bail!("网卡地址 {ip} 要是普通的单播地址");
-        }
-        if tun_peer(net).is_none() {
-            bail!(
-                "网段 {net} 里要有网卡地址的下一个地址（TCP 转发要用它，system-dns 也在这个地址上）"
-            );
-        }
-    }
-    Ok(())
-}
-
-fn build_rule(
-    c: &RuleConfig,
-    number: usize,
-    outbounds: &Outbounds,
-    inbounds: &HashSet<&str>,
-    rule_sets: &RuleSets,
-) -> anyhow::Result<Rule> {
-    for tag in &c.matcher.inbound {
-        check_inbound(inbounds, tag)?;
-    }
-    let sets = rule_sets
-        .get(&c.matcher.rule_set)
-        .context("match.rule-set")?;
-    let target = |dst: &str| Address::parse(dst).context("override");
-    let (override_dst, action, sniff) = match &c.action {
-        ActionConfig::Route {
-            outbound: tag,
-            override_dst,
-        } => (
-            override_dst.as_deref().map(target).transpose()?,
-            Some(Action::Forward(lookup_outbound(outbounds, tag)?)),
-            None,
-        ),
-        ActionConfig::Override { target: dst } => (Some(target(dst)?), None, None),
-        ActionConfig::Sniff(s) => (None, None, Some(sniff_rule(s, &c.matcher.network)?)),
-        ActionConfig::HijackDns {} => (None, Some(Action::HijackDns), None),
-        ActionConfig::Reject { method } => (None, Some(Action::Reject(*method)), None),
-    };
-    // 只写了 icmp 的规则配上这些就永远不会命中（ICMP 跳过它们，docs/design/icmp.md 第 2 节），多半是写错了
-    let network = &c.matcher.network;
-    if !network.is_empty() && network.iter().all(|&n| n == Network::Icmp) {
-        if !c.matcher.port.is_empty() {
-            bail!("network: icmp 不能和 port 一起写：ICMP 没有端口");
-        }
-        if override_dst.is_some() {
-            bail!("network: icmp 不能和 override 一起写：改写的是 host:port，ICMP 没有端口");
-        }
-        if matches!(action, Some(Action::HijackDns)) {
-            bail!("network: icmp 不能和 hijack-dns 一起写");
-        }
-    }
-    let label = crate::route::label(number, &c.matcher);
-    Rule::new(&c.matcher, sets, override_dst, action, label).map(|r| r.with_sniff(sniff))
-}
-
-/// 规则的 `sniff`。协议和规则的 `network` 一个都对不上的（比如 `network: udp` 配 `tls`），这条规则永远不起作用，多半是写错了。
-fn sniff_rule(c: &SniffConfig, network: &[Network]) -> anyhow::Result<Arc<crate::sniff::Rule>> {
-    let protocols: crate::sniff::Protocols = c.protocol.iter().copied().collect();
-    let networks = if network.is_empty() {
-        &[Network::Tcp, Network::Udp][..]
-    } else {
-        network
-    };
-    if networks.iter().all(|&n| protocols.on(n).is_empty()) {
-        bail!("sniff 的 protocol 和规则的 network 对不上：tls、http 只对 tcp，quic 只对 udp");
-    }
-    let timeout = c.timeout.unwrap_or(crate::sniff::DEFAULT_TIMEOUT);
-    if timeout.is_zero() || timeout > crate::sniff::MAX_TIMEOUT {
-        bail!("sniff.timeout 要大于 0、不超过 2s");
-    }
-    let skip = crate::domain::DomainMatcher::new(crate::domain::DomainFields {
-        domain: &c.skip_domain,
-        keyword: &[],
-        wildcard: &[],
-        regex: &[],
-    })
-    .context("sniff.skip-domain")?;
-    Ok(Arc::new(crate::sniff::Rule {
-        protocols,
-        timeout,
-        skip,
-    }))
 }
 
 #[cfg(test)]

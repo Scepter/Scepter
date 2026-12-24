@@ -1111,7 +1111,7 @@ fn tunnel(dns: &str, outbounds: &str) -> Arc<crate::tunnel::Tunnel> {
         "{dns}\ninbounds: []\noutbounds: [{{ tag: direct, type: direct }}, {outbounds}]\nroute: {{ final: direct }}"
     );
     let config = Config::parse(&text).unwrap();
-    Arc::new(crate::config::build::build(&config, &Dialer::default()).unwrap())
+    Arc::new(crate::build::build(&config, &Dialer::default()).unwrap())
 }
 
 /// DoT 经过 socks 节点：节点收到的 CONNECT 目标是 DNS 上游的 IP:端口；TLS 是 DNS 服务器自己的（内层的 SNI 是

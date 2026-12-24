@@ -136,7 +136,7 @@ impl Dns {
         };
         // tun-rs 要求一次只设一种 IP；设完会刷新系统的 DNS 缓存
         for net in address {
-            let server = tun_peer(net).expect("config::build 检查过");
+            let server = tun_peer(net).expect("build 检查过");
             dns.device.set_dns_servers(&[server])?;
             dns.set.push(server.is_ipv4());
         }

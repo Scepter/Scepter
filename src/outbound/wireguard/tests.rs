@@ -13,7 +13,7 @@ outbounds: [{{ tag: direct, type: direct }}]
         fake::endpoint(peer)
     );
     let config = Config::parse(&text).unwrap();
-    let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+    let tunnel = Arc::new(crate::build::build(&config, &Default::default()).unwrap());
     let wg = tunnel.endpoints()[0].clone();
     (wg, tunnel)
 }
@@ -336,7 +336,7 @@ route: {{ final: wg }}",
         fake::endpoint(peer.addr())
     );
     let config = Config::parse(&text).unwrap();
-    let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+    let tunnel = Arc::new(crate::build::build(&config, &Default::default()).unwrap());
     let wg = tunnel.endpoints()[0].clone();
     // 还没运行：只读地看一眼不定下
     assert_eq!(wg.detour_path(true).unwrap().unwrap().path(), vec!["up"]);
@@ -410,7 +410,7 @@ outbounds: [{{ tag: direct, type: direct }}]
     ))
     .unwrap();
     let crate::config::EndpointConfig::Wireguard(c) = &config.endpoints[0];
-    let tunnel = crate::config::build::build(&config, &Default::default()).unwrap();
+    let tunnel = crate::build::build(&config, &Default::default()).unwrap();
     let budget = Arc::new(crate::dial::ByteBudget::new(1 << 20));
     let with = |limits: &LimitsConfig| {
         WireGuard::new(c, tunnel.dns(), &Dialer::default(), limits, &budget)
@@ -461,7 +461,7 @@ route: {{ final: wg }}",
         fake::endpoint("127.0.0.1:51821".parse().unwrap())
     );
     let config = Config::parse(&text).unwrap();
-    let e = crate::config::build::build(&config, &Default::default())
+    let e = crate::build::build(&config, &Default::default())
         .err()
         .expect("应该报错");
     assert!(format!("{e:#}").contains("listen-port"), "{e:#}");
@@ -513,7 +513,7 @@ route: {route}",
         fake::public_b64(fake::THEIRS)
     );
     let config = Config::parse(&text).unwrap();
-    let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
+    let tunnel = Arc::new(crate::build::build(&config, &Default::default()).unwrap());
     let wg = tunnel.endpoints()[0].clone();
     let serving = tokio::spawn(super::super::wgaccept::serve(wg.clone(), tunnel.clone()));
     // 让系统分配端口，直接读实际监听地址，不先占一个端口再放开。
