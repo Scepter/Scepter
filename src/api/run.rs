@@ -1,6 +1,7 @@
 //! 接口看到的"这一次运行"：运行的身份、内核的控制接口，和接口自己为这次运行记的两样东西——
 //! 手动测试的进度（[`Probes`]）、分组的共享快照（[`GroupsHub`]）。运行结束时整个丢掉。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,8 +25,7 @@ pub(super) struct Run {
 
 impl Run {
     pub fn new(control: Control) -> Self {
-        let count = control.groups().len();
-        let probes = Arc::new(Probes::new(count));
+        let probes = Arc::new(Probes::default());
         Run {
             id: random_id(),
             started_at: SystemTime::now()
@@ -43,8 +43,8 @@ impl Run {
         self.control
             .groups()
             .into_iter()
-            .zip(probes)
-            .map(|(info, probe)| Group::new(info, probe))
+            .enumerate()
+            .map(|(group, info)| Group::new(info, |member| probes.get(&(group, member)).copied()))
             .collect()
     }
 }
@@ -62,14 +62,18 @@ pub(super) fn random_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 经接口发起的手动测试的进度，每个分组两个计数（docs/design/control-api.md 5.3）。
+/// 测的是哪个：分组在配置里的下标，和成员在分组里的下标（None 是整个分组）。
+pub(super) type ProbeTarget = (usize, Option<usize>);
+
+/// 经接口发起的手动测试的进度，每个测过的分组、单独测过的成员两个计数（docs/design/control-api.md 5.3）。
 ///
 /// 只描述接口发起的测试，调度器自己定时测的不算。内核受理之后才对外加 `requested`：
 /// 别的请求不会并进一轮内核没受理的测试。
+#[derive(Default)]
 pub(super) struct Probes {
     /// 一次只提交一个：检查"正在测"和提交给内核之间不让别的请求插进来。
     submit: Mutex<()>,
-    slots: Mutex<Vec<Slot>>,
+    slots: Mutex<HashMap<ProbeTarget, Slot>>,
     tokens: AtomicU64,
     /// 进度变了发一次：看着分组的事件流、共享快照被叫醒。
     changes: watch::Sender<()>,
@@ -91,28 +95,20 @@ impl Slot {
 }
 
 impl Probes {
-    fn new(groups: usize) -> Self {
-        Probes {
-            submit: Mutex::default(),
-            slots: Mutex::new(vec![Slot::default(); groups]),
-            tokens: AtomicU64::new(0),
-            changes: watch::Sender::new(()),
-        }
-    }
-
-    fn slots(&self) -> MutexGuard<'_, Vec<Slot>> {
+    fn slots(&self) -> MutexGuard<'_, HashMap<ProbeTarget, Slot>> {
         self.slots.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn states(&self) -> Vec<ProbeState> {
-        self.slots().iter().map(|slot| slot.state).collect()
+    pub fn states(&self) -> HashMap<ProbeTarget, ProbeState> {
+        let slots = self.slots();
+        slots.iter().map(|(&at, slot)| (at, slot.state)).collect()
     }
 
     pub fn changes(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
     }
 
-    /// 测一轮第 `index` 个分组（配置里的顺序）。正在测就并进那一轮，什么都不做。
+    /// 测 `target`，`tags` 是它的分组和成员的 tag。正在测就并进那一轮，什么都不做。
     /// 内核没受理（已经停了）返回错误，进度不变。
     ///
     /// 返回受理（或者并进去）那一刻的进度：调用的人等 `completed` 追上其中的 `requested`。
@@ -120,34 +116,34 @@ impl Probes {
     pub fn request(
         self: &Arc<Self>,
         control: &Control,
-        index: usize,
-        tag: &str,
+        target: ProbeTarget,
+        tags: (&str, Option<&str>),
     ) -> anyhow::Result<ProbeState> {
         let _submit = self.submit.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = self.slots().get(&target)
+            && slot.current.is_some()
         {
-            let slots = self.slots();
-            if slots[index].current.is_some() {
-                return Ok(slots[index].state);
-            }
+            return Ok(slot.state);
         }
         let token = self.tokens.fetch_add(1, Ordering::Relaxed) + 1;
         // 回调可能在 `probe` 返回之前就到（在调度器的线程上）：那时这一轮还没登记，先记在这里
         let early = Arc::new(AtomicU8::new(0));
         let (this, flag) = (self.clone(), early.clone());
-        control.probe(tag, move |ok| {
+        control.probe(tags.0, tags.1, move |ok| {
             let mut slots = this.slots();
-            if slots[index].current == Some(token) {
-                slots[index].finish(ok);
-                drop(slots);
-                this.changes.send_replace(());
-            } else {
-                flag.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+            match slots.get_mut(&target) {
+                Some(slot) if slot.current == Some(token) => {
+                    slot.finish(ok);
+                    drop(slots);
+                    this.changes.send_replace(());
+                }
+                _ => flag.store(if ok { 1 } else { 2 }, Ordering::Relaxed),
             }
         })?;
         let state = {
             // 回调和这里都在 `slots` 的锁里看、改：要么回调先到（看 `early`），要么它之后看到登记好的 `current`
             let mut slots = self.slots();
-            let slot = &mut slots[index];
+            let slot = slots.entry(target).or_default();
             slot.state.requested += 1;
             match early.load(Ordering::Relaxed) {
                 0 => slot.current = Some(token),

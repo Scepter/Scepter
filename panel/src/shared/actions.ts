@@ -1,5 +1,6 @@
 import { ApiError } from '../api/client'
 import type { Group, Member, ModeName, Persistence } from '../api/types'
+import type { ProbeTarget } from '../lib/policy'
 import { NotRunning, staleAfterSelect, type CloseResult } from '../session/commands'
 import type { Session } from '../session/session'
 import { toast } from '../ui/toast'
@@ -69,9 +70,13 @@ export async function selectMember(
   }
 }
 
-export async function probe(session: Session, run: string, group: Group): Promise<void> {
+export async function probe(
+  session: Session,
+  run: string,
+  { group, member }: ProbeTarget,
+): Promise<void> {
   try {
-    await session.commands.probe(run, group.id)
+    await session.commands.probe(run, group.id, member?.id ?? null)
   } catch (error) {
     failed(error, '测试延迟')
   }

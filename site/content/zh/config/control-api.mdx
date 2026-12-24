@@ -80,6 +80,7 @@ curl -N -H "Authorization: Bearer $SECRET" \
 | `GET /v1/groups`、`GET /v1/groups/{id}` | 分组、成员及其健康状态 |
 | `PUT /v1/groups/{id}/selection` | 把 `selector` 分组切换到某个成员 |
 | `POST /v1/groups/{id}/probe` | 立即测试一轮该分组的成员，返回 `202`，结果随后出现在分组里 |
+| `POST /v1/groups/{id}/members/{member}/probe` | 只测试该分组的一个成员，其余同上 |
 | `GET /v1/connections` | 按游标读取连接的变化 |
 | `GET /v1/connections/counters?ids=` | 指定连接此刻的字节计数 |
 | `DELETE /v1/connections/{id}`、`POST /v1/connections/close-all` | 关闭一条、全部连接 |

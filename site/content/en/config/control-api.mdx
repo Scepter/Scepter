@@ -80,6 +80,7 @@ curl -N -H "Authorization: Bearer $SECRET" \
 | `GET /v1/groups`, `GET /v1/groups/{id}` | Groups, their members and health |
 | `PUT /v1/groups/{id}/selection` | Switch a `selector` group to one of its members |
 | `POST /v1/groups/{id}/probe` | Test the group's members now; returns `202`, results appear in the group afterwards |
+| `POST /v1/groups/{id}/members/{member}/probe` | Test one member of the group; otherwise the same |
 | `GET /v1/connections` | Read connection changes by cursor |
 | `GET /v1/connections/counters?ids=` | Current byte counters of the given connections |
 | `DELETE /v1/connections/{id}`, `POST /v1/connections/close-all` | Close one connection, or all of them |

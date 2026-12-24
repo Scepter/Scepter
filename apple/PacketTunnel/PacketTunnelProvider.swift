@@ -302,8 +302,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         switch request.command {
         case .groups:
             reply(.groups(try snapshot(instance, run)))
-        case .probe(let group):
-            guard !group.utf8.contains(0) else { throw TunnelFailure(.invalid, "分组的名字里有 NUL") }
+        case .probe(let group, let member):
+            guard !group.utf8.contains(0), member?.utf8.contains(0) != true else {
+                throw TunnelFailure(.invalid, "分组或成员的名字里有 NUL")
+            }
             let probe = ProbeReply { [weak self] ok in
                 // 内核线程上只投递：回到队列上，确认还是这一次运行，取一份快照再回复
                 guard let self else { return reply(.failure(TunnelFailure(.interrupted, "测速中断"))) }
@@ -321,7 +323,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             let context = Unmanaged.passRetained(probe)
             var detail: UnsafeMutablePointer<CChar>?
-            guard scepter_probe(instance, group, rustProbeDone, context.toOpaque(), &detail) == 0 else {
+            guard scepter_probe(instance, group, member, rustProbeDone, context.toOpaque(), &detail) == 0 else {
                 // 没受理：回调不会被调用，自己释放
                 context.release()
                 throw TunnelFailure(.invalid, rustFailure("测速", detail).localizedDescription)

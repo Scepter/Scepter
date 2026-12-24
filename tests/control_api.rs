@@ -418,7 +418,7 @@ async fn runtime_mode_and_errors() {
     let setup = Setup::new().await;
     let mut client = setup.client().await;
     let runtime = client.get("/v1/runtime").await;
-    assert_eq!(runtime["api_version"], "1.0");
+    assert_eq!(runtime["api_version"], "1.1");
     assert_eq!(runtime["features"], json!(["logs"]));
     let run = runtime["run_id"].as_str().unwrap().to_string();
     assert!(runtime["uptime_ms"].is_u64() && runtime["started_at"].is_u64());
@@ -574,7 +574,7 @@ async fn groups_select_and_probe() {
     );
     assert_eq!(
         proxy["members"][2],
-        json!({ "id": "auto", "tag": "auto", "type": "url-test", "state": "unknown", "delay_ms": null, "error": null })
+        json!({ "id": "auto", "tag": "auto", "type": "url-test", "state": "unknown", "delay_ms": null, "error": null, "probe": null })
     );
     assert_eq!(
         proxy["probe"],
@@ -637,7 +637,36 @@ async fn groups_select_and_probe() {
     for member in done["group"]["members"].as_array().unwrap() {
         assert_eq!(member["state"], "up", "{member}");
         assert!(member["delay_ms"].is_u64());
+        assert_eq!(member["probe"], Value::Null, "整组测的不算成员单独测的");
     }
+
+    // 只测一个成员：进度在成员上，分组的不变，别的成员不测
+    let reply = client
+        .call("POST", "/v1/groups/round%20robin/members/b/probe", "")
+        .await;
+    assert_eq!(reply.status, 202);
+    assert_eq!(reply.body["group"]["members"][1]["probe"]["requested"], "1");
+    let one = loop {
+        let one = client.get("/v1/groups/round%20robin").await;
+        if one["group"]["members"][1]["probe"]["completed"] == "1" {
+            break one;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "测试没在期限内结束：{one}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let members = &one["group"]["members"];
+    assert_eq!(members[1]["probe"]["last_result"], "completed");
+    assert_eq!(members[1]["state"], "up");
+    assert_eq!(members[0]["probe"], Value::Null);
+    assert_eq!(one["group"]["probe"]["requested"], "0");
+    let missing = "/v1/groups/auto/members/nobody/probe";
+    let reply = client.call("POST", missing, "").await;
+    assert_eq!((reply.status, reply.code()), (404, "not_found"));
+    let reply = client.call("GET", missing, "").await;
+    assert_eq!((reply.status, reply.code()), (405, "method_not_allowed"));
     setup.stop().await;
 }
 

@@ -21,7 +21,7 @@ use tokio::time::Instant;
 pub use probe::probe;
 pub use scheduler::run;
 
-/// 手动测试的完成通知：正好调一次。`true` = 这一轮测完、按新结果重新算过；没调就被丢掉（调度器停了）
+/// 手动测试的完成通知：正好调一次。`true` = 测完了（整组的，选择已经按新结果重新算过）；没调就被丢掉（调度器停了）
 /// 时调 `false`（中断）。见 docs/design/groups.md 6.3「手动」。
 pub(crate) struct Done(Option<Box<dyn FnOnce(bool) + Send>>);
 
@@ -342,18 +342,26 @@ pub struct Checker {
     running: AtomicBool,
 }
 
+/// 手动测试测什么：整个分组，或者它的一个直接成员。都是下标（`Tunnel::groups`、`Group::members`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub group: usize,
+    /// None 是测一轮所有成员。
+    pub member: Option<usize>,
+}
+
 /// 等调度器处理的请求。分组、测试是去重的集合，大小不超过配置里的分组数、节点数 × 条件数；
-/// `waiters` 按受理的手动测试次数增长，调度器每次醒来都取走。
+/// `manual` 按受理的手动测试次数增长，调度器每次醒来都取走。
 #[derive(Default)]
 pub(crate) struct Requests {
-    /// 要立即测一轮的分组（在 `Tunnel::groups` 里的下标）：手动测试，或者空闲后又被用到。
+    /// 要立即测一轮的分组（在 `Tunnel::groups` 里的下标）：空闲后又被用到。
     pub groups: BTreeSet<usize>,
     /// 正常流量拨节点失败了，按经过的自动分组的条件测它一次。
     pub passive: HashSet<Key>,
     /// 选择变了（用户切换了 selector），自动分组要重新算。
     pub recompute: bool,
-    /// 手动测试的完成通知，和 `groups` 里的分组对应。
-    pub waiters: Vec<(usize, Done)>,
+    /// 手动测试，和它的完成通知。
+    pub manual: Vec<(Target, Done)>,
 }
 
 impl Default for Checker {
@@ -416,16 +424,15 @@ impl Checker {
         }
     }
 
-    /// 手动测一轮分组 `id`，测完调 `done`。调度器不在运行时不受理，返回 false，`done` 一次也不调。
+    /// 手动测 `target`，测完调 `done`。调度器不在运行时不受理，返回 false，`done` 一次也不调。
     /// 检查和登记在同一把锁里：调度器停止时也持这把锁关掉入口、取走剩下的通知（[`stop`](Self::stop)），
     /// 受理了的就一定有人通知。
-    pub(crate) fn probe(&self, id: usize, done: Box<dyn FnOnce(bool) + Send>) -> bool {
+    pub(crate) fn probe(&self, target: Target, done: Box<dyn FnOnce(bool) + Send>) -> bool {
         let mut requests = self.lock_requests();
         if !self.is_running() {
             return false;
         }
-        requests.groups.insert(id);
-        requests.waiters.push((id, Done(Some(done))));
+        requests.manual.push((target, Done(Some(done))));
         drop(requests);
         self.notify.notify_one();
         true

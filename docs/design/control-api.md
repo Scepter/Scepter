@@ -128,12 +128,12 @@ control-api:
 | 400 | `precondition_unsupported` | 带了 `If-Match` 等条件的写请求（4.5） |
 | 401 | `unauthorized` | 没带令牌或不对 |
 | 403 | `forbidden_origin` | 预检的来源不在名单里 |
-| 404 | `not_found` | 路径、分组、活跃的连接不存在；没有日志缓冲 |
+| 404 | `not_found` | 路径里的分组、成员、活跃的连接不存在，或者没有这个路径；没有日志缓冲 |
 | 405 | `method_not_allowed` | 带 `Allow` |
 | 409 | `stale_run` | `Scepter-Run` 指的运行不是现在这一次（4.4） |
 | 409 | `not_selectable` | 分组不是 selector |
 | 415 | `unsupported_media_type` | 请求体不是 JSON |
-| 422 | `invalid_member` | 成员不是这个分组的直接成员 |
+| 422 | `invalid_member` | 切换时请求体里的成员不是这个分组的直接成员 |
 | 429 | `too_many_streams` | 事件流满了（第 7 节） |
 | 503 | `not_running` | 现在没有运行中的内核 |
 | 503 | `too_many_connections` | 连接满了 |
@@ -164,7 +164,7 @@ HTTP 层的拒绝（请求头太长 431、请求体太长 413、不支持的传�
 ### 5.1 `GET /v1/runtime`
 
 ```json
-{ "api_version": "1.0", "scepter_version": "0.1.0", "process_id": "9a3b89b844772d86",
+{ "api_version": "1.1", "scepter_version": "0.1.0", "process_id": "9a3b89b844772d86",
   "run_id": "0c695e43406c56b5", "started_at": 1797676530661, "uptime_ms": 1405, "features": ["logs"] }
 ```
 
@@ -198,9 +198,10 @@ HTTP 层的拒绝（请求头太长 431、请求体太长 413、不支持的传�
 {
   "id": "proxy", "tag": "proxy", "type": "selector", "selected": "hk",
   "members": [
-    { "id": "hk", "tag": "hk", "type": "trojan", "state": "up", "delay_ms": 83, "error": null },
-    { "id": "auto", "tag": "auto", "type": "url-test", "state": "down", "delay_ms": null, "error": "超时" },
-    { "id": "jp", "tag": "jp", "type": "trojan", "state": "unknown", "delay_ms": null, "error": null }
+    { "id": "hk", "tag": "hk", "type": "trojan", "state": "up", "delay_ms": 83, "error": null,
+      "probe": { "requested": "1", "completed": "1", "last_result": "completed" } },
+    { "id": "auto", "tag": "auto", "type": "url-test", "state": "down", "delay_ms": null, "error": "超时", "probe": null },
+    { "id": "jp", "tag": "jp", "type": "trojan", "state": "unknown", "delay_ms": null, "error": null, "probe": null }
   ],
   "probe": { "requested": "1", "completed": "1", "last_result": "completed" },
   "ui": { "hidden": false }
@@ -227,8 +228,15 @@ HTTP 层的拒绝（请求头太长 431、请求体太长 413、不支持的传�
 - `202` 里的 `probe` 是**受理那一刻**的进度（成员是现在的样子）：这一轮很快结束、别人紧接着又发起一轮时，
   调用方拿到的仍是自己这一轮的编号，不会去等别人的。
 
+`POST /v1/groups/{id}/members/{member}/probe`（1.1）：只测这一个直接成员，按这个分组的测试条件。受理、响应、计数的约定同上，
+进度在这个成员的 `probe` 里，和分组的各算各的；这次运行里没单独测过是 `null`。成员不存在回 `404`。
+分组正在测一轮时，它的结果也马上看得到，自动分组的选择仍等那一轮测完；
+成员是分组、测的期间换了选中的节点时，不显示原来那个节点的结果（[groups.md](groups.md) 6.3）。
+用新路径而不是在上面那个里加参数：旧内核不认识参数，会当成测整组；不认识路径则回 `404`。
+客户端看成员有没有 `probe` 字段就知道支不支持。
+
 不让请求等到测完：一轮可能超过两分钟（成员多、超时长），HTTP 请求超时了又撤不回这一轮。也不做成带 ID 的任务资源：
-任务要有保留期、要清理，而这里的状态每个分组只有两个数。
+任务要有保留期、要清理，而这里的状态每个分组、每个单独测过的成员只有两个数。
 
 ### 5.4 连接
 

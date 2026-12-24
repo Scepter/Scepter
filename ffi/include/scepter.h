@@ -293,15 +293,17 @@ char *scepter_mode(const scepter_instance *instance, char **err);
 // 保存和 `save_error` 同 scepter_select。
 int32_t scepter_set_mode(const scepter_instance *instance, const char *mode, char **save_error, char **err);
 
-// 测速完成的通知。`ok` 为 1：这一轮测完、选择已经按新结果算过，之后用 scepter_groups 读结果；为 0：中断（内核停了）。
+// 测速完成的通知。`ok` 为 1：测完了，之后用 scepter_groups 读结果；为 0：中断（内核停了）。
+// 整组测完时选择已经按新结果算过；测一个成员时，这个分组要是还有一轮没测完，选择等那一轮测完再算。
 // 在内核的线程上调用，可能早于 scepter_probe 返回。回调里只能把消息投递出去然后马上返回，不能调用本实例的函数。
 typedef void (*scepter_probe_fn)(void *ctx, int32_t ok);
 
-// 立即测一个分组：它每个直接成员现在选中的节点，按它的测试条件（selector 用默认的）。这个分组正在测时合并进这一轮。
+// 立即测一个分组：它每个直接成员现在选中的节点，按它的测试条件（selector 用默认的）。`member` 不是 NULL 时
+// 只测这一个直接成员。这个分组正在测时，整组的合并进这一轮；单独一个的先测，测完就通知，不等那一轮。
 // 受理返回 0，之后 `done` 正好调一次，最晚在 scepter_stop 返回之前；失败返回 -1，错误写进 *err，`done` 不调。
 // `done` 不能为 NULL；`ctx` 要一直有效，直到 `done` 被调用。
-int32_t scepter_probe(const scepter_instance *instance, const char *group, scepter_probe_fn done, void *ctx,
-                      char **err);
+int32_t scepter_probe(const scepter_instance *instance, const char *group, const char *member,
+                      scepter_probe_fn done, void *ctx, char **err);
 
 // 默认网络换了（比如 Wi-Fi 换成蜂窝）：关掉正在转发的连接和 UDP 映射（客户端会重连），换网前发出的 DNS 查询
 // 回来时不再写缓存。只在默认网卡真的变了时调用：第一次读到不算，同一个网卡重复的通知去掉；没网了、又有网了各算一次。

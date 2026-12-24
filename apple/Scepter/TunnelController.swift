@@ -168,9 +168,9 @@ final class TunnelController: ObservableObject {
     @Published private var unsaved: [UnsavedSelection] = []
     /// 算出现在这份预览的输入（`policy` 是预览时），预选时用。
     private var previewInputs: KernelInputs?
-    /// 正在手动测速的分组（tag 的 UTF-8 字节，见 PolicyGroup）→ 这一次的编号（docs/design/policy-ui.md 2.4）。
-    /// 只管测速按钮转不转圈；成员显示的一直是内核发布的上一轮结果，测完整轮一起换。
-    @Published private(set) var probing: [Data: Int] = [:]
+    /// 正在手动测速的分组、成员 → 这一次的编号（docs/design/policy-ui.md 2.4）。
+    /// 只管转不转圈；成员显示的一直是内核发布的结果，整组的测完整轮一起换。
+    @Published private(set) var probing: [ProbeTarget: Int] = [:]
 
     // MARK: 内部状态
 
@@ -1053,29 +1053,28 @@ final class TunnelController: ObservableObject {
         failedCommits.removeAll { $0.key == key && $0.applies(to: digest) && $0.epoch < before }
     }
 
-    /// 测一轮分组（docs/design/policy-ui.md 2.4）。`origin` 是渲染这个按钮时的。
+    /// 测一轮分组，或者只测一个成员（docs/design/policy-ui.md 2.4）。`origin` 是渲染这个按钮时的。
     /// 测速请求排在之前点的切换后面发出（否则可能测到切换前的节点），发出去就放行后面的命令：
     /// 扩展等内核测完才回复，一轮要几秒到几十秒，不能挡住切换。
-    func probe(group: String, origin: PolicySnapshot.Origin) {
-        let id = Data(group.utf8)
+    func probe(_ target: ProbeTarget, origin: PolicySnapshot.Origin) {
         guard canProbe, policy?.origin == origin, case .live(let run) = origin else { return }
-        guard probing[id] == nil else { return }
+        guard probing[target] == nil else { return }
         probeToken += 1
         let token = probeToken
-        probing[id] = token
+        probing[target] = token
         // 已经是别的一次测速、或者换了数据（转圈被清掉了）：不再动它
-        let current = { [weak self] in self?.probing[id] == token }
-        let finish = { [weak self] in if current() { self?.probing[id] = nil } }
+        let current = { [weak self] in self?.probing[target] == token }
+        let finish = { [weak self] in if current() { self?.probing[target] = nil } }
         enqueue { [weak self] in
             guard let self, current() else { return }
             guard await self.ready(for: run), current() else { return finish() }
-            self.post(.probe(group: group), run: run, timeout: 120) { [weak self] result in
+            self.post(target.command, run: run, timeout: 120) { [weak self] result in
                 guard let self else { return }
-                // 不管结果如何这次测速都结束了。中断、出错、超时不另外报错：内核没发布这一轮，成员照旧显示上一轮的
+                // 不管结果如何这次测速都结束了。中断、出错、超时不另外报错：内核没发布，成员照旧显示之前的
                 finish()
                 switch result {
                 case .success(.groups(let snapshot)):
-                    // 测完：回复里是测完后取的快照，整轮的新结果一起到。可能已经被更新的盖过（丢掉）
+                    // 测完：回复里是测完后取的快照，新结果一起到。可能已经被更新的盖过（丢掉）
                     self.apply(snapshot, establishing: false)
                 case .failure(let failure) where failure.kind == .staleRun:
                     // 扩展已经是另一次运行了：校准一次（不重发）

@@ -55,12 +55,17 @@ export type Health =
 /** 比这慢的提醒一下。 */
 const SLOW = 200
 
+/** 成员是负载均衡：看的、测的都是它自己那一组，不是父组给它测的那一个节点。 */
+function balanced(member: Member): boolean {
+  return member.type === 'load-balance'
+}
+
 /** 成员在它的分组看来怎么样。 */
 export function health(member: Member, groups: Groups): Health {
-  const nested = groups.get(member.tag)
   // 负载均衡没有"那一个"的延迟
-  if (nested?.type === 'load-balance') {
-    const count = available(nested)
+  if (balanced(member)) {
+    const nested = groups.get(member.tag)
+    const count = nested && available(nested)
     return count ? { kind: 'available', ...count } : { kind: 'unknown' }
   }
   switch (member.state) {
@@ -82,9 +87,27 @@ export function health(member: Member, groups: Groups): Health {
   }
 }
 
-/** 能用的按延迟，然后是没测过的，最后是不能用的。同样的保持配置里的顺序。 */
+/** 测什么：整个分组，或者分组里的一个成员。 */
+export interface ProbeTarget {
+  group: Group
+  member: Member | null
+}
+
+/**
+ * 点一个成员的延迟时测什么，现在测不了是 `null`。
+ * 负载均衡显示的是它自己有几个能用（见 {@link health}），所以测它那一组。
+ */
+export function memberProbe(group: Group, member: Member, groups: Groups): ProbeTarget | null {
+  if (balanced(member)) {
+    const nested = groups.get(member.tag)
+    return nested ? { group: nested, member: null } : null
+  }
+  return member.probe === undefined ? null : { group, member }
+}
+
+/** 能用的按延迟，然后是没有延迟的（没测过、负载均衡），最后是不能用的。同样的保持配置里的顺序。 */
 export function sortByDelay(members: Member[]): Member[] {
   const rank = (m: Member) =>
-    m.state === 'up' ? (m.delay_ms ?? 1e8) : m.state === 'down' ? 1e10 : 1e9
+    balanced(m) ? 1e9 : m.state === 'up' ? (m.delay_ms ?? 1e8) : m.state === 'down' ? 1e10 : 1e9
   return members.toSorted((a, b) => rank(a) - rank(b))
 }

@@ -94,7 +94,7 @@ struct PolicyGroupRow: View {
     let isExpanded: Bool
     let toggle: () -> Void
     /// 不能测速时（隧道没运行）为 nil，不显示测速按钮。
-    let testLatency: (() -> Void)?
+    let testLatency: ((ProbeTarget) -> Void)?
 
     private var subtitle: String {
         if isExpanded { return group.type.title }
@@ -111,7 +111,7 @@ struct PolicyGroupRow: View {
             HStack(spacing: 8) {
                 if isExpanded {
                     if let testLatency {
-                        PolicyLatencyTestButton(isTesting: group.isTesting, action: testLatency)
+                        PolicyLatencyTestButton(group: group, test: testLatency)
                     }
                 } else {
                     if let text = group.status.text {
@@ -147,9 +147,12 @@ struct PolicyGroupRow: View {
 }
 
 /// 分组的成员。手动选择的分组能点；受不受理由 TunnelController 决定，卡片样子不跟着变。
+/// 长按出菜单，单独测这一个。
 struct PolicyNodeGrid: View {
     let group: PolicyGroup
     let select: (String) -> Void
+    /// 不能测速时为 nil，长按没有菜单。
+    let testLatency: ((ProbeTarget) -> Void)?
 
     static let minimumColumnWidth: CGFloat = 150
     static let spacing: CGFloat = 8
@@ -162,11 +165,25 @@ struct PolicyNodeGrid: View {
             ForEach(group.nodes) { node in
                 let card = PolicyNodeCard(node: node, isCurrent: node.id == currentID)
 
-                if group.type == .select {
-                    Button { select(node.name) } label: { card }
-                        .buttonStyle(.plain)
-                } else {
+                Group {
+                    if group.type == .select {
+                        Button { select(node.name) } label: { card }
+                            .buttonStyle(.plain)
+                    } else {
+                        card
+                    }
+                }
+                .contentShape(.contextMenuPreview, PolicyNodeCard.shape)
+                // 外面不能是 List：它把同一行里的几个 contextMenu 并成一个，长按哪张都是第一张的
+                .contextMenu {
+                    if let testLatency {
+                        Button("测速", systemImage: "bolt") { testLatency(node.probe) }
+                    }
+                } preview: {
+                    // 卡片的底色是半透明的，直接浮起来会透出阴影：垫一层不透明的。宽一些，长名字放得下
                     card
+                        .frame(width: 260)
+                        .background(Color(.secondarySystemGroupedBackground))
                 }
             }
         }
@@ -177,8 +194,10 @@ private struct PolicyNodeCard: View {
     let node: PolicyNode
     let isCurrent: Bool
 
+    static let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = Self.shape
 
         VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: node.name)
@@ -193,8 +212,12 @@ private struct PolicyNodeCard: View {
 
                 Spacer(minLength: 0)
 
-                // 测速中照旧显示上一轮的结果，测完整轮一起换（只有测速按钮转圈）
-                if let text = node.status.text {
+                // 整组测速中照旧显示上一轮的结果，测完整轮一起换（只有测速按钮转圈）；单独测它时在这里转圈
+                if node.isTesting {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityLabel("正在测速")
+                } else if let text = node.status.text {
                     Text(text)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(node.status.color)
@@ -276,13 +299,13 @@ struct PolicyGroupTabBar: View {
 }
 
 struct PolicyLatencyTestButton: View {
-    let isTesting: Bool
-    let action: () -> Void
+    let group: PolicyGroup
+    let test: (ProbeTarget) -> Void
 
     var body: some View {
-        Button(action: action) {
+        Button { test(group.probe) } label: {
             Group {
-                if isTesting {
+                if group.isTesting {
                     ProgressView()
                         .controlSize(.small)
                 } else {
@@ -294,7 +317,7 @@ struct PolicyLatencyTestButton: View {
         }
         .buttonStyle(.borderless)
         // 测着时再点不会重复测（TunnelController 去重），不用 disabled：转圈不该变灰
-        .accessibilityLabel(isTesting ? "正在测速" : "测速")
+        .accessibilityLabel(group.isTesting ? "正在测速" : "测速")
     }
 }
 

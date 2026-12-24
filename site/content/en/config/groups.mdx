@@ -211,6 +211,7 @@ connect ─▶ handshake with node, node reaches test URL ─▶ HEAD ─▶ "HT
 - Only TCP is tested. A passing test does not mean the member's UDP works.
 - Groups with the same test conditions (`url`, `expect`, `timeout`) share results; a node is not tested twice for the same conditions.
 - When regular traffic fails or times out opening a TCP connection through a node, each automatic group on the path tests that node once more, at most once every 30 seconds per node and test conditions. A single failed connection does not mark a node unavailable.
+- A single member can be tested from the app (long-press the member), the panel (click its delay) or the [Control API](/en/config/control-api), using the test conditions of the group.
 - At most `limits.probes` tests run concurrently. See [Limits](/en/config/limits).
 - Results are kept in memory only and are measured again after a restart.
 

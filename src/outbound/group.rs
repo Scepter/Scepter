@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 use super::{Node, Outbound};
 use crate::config::GroupUi;
-use crate::health::{Checker, Condition, Record, State};
+use crate::health::{Checker, Condition, Key, Record, State};
 
 pub struct Group {
     tag: String,
@@ -35,7 +35,7 @@ pub struct Group {
     checker: Arc<Checker>,
     /// 给快照看的成员测试结果，和 `members` 一一对应（docs/design/policy-ui.md 2.4）。调度器在这个分组的一轮测完时
     /// （它和它经过的子组都不忙，见 [`publish`](Self::publish)）整份换掉，快照只读它：测到一半时看到的还是上一轮，
-    /// 不会一半新一半旧。路由、自动选择仍按健康表实时算。
+    /// 不会一半新一半旧。只有用户点名测的成员单独换（[`publish_member`](Self::publish_member)）。路由、自动选择仍按健康表实时算。
     published: RwLock<Arc<[Option<Record>]>>,
     /// 给界面用的设置，只进快照。
     ui: Option<GroupUi>,
@@ -229,9 +229,7 @@ impl Group {
         if !matches!(self.policy, Policy::Selector) {
             bail!("分组 {} 是自动选择的，只有 selector 能手动切换", self.tag);
         }
-        let index = self
-            .index_of(member)
-            .with_context(|| format!("`{member}` 不是分组 {} 的成员", self.tag))?;
+        let index = self.index_of(member)?;
         let old = self.selected.swap(index, Ordering::Relaxed);
         if old != index {
             tracing::info!(
@@ -246,8 +244,19 @@ impl Group {
     }
 
     /// 直接成员的下标。
-    pub fn index_of(&self, member: &str) -> Option<usize> {
-        self.members.iter().position(|m| m.tag() == member)
+    pub fn index_of(&self, member: &str) -> anyhow::Result<usize> {
+        self.members
+            .iter()
+            .position(|m| m.tag() == member)
+            .with_context(|| format!("`{member}` 不是分组 {} 的成员", self.tag))
+    }
+
+    /// 测第 `member` 个直接成员要测的：它现在的叶节点，按这个分组的条件。
+    pub fn probe_key(&self, member: usize) -> Key {
+        Key {
+            node: self.members[member].peek_node(),
+            condition: self.condition.clone(),
+        }
     }
 
     /// 每个直接成员在这个分组看来的状态：看成员现在的叶节点，按这个分组的测试条件和 `interval`。
@@ -322,6 +331,17 @@ impl Group {
             .map(|m| self.checker.health.get(&self.condition, &m.peek_node().tag))
             .collect();
         *self.published.write().unwrap_or_else(|e| e.into_inner()) = records;
+    }
+
+    /// 只发布一个成员：用户点名测了它，测完就要看到，不等这个分组可能正在测的一轮。`key` 是测的那个；
+    /// 测的期间成员换了叶节点的话不是它的结果，不发布。
+    pub fn publish_member(&self, member: usize, key: &Key) {
+        if self.probe_key(member) != *key {
+            return;
+        }
+        let record = self.checker.health.get(&key.condition, &key.node.tag);
+        let mut published = self.published.write().unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(&mut *published)[member] = record;
     }
 
     /// 配置里的 `type`，比如 `selector`。

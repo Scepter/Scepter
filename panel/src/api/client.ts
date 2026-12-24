@@ -73,8 +73,10 @@ export class Client {
     })
   }
 
-  probe(run: string, group: string, signal?: AbortSignal): Promise<GroupReply> {
-    return this.json('POST', `/v1/groups/${encodeURIComponent(group)}/probe`, { run, signal })
+  /** `member` 是 `null` 时测整个分组。 */
+  probe(run: string, group: string, member: string | null, signal?: AbortSignal): Promise<GroupReply> {
+    const path = member === null ? '' : `/members/${encodeURIComponent(member)}`
+    return this.json('POST', `/v1/groups/${encodeURIComponent(group)}${path}/probe`, { run, signal })
   }
 
   closeConnection(run: string, id: string, signal?: AbortSignal): Promise<{ accepted: boolean }> {

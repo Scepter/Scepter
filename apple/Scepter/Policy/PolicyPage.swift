@@ -44,7 +44,7 @@ struct PolicyPage: View {
             .toolbar {
                 if layout == .tabs, let group = selectedTabGroup(groups), let testLatency = probe(group) {
                     ToolbarItem(placement: .primaryAction) {
-                        PolicyLatencyTestButton(isTesting: group.isTesting, action: testLatency)
+                        PolicyLatencyTestButton(group: group, test: testLatency)
                     }
                 }
 
@@ -171,35 +171,41 @@ struct PolicyPage: View {
 
     // MARK: 列表
 
+    /// 每个分组一张卡片，样子同系统的分组列表。不用 List：成员的长按菜单在它里面分不开（见 PolicyNodeGrid）。
     private func listView(_ groups: [PolicyGroup]) -> some View {
-        List {
-            if !notices.isEmpty {
-                Section { errorText }
-            }
+        ScrollView {
+            errorText
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
 
-            ForEach(groups) { group in
-                let isExpanded = expandedGroupIDs.contains(group.id)
+            LazyVStack(spacing: 12) {
+                ForEach(groups) { group in
+                    let isExpanded = expandedGroupIDs.contains(group.id)
 
-                // 每个分组一个 section，各自是一张卡片
-                Section {
-                    PolicyGroupRow(
-                        group: group,
-                        isExpanded: isExpanded,
-                        toggle: { toggle(group.id) },
-                        testLatency: probe(group)
-                    )
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 13, leading: 16, bottom: 13, trailing: 16))
+                    VStack(spacing: 0) {
+                        PolicyGroupRow(
+                            group: group,
+                            isExpanded: isExpanded,
+                            toggle: { toggle(group.id) },
+                            testLatency: probe(group)
+                        )
+                        .padding(.vertical, 13)
 
-                    if isExpanded {
-                        PolicyNodeGrid(group: group, select: selection(for: group))
-                            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 14, trailing: 16))
+                        if isExpanded {
+                            PolicyNodeGrid(group: group, select: selection(for: group), testLatency: probe(group))
+                                .padding(.bottom, 14)
+                                .transition(.opacity)
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
         }
-        .listStyle(.insetGrouped)
-        .listSectionSpacing(12)
+        .background(Color(.systemGroupedBackground))
     }
 
     private func toggle(_ groupID: PolicyGroup.ID) {
@@ -266,7 +272,7 @@ struct PolicyPage: View {
                         .padding(.top, 8)
 
                     if let group {
-                        PolicyNodeGrid(group: group, select: selection(for: group))
+                        PolicyNodeGrid(group: group, select: selection(for: group), testLatency: probe(group))
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                     }
@@ -356,10 +362,10 @@ struct PolicyPage: View {
     }
 
     /// 只在隧道运行时能测速（App 自己不拨号），不能时是 nil，不显示测速按钮。
-    private func probe(_ group: PolicyGroup) -> (() -> Void)? {
+    private func probe(_ group: PolicyGroup) -> ((ProbeTarget) -> Void)? {
         // 跟着显示的是不是运行中的分组走，不跟同步状态：校准时按钮不消失，点了排队
         guard group.origin.isLive else { return nil }
-        return { vpn.probe(group: group.name, origin: group.origin) }
+        return { vpn.probe($0, origin: group.origin) }
     }
 }
 

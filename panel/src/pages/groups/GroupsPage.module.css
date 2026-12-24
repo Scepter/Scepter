@@ -116,8 +116,8 @@
 .card {
   display: flex;
   flex-direction: column;
+  position: relative;
   gap: 10px;
-  width: 100%;
   padding: 11px 13px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
@@ -125,12 +125,28 @@
   box-shadow: var(--shadow-card);
 }
 
-.selectable:hover:not([aria-disabled], .current) {
+.selectable:hover:not(.current, :has(.select[aria-disabled])) {
   border-color: var(--line-strong);
 }
 
-.selectable[aria-disabled] {
+/* 选择的按钮铺满整张卡片，焦点框也画在卡片上 */
+.select::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.select[aria-disabled] {
   cursor: default;
+}
+
+.select:focus-visible {
+  outline: 0;
+}
+
+.card:has(.select:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .current {
@@ -157,21 +173,9 @@
   white-space: nowrap;
 }
 
-.check {
+.mark {
   display: flex;
   color: var(--accent-text);
-}
-
-.spin {
-  display: flex;
-  color: var(--accent-text);
-  animation: spin 0.8s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    rotate: 1turn;
-  }
 }
 
 .protocol {

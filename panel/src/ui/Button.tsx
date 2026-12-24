@@ -2,7 +2,7 @@ import { Button as Base } from '@base-ui/react/button'
 import type { ComponentProps, ReactNode } from 'react'
 import { cx } from '../lib/cx'
 import css from './Button.module.css'
-import { Icon } from './Icon'
+import { Spinner } from './Spinner'
 
 type Look = 'primary' | 'secondary' | 'danger' | 'text'
 
@@ -22,11 +22,7 @@ export function Button({ look = 'secondary', busy = false, disabled, className, 
       focusableWhenDisabled={busy}
       aria-busy={busy || undefined}
     >
-      {busy && (
-        <span className={css.spin}>
-          <Icon name="loader" size={14} />
-        </span>
-      )}
+      {busy && <Spinner />}
       {children}
     </Base>
   )

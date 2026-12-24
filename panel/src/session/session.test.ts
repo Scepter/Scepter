@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, NetworkError, type Client } from '../api/client'
 import type { LogLevel, Runtime, Topic } from '../api/types'
+import { probeKey } from './commands'
+import { isProbing } from './policy'
 import { Session } from './session'
 
 const RUNTIME: Runtime = {
@@ -362,5 +364,35 @@ describe('Commands', () => {
     await streams[0].send('group', { run_id: 'r', group: { ...group, selected: 'b' } }, 'b')
     expect(await done).toEqual(reply.persistence)
     expect(session.commands.selecting.value.size).toBe(0)
+  })
+
+  it('测一个成员：等它自己的进度，和整组的分开；还在要的时候不重复要', async () => {
+    const progress = (requested: string) => ({ requested, completed: '0', last_result: null })
+    const member = { id: 'a', tag: 'a', type: 'direct', state: 'unknown', delay_ms: null, error: null }
+    const group = (whole: string, single: string | null) => ({
+      id: 'g',
+      tag: 'g',
+      type: 'selector',
+      selected: 'a',
+      members: [{ ...member, probe: single && progress(single) }],
+      probe: progress(whole),
+      ui: null,
+    })
+    const ask = vi.fn(async () => ({ run_id: 'r', group: group('0', '1') }))
+    client.probe = ask as unknown as Client['probe']
+    const session = await online()
+    await streams[0].send('group', { run_id: 'r', group: group('0', null) }, 'a')
+    const done = session.commands.probe('r', 'g', 'a')
+    await session.commands.probe('r', 'g', 'a')
+    expect(ask).toHaveBeenCalledTimes(1)
+    const { probing } = session.commands
+    expect([...probing.value]).toEqual([probeKey('g', 'a')])
+    // 整组的进度不算数
+    await streams[0].send('group', { run_id: 'r', group: group('1', null) }, 'b')
+    expect(probing.value.size).toBe(1)
+    await streams[0].send('group', { run_id: 'r', group: group('1', '1') }, 'c')
+    await done
+    expect(probing.value.size).toBe(0)
+    expect(isProbing(session.policy.value.groups[0].members[0])).toBe(true)
   })
 })

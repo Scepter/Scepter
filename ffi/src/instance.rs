@@ -515,15 +515,16 @@ unsafe fn switched(
     }
 }
 
-/// 立即测一个分组（按它的测试条件，selector 用默认的）。放进队列就返回 0，之后 `done` 正好调一次；
+/// 立即测一个分组（按它的测试条件，selector 用默认的），`member` 不是 NULL 时只测这一个直接成员。放进队列就返回 0，之后 `done` 正好调一次；
 /// 失败返回 -1，`done` 不调。见头文件。
 ///
 /// # Safety
-/// 同 [`scepter_groups`]；`group` 指向 NUL 结尾的字符串；`ctx` 由调用方保证在 `done` 调用之前可用。
+/// 同 [`scepter_groups`]；`group` 指向 NUL 结尾的字符串，`member` 也是，或者是 NULL；`ctx` 由调用方保证在 `done` 调用之前可用。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scepter_probe(
     instance: *const Instance,
     group: *const c_char,
+    member: *const c_char,
     done: Option<ProbeFn>,
     ctx: *mut c_void,
     err: *mut *mut c_char,
@@ -533,11 +534,13 @@ pub unsafe extern "C" fn scepter_probe(
         let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
         // SAFETY: 调用方保证
         let group = unsafe { opt_str(group) }?.context("group 是 NULL")?;
+        // SAFETY: 调用方保证
+        let member = unsafe { opt_str(member) }?;
         let done = done.context("done 是 NULL")?;
         let ctx = ctx as usize;
-        instance
-            .control
-            .probe(group, move |ok| done(ctx as *mut c_void, i32::from(ok)))?;
+        instance.control.probe(group, member, move |ok| {
+            done(ctx as *mut c_void, i32::from(ok))
+        })?;
         Ok(0)
     });
     // SAFETY: 调用方保证

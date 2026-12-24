@@ -54,7 +54,7 @@ struct PolicyCardPresentation: View {
     let grid: PolicyCardGrid
     let usesGlass: Bool
     /// 不能测速时为 nil，不显示测速按钮。
-    let testLatency: (() -> Void)?
+    let testLatency: ((ProbeTarget) -> Void)?
     let select: (String) -> Void
     /// 开始关闭时调用：弹簧还没停，页面就可以再点了。
     let dismissBegan: () -> Void
@@ -110,7 +110,7 @@ private struct PolicyPanelContents: View {
     let cardSize: CGSize
     @Binding var phase: CornerFlight.Phase
     let animation: Animation?
-    let testLatency: (() -> Void)?
+    let testLatency: ((ProbeTarget) -> Void)?
     let select: (String) -> Void
 
     private var isExpanded: Bool { phase == .expanded }
@@ -125,7 +125,7 @@ private struct PolicyPanelContents: View {
             panelHeader
 
             ScrollView {
-                PolicyNodeGrid(group: group, select: select)
+                PolicyNodeGrid(group: group, select: select, testLatency: testLatency)
                     .padding(.horizontal, PanelScrollMetrics.margin)
                     .padding(.bottom, PanelScrollMetrics.margin)
                     .opacity(isExpanded ? 1 : 0)
@@ -167,7 +167,7 @@ private struct PolicyPanelContents: View {
 
             Spacer(minLength: 8)
             if let testLatency {
-                PolicyLatencyTestButton(isTesting: group.isTesting, action: testLatency)
+                PolicyLatencyTestButton(group: group, test: testLatency)
                     .opacity(isExpanded ? 1 : 0)
             }
         }

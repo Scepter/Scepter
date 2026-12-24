@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { parseEndpoint } from '../api/client'
 import { FrameParser } from '../api/sse'
-import type { Connection } from '../api/types'
+import type { Connection, Group, Member } from '../api/types'
 import { href, parseRoute, type Route } from '../shared/router'
 import { niceScale } from './chart'
 import { target } from './connection'
 import { bytes, duration } from './format'
+import { byTag, memberProbe } from './policy'
 
 describe('FrameParser', () => {
   it('切在哪里都一样，跳过保活', () => {
@@ -40,6 +41,42 @@ describe('router', () => {
     expect(parseRoute('')).toEqual({ page: 'groups', group: null })
     expect(parseRoute('#/nope/x')).toEqual({ page: 'groups', group: null })
     expect(parseRoute('#/groups/%E0%A4%A')).toEqual({ page: 'groups', group: null })
+  })
+})
+
+describe('memberProbe', () => {
+  const member = (tag: string, over: Partial<Member> = {}): Member => ({
+    id: tag,
+    tag,
+    type: 'direct',
+    state: 'unknown',
+    delay_ms: null,
+    error: null,
+    probe: null,
+    ...over,
+  })
+  const group = (tag: string, type: string, members: Member[]): Group => ({
+    id: tag,
+    tag,
+    type,
+    selected: null,
+    members,
+    probe: { requested: '0', completed: '0', last_result: null },
+    ui: null,
+  })
+  const balance = member('lb', { type: 'load-balance' })
+  const outer = group('g', 'selector', [member('a'), balance])
+  const nested = group('lb', 'load-balance', [member('a')])
+
+  it('节点测它自己，负载均衡测它那一组', () => {
+    const groups = byTag([outer, nested])
+    expect(memberProbe(outer, outer.members[0], groups)).toEqual({ group: outer, member: outer.members[0] })
+    expect(memberProbe(outer, balance, groups)).toEqual({ group: nested, member: null })
+  })
+
+  it('负载均衡那一组还没到、旧内核不能单独测：不给点', () => {
+    expect(memberProbe(outer, balance, byTag([outer]))).toBeNull()
+    expect(memberProbe(outer, member('a', { probe: undefined }), byTag([outer]))).toBeNull()
   })
 })
 

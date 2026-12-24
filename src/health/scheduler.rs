@@ -1,12 +1,13 @@
 //! 调度器：一个实例一个任务，决定什么时候测什么（docs/design/groups.md 6.3）。
 //!
 //! - 定时：活跃的自动分组按自己的 `interval` 到期时测一轮（它每个直接成员现在的叶节点）；空闲的不测。
-//! - 请求：手动测试、空闲后又被用到（[`Requests::groups`]），立即测一轮；
-//!   正常流量拨节点失败（[`Requests::passive`]），测那一个。
+//! - 请求：手动测试分组、空闲后又被用到（[`Requests::groups`]），立即测一轮；
+//!   手动测试一个成员、正常流量拨节点失败（[`Requests::passive`]），测那一个，不算一轮。
 //! - 排队：要测的键（节点 + 条件）进一个先进先出的队列，有空位（`limits.probes`）才起任务。
 //!   同一个键同时只在队列里或正在测一次，所以队列长度不超过节点数 × 条件数，不会有成员永远排不上。
 //! - 发布：一个分组只在自己这一轮测完后才按新结果重新算，别的分组测完、被动测试、用户切换都不会
 //!   让它用上半轮的结果。这样最终的选择不因结果回来的先后而不同。
+//!   手动测试的那一个成员例外：结果马上给快照看，但选择照旧等这一轮。
 //!
 //! 由 `Instance` 启动之后起、停止时第一个取消（`build` 不起任务）。测试在子任务里，
 //! 也登记在 `Tunnel` 上，停止时一起等它们结束。
@@ -18,7 +19,7 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use super::{Checker, Done, Failure, Key, probe};
+use super::{Checker, Done, Failure, Key, Target, probe};
 use crate::outbound::{Group, Outbound};
 use crate::tunnel::Tunnel;
 
@@ -54,6 +55,13 @@ const MAX_RESTARTS: u8 = 2;
 /// 一次探测的结果：测的是什么、经过的 detour 路径（没有 detour 是 None）、结果。
 type Probed = (Key, Option<Vec<String>>, Result<Duration, Failure>);
 
+/// 手动测试的一个成员（分组、成员的下标）。不算分组的一轮：测完就通知，不等正在测的整轮。
+struct Single {
+    group: usize,
+    member: usize,
+    done: Done,
+}
+
 struct Scheduler {
     tunnel: Arc<Tunnel>,
     checker: Arc<Checker>,
@@ -73,6 +81,10 @@ struct Scheduler {
     /// 每个分组正在测的这一轮的通知：这一轮测完、按新结果算过（[`recompute`](Self::recompute)）时完成。
     /// 调度器停止时随它丢掉，通知中断。
     armed: Vec<Vec<Done>>,
+    /// 手动测试点名的成员，按它们正在排队或者正在测的键。
+    singles: HashMap<Key, Vec<Single>>,
+    /// 上一个取的是不是点名的（见 [`next`](Self::next)）。
+    took_named: bool,
     /// 等空位的测试，先进先出；`queued` 是同样的内容，用来去重。
     queue: VecDeque<Key>,
     queued: HashSet<Key>,
@@ -97,6 +109,8 @@ impl Scheduler {
             deferred: BTreeSet::new(),
             waiting: (0..groups).map(|_| Vec::new()).collect(),
             armed: (0..groups).map(|_| Vec::new()).collect(),
+            singles: HashMap::new(),
+            took_named: false,
             queue: VecDeque::new(),
             queued: HashSet::new(),
             running: HashSet::new(),
@@ -125,7 +139,7 @@ impl Scheduler {
                 },
                 () = self.checker.notify.notified() => {}
                 // 定时到了。顺便按现在的时间重新算，结果过期的成员变成未知
-                () = sleep => self.recompute(),
+                () = sleep => self.recompute(None),
             }
         }
     }
@@ -134,19 +148,34 @@ impl Scheduler {
     fn dispatch(&mut self) {
         let now = Instant::now();
         let now_ms = self.checker.now_ms();
-        let requests = self.checker.take_requests();
+        let mut requests = self.checker.take_requests();
+        let mut singles = Vec::new();
+        for (Target { group, member }, done) in requests.manual {
+            match member {
+                None => {
+                    requests.groups.insert(group);
+                    self.waiting[group].push(done);
+                }
+                Some(member) => singles.push(Single {
+                    group,
+                    member,
+                    done,
+                }),
+            }
+        }
         // 手动测试、空闲后又被用到：先按现有的结果重新算一次（空闲期间结果可能过期了，
         // 别的分组可能刚测过同样的节点），再开始测
         if requests.recompute || !requests.groups.is_empty() {
-            self.recompute();
+            self.recompute(None);
+        }
+        // 重新算之后才定测哪个叶节点，和整组的一致
+        for single in singles {
+            self.start_single(single);
         }
         let groups = self.tunnel.groups().to_vec();
         let holding = self.holding();
         let mut requested = std::mem::take(&mut self.deferred);
         requested.extend(requests.groups);
-        for (id, done) in requests.waiters {
-            self.waiting[id].push(done);
-        }
         for group in &groups {
             let id = group.id();
             // 正在测：手动测试合并进这一轮
@@ -180,11 +209,8 @@ impl Scheduler {
             let spread = group.interval() * u32::try_from(id % 8).unwrap_or(0) / 80;
             self.next_due[id] = Some(now + group.interval() + spread);
         }
-        for member in group.members() {
-            let key = Key {
-                node: member.peek_node(),
-                condition: group.condition().clone(),
-            };
+        for member in 0..group.members().len() {
+            let key = group.probe_key(member);
             if self.rounds[id].insert(key.clone()) {
                 self.enqueue(key);
             }
@@ -196,6 +222,13 @@ impl Scheduler {
         );
     }
 
+    /// 只测一个成员：照常排队，[`next`](Self::next) 会先取。
+    fn start_single(&mut self, single: Single) {
+        let key = self.tunnel.groups()[single.group].probe_key(single.member);
+        self.singles.entry(key.clone()).or_default().push(single);
+        self.enqueue(key);
+    }
+
     /// 放进队列。已经在排队或者正在测就不重复放：结果出来时，等它的每一轮都会收到。
     fn enqueue(&mut self, key: Key) {
         if self.running.contains(&key) || !self.queued.insert(key.clone()) {
@@ -204,13 +237,29 @@ impl Scheduler {
         self.queue.push_back(key);
     }
 
+    /// 取下一个要测的。有人点名的和队列最前面的交替取：前面排着很多时点名的不用等到最后，
+    /// 不停地点名也不会让队列里的一直排不上。
+    fn next(&mut self) -> Option<Key> {
+        // 先看有没有点名的在排队（多半已经在测了），有才去找它在哪
+        let named = if !std::mem::take(&mut self.took_named)
+            && self.singles.keys().any(|k| self.queued.contains(k))
+        {
+            self.queue.iter().position(|k| self.singles.contains_key(k))
+        } else {
+            None
+        };
+        self.took_named = named.is_some();
+        let key = self.queue.remove(named.unwrap_or(0))?;
+        self.queued.remove(&key);
+        Some(key)
+    }
+
     /// 有空位就从队列里取出来开始测。
     fn fill(&mut self) {
         while self.running.len() < self.limit {
-            let Some(key) = self.queue.pop_front() else {
+            let Some(key) = self.next() else {
                 return;
             };
-            self.queued.remove(&key);
             self.running.insert(key.clone());
             let tunnel = self.tunnel.clone();
             self.probes.spawn(self.tunnel.shared().track(async move {
@@ -271,9 +320,10 @@ impl Scheduler {
                 }
             }
         }
-        // 有分组的一轮测完了，或者是被动测试：重新算（还在测的分组不算，见 recompute）
-        if round_done || !in_round {
-            self.recompute();
+        let singles = self.singles.remove(&key);
+        // 有分组的一轮测完了，或者是单独测的：重新算（还在测的分组不算，见 recompute）
+        if round_done || !in_round || singles.is_some() {
+            self.recompute(singles.map(|singles| (key, singles)));
         }
     }
 
@@ -284,7 +334,9 @@ impl Scheduler {
     /// 重新计算里，子组先发布新选择，父组再按它评分。
     ///
     /// 子组换了节点后，父组可能还没有这个节点在自己测试条件下的结果（条件不同）：活跃的话补测一轮。
-    fn recompute(&mut self) {
+    ///
+    /// `tested`：刚测完的键，和点名测它的成员。
+    fn recompute(&mut self, tested: Option<(Key, Vec<Single>)>) {
         let now = Instant::now();
         let now_ms = self.checker.now_ms();
         let groups = self.tunnel.groups().to_vec();
@@ -311,6 +363,15 @@ impl Scheduler {
             };
             if group.is_auto() && group.is_active(now_ms) && missing() {
                 resample.push(group.clone());
+            }
+        }
+        // 忙的分组上面跳过了，点名的那一个单独发布。要在所有分组重新算之后：子组可能刚换了叶节点
+        if let Some((key, singles)) = tested {
+            for single in singles {
+                if busy[single.group] {
+                    groups[single.group].publish_member(single.member, &key);
+                }
+                done.push(single.done);
             }
         }
         let holding = self.holding();
@@ -373,7 +434,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{Failure, Group, Key, Scheduler};
+    use super::{Failure, Group, Scheduler, Target};
 
     use crate::build::build;
     use crate::config::Config;
@@ -381,6 +442,10 @@ mod tests {
     /// future 还没运行就被 drop（比如启动后马上停止）时，也要改回"没在运行"。
     #[test]
     fn running_flag() {
+        const G: Target = Target {
+            group: 0,
+            member: None,
+        };
         let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
 inbounds: []
 outbounds: [{ tag: direct, type: direct }]
@@ -395,7 +460,7 @@ route: { final: g }";
         assert!(
             tunnel
                 .checker()
-                .probe(0, Box::new(move |ok| tx.send(ok).unwrap()))
+                .probe(G, Box::new(move |ok| tx.send(ok).unwrap()))
         );
         drop(future);
         assert!(!tunnel.checker().is_running());
@@ -403,7 +468,7 @@ route: { final: g }";
         assert!(
             !tunnel
                 .checker()
-                .probe(0, Box::new(|_| panic!("没受理不通知")))
+                .probe(G, Box::new(|_| panic!("没受理不通知")))
         );
     }
 
@@ -438,22 +503,21 @@ route: { final: p }";
         let probe = |id: usize, name: &'static str| {
             let calls = calls.clone();
             assert!(checker.probe(
-                id,
+                Target {
+                    group: id,
+                    member: None,
+                },
                 Box::new(move |ok| calls.lock().unwrap().push((name, ok)))
             ));
         };
         // 按 `group` 这一轮要测的键，给出结果（a 不通，其余通）
         let finish = |scheduler: &mut Scheduler, group: &Group| {
-            for m in group.members() {
-                let node = m.peek_node();
-                let result = if node.tag == "a" {
+            for member in 0..group.members().len() {
+                let key = group.probe_key(member);
+                let result = if key.node.tag == "a" {
                     Err(Failure::Dial("不通".into()))
                 } else {
                     Ok(Duration::from_millis(10))
-                };
-                let key = Key {
-                    node,
-                    condition: group.condition().clone(),
                 };
                 scheduler.finished(key, None, result);
             }
@@ -477,6 +541,71 @@ route: { final: p }";
         assert!(!scheduler.rounds[p.id()].is_empty(), "第二次开始了新的一轮");
         finish(&mut scheduler, &p);
         assert_eq!(calls.lock().unwrap().last(), Some(&("second", true)));
+        assert_eq!(calls.lock().unwrap().len(), 3);
+    }
+
+    /// 单独测一个成员：先取它，但和别的交替，不停地点也不会让整轮的一直排不上。
+    /// 分组自己的一轮没测完时马上通知；结果让子组换了叶节点的话，不能算成员现在的。
+    /// 不起探测任务，按顺序喂结果。
+    #[tokio::test]
+    async fn single_member() {
+        let text = "dns: { servers: [{ tag: d, address: 'udp://1.1.1.1' }], final: d }
+inbounds: []
+outbounds:
+  - { tag: a, type: socks, server: '127.0.0.1:1' }
+  - { tag: b, type: socks, server: '127.0.0.1:2' }
+  - { tag: y, type: socks, server: '127.0.0.1:3' }
+  - { tag: z, type: socks, server: '127.0.0.1:4' }
+groups:
+  - { tag: p, type: url-test, members: [y, z, c] }
+  - { tag: c, type: fallback, members: [a, b] }
+route: { final: p }";
+        let tunnel = Arc::new(build(&Config::parse(text).unwrap(), &Default::default()).unwrap());
+        let group = |tag: &str| tunnel.groups().iter().find(|g| g.tag() == tag).unwrap();
+        let (p, c) = (group("p"), group("c"));
+        let checker = tunnel.checker().clone();
+        checker.start();
+        let mut scheduler = Scheduler::new(tunnel.clone());
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let probe = |member: Option<usize>| {
+            let calls = calls.clone();
+            let target = Target {
+                group: p.id(),
+                member,
+            };
+            assert!(checker.probe(
+                target,
+                Box::new(move |ok| calls.lock().unwrap().push((member, ok)))
+            ));
+        };
+        // 和 `fill` 一样登记成正在测，只是不起任务
+        let next = |scheduler: &mut Scheduler| {
+            let key = scheduler.next()?;
+            assert!(scheduler.running.insert(key.clone()));
+            Some(key.node.tag.clone())
+        };
+        let states = || -> Vec<_> { p.info().members.iter().map(|m| m.state).collect() };
+        probe(None);
+        probe(Some(2));
+        scheduler.dispatch();
+        assert_eq!(next(&mut scheduler).as_deref(), Some("a"), "点名的先测");
+        // 正在测的只多一个等通知的；再点名 z，轮到队列最前面的 y
+        probe(Some(2));
+        probe(Some(1));
+        scheduler.dispatch();
+        assert_eq!(next(&mut scheduler).as_deref(), Some("y"), "交替");
+        assert_eq!(next(&mut scheduler).as_deref(), Some("z"));
+        assert!(next(&mut scheduler).is_none(), "不重复排");
+
+        let a = p.probe_key(2);
+        scheduler.finished(a, None, Err(Failure::Timeout));
+        assert_eq!(*calls.lock().unwrap(), [(Some(2), true); 2]);
+        assert_eq!(c.info().selected, "b");
+        assert_eq!(states(), ["unknown"; 3], "a 的结果不是 b 的");
+
+        scheduler.finished(p.probe_key(1), None, Ok(Duration::from_millis(10)));
+        assert_eq!(states(), ["unknown", "up", "unknown"]);
+        assert_eq!(p.info().selected, "y", "选择等整轮");
         assert_eq!(calls.lock().unwrap().len(), 3);
     }
 }

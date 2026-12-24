@@ -1,5 +1,5 @@
 import { ApiError } from '../api/client'
-import type { Connection, ModeName, Persistence } from '../api/types'
+import type { Connection, Group, ModeName, Persistence } from '../api/types'
 import type { Session } from './session'
 import { Store } from './store'
 
@@ -31,7 +31,7 @@ export class Commands {
   readonly settingMode = new Store<ModeName | null>(null)
   /** 正在切换的分组 → 要切到的成员。 */
   readonly selecting = new Store<ReadonlyMap<string, string>>(new Map())
-  /** 要了测速、还没在分组的 `probe` 里看到的。 */
+  /** 要了测速、还没在 `probe` 里看到的，见 {@link probeKey}。 */
   readonly probing = new Store<ReadonlySet<string>>(new Set())
   /** 请求关闭、还没看到关了的连接。 */
   readonly closing = new Store<ReadonlySet<string>>(new Set())
@@ -92,16 +92,23 @@ export class Commands {
     }
   }
 
-  async probe(run: string, group: string): Promise<void> {
+  /** 测一轮分组；给了 `member` 就只测这一个成员。同一个已经在要了就不再要。 */
+  async probe(run: string, group: string, member: string | null): Promise<void> {
     this.check(run)
     const { epoch } = this
-    this.probing.set(new Set(this.probing.value).add(group))
+    const key = probeKey(group, member)
+    if (this.probing.value.has(key)) return
+    const requested = (from: Group | undefined) => {
+      const target = member === null ? from : from?.members.find((m) => m.id === member)
+      return BigInt(target?.probe?.requested ?? 0)
+    }
+    this.probing.set(new Set(this.probing.value).add(key))
     try {
-      const reply = await this.session.client.probe(run, group, this.session.signal)
-      const requested = BigInt(reply.group.probe.requested)
-      await this.settled(epoch, () => BigInt(this.group(group)?.probe.requested ?? 0) >= requested)
+      const reply = await this.session.client.probe(run, group, member, this.session.signal)
+      const mine = requested(reply.group)
+      await this.settled(epoch, () => requested(this.group(group)) >= mine)
     } finally {
-      if (epoch === this.epoch) this.probing.set(without(this.probing.value, [group]))
+      if (epoch === this.epoch) this.probing.set(without(this.probing.value, [key]))
     }
   }
 
@@ -187,6 +194,11 @@ export class Commands {
     const over = [...this.closing.value].filter((id) => ids.has(id) !== loaded)
     if (over.length > 0) this.closing.set(without(this.closing.value, over))
   }
+}
+
+/** `probing` 里的键。整个分组和它的每个成员各算各的；tag 里没有 NUL。 */
+export function probeKey(group: string, member: string | null): string {
+  return member === null ? group : `${group}\0${member}`
 }
 
 function without(set: ReadonlySet<string>, ids: string[]): ReadonlySet<string> {

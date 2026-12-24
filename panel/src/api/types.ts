@@ -64,6 +64,8 @@ export interface Member {
   state: Known<'up' | 'down' | 'unknown'>
   delay_ms: number | null
   error: string | null
+  /** 单独测这个成员的进度。这次运行里没单独测过是 `null`；没有这个字段的内核（1.1 之前）不能单独测。 */
+  probe?: Probe | null
 }
 
 export interface Probe {

@@ -1,16 +1,19 @@
-import { useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState, type ComponentProps } from 'react'
 import type { Group, Member } from '../../api/types'
 import { cx } from '../../lib/cx'
 import {
   available,
   byTag,
   health,
+  memberProbe,
   route as routeOf,
   selectedMember,
   sortByDelay,
   typeName,
   type Groups,
+  type ProbeTarget,
 } from '../../lib/policy'
+import { probeKey } from '../../session/commands'
 import { isProbing } from '../../session/policy'
 import { useStore } from '../../session/store'
 import { probe, selectMember } from '../../shared/actions'
@@ -22,8 +25,9 @@ import { Button } from '../../ui/Button'
 import { Empty } from '../../ui/Empty'
 import { Icon } from '../../ui/Icon'
 import { Select } from '../../ui/Select'
+import { Spinner } from '../../ui/Spinner'
 import css from './GroupsPage.module.css'
-import { HealthMark } from './HealthMark'
+import { HealthButton, HealthMark } from './HealthMark'
 
 export function GroupsPage({ route }: { route: Route & { page: 'groups' } }) {
   const { policy, link } = useSession()
@@ -114,12 +118,23 @@ function GroupDetail({ group, groups }: { group: Group; groups: Groups }) {
   const run = useRun()
   const order = useStore(memberOrder)
   const selecting = useStore(session.commands.selecting, (m) => m.get(group.id))
-  const asking = useStore(session.commands.probing, (s) => s.has(group.id))
+  const asking = useStore(session.commands.probing)
   const through = useStore(
     session.connections,
     (c) => c.active.reduce((n, { chain }) => n + (chain.includes(group.tag) ? 1 : 0), 0),
   )
   const members = order === 'delay' ? sortByDelay(group.members) : group.members
+  /** 测试延迟的按钮要的：在测没有、点了做什么。 */
+  const probing = (target: ProbeTarget | null) => ({
+    busy:
+      target !== null &&
+      (asking.has(probeKey(target.group.id, target.member?.id ?? null)) ||
+        isProbing(target.member ?? target.group)),
+    disabled: run === null || target === null,
+    onClick: () => {
+      if (run && target) void probe(session, run, target)
+    },
+  })
 
   return (
     <section className={css.detail} aria-label={group.tag}>
@@ -131,14 +146,7 @@ function GroupDetail({ group, groups }: { group: Group; groups: Groups }) {
         <span className={css.type}>{typeName(group.type)}</span>
         <div className={css.tools}>
           <Select label="成员的顺序" options={ORDERS} value={order} onChange={setMemberOrder} />
-          <Button
-            look="primary"
-            busy={asking || isProbing(group)}
-            disabled={run === null}
-            onClick={() => {
-              if (run) void probe(session, run, group)
-            }}
-          >
+          <Button look="primary" {...probing({ group, member: null })}>
             测试延迟
           </Button>
         </div>
@@ -151,6 +159,7 @@ function GroupDetail({ group, groups }: { group: Group; groups: Groups }) {
               groups={groups}
               current={member.id === group.selected}
               pending={member.id === selecting}
+              probe={probing(memberProbe(group, member, groups))}
               onSelect={
                 group.type === 'selector' && run !== null && selecting === undefined
                   ? () => void selectMember(session, run, group, member)
@@ -179,47 +188,52 @@ interface CardProps {
   groups: Groups
   current: boolean
   pending: boolean
+  probe: Omit<ComponentProps<typeof HealthButton>, 'health' | 'label'>
   /** 手动选择的分组才能点。 */
   selectable: boolean
   /** 现在不能切（断线、上一次还没完）是 null。 */
   onSelect: (() => void) | null
 }
 
-function MemberCard({ member, groups, current, pending, selectable, onSelect }: CardProps) {
-  const content = (
+function MemberCard({ member, groups, current, pending, probe, selectable, onSelect }: CardProps) {
+  const name = (
     <>
-      <span className={css.name}>
-        <span title={member.tag}>{member.tag}</span>
-        {pending ? (
-          <span className={css.spin} role="img" aria-label="正在切换">
-            <Icon name="loader" size={14} />
+      <span title={member.tag}>{member.tag}</span>
+      {pending ? (
+        <span className={css.mark}>
+          <Spinner label="正在切换" />
+        </span>
+      ) : (
+        current && (
+          <span className={css.mark} role="img" aria-label="正在用">
+            <Icon name="check" size={14} />
           </span>
-        ) : (
-          current && (
-            <span className={css.check} role="img" aria-label="正在用">
-              <Icon name="check" size={14} />
-            </span>
-          )
-        )}
-      </span>
-      <span className={css.facts}>
-        <span className={css.protocol}>{groups.has(member.tag) ? typeName(member.type) : member.type}</span>
-        <HealthMark health={health(member, groups)} />
-      </span>
+        )
+      )}
     </>
   )
-  if (!selectable) return <div className={cx(css.card, current && css.current)}>{content}</div>
   return (
-    <button
-      type="button"
-      className={cx(css.card, css.selectable, current && css.current)}
-      aria-pressed={current}
-      aria-disabled={onSelect === null || undefined}
-      onClick={() => {
-        if (!current) onSelect?.()
-      }}
-    >
-      {content}
-    </button>
+    <div className={cx(css.card, selectable && css.selectable, current && css.current)}>
+      {selectable ? (
+        // 点整张卡片都是选它（样式里铺满），延迟那一块盖在上面，单独点
+        <button
+          type="button"
+          className={cx(css.name, css.select)}
+          aria-pressed={current}
+          aria-disabled={onSelect === null || undefined}
+          onClick={() => {
+            if (!current) onSelect?.()
+          }}
+        >
+          {name}
+        </button>
+      ) : (
+        <span className={css.name}>{name}</span>
+      )}
+      <span className={css.facts}>
+        <span className={css.protocol}>{groups.has(member.tag) ? typeName(member.type) : member.type}</span>
+        <HealthButton {...probe} health={health(member, groups)} label={`测试 ${member.tag} 的延迟`} />
+      </span>
+    </div>
   )
 }

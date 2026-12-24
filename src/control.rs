@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 
+use crate::health::Target;
 use crate::mode::{Mode, ModeInfo};
 pub use crate::outbound::{GroupInfo, MemberInfo};
 pub use crate::stats::{Stats, TrafficPage};
@@ -50,18 +51,23 @@ impl Control {
     }
 
     /// 立即测一个分组：按它的测试条件（selector 用默认的）测它每个直接成员现在的叶节点。
-    /// 放进队列就返回；这个分组正在测时合并进这一轮。
+    /// 给了 `member` 就只测这一个直接成员。放进队列就返回；这个分组正在测时，整组的合并进这一轮。
     ///
-    /// 受理后 `done` 正好调一次（可能在这个函数返回之前，在调度器的线程上）：`true` 是这一轮测完、
-    /// 选择已经按新结果算过，之后从 [`groups`](Self::groups) 读；`false` 是中断（调度器停了）。
-    /// 返回错误时一次也不调。
+    /// 受理后 `done` 正好调一次（可能在这个函数返回之前，在调度器的线程上）：`true` 是测完了，
+    /// 之后从 [`groups`](Self::groups) 读结果；`false` 是中断（调度器停了）。返回错误时一次也不调。
+    /// 整组测完时选择已经按新结果算过；测一个成员时，这个分组要是还有一轮没测完，选择等那一轮测完再算。
     pub fn probe(
         &self,
         group: &str,
+        member: Option<&str>,
         done: impl FnOnce(bool) + Send + 'static,
     ) -> anyhow::Result<()> {
-        let id = self.find(group)?.id();
-        if !self.tunnel.checker().probe(id, Box::new(done)) {
+        let group = self.find(group)?;
+        let target = Target {
+            group: group.id(),
+            member: member.map(|m| group.index_of(m)).transpose()?,
+        };
+        if !self.tunnel.checker().probe(target, Box::new(done)) {
             anyhow::bail!("健康检查没有在运行（内核已经停止）");
         }
         Ok(())

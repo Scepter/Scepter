@@ -1,4 +1,4 @@
-import type { Group, Mode } from '../api/types'
+import type { Group, Member, Mode } from '../api/types'
 import { Store } from './store'
 
 export interface PolicyState {
@@ -50,6 +50,7 @@ export class PolicyStore extends Store<PolicyState> {
   }
 }
 
-export function isProbing(group: Group): boolean {
-  return BigInt(group.probe.requested) > BigInt(group.probe.completed)
+/** 分组在测一轮，或者成员在单独测。 */
+export function isProbing({ probe }: Pick<Group | Member, 'probe'>): boolean {
+  return !!probe && BigInt(probe.requested) > BigInt(probe.completed)
 }

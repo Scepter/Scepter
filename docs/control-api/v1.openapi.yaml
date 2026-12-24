@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Scepter Control API
-  version: "1.0"
+  version: "1.1"
   summary: 运行中的 Scepter 内核的管理接口。
   description: |
     HTTP/1.1 + JSON，实时数据用 SSE（`GET /v1/events`）。设计和约定见 docs/design/control-api.md。
@@ -145,6 +145,27 @@ paths:
       description: |
         马上回 202。记下响应里 `group.probe.requested`，等 `completed` 追上它（事件流的 `group` 事件，或者轮询这个分组）。
         正在测时并进这一轮，`requested` 不变。内核不受理（在停了）回 `503 not_running`。
+      parameters: [{ $ref: "#/components/parameters/Run" }]
+      responses:
+        "202": { $ref: "#/components/responses/Group" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/groups/{id}/members/{member}/probe:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+      - name: member
+        in: path
+        required: true
+        description: 直接成员的 `id`，百分号编码
+        schema: { type: string }
+    post:
+      tags: [groups]
+      operationId: probeGroupMember
+      summary: 立即测这个分组的一个直接成员（1.1）
+      description: |
+        同 `probeGroup`，进度在这个成员的 `probe` 里，和分组的各算各的。
+        分组正在测一轮时也马上看得到它的结果，自动分组的选择仍等那一轮测完。
+        成员是分组、测的期间换了选中的节点时，不显示原来那个节点的结果。
       parameters: [{ $ref: "#/components/parameters/Run" }]
       responses:
         "202": { $ref: "#/components/responses/Group" }
@@ -433,7 +454,7 @@ components:
       type: object
       required: [api_version, scepter_version, process_id, run_id, started_at, uptime_ms, features]
       properties:
-        api_version: { type: string, examples: ["1.0"] }
+        api_version: { type: string, examples: ["1.1"] }
         scepter_version: { type: string }
         process_id: { type: string }
         run_id: { type: [string, "null"] }
@@ -496,7 +517,7 @@ components:
                 hidden: { type: boolean }
     Member:
       type: object
-      required: [id, tag, type, state, delay_ms, error]
+      required: [id, tag, type, state, delay_ms, error, probe]
       properties:
         id: { type: string }
         tag: { type: string }
@@ -507,6 +528,11 @@ components:
           examples: [up, down, unknown]
         delay_ms: { type: [integer, "null"], description: "`up` 时的延迟" }
         error: { type: [string, "null"], description: "`down` 时的原因" }
+        probe:
+          description: 单独测这个成员的进度（1.1），没单独测过是 `null`
+          oneOf:
+            - type: "null"
+            - $ref: "#/components/schemas/Probe"
     Probe:
       type: object
       description: 经这个接口发起的手动测试。`requested` 大于 `completed` 是正在测。

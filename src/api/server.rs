@@ -532,8 +532,12 @@ impl Shared {
             (["v1", "groups", _], _) => allow("GET, HEAD"),
             (["v1", "groups", id, "selection"], Put) => self.select(request, id).await,
             (["v1", "groups", _, "selection"], _) => allow("PUT"),
-            (["v1", "groups", id, "probe"], Post) => self.probe(request, id),
+            (["v1", "groups", id, "probe"], Post) => self.probe(request, id, None),
             (["v1", "groups", _, "probe"], _) => allow("POST"),
+            (["v1", "groups", id, "members", member, "probe"], Post) => {
+                self.probe(request, id, Some(member))
+            }
+            (["v1", "groups", _, "members", _, "probe"], _) => allow("POST"),
             (["v1", "connections"], Get) => self.connections(request),
             (["v1", "connections"], _) => allow("GET, HEAD"),
             (["v1", "connections", "counters"], Get) => self.counters(request),
@@ -719,17 +723,26 @@ impl Shared {
         Ok(json(200, &model::Changed { state, persistence }))
     }
 
-    fn probe(&self, request: &Request, id: &str) -> Handled {
+    /// 测整个分组；给了 `member` 就只测这一个直接成员。
+    fn probe(&self, request: &Request, id: &str, member: Option<&str>) -> Handled {
         let run = self.writing(request)?;
         let (index, group) = Self::find(&run, id)?;
+        let member = member
+            .map(|id| group.members.iter().position(|m| m.id == id))
+            .map(|at| at.ok_or_else(|| Problem::not_found("分组里没有这个成员")))
+            .transpose()?;
+        let tags = (&*group.tag, member.map(|at| &*group.members[at].tag));
         // 内核不受理就是在停了
         let accepted = run
             .probes
-            .request(&run.control, index, &group.tag)
+            .request(&run.control, (index, member), tags)
             .map_err(|_| Problem::not_running())?;
         // 成员是现在的样子，进度是受理那一刻的：客户端要等的是自己这一轮的编号
         let (_, mut group) = Self::find(&run, id)?;
-        group.probe = accepted.into();
+        match member {
+            None => group.probe = accepted.into(),
+            Some(at) => group.members[at].probe = Some(accepted.into()),
+        }
         Ok(json(
             202,
             &model::OneGroup {

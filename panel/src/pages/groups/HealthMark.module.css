@@ -41,3 +41,29 @@
   color: var(--ink-2);
   font-weight: 400;
 }
+
+/* 盖在卡片的选择按钮上面；负的外边距让点的地方大一些，不改变排版 */
+.button {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin: -6px -8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+}
+
+.button:hover:not([data-disabled]) {
+  background: var(--sunken);
+}
+
+.button[aria-busy] {
+  color: var(--ink-2);
+}
+
+/* 转圈占着点的位置，数字不跳 */
+.button[aria-busy] > .mark::before {
+  display: none;
+}

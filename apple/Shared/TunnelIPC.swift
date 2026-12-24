@@ -8,7 +8,8 @@ enum TunnelIPC {
     /// 2：加了连接表、日志和流量（docs/design/connections.md）。
     /// 3：加了出站模式（docs/design/mode.md）。
     /// 4：流量图改成读内核按秒的流水账（`traffic`，替换了 `stats`），离开首页、App 在后台期间也连续。
-    static let version = 4
+    /// 5：测速可以只测一个成员。旧的扩展不认识 `member`，会当成测整组，所以要换版本。
+    static let version = 5
 }
 
 /// 扩展每次成功启动内核时生成，停止时丢掉。带状态的回复都带着它。
@@ -44,8 +45,8 @@ enum TunnelCommand: Codable, Sendable {
     case select(group: String, member: String)
     /// 切换出站模式，回复同 `select`。
     case setMode(OutboundMode)
-    /// 测一轮分组，测完（或者中断）才回复，测完时带新的快照。
-    case probe(group: String)
+    /// 测一轮分组，`member` 不是 nil 时只测这一个直接成员。测完（或者中断）才回复，测完时带新的快照。
+    case probe(group: String, member: String?)
     /// 读连接表 `since` 之后的变化，`active` 时附上所有活跃连接的计数（docs/design/connections.md 第 4 节）。
     case connections(since: UInt64, limit: Int, active: Bool)
     /// 请求关闭一条连接。受理不等于已经关闭。

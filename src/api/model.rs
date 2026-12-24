@@ -17,7 +17,7 @@ use crate::mode::{Mode, ModeInfo};
 use crate::session::Network;
 use crate::tunnel::Reason;
 
-pub(super) const API_VERSION: &str = "1.0";
+pub(super) const API_VERSION: &str = "1.1";
 
 /// 错误（RFC 9457）。`code` 是稳定的；`detail` 给人看。
 #[derive(Debug, Serialize)]
@@ -131,6 +131,8 @@ pub(super) struct Member {
     pub state: &'static str,
     pub delay_ms: Option<u64>,
     pub error: Option<String>,
+    /// 单独测这个成员的进度，没单独测过是 None。
+    pub probe: Option<Probe>,
 }
 
 /// 经这个接口发起的手动测试（[`super::probe`]）。`requested > completed` 是正在测。
@@ -156,7 +158,8 @@ pub(super) struct Ui {
 
 impl Group {
     /// 现在 id 就是 tag（docs/design/providers.md 第 5 节：以后来自 provider 的是 `provider/tag`）。
-    pub fn new(info: GroupInfo, probe: ProbeState) -> Self {
+    /// `probe`：第几个成员（None 是整个分组）的手动测试进度，没测过是 None。
+    pub fn new(info: GroupInfo, probe: impl Fn(Option<usize>) -> Option<ProbeState>) -> Self {
         Group {
             id: info.tag.clone(),
             // 轮流用的分组没有"选中的那一个"：下一次用谁每拨一次就变
@@ -166,16 +169,18 @@ impl Group {
             members: info
                 .members
                 .into_iter()
-                .map(|m| Member {
+                .enumerate()
+                .map(|(i, m)| Member {
                     id: m.tag.clone(),
                     tag: m.tag,
                     kind: m.kind,
                     state: m.state,
                     delay_ms: m.delay_ms,
                     error: m.error,
+                    probe: probe(Some(i)).map(Probe::from),
                 })
                 .collect(),
-            probe: probe.into(),
+            probe: probe(None).unwrap_or_default().into(),
             ui: info.ui.map(|ui| Ui { hidden: ui.hidden }),
         }
     }

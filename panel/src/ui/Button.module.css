@@ -73,14 +73,3 @@
   background: var(--sunken);
   color: var(--ink);
 }
-
-.spin {
-  display: inline-flex;
-  animation: spin 0.8s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    rotate: 1turn;
-  }
-}
