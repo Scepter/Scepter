@@ -98,7 +98,7 @@ pub struct Group {
 - **`Outbound::pick() -> io::Result<Picked>`**：从这里一路选到叶节点，`Picked` 里是叶节点和一路经过的分组（日志直接用它，不为了日志再选一次）。build 保证无环，循环一定会结束。
   `pick` 是"真的要用"：会推进 load-balance、刷新分组的空闲时间。面板、重新计算用另外的只读方法，不推进、不刷新。
   选择只读内存里的状态（一个原子下标、健康表的一次查询），不等网络，不会让首个连接等测速。
-- **选中状态放在 `Group` 里，按下标记。** 下标只在这一份 `Tunnel` 里有意义；对外（FFI、持久化）一律用 id（现在就是 tag）。以后热更新时，从旧的 `Tunnel` 读出各组选中的 id，交给新的 `build`（[architecture.md](../architecture.md) 5.4）。
+- **选中状态放在 `Group` 里，按下标记。** 下标只在这一份 `Tunnel` 里有意义；对外（FFI、持久化）一律用 id（现在就是 tag）。以后热更新时，从旧的 `Tunnel` 读出各组选中的 id，交给新的 `build`（[architecture.md](../architecture.md) 6.4）。
 
 ### 3.1 在哪里选
 
@@ -173,7 +173,7 @@ UDP 是最容易出错的地方：`packet_targets`（在路由任务里）和 `c
 
 ## 5. 和 DNS 的关系
 
-DNS 规则的 `outbound` 条件指**实际拨号的叶节点**（[architecture.md](../architecture.md) 5.2）。实现上不用改 DNS：选完叶节点后才调用它的 `connect` / `packet_targets`，direct 解析目标时传的 `Purpose::Dial(tag)` 本来就是叶节点自己的 tag。
+DNS 规则的 `outbound` 条件指**实际拨号的叶节点**（[architecture.md](../architecture.md) 6.2）。实现上不用改 DNS：选完叶节点后才调用它的 `connect` / `packet_targets`，direct 解析目标时传的 `Purpose::Dial(tag)` 本来就是叶节点自己的 tag。
 
 DNS 规则里写分组的 tag 时报错，而不是：
 - 静默接受：规则永远不会命中；
@@ -201,7 +201,7 @@ DNS 规则里写分组的 tag 时报错，而不是：
 - 支持 `http://` 和 `https://`。https 在节点给的流上再握一次 TLS（内置根证书、ALPN http/1.1），经过 trojan 时外层验证节点、这一层验证测试站。scheme 是测试条件的一部分：同一主机端口的 http 和 https 结果分开记。默认地址仍是 http（不改已有分组的延迟基线）。
 - 测的是 HTTP 延迟（TCP），不代表 UDP 可用。UDP 探测（经节点的 `Packet` 做一次可校验的往返，比如一次 DNS 查询）以后再加。
 
-拨号不再需要 `&Metadata`：出站的参数拆成"目标 + 可选的入站 + 可选的路由解析结果"（[architecture.md](../architecture.md) 5.3），正常流量从 `Metadata` 构造，健康检查的入站为空。
+拨号不再需要 `&Metadata`：出站的参数拆成"目标 + 可选的入站 + 可选的路由解析结果"（[architecture.md](../architecture.md) 6.3），正常流量从 `Metadata` 构造，健康检查的入站为空。
 
 ### 6.2 结果怎么记
 
@@ -293,7 +293,7 @@ Rust：`Instance::control()` 返回一个可以 clone 的 `Control`，在 `Insta
 | `Inputs::preview()` | `scepter_preview(inputs, err) -> char*` | 不需要实例：从配置和保存的选择、模式算出启动时的状态（7.1），格式见 `ffi/include/scepter.h`。分组按配置里的书写顺序，没有健康字段，成员只有 tag 和配置里的 `type`，自动分组的 `selected` 是 `null`。分组或模式的目标有错时返回 NULL，错误写进 `err` |
 | `Inputs::preselect(choice, access)` | `scepter_preselect(…)`、`scepter_preselect_mode(…)` | 预选，下次启动生效；配置文件已经换了就不写（[storage.md](storage.md) 第 5 节） |
 
-**预览和启动共用一份分组规则。** 分组规划（`config::plan`）只做不依赖 `Node`、`Dns` 的部分：节点、端点、分组 tag 的唯一性（共用一个名字空间）、`/` 和 NUL 检查、点名展开（前向引用、不能重复、不能为空、引用不存在）、全图判环、最多 16 层、自动分组不能经过 load-balance、各策略参数的检查、selector 的初始选择（先检查 `default`，写错了就报配置错，保存的选择有效也一样；再按保存的 → `default` → 第一个）。结果是按依赖顺序（内层在前）排的分组（tag、种类、直接成员 tag、初始选中下标、检查过的参数、`ui`），加上书写顺序（`listing`，前者的下标）。
+**预览和启动共用一份分组规则。** 分组规划（`build/plan.rs`）只做不依赖 `Node`、`Dns` 的部分：节点、端点、分组 tag 的唯一性（共用一个名字空间）、`/` 和 NUL 检查、点名展开（前向引用、不能重复、不能为空、引用不存在）、全图判环、最多 16 层、自动分组不能经过 load-balance、各策略参数的检查、selector 的初始选择（先检查 `default`，写错了就报配置错，保存的选择有效也一样；再按保存的 → `default` → 第一个）。结果是按依赖顺序（内层在前）排的分组（tag、种类、直接成员 tag、初始选中下标、检查过的参数、`ui`），加上书写顺序（`listing`，前者的下标）。
 
 - 启动：`build_outbounds` 先规划，再建节点，再把成员 tag 换成 `Outbound`、按依赖顺序建 `Group`；`Tunnel` 另按 `listing` 留一份书写顺序的列表，`Control::groups` 照它输出。几处同时写错时先报分组的错。
 - 预览：按 `listing` 把规划结果投影成上面的 JSON，不建 `Dns`、TLS、`Tunnel`。
@@ -310,7 +310,7 @@ iOS：App 通过 `NETunnelProviderSession.sendProviderMessage` 发命令，扩�
 
 ## 9. 资源
 
-- **UDP 通道总数有上限（`limits.udp-channels`，默认 2048，受限环境 768）。** 建立中的也算，新建通道前拿名额，删掉通道时还回去；满了新 flow 丢包，已有的通道和映射不受影响。手动来回切换 selector 时，活跃的映射里旧节点的共用通道要等没有 flow 用、`udp-timeout` 内也没发出过包才关（architecture.md 第 1 节），这期间最多攒到节点个数。 一个映射加一个 direct 通道约 8 KB（收包缓冲是线程共用的，见 architecture.md 第 6 节），socks 通道还多一条控制连接和一个发送缓冲；load-balance 会让同一个来源用到更多节点。
+- **UDP 通道总数有上限（`limits.udp-channels`，默认 2048，受限环境 768）。** 建立中的也算，新建通道前拿名额，删掉通道时还回去；满了新 flow 丢包，已有的通道和映射不受影响。手动来回切换 selector 时，活跃的映射里旧节点的共用通道要等没有 flow 用、`udp-timeout` 内也没发出过包才关（architecture.md 第 1 节），这期间最多攒到节点个数。 一个映射加一个 direct 通道约 8 KB（收包缓冲是线程共用的，见 architecture.md 第 7 节），socks 通道还多一条控制连接和一个发送缓冲；load-balance 会让同一个来源用到更多节点。
 - 健康表的项数 = 节点数 × 不同测试地址数，每项几十字节。
 - 调度器只有一个任务；测试本身在它的子任务里，受 `limits.probes` 限制。
 

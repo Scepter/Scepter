@@ -30,15 +30,20 @@ pub async fn free_port() -> u16 {
     const COUNT: u32 = 12000;
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let start = std::process::id().wrapping_mul(97);
-    loop {
+    for _ in 0..COUNT {
         let n = start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
         let port = (FIRST + n % COUNT) as u16;
         let tcp = TcpListener::bind(("127.0.0.1", port)).await;
         let udp = UdpSocket::bind(("127.0.0.1", port)).await;
-        if tcp.is_ok() && udp.is_ok() {
-            return port;
+        match (tcp, udp) {
+            (Ok(_), Ok(_)) => return port,
+            (Err(e), _) | (_, Err(e)) if e.kind() != std::io::ErrorKind::AddrInUse => {
+                panic!("试端口 {port}: {e}")
+            }
+            _ => {}
         }
     }
+    panic!("没有空闲的端口")
 }
 
 /// 起一个 UDP 服务器，每收到一个包，用 `respond(数据, 发送方)` 的结果回复。

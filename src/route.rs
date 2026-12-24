@@ -41,7 +41,7 @@ pub enum RejectMethod {
     /// 尽快告诉客户端：socks5 回复 `0x02`，TCP 回 RST，TUN 的 UDP 回 ICMP 端口不可达。
     #[default]
     Default,
-    /// 不回应，让客户端自己超时（TCP 最多挂 [`DROP_WAIT`](crate::tunnel::DROP_WAIT)）。
+    /// 不回应，让客户端自己超时（TCP 最多挂 `tunnel::tcp::DROP_WAIT`）。
     Drop,
 }
 

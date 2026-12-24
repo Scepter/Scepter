@@ -336,7 +336,7 @@ pub struct Checker {
     requests: Mutex<Requests>,
     /// 被动测试每个（节点 tag，条件）上次被受理的时间。只记 tag，不拿着节点：这里的记录一直留着，而节点可能
     /// 拿着分组（WireGuard 定下的 detour 路径），分组又拿着这个 `Checker`，成了环就释放不掉。
-    passive_at: Mutex<HashMap<(String, Arc<Condition>), Instant>>,
+    passive_at: Mutex<HashMap<Arc<Condition>, HashMap<String, Instant>>>,
     /// 调度器在运行（`Instance` 启动之后、停止之前）。`build` 不起任务，预检时它不在运行。
     /// 只在持 `requests` 锁时改：受理手动测试和调度器停止互斥（见 [`probe`](Self::probe)）。
     running: AtomicBool,
@@ -397,19 +397,23 @@ impl Checker {
         let now = Instant::now();
         {
             let mut at = self.passive_at.lock().unwrap_or_else(|e| e.into_inner());
-            let id = (key.node.tag.clone(), key.condition.clone());
+            let at = at.entry(key.condition.clone()).or_default();
             if at
-                .get(&id)
+                .get(&key.node.tag)
                 .is_some_and(|t| now.saturating_duration_since(*t) < PASSIVE_COOLDOWN)
             {
                 return;
             }
-            at.insert(id, now);
+            at.insert(key.node.tag.clone(), now);
         }
         tracing::debug!("拨 {} 失败，测试它", key.node.tag);
-        self.request(|r| {
-            r.passive.insert(key);
-        });
+        // 上面看过之后调度器可能刚停：在锁里再看一次，和 stop 互斥，停了之后队列里不会再有东西
+        let mut requests = self.lock_requests();
+        if self.is_running() {
+            requests.passive.insert(key);
+            drop(requests);
+            self.notify.notify_one();
+        }
     }
 
     /// 手动测一轮分组 `id`，测完调 `done`。调度器不在运行时不受理，返回 false，`done` 一次也不调。
@@ -486,15 +490,28 @@ route: {{ final: outer }}"
         };
         checker.start();
         checker.passive(key());
-        assert_eq!(checker.lock_requests().passive.len(), 1);
+        assert_eq!(checker.take_requests().passive.len(), 1);
         checker.passive(key());
-        assert_eq!(
-            checker.passive_at.lock().unwrap().len(),
-            1,
-            "冷却期内只受理一次"
+        assert!(
+            checker.take_requests().passive.is_empty(),
+            "冷却期内不再受理"
         );
+        // 冷却按（节点，条件）分：换个条件照样受理，下面停了之后也不是被冷却挡住的
+        let other = |status| Key {
+            node: picked.node.clone(),
+            condition: Arc::new(Condition {
+                expect: status,
+                ..Condition::default_for_manual()
+            }),
+        };
+        checker.passive(other(201));
+        assert_eq!(checker.lock_requests().passive.len(), 1);
         checker.stop();
-        checker.passive(key());
+        assert!(
+            checker.lock_requests().passive.is_empty(),
+            "停的时候丢掉剩下的"
+        );
+        checker.passive(other(202));
         assert!(checker.lock_requests().passive.is_empty(), "停了就不再受理");
 
         let node = Arc::downgrade(&picked.node);
@@ -507,6 +524,39 @@ route: {{ final: outer }}"
         drop(tunnel);
         assert!(node.upgrade().is_none(), "节点释放了");
         assert!(checker.upgrade().is_none(), "健康表释放了");
+    }
+
+    /// 受理和停止并发：不管怎么交错，停了之后队列里都不留东西。
+    #[test]
+    fn passive_races_with_stop() {
+        let config = crate::config::Config::parse(
+            "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:1' }], final: d }
+inbounds: []
+outbounds: [{ tag: direct, type: direct }]
+groups: [{ tag: g, type: selector, members: [direct] }]
+route: { final: g }",
+        )
+        .unwrap();
+        let tunnel = crate::build::build(&config, &Default::default()).unwrap();
+        let node = tunnel.groups()[0].members()[0].peek_node();
+        for round in 0..2000 {
+            let checker = Checker::default();
+            checker.start();
+            let key = Key {
+                node: node.clone(),
+                condition: Arc::new(Condition::default_for_manual()),
+            };
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    barrier.wait();
+                    checker.passive(key);
+                });
+                barrier.wait();
+                checker.stop();
+            });
+            assert!(checker.lock_requests().passive.is_empty(), "第 {round} 轮");
+        }
     }
 
     #[test]

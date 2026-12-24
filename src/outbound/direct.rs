@@ -147,6 +147,14 @@ impl Direct {
         }
     }
 
+    /// ping 的 socket 和收包任务，见 [`Runtime`](super::Runtime)。
+    pub fn runtime(&self) -> Option<Arc<dyn super::Runtime>> {
+        #[cfg(unix)]
+        return Some(self.pinger.clone());
+        #[cfg(not(unix))]
+        None
+    }
+
     /// ping 的后端。这个平台还不能 ping 时是原因。
     pub fn pinger(&self) -> Result<Arc<dyn EchoBackend>, &'static str> {
         #[cfg(unix)]

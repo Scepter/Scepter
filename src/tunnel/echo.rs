@@ -202,7 +202,7 @@ impl Tunnel {
         }
     }
 
-    /// 节点能 ping 的话是它的后端（登记下来，换网、停止时统一 reset），不能的话是原因。测试里可以换成假的。
+    /// 节点能 ping 的话是它的后端，不能的话是原因。测试里可以换成假的。
     fn echo_backend(&self, node: &crate::outbound::Node) -> Result<Arc<dyn EchoBackend>, String> {
         #[cfg(test)]
         if let Some(backend) = self.echo_override.lock().unwrap().clone() {
@@ -212,11 +212,8 @@ impl Tunnel {
                 false => Err(format!("出站 {} 不支持 ICMP", node.tag)),
             };
         }
-        let backend = node
-            .echo()
-            .map_err(|why| format!("出站 {} 不支持 ICMP：{why}", node.tag))?;
-        self.runtimes.add(backend.clone());
-        Ok(backend)
+        node.echo()
+            .map_err(|why| format!("出站 {} 不支持 ICMP：{why}", node.tag))
     }
 }
 
@@ -224,8 +221,7 @@ impl Tunnel {
 impl Tunnel {
     /// 测试用：之后能 ping 的节点都用 `backend` 发。
     pub fn set_echo_backend(&self, backend: Arc<dyn EchoBackend>) {
-        *self.echo_override.lock().unwrap() = Some(backend.clone());
-        self.runtimes.add(backend);
+        *self.echo_override.lock().unwrap() = Some(backend);
     }
 }
 

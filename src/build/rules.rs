@@ -80,10 +80,7 @@ pub(super) fn build_rule(
 }
 
 /// 规则的 `sniff`。协议和规则的 `network` 一个都对不上的（比如 `network: udp` 配 `tls`），这条规则永远不起作用，多半是写错了。
-pub(super) fn sniff_rule(
-    c: &SniffConfig,
-    network: &[Network],
-) -> anyhow::Result<Arc<crate::sniff::Rule>> {
+fn sniff_rule(c: &SniffConfig, network: &[Network]) -> anyhow::Result<Arc<crate::sniff::Rule>> {
     let protocols: crate::sniff::Protocols = c.protocol.iter().copied().collect();
     let networks = if network.is_empty() {
         &[Network::Tcp, Network::Udp][..]

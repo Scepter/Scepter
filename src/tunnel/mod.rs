@@ -9,7 +9,8 @@
 //!
 //! UDP 没有连接，按 flow 处理，见 [`udp`]。
 //!
-//! 内核起的任务都经过 [`Shared::track`] 登记，[`Instance::stop`](crate::Instance::stop) 靠它等所有任务真正结束。
+//! 连接、映射、入站的任务都经过 [`Shared::track`] 登记，[`Instance::stop`](crate::Instance::stop) 靠它等它们真正结束；
+//! 出站自己的后台任务由 [`Runtime::shutdown`] 交出来等，DNS 的由 [`Dns::close`] 取消。
 
 mod connections;
 mod dispatch;
@@ -17,7 +18,6 @@ mod echo;
 mod history;
 mod rejects;
 mod relay;
-mod runtimes;
 mod shared;
 mod tcp;
 mod udp;
@@ -36,7 +36,6 @@ pub use self::udp::{Reply, ReplyKind, UdpSession};
 use std::sync::Arc;
 use std::time::Duration;
 
-use self::runtimes::Runtimes;
 use crate::config::LimitsConfig;
 use crate::dns::Dns;
 use crate::health::Checker;
@@ -65,7 +64,7 @@ pub struct Parts {
     pub groups: Groups,
     /// 健康表，和分组交给调度器的请求。
     pub checker: Arc<Checker>,
-    /// 有运行状态的出站：随换网 reset、随停止回收。
+    /// 有运行状态的出站，各一次：随换网 reset、随停止回收。
     pub runtimes: Vec<Arc<dyn Runtime>>,
     /// 所有 WireGuard 端点（要接受对端主动访问的，实例启动时起它们的接受任务）。
     pub endpoints: Vec<Arc<WireGuard>>,
@@ -81,7 +80,7 @@ pub struct Tunnel {
     _detours: Vec<Outbound>,
     groups: Groups,
     checker: Arc<Checker>,
-    runtimes: Runtimes,
+    runtimes: Vec<Arc<dyn Runtime>>,
     endpoints: Vec<Arc<WireGuard>>,
     remotes: Option<Arc<Remotes>>,
     /// 同时最多几个健康检查（`limits.probes`）。
@@ -119,7 +118,7 @@ impl Tunnel {
             _detours: detours,
             groups,
             checker,
-            runtimes: Runtimes::new(runtimes),
+            runtimes,
             endpoints,
             remotes,
             probe_limit: limits.probes,
@@ -151,7 +150,13 @@ impl Tunnel {
     /// 桌面上由 `Network::watch` 调用，托管模式下由宿主通过 [`Control::network_changed`](crate::Control::network_changed) 调用。
     pub fn reset(&self) {
         self.dns.network_changed();
-        self.runtimes.reset();
+        for runtime in &self.runtimes {
+            runtime.reset();
+        }
+        #[cfg(test)]
+        if let Some(backend) = &*self.echo_override.lock().unwrap() {
+            backend.reset();
+        }
         self.shared.network.advance();
     }
 
@@ -159,18 +164,24 @@ impl Tunnel {
     /// 不关的话 hysteria2 的连接会一直保活、跳端口。之后（入站任务还没完全结束时）也不再建新连接。
     /// 可能不在运行时里：只做同步的关闭。
     pub(crate) fn close_runtimes(&self) {
-        self.runtimes.stop_now();
+        for runtime in &self.runtimes {
+            runtime.stop_now();
+        }
     }
 
     /// 等所有登记过的任务结束，再收掉有运行状态的出站。调用前要先取消任务（停掉入站），否则会一直等下去。
     pub async fn shutdown(&self) {
         self.shared.finished().await;
-        self.runtimes.shutdown().await;
+        // 先全部停掉、收齐句柄再等：等的途中被取消时，后面的也已经停了（端口还回去了）
+        let tasks: Vec<_> = self.runtimes.iter().flat_map(|r| r.shutdown()).collect();
+        for task in tasks {
+            let _ = task.await;
+        }
         self.dns.close();
     }
 
     /// 现在各项资源用了多少，见 [`Stats`](crate::Stats)。只读计数，很快。
-    pub fn stats(&self) -> crate::Stats {
+    pub fn stats(&self) -> crate::stats::Stats {
         let mut stats = self.shared.stats();
         self.dns.fill_stats(&mut stats);
         stats

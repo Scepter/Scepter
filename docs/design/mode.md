@@ -66,7 +66,7 @@ route:
 
 ## 5. 状态和保存
 
-- **内核**：模式放在 `Router` 里（一个原子量），`Control::mode()` 读、`Control::set_mode()` 写。启动时用保存的模式，没有就用 `default-mode`；在入站开始接流量之前就确定。热更新时怎么带过去（沿用本轮的，还是用户没选过时跟新配置的 `default-mode`）到做热更新时再定（architecture.md 5.4）。
+- **内核**：模式放在 `Router` 里（一个原子量），`Control::mode()` 读、`Control::set_mode()` 写。启动时用保存的模式，没有就用 `default-mode`；在入站开始接流量之前就确定。热更新时怎么带过去（沿用本轮的，还是用户没选过时跟新配置的 `default-mode`）到做热更新时再定（architecture.md 6.4）。
 - **保存**：内核写 `mode.json`（一个 JSON 字符串，如 `"global"`），CLI 和 iOS 一样，规则见 [storage.md](storage.md) 第 4 节。只存用户显式选过的，优先于 `default-mode`。模式不跟配置内容绑定：换配置后仍是同一个模式，实际目标由新配置决定。
 - **桌面 CLI**：经 Control API 切换的同样保存，按配置文件名分开。
 

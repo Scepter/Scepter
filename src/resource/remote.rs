@@ -41,10 +41,10 @@ pub fn check_interval(interval: Option<Duration>) -> anyhow::Result<Duration> {
 /// 检查过的 `https://` 地址。
 #[derive(Clone, Debug)]
 pub struct RemoteUrl {
-    pub(crate) host: String,
-    pub(crate) port: u16,
+    pub(super) host: String,
+    pub(super) port: u16,
     /// 路径和查询串，至少是 `/`。
-    pub(crate) path: String,
+    pub(super) path: String,
 }
 
 impl RemoteUrl {
@@ -101,7 +101,7 @@ impl RemoteUrl {
     }
 
     /// `Host` 头：IPv6 加方括号，非默认端口带上。
-    pub(crate) fn host_header(&self) -> String {
+    pub(super) fn host_header(&self) -> String {
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
         } else {

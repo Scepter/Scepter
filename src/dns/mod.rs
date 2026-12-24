@@ -4,7 +4,7 @@
 //! - [`Dns::exchange`]：客户端发来的查询（purpose=client），返回完整的应答报文，原样交给客户端
 //! - [`Dns::resolve`] / [`Dns::lookup`]：内核自己要 IP（路由、拨号），返回 IP 和"出自哪个服务器"
 //!
-//! 两层最终都通过 [`Server::exchange`] 收发报文。以后的 DoH、hosts 都是一种 Server，只换这一层。
+//! 两层最终都由 [`upstream`] 收发报文。以后的 hosts 也是一种 Server，只加一种 `Kind`。
 //!
 //! fake-ip 也是一种 Server（[`fakeip`]），只回答客户端的查询（加载配置时保证），在本地构造应答。
 //! 连接的目标是 IP 时，[`Dns::reverse`] 按它找回域名：假 IP 查映射表，真实 IP 查 real-ip 反查表（[`reverse`]）。
@@ -12,7 +12,7 @@
 //! 上游可以是 `udp://`、`tcp://`、`tls://`（DoT）、`https://`（DoH），见 docs/design/dns-transport.md。
 //!
 //! 第一版只做设计里的最小子集：
-//! - 上游地址只能写 IP，查询都从本机直接发出（还没有 `detour`）
+//! - 上游地址只能写 IP
 //! - 分流表的条件：`inbound`、`domain`、`purpose`、`outbound`、`qtype`
 //! - 只有内核自己的解析走缓存；客户端的查询每次都转发给上游
 //!
@@ -230,7 +230,8 @@ impl Dns {
     pub fn detour_needs(&self, tag: &str) -> crate::outbound::Lower {
         match self.servers.get(tag).map(|s| &s.kind) {
             Some(Kind::Udp { .. }) => crate::outbound::Lower::PACKET,
-            _ => crate::outbound::Lower::STREAM,
+            // fake-ip 写不了 detour，没有的 tag 不会来问
+            Some(Kind::Stream { .. } | Kind::Fake(_)) | None => crate::outbound::Lower::STREAM,
         }
     }
 
@@ -280,7 +281,7 @@ impl Dns {
     }
 
     /// 运行统计，见 [`Stats`](crate::Stats)。
-    pub fn fill_stats(&self, stats: &mut crate::Stats) {
+    pub fn fill_stats(&self, stats: &mut crate::stats::Stats) {
         let up = &self.upstream;
         stats.dns_inflight = up.inflight_limit - up.inflight.available_permits();
         stats.dns_cache = up.cache.len();

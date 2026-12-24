@@ -166,7 +166,7 @@ pub(super) fn default_tun_address() -> Vec<IpNet> {
 }
 
 /// TUN 网段里网卡地址的下一个：转发 TCP 时当作源地址，开了 `system-dns` 时也是 DNS 地址。
-/// 网段放不下时返回 None，[`build`] 检查配置时会报错。
+/// 网段放不下时返回 None，[`build`](crate::build) 检查配置时会报错。
 pub fn tun_peer(net: &IpNet) -> Option<IpAddr> {
     let next = match net {
         IpNet::V4(n) => IpAddr::V4(Ipv4Addr::from_bits(n.addr().to_bits().checked_add(1)?)),
@@ -204,7 +204,7 @@ impl InboundConfig {
         match self {
             InboundConfig::Tun(tun) => tun.auto_route,
             InboundConfig::Tproxy { .. } => cfg!(target_os = "linux"),
-            _ => false,
+            InboundConfig::Socks { .. } | InboundConfig::Direct { .. } => false,
         }
     }
 }

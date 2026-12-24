@@ -158,6 +158,7 @@ fn build_from(
         );
     }
     let targets = plan::mode_targets(&index)?;
+    let mut runtimes = Vec::new();
     let direct = match targets.direct {
         Some(tag) => lookup_outbound(&outbounds, tag)?,
         None => {
@@ -165,13 +166,9 @@ fn build_from(
                 tag: plan::IMPLICIT_DIRECT.to_string(),
                 resolve: Default::default(),
             });
-            Outbound::Node(Arc::new(Node::new(
-                &implicit,
-                &dns,
-                dialer,
-                &config.limits,
-                budget,
-            )?))
+            let node = Arc::new(Node::new(&implicit, &dns, dialer, &config.limits, budget)?);
+            runtimes.extend(node.runtime());
+            Outbound::Node(node)
         }
     };
     let remotes = build_remotes(config, files, &outbounds, &direct)?;
@@ -189,13 +186,14 @@ fn build_from(
             Outbound::Group(_) => None,
         })
     };
+    runtimes.extend(nodes().filter_map(|node| node.runtime()));
     let parts = Parts {
         router,
         dns,
         detours,
         groups,
         checker,
-        runtimes: nodes().filter_map(|node| node.runtime()).collect(),
+        runtimes,
         endpoints: nodes()
             .filter_map(|node| node.wireguard().cloned())
             .collect(),

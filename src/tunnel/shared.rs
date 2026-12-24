@@ -233,10 +233,10 @@ impl Shared {
     }
 
     /// 名额、流量和 UDP 的计数。DNS 的几项由 [`Tunnel::stats`](super::Tunnel::stats) 补上。
-    pub(super) fn stats(&self) -> crate::Stats {
+    pub(super) fn stats(&self) -> crate::stats::Stats {
         let (upload, download) = self.connections.totals();
         let udp = self.udp_counters();
-        crate::Stats {
+        crate::stats::Stats {
             upload,
             download,
             uptime_ms: self.connections.uptime_ms(),
@@ -293,10 +293,10 @@ impl Shared {
     }
 
     /// 流量图的数据：按秒的流水账里 `since` 之后已经结束的秒，加上现在的累计，见 [`TrafficPage`](crate::TrafficPage)。
-    pub fn traffic(&self, since: Option<u64>) -> crate::TrafficPage {
+    pub fn traffic(&self, since: Option<u64>) -> crate::stats::TrafficPage {
         let window = self.connections.history(since);
         let (upload, download) = self.connections.totals();
-        crate::TrafficPage {
+        crate::stats::TrafficPage {
             from: window.from,
             to: window.to,
             buckets: window.buckets,

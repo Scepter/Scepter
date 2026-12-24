@@ -2,7 +2,7 @@
 
 状态：A1 已实现（`tunnel/echo.rs`、`outbound/ping.rs`；Windows 的 direct ping 还不支持，回不可达）；TUN 的 TCP 在 SYN 上路由、拒绝也已实现（`inbound/tun/judge.rs`，同步快路径 + 异步续判）。　相关：[reject.md](reject.md)　[endpoint.md](endpoint.md)　[tun.md](tun.md)　[mode.md](mode.md)
 
-这篇之前 TUN 收到 ICMP 直接丢掉（`inbound/tun/packet.rs` 只认 TCP、UDP），开了 `auto-route` 后 ping 不通。这篇让 ping（ICMP Echo）也走路由规则：出口能承载就真的发出去，不能就明确告诉客户端，规则也可以拒绝它。
+这篇之前 TUN 收到 ICMP 直接丢掉（`packet.rs` 只认 TCP、UDP），开了 `auto-route` 后 ping 不通。这篇让 ping（ICMP Echo）也走路由规则：出口能承载就真的发出去，不能就明确告诉客户端，规则也可以拒绝它。
 
 ICMP 只会从 TUN 进来：socks5 只有 CONNECT 和 UDP ASSOCIATE，direct 入站只监听 TCP、UDP。以后的 endpoint 双向版（[endpoint.md](endpoint.md) B2）是第二个来源。
 

@@ -101,6 +101,22 @@ async fn udp_through_tunnel() {
     }
 }
 
+/// 外层自己先断了、换过网：取消的任务记着，停止时照样等得到。
+#[tokio::test]
+async fn shutdown_waits_for_retired_tasks() {
+    let (wg, tunnel) = endpoint("127.0.0.1:9".parse().unwrap()).await;
+    wg.prepare(tunnel.dns()).await.unwrap();
+    let running = wg.running.lock().unwrap().clone().unwrap();
+    wg.invalidate(Some(&running));
+    let tasks = wg.shutdown();
+    assert_eq!(tasks.len(), 2, "收包和计时器");
+    for task in tasks {
+        let _ = task.await;
+    }
+    // 任务都结束了才没有别人拿着这次运行
+    assert_eq!(Arc::strong_count(&running), 1);
+}
+
 #[tokio::test]
 async fn udp_queue_full_is_not_closed_or_out_of_budget() {
     let addr = "127.0.0.1:9".parse().unwrap();

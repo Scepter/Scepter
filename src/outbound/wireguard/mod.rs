@@ -95,6 +95,8 @@ pub struct WireGuard {
     generation: AtomicU64,
     /// 停止了（内核停止）：不再启动。
     closed: AtomicBool,
+    /// 取消了、可能还没退出的任务（换网、外层断了退下来的），停止时一起等。
+    retired: Mutex<Vec<JoinHandle<()>>>,
     /// 内层包的去处，跨运行保留。UDP 通道在 stop 时关掉（映射跟着结束，下一个包重新建、重新准备）。
     shared: Arc<Shared>,
     /// 进程里唯一的编号：多个端点共用一个 TUN 时区分直通的回包。
@@ -246,6 +248,7 @@ impl WireGuard {
             starting: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            retired: Mutex::default(),
             shared: Arc::new(Shared {
                 id,
                 budget: budget.clone(),
@@ -406,7 +409,7 @@ impl WireGuard {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(old) = old {
-            drop(self.invalidate(Some(&old)));
+            self.invalidate(Some(&old));
         }
         let generation = self.generation.load(Ordering::Relaxed);
         // 超时被取消时不知道定下的是哪份路径：按 0（不清）；它没启动起来，过 PLAN_TTL 自然作废
@@ -421,8 +424,8 @@ impl WireGuard {
                     None,
                 ))
             });
-        let running = match started {
-            Ok((running, _)) => running,
+        let (running, inbox) = match started {
+            Ok((ready, _)) => ready,
             Err((e, plan)) => {
                 // 没启动起来：这次选的 detour 路径不留着（比如它连不上，分组下一次可以选别的）。只清自己用的那份
                 let mut slot = self.plan.lock().unwrap_or_else(|e| e.into_inner());
@@ -433,18 +436,37 @@ impl WireGuard {
             }
         };
         let mut slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        // 启动期间换网 / 停止了：这次运行属于旧网络，不要。外层在发布之前就断了（收包任务的作废找不到它）：也不要
+        // 启动期间换网 / 停止了：这次运行属于旧网络，不要
         if self.generation.load(Ordering::Relaxed) != generation
             || self.closed.load(Ordering::Relaxed)
-            || running.dead.load(Ordering::Relaxed)
         {
-            drop(slot);
-            running.abort();
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "启动期间网络变了，或者外层断了",
+                "启动期间网络变了，或者内核在停止",
             ));
         }
+        // 起任务和发布在同一把锁里：停止时要么还没起，要么作废时找得到、会等它们
+        *running.tasks.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+            tokio::spawn(receive(
+                running.clone(),
+                inbox,
+                Arc::downgrade(self),
+                self.shared.clone(),
+                self.local_v4,
+                self.local_v6,
+                self.mtu,
+            )),
+            tokio::spawn(timers(running.clone())),
+        ];
+        let path = match running.path.as_slice() {
+            [] => String::new(),
+            path => format!("，外层经 {}", path.join("/")),
+        };
+        tracing::info!(
+            "WireGuard {} 启动，{} 个对端{path}",
+            self.tag,
+            running.peers.len()
+        );
         *slot = Some(running);
         Ok(())
     }
@@ -458,18 +480,18 @@ impl WireGuard {
             .cloned()
     }
 
-    /// 启动一次运行。返回（或者失败时带上）用的 detour 路径定下的编号，见 [`Plan`]。
+    /// 准备一次运行（外层、对端的会话），任务由调用方起。返回（或者失败时带上）用的 detour 路径定下的编号，见 [`Plan`]。
     #[allow(clippy::type_complexity)]
     async fn start(
         self: &Arc<Self>,
         dns: &Dns,
-    ) -> Result<(Arc<Running>, Option<u64>), (io::Error, Option<u64>)> {
+    ) -> Result<((Arc<Running>, Inbox), Option<u64>), (io::Error, Option<u64>)> {
         let plan = self.plan(false).map_err(|e| (e, None))?;
         let id = plan.as_ref().map(|(id, _)| *id);
         let path = plan.map(|(_, picked)| picked);
         self.start_on(path, dns)
             .await
-            .map(|running| (running, id))
+            .map(|ready| (ready, id))
             .map_err(|e| (e, id))
     }
 
@@ -477,7 +499,7 @@ impl WireGuard {
         self: &Arc<Self>,
         path: Option<Box<Picked>>,
         dns: &Dns,
-    ) -> io::Result<Arc<Running>> {
+    ) -> io::Result<(Arc<Running>, Inbox)> {
         // 对端的地址先解析好：经 detour 时建通道要第一个对端的地址
         let mut addrs = Vec::with_capacity(self.peers.len());
         for spec in &self.peers {
@@ -558,27 +580,7 @@ impl WireGuard {
             dead: AtomicBool::new(false),
             stack: Mutex::new(None),
         });
-        let receive = tokio::spawn(receive(
-            running.clone(),
-            inbox,
-            Arc::downgrade(self),
-            self.shared.clone(),
-            self.local_v4,
-            self.local_v6,
-            self.mtu,
-        ));
-        let timers = tokio::spawn(timers(running.clone()));
-        *running.tasks.lock().unwrap() = vec![receive, timers];
-        tracing::info!(
-            "WireGuard {} 启动，{} 个对端{}",
-            self.tag,
-            running.peers.len(),
-            match &path {
-                Some(picked) => format!("，外层经 {picked}"),
-                None => String::new(),
-            }
-        );
-        Ok(running)
+        Ok((running, inbox))
     }
 
     /// 发一个内层 IP 包（已经是本端地址发出的）。没在运行时返回错误（调用方之前应当 [`prepare`](Self::prepare) 过）。
@@ -682,22 +684,17 @@ impl WireGuard {
         if let Some(stack) = &*slot {
             return Ok(stack.clone());
         }
-        let (stack, driver) = Stack::start(self, Run(Arc::downgrade(running)));
-        running
-            .tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(driver);
-        // 刚才这次运行被停掉了（abort 已经取走了任务）：驱动没人取消，自己取消
+        // 停掉这次运行时先标记 dead、再取走任务：持着任务表的锁看，没 dead 的话之后登记的驱动一定会被取消、等到
+        let mut tasks = running.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if running.dead.load(Ordering::Relaxed) {
-            for task in running.abort() {
-                task.abort();
-            }
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 format!("WireGuard {} 停了", self.tag),
             ));
         }
+        let (stack, driver) = Stack::start(self, Run(Arc::downgrade(running)));
+        tasks.push(driver);
+        drop(tasks);
         *slot = Some(stack.clone());
         Ok(stack)
     }
@@ -849,34 +846,36 @@ impl WireGuard {
         }
     }
 
-    /// 网络变了 / 停止：丢掉这次运行（socket、会话、任务），返回被取消的任务。UDP 通道一起关掉：
+    /// 网络变了 / 停止：丢掉这次运行（socket、会话、任务）。UDP 通道一起关掉：
     /// 用它们的映射结束，客户端的下一个包重新建通道、重新准备（按新网络握手）。
-    fn stop(&self) -> Vec<JoinHandle<()>> {
-        self.invalidate(None)
+    fn stop(&self) {
+        self.invalidate(None);
+    }
+
+    fn retire(&self, tasks: Vec<JoinHandle<()>>) {
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        retired.retain(|t| !t.is_finished());
+        retired.extend(tasks);
     }
 
     /// 丢掉这次运行（`only`：只在现在的运行还是它时）。增代、清 UDP 表、摘下运行、清掉定下的 detour 路径在同一个临界区
     /// （先 udp 表再 running，和登记、发送的加锁顺序一致）：登记通道的看到旧代次就不会登记进清过的表，
-    /// 发送的看不到摘下了一半的状态。
-    fn invalidate(&self, only: Option<&Arc<Running>>) -> Vec<JoinHandle<()>> {
-        let running = {
-            let mut udp = self.shared.udp.lock().unwrap_or_else(|e| e.into_inner());
-            let mut slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(only) = only
-                && !slot.as_ref().is_some_and(|r| Arc::ptr_eq(r, only))
-            {
-                return Vec::new();
-            }
-            self.generation.fetch_add(1, Ordering::Relaxed);
-            udp.clear();
-            *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            let running = slot.take();
-            if let Some(running) = &running {
-                running.dead.store(true, Ordering::Relaxed);
-            }
-            running
-        };
-        running.map(|r| r.abort()).unwrap_or_default()
+    /// 发送的看不到摘下了一半的状态。取消的任务也在里面记下（[`retire`](Self::retire)）：并发的 shutdown
+    /// 要么自己来摘，要么看得到它们，不会漏等。
+    fn invalidate(&self, only: Option<&Arc<Running>>) {
+        let mut udp = self.shared.udp.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(only) = only
+            && !slot.as_ref().is_some_and(|r| Arc::ptr_eq(r, only))
+        {
+            return;
+        }
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        udp.clear();
+        *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(running) = slot.take() {
+            self.retire(running.abort());
+        }
     }
 }
 
@@ -966,8 +965,8 @@ impl super::Runtime for WireGuard {
     }
 
     fn shutdown(&self) -> Vec<JoinHandle<()>> {
-        self.closed.store(true, Ordering::Relaxed);
-        self.stop()
+        self.stop_now();
+        std::mem::take(&mut *self.retired.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 

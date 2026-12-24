@@ -47,6 +47,7 @@ mod rule;
 mod ruleset;
 mod session;
 mod sniff;
+mod stats;
 mod storage;
 mod transport;
 mod tunnel;

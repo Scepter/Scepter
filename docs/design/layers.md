@@ -125,7 +125,7 @@ SNI、证书校验名、ws 的 Host 仍按本节点的配置，和经不经过 d
 | hysteria2 | 报文 | 报文（关了 `udp` 也一样：QUIC 本身要报文） |
 | WireGuard | 报文 | 报文 |
 
-"下一跳能提供流"就是它能转发 TCP，"能提供报文"就是它能转发 UDP。加载时（`config/graph.rs`）按这张表沿 detour 往下推：
+"下一跳能提供流"就是它能转发 TCP，"能提供报文"就是它能转发 UDP。加载时（`build/graph.rs`）按这张表沿 detour 往下推：
 分组取成员的并（至少一条路径能）和交（每条都能）。一定接不上（detour 的所有路径都不行）的节点报错，例如 hysteria2
 经关了 `udp` 的 trojan；只有部分路径不行、或者只是 UDP 接不上（socks 经关了 `udp` 的 trojan 还能转发 TCP）的记警告。
 DNS 服务器经 detour 同样检查：`udp://` 要报文，其余要流。服务器那边支不支持（比如 hysteria2 服务器拒绝 UDP）要连上才知道，不在检查范围里。
@@ -148,7 +148,7 @@ DNS 服务器经 detour 同样检查：`udp://` 要报文，其余要流。服�
 
 ## 5. 构建、环和生命周期
 
-顺序：`Dns::new` → 建节点和分组 → **检查拨号依赖图**（`config/graph.rs`）→ 绑定节点的 detour 和 DNS 的 detour →
+顺序：`Dns::new` → 建节点和分组 → **检查拨号依赖图**（`build/graph.rs`）→ 绑定节点的 detour 和 DNS 的 detour →
 **检查 detour 链能不能接上**（第 4 节）→ `Tunnel::new`。
 
 - 节点的 detour 是 `OnceLock<WeakOutbound>`，建完所有出站后绑定（可以引用后面的分组）。`Tunnel` 强持有所有被 detour 引用的出站
@@ -163,7 +163,7 @@ DNS 服务器经 detour 同样检查：`udp://` 要报文，其余要流。服�
 
 ## 6. 测试和互通
 
-- 单元（`stack.rs` 的 `tls_switch`、`build.rs` 的 `outbound_detour_*`、`config/graph.rs`、`dns/pool.rs`）：`tls` 不写 / `tls` 不是映射 / `enabled` 缺失 /
+- 单元（`stack.rs` 的 `tls_switch`、`build/tests.rs` 的 `outbound_detour_*`、`build/graph.rs`、`dns/pool.rs`）：`tls` 不写 / `tls` 不是映射 / `enabled` 缺失 /
   `enabled: false` 加别的字段（含显式的默认值）；明文 ws 的 Host；socks 的动态 ECH 算进 DNS 依赖；纯出站环、经分组的环、没被引用的节点成环、
   经 DNS 的混合环、detour 深度、引用不存在、detour 链上下层接不上（null 由整份配置的预检拒绝，见 `config` 的 `strict` 测试）；只被 detour 引用的节点的持有和释放；
   路径键不拼字符串；socks 回复码哪些算"目标失败"（`reply_codes`）；socks 中继经 detour 收包（`relay_recv`：来源不对、偏移、控制流断开）。
@@ -213,7 +213,7 @@ endpoints:
   （`ready()` 借用它），就绪后连同结果交还；等待的登记一直在同一个 future 里，不会因为每次 poll 重建而丢掉唤醒。
   不改 `PacketRecv`，不另起泵任务、不多一次复制。来源是域名的包丢掉，IPv4 映射的 IPv6 换回 IPv4。
 - **通道断了**一律报 `BrokenPipe`（下一跳报的种类可能恰好是会被当成单个包出错的 `ConnectionReset`），之后一直报它。
-- **预算在构造时注入。** 纯 TCP 的 hysteria2 业务、TUN 直通到 WireGuard 的首包都没有调用方给的预算，所以 `UdpBuffer`
+- **预算在构造时注入。** 纯 TCP 的 hysteria2 业务、TUN 直通到 WireGuard 的首包都没有调用方给的预算，所以 `Shared`（里面有 `udp-buffer` 预算）
   （字节预算 + 拒绝计数）在建出站之前建好，出站、DNS、Tunnel 共用同一份；拒绝回调只拿着计数器，不拿着 Tunnel。
 - 选到的末端是 direct（没有更深的 detour）时和不写一样用本机 socket（`server::outer_path`，同 `Server::connect`）。
 - 节点自己的域名仍由节点自己解析，交给下一跳的是 IP（第 2 节）。

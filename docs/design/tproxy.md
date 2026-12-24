@@ -150,7 +150,7 @@ IPv4。之后和 direct 入站一样交给 `relay_tcp`（路由、拒绝时零 l
 ## 4. 代码
 
 - `src/inbound/tproxy/`：`linux.rs` 是监听、TCP accept、UDP 收包和原目标、回包 socket 缓存；`orig.rs` 按字节解析控制消息（各个系统上都能测）。
-- `src/config/build.rs`：`check_tproxy`（第 1 节的检查）。
+- `src/build/tun.rs`：`check_tproxy`（第 1 节的检查）。
 - `src/instance.rs`：有 tproxy 入站时创建 `Network`。
 - `src/platform/linux.rs`：`$OWN` 标记（`SOCKET_MARK`）、启动前下载用的 `Marker`。
 

@@ -152,7 +152,12 @@ mod unix {
     }
 
     /// socket 按（是不是 IPv6，绑的网卡）分。
-    type Endpoints = HashMap<(bool, Option<u32>), Arc<Endpoint>>;
+    #[derive(Default)]
+    struct Endpoints {
+        open: HashMap<(bool, Option<u32>), Arc<Endpoint>>,
+        /// 停止了：不再建。
+        closed: bool,
+    }
 
     /// direct 出站的 ping 后端，见模块说明。
     pub struct Pinger {
@@ -208,6 +213,10 @@ mod unix {
             let v6 = dst.is_ipv6();
             let wanted = self.dialer.interface_for(dst)?;
             let mut endpoints = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            if endpoints.closed {
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "内核在停止"));
+            }
+            let endpoints = &mut endpoints.open;
             if let Some(endpoint) = endpoints.get(&(v6, wanted)) {
                 if !endpoint.dead.load(Ordering::Relaxed) {
                     return Ok(endpoint.clone());
@@ -236,6 +245,19 @@ mod unix {
             Ok(endpoint)
         }
 
+        /// 关掉所有 socket；`forever` 时之后不再建。
+        fn close(&self, forever: bool) {
+            // 摘除和登记收包任务在同一把锁里：并发的 shutdown 要么看到 socket 还在（自己来关），
+            // 要么看到收包任务已经登记好，不会漏等
+            let mut endpoints = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            endpoints.closed |= forever;
+            for (_, endpoint) in endpoints.open.drain() {
+                if let Some(reader) = endpoint.close() {
+                    self.retire(reader);
+                }
+            }
+        }
+
         fn retire(&self, reader: JoinHandle<()>) {
             let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
             retired.retain(|r| !r.is_finished());
@@ -245,7 +267,7 @@ mod unix {
 
     impl Drop for Pinger {
         fn drop(&mut self) {
-            self.reset();
+            self.close(true);
         }
     }
 
@@ -257,23 +279,16 @@ mod unix {
 
     impl Runtime for Pinger {
         fn reset(&self) {
-            // 摘除和登记收包任务在同一把锁里：并发的 shutdown 要么看到 socket 还在（自己来关），
-            // 要么看到收包任务已经登记好，不会漏等
-            let mut endpoints = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-            for (_, endpoint) in endpoints.drain() {
-                if let Some(reader) = endpoint.close() {
-                    self.retire(reader);
-                }
-            }
+            self.close(false);
         }
 
         fn stop_now(&self) {
-            self.reset();
+            self.close(true);
         }
 
         /// 返回所有被取消过、可能还没退出的收包任务，包括之前换网退下来的。
         fn shutdown(&self) -> Vec<JoinHandle<()>> {
-            self.reset();
+            self.close(true);
             std::mem::take(&mut *self.retired.lock().unwrap_or_else(|e| e.into_inner()))
         }
     }
@@ -624,6 +639,7 @@ mod unix {
                 .endpoints
                 .lock()
                 .unwrap()
+                .open
                 .values()
                 .next()
                 .unwrap()
@@ -634,6 +650,10 @@ mod unix {
             }
             assert!(matches!(IDS.lock().unwrap().get(&id), Some(Some(_))));
             assert!(IdLease::take(id).is_none(), "隔离期内不能再借");
+            // 停了之后不再建 socket
+            let e = pinger.send(v6, b"late", reply(4, 5)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+            assert!(pinger.endpoints.lock().unwrap().open.is_empty());
         }
 
         /// 序号占到期限才放：回复到了也不放；期限过了才能再分给别人。

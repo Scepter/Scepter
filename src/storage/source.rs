@@ -139,7 +139,7 @@ pub struct Inputs {
     pub(crate) config: Config,
     pub(crate) files: Option<FileSource>,
     pub(crate) saved: SavedPolicy,
-    pub(crate) digest: Option<[u8; 32]>,
+    digest: Option<[u8; 32]>,
     pub(crate) problems: PolicyProblems,
 }
 

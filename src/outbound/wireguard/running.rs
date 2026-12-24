@@ -33,7 +33,7 @@ pub(super) const OVERHEAD: usize = 32;
 pub(super) struct Running {
     pub(super) outer: Outer,
     pub(super) counters: Arc<UdpCounters>,
-    /// 外层经过的 detour 路径（[`Picked::path`]），没写 detour 是空的。业务按它核对自己选出的路径。
+    /// 外层经过的 detour 路径（[`Picked::path`](crate::outbound::Picked::path)），没写 detour 是空的。业务按它核对自己选出的路径。
     pub(super) path: Vec<String>,
     pub(super) peers: Vec<Peer>,
     /// 对端公钥 → 下标：对端主动握手时认人（不挨个试）。
@@ -293,7 +293,7 @@ pub(super) async fn receive(
                 running.dead.store(true, Ordering::Relaxed);
                 if let Some(wg) = wg.upgrade() {
                     // 会取消这个任务自己：放到最后，之后马上返回
-                    drop(wg.invalidate(Some(&running)));
+                    wg.invalidate(Some(&running));
                 }
                 return;
             }

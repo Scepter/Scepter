@@ -57,7 +57,7 @@ pub struct LimitsConfig {
     pub quic_window: usize,
     /// TCP 转发每个方向的缓冲最大多少。从 8 KiB 起步，一次读满了就翻倍到这个大小，空闲时缩回去（tunnel/relay.rs）：
     /// 越大每 GB 的系统调用越少、越省 CPU，只有正在大量传输的连接才用到这么大。
-    /// WireGuard 用户态 TCP 每条连接的收发缓冲最大是它的 16 倍（outbound/wireguard.rs 的 `tcp_buffer`）。
+    /// WireGuard 用户态 TCP 每条连接的收发缓冲最大是它的 16 倍（outbound/wireguard/mod.rs 的 `tcp_buffer`）。
     pub relay_buffer: usize,
 }
 

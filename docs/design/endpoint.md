@@ -1,6 +1,6 @@
 # Endpoint（WireGuard 等三层端点）
 
-状态：B1a、B1b、B2 已实现（`outbound/wireguard.rs` 端点运行时、`inbound/tun/through.rs` TUN 的 TCP 包级直通、`outbound/wgstack.rs` 非 TUN 来源 TCP 的用户态栈（smoltcp）、`outbound/wgaccept.rs` 对端主动访问）。已和一个独立实现的 WireGuard 端点互通：出站 UDP、出站 TCP（1 MB 往返校验）、对端主动访问的 TCP / UDP。B2 这一版只接受发给端点自己内层地址的 flow（再用 `override` 转到本机、局域网服务）；拿端点当出口转发到别的地址还没做。包级直通现在只有 TUN 的 TCP：TUN 的 UDP 和别的入站一样经 UDP 映射进端点的 UDP 通道，Echo 经端点的 ping 后端（第 5 节的表）。内层 UDP 不分片（超过 MTU 丢）。隧道里回来的路径 MTU 错误（Fragmentation Needed、Packet Too Big）按引用的原包找到 TUN 直通的 TCP 连接，换回客户端的样子写回网卡；用户态栈（smoltcp）不做路径 MTU 发现，UDP 通道也不回传 ICMP 错误。
+状态：B1a、B1b、B2 已实现（`outbound/wireguard/` 端点运行时、`inbound/tun/through.rs` TUN 的 TCP 包级直通、`outbound/wireguard/stack.rs` 非 TUN 来源 TCP 的用户态栈（smoltcp）、`inbound/endpoint.rs` 对端主动访问）。已和一个独立实现的 WireGuard 端点互通：出站 UDP、出站 TCP（1 MB 往返校验）、对端主动访问的 TCP / UDP。B2 这一版只接受发给端点自己内层地址的 flow（再用 `override` 转到本机、局域网服务）；拿端点当出口转发到别的地址还没做。包级直通现在只有 TUN 的 TCP：TUN 的 UDP 和别的入站一样经 UDP 映射进端点的 UDP 通道，Echo 经端点的 ping 后端（第 5 节的表）。内层 UDP 不分片（超过 MTU 丢）。隧道里回来的路径 MTU 错误（Fragmentation Needed、Packet Too Big）按引用的原包找到 TUN 直通的 TCP 连接，换回客户端的样子写回网卡；用户态栈（smoltcp）不做路径 MTU 发现，UDP 通道也不回传 ICMP 错误。
 
 实现上和 boringtun device 一致的两点：所有握手包先过一个整个运行共用的限速器（每秒 100 个后要求 cookie），对端主动的握手按公钥认出对端（不挨个对端试）；发出的明文补零到 16 字节的倍数（不超过 MTU）。
 
@@ -101,7 +101,7 @@ route:
 - **运行**：直通的连接、用户态栈、UDP 通道都绑在建立时核对过路径的那次运行上：运行结束（换网、停止、外层断了被作废）以后它们的包发不出去，不会悄悄发进之后新启动的运行（新运行的 detour 路径可能不一样，连接表、回环检查都没按它判断过）。直通的连接在下一次清理（每秒一次）时给客户端发 RST、连接表记成出错，客户端重连时按新的运行重新判；UDP 通道随运行一起关掉，映射下一个包重新建。
 - **连接表和统计**：一个 flow 一条。TCP 看到 SYN 不算建立，确认握手后才 `active`。FIN 按方向记：一方半关闭后另一方向还要继续转发，双向都关了（或关闭超时）才释放映射；RST、过期、宿主关闭立即终止。释放后旧元组还要防迟到包命中新的一代。裸包上的 TCP 重传会重复带载荷，转发字节的口径要单独写清（含重传的单列）；现在直通按每个包的载荷记，重传的也算在里面，没有单列。包级 flow 也受 `tcp-connections` 等上限约束，半开的另设上限，不能绕开 listener 就绕开了 `limits`。
 
-**用户态 TCP 栈（`wgstack.rs`）：**
+**用户态 TCP 栈（`outbound/wireguard/stack.rs`）：**
 
 - **拥塞控制**用 smoltcp 0.14.0 的 fork（git 子模块 `third_party/scepter-tcp`），每个 socket 选 CUBIC。外层 UDP 不管拥塞，内层 TCP 发送和组段时都要从拥塞窗口扣掉在途量，smoltcp 从 0.14 起才这样做。丢包后支持快速重传（一次一段）和超时重传，暂不按 SACK 重传。
   - 握手确定 MSS 后，按 [RFC 6928 第 2 节](https://www.rfc-editor.org/rfc/rfc6928.html#section-2) 算**初始窗口**，MSS 为 1380 字节时是十段。**慢启动**按新确认的字节数涨窗口，单次确认最多让窗口翻倍，涨到慢启动阈值（`ssthresh`）为止。即使对端合并确认（如 GRO 后一轮只回一个 ACK），发满窗口时每轮仍能翻倍。`wgstack` 模拟上传时，正常握手后发完 100 KB 要 4 轮，350 KB 要 5 轮，1 MiB 要 7 轮。
@@ -141,7 +141,7 @@ route:
 
 ## 7. 和其他设计的关系
 
-- **provider**：第一版 provider 只提供普通节点，不提供 endpoint（[providers.md](providers.md)）。endpoint 持有私钥、监听端口和长期的对端状态，不能随一次订阅刷新再建一份同端口的设备。热更新时配置相同的复用同一个运行时；撤销对端、换密钥要明确终止旧授权。端口交接、失败回滚、撤销都定义好之前，不开放 endpoint 热更新（[architecture.md](../architecture.md) 5.4）。
+- **provider**：第一版 provider 只提供普通节点，不提供 endpoint（[providers.md](providers.md)）。endpoint 持有私钥、监听端口和长期的对端状态，不能随一次订阅刷新再建一份同端口的设备。热更新时配置相同的复用同一个运行时；撤销对端、换密钥要明确终止旧授权。端口交接、失败回滚、撤销都定义好之前，不开放 endpoint 热更新（[architecture.md](../architecture.md) 6.4）。
 - **模式**：endpoint 的出站侧就是普通节点，按 [mode.md](mode.md) 替换；`accept` 不受模式影响（上一节）。
 - **ICMP**：Echo 经 WireGuard 时内层源是 endpoint 的地址，回复按转换表换回（[icmp.md](icmp.md)）。
 

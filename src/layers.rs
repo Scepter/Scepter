@@ -5,6 +5,15 @@
 
 /// （模块，不能用到的模块）。
 const FORBIDDEN: &[(&str, &[&str])] = &[
+    ("stats", ABOVE_VALUES),
+    ("session", RUNNING),
+    ("mode", ABOVE_VALUES),
+    (
+        "health",
+        &["inbound", "instance", "control", "api", "prepare", "build"],
+    ),
+    ("ruleset", RUNNING),
+    ("platform", ABOVE_DIAL),
     // 纯数据、编解码、算法：不知道内核的其他部分
     ("domain", ABOVE_VALUES),
     ("rule", ABOVE_VALUES),
@@ -17,7 +26,7 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     // 文件和下载：不知道内核怎么建、怎么运行
     ("storage", RUNNING),
     ("resource", RUNNING),
-    // 拨号、传输层不知道上面是哪种协议、谁在用
+    // 拨号、传输层不知道谁在用它们
     ("dial", ABOVE_DIAL),
     ("transport", ABOVE_DIAL),
     // 出站、DNS、路由不知道谁在用它们
@@ -36,6 +45,20 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
         "build",
         &["inbound", "instance", "control", "api", "prepare"],
     ),
+];
+
+/// 不限制的：最上层的，和不依赖内核其他部分的小工具。新模块要么进上面的表，要么写在这里，不能漏。
+const FREE: &[&str] = &[
+    "lib",
+    "main",
+    "layers",
+    "instance",
+    "control",
+    "api",
+    "prepare",
+    "logs",
+    "clock",
+    "udp_stats",
 ];
 
 /// 一次运行才有的：数据面入口、入站、生命周期、组装。
@@ -69,17 +92,18 @@ const ABOVE_VALUES: &[&str] = &[
     "build",
 ];
 
-/// 去掉注释，和只在测试里编译的内联模块（各文件都把它放在最后）。
+/// 去掉注释，和只在测试里编译的内联模块。只按行看：够用来守住写法正常的代码，不是完整的解析。
 fn production(text: &str) -> String {
     let mut out = String::new();
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
-        if line == "#[cfg(test)]"
-            && lines
-                .peek()
-                .is_some_and(|l| l.starts_with("mod ") && l.ends_with('{'))
-        {
-            break;
+        let inline = |l: &&str| l.starts_with("mod ") && l.ends_with('{');
+        // 只认确定只在测试里编译的写法，别的照样查
+        let only_tests = line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,");
+        if only_tests && lines.peek().is_some_and(inline) {
+            // 顶格的 `}` 结束这个模块
+            lines.by_ref().find(|l| *l == "}");
+            continue;
         }
         out.push_str(line.split("//").next().unwrap_or_default());
         out.push('\n');
@@ -154,12 +178,19 @@ fn lower_layers_do_not_use_upper_ones() {
             .to_str()
             .unwrap();
         let Some((module, forbidden)) = FORBIDDEN.iter().find(|(m, _)| *m == module) else {
+            if !FREE.contains(&module) {
+                bad.push(format!("新模块 {module} 没有写进 layers.rs 的表"));
+            }
             continue;
         };
         seen.insert(module);
         for used in uses(&production(&std::fs::read_to_string(&path).unwrap())) {
             if forbidden.contains(&used.as_str()) {
                 bad.push(format!("{} 用到了上层的 {used}", relative.display()));
+            }
+            // `crate::Stats` 这样经根模块转手的，看不出实际是谁的：下层都写清楚模块
+            if used.starts_with(char::is_uppercase) {
+                bad.push(format!("{} 用了根模块重导出的 {used}", relative.display()));
             }
         }
     }
@@ -170,6 +201,6 @@ fn lower_layers_do_not_use_upper_ones() {
 #[test]
 fn finds_uses() {
     let text = "use crate::a::B;\nuse crate::{b::{C, D}, c};\nlet x = crate::d::e();\n// crate::f\n\
-                #[cfg(test)]\nmod tests {\n    use crate::g::H;\n}\n";
-    assert_eq!(uses(&production(text)), ["a", "b", "c", "d"]);
+                #[cfg(test)]\nmod tests {\n    use crate::g::H;\n}\nuse crate::Stats;\n";
+    assert_eq!(uses(&production(text)), ["a", "b", "c", "d", "Stats"]);
 }

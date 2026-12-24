@@ -228,7 +228,7 @@ impl Instance {
     /// 停止所有入站和它们的连接、UDP 映射，并等待它们真正结束。
     ///
     /// 入站任务被取消时，它们的 JoinSet 跟着 drop，又取消了里面的连接和映射；这些任务都登记过
-    /// （见 [`Tunnel::track`]），所以能等到全部结束。Happy Eyeballs 的连接尝试不另开任务，在发起它的任务里进行，
+    /// （见 [`Shared::track`](crate::tunnel::Shared::track)），所以能等到全部结束。Happy Eyeballs 的连接尝试不另开任务，在发起它的任务里进行，
     /// 跟着一起结束；内核自己的 DNS 查询由 DNS 的任务推动（等待的人走了也查完），`Tunnel::shutdown` 关 DNS 时取消。
     ///
     /// 先撤销对系统的修改（路由不再指向 TUN），再停入站。

@@ -82,7 +82,7 @@ impl Inputs {
             }
         }
         Ok(
-            match files.save_if_unchanged(choice, self.digest, access)? {
+            match files.save_if_unchanged(choice, self.digest(), access)? {
                 true => Preselected::Saved,
                 false => Preselected::ConfigChanged,
             },

@@ -37,7 +37,7 @@ fn source(inputs: &Inputs) -> anyhow::Result<&FileSource> {
 }
 
 /// 配置里的远程名单：(声明, URL)。
-pub(crate) fn remotes(config: &Config) -> Vec<(&RuleSetConfig, &str)> {
+fn remotes(config: &Config) -> Vec<(&RuleSetConfig, &str)> {
     config
         .rule_sets
         .iter()
@@ -312,7 +312,7 @@ pub struct UpdateRequest<'a> {
 }
 
 /// 取消了的更新：没有复核，`missing` 是开始下载前的那一份。
-pub(crate) fn cancelled(items: Vec<ItemResult>, missing: Vec<String>) -> UpdateReport {
+fn cancelled(items: Vec<ItemResult>, missing: Vec<String>) -> UpdateReport {
     UpdateReport {
         items,
         ready: false,
@@ -324,7 +324,7 @@ pub(crate) fn cancelled(items: Vec<ItemResult>, missing: Vec<String>) -> UpdateR
 
 /// 更新（docs/design/rule-set.md 7.5）：不需要实例，联网下载选中的名单，只写成候选；
 /// 最后做一次只读的整份检查，告诉调用方下次启动能不能用。
-pub async fn update(inputs: &Inputs, req: UpdateRequest<'_>) -> anyhow::Result<UpdateReport> {
+async fn update(inputs: &Inputs, req: UpdateRequest<'_>) -> anyhow::Result<UpdateReport> {
     update_with(inputs, &bootstrap_dialer(&inputs.config), req, &Net).await
 }
 
@@ -527,7 +527,7 @@ pub struct SetStatus {
 }
 
 /// 所有远程名单的状态：不联网、不建运行时对象。
-pub fn status(inputs: &Inputs) -> anyhow::Result<Vec<SetStatus>> {
+fn status(inputs: &Inputs) -> anyhow::Result<Vec<SetStatus>> {
     let remotes = remotes(&inputs.config);
     if remotes.is_empty() {
         return Ok(Vec::new());
