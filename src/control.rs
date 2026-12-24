@@ -179,7 +179,7 @@ impl Control {
     /// 首页流量图的数据：按秒的流水账里 `since`（上一次的 [`to`](TrafficPage::to)）之后已经结束的秒，
     /// 和现在的累计。第一次传 None；游标掉出时间窗时给全量。契约见 docs/design/connections.md 第 7 节。只读内存。
     pub fn traffic(&self, since: Option<u64>) -> TrafficPage {
-        self.tunnel.traffic(since)
+        self.tunnel.shared().traffic(since)
     }
 
     /// 所有分组的状态，按配置里的书写顺序。只读，不改变任何状态。
@@ -226,7 +226,7 @@ impl Control {
         };
         self.policy.change(&choice, || {
             self.find(group)?.select(member)?;
-            self.tunnel.touch();
+            self.tunnel.shared().touch();
             Ok(())
         })
     }
@@ -241,7 +241,7 @@ impl Control {
     pub fn set_mode(&self, mode: Mode) -> anyhow::Result<Persistence> {
         self.policy.change(&Choice::Mode(mode), || {
             self.tunnel.router().set_mode(mode);
-            self.tunnel.touch();
+            self.tunnel.shared().touch();
             tracing::info!("出站模式切换为 {mode}");
             Ok(())
         })
@@ -251,7 +251,7 @@ impl Control {
     /// [`mode`](Self::mode)、[`groups`](Self::groups)。通知会合并，不带内容；成员的状态还会随时间过期
     /// （过了测试间隔没有新结果变成 `unknown`），那不通知，要看的宿主隔一阵自己再读。
     pub fn changes(&self) -> tokio::sync::watch::Receiver<()> {
-        self.tunnel.changes()
+        self.tunnel.shared().changes()
     }
 
     /// 这些连接现在的 `(上行, 下行)` 字节，按 `ids` 的顺序；已经不活跃的是 None，下行为 None 是没法按这条算。
@@ -259,7 +259,7 @@ impl Control {
     /// 连接多的时候宿主只问看得见的那几条，不用 [`connections`](Self::connections) 的 `with_active` 拿全部。
     #[allow(clippy::type_complexity)]
     pub fn connection_counters(&self, ids: &[u64]) -> (u64, Vec<Option<(u64, Option<u64>)>>) {
-        let connections = self.tunnel.connections();
+        let connections = self.tunnel.shared().connections();
         let counters = connections.counters(ids);
         (
             connections.uptime_ms(),
@@ -273,17 +273,20 @@ impl Control {
     /// 连接表里 `since` 之后的变化，最多 `limit` 条；`with_active` 时附上所有活跃连接的计数。
     /// 第一次传 0，之后传上一次的 `next`。契约见 docs/design/connections.md 第 4 节。只读内存。
     pub fn connections(&self, since: u64, limit: usize, with_active: bool) -> ConnectionPage {
-        self.tunnel.connections().read(since, limit, with_active)
+        self.tunnel
+            .shared()
+            .connections()
+            .read(since, limit, with_active)
     }
 
     /// 请求关闭一条连接（TCP 连接或者 UDP flow）。还活跃就受理，返回 true；受理不等于已经关闭，
     /// 连接结束后出现在 [`connections`](Self::connections) 的关闭记录里。
     pub fn close_connection(&self, id: u64) -> bool {
-        self.tunnel.connections().close(id)
+        self.tunnel.shared().connections().close(id)
     }
 
     /// 请求关闭现在所有的连接，返回受理了几条。之后新来的连接不受影响。
     pub fn close_all_connections(&self) -> usize {
-        self.tunnel.connections().close_all()
+        self.tunnel.shared().connections().close_all()
     }
 }

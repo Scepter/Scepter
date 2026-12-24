@@ -213,7 +213,7 @@ impl Scheduler {
             self.queued.remove(&key);
             self.running.insert(key.clone());
             let tunnel = self.tunnel.clone();
-            self.probes.spawn(self.tunnel.track(async move {
+            self.probes.spawn(self.tunnel.shared().track(async move {
                 // 节点有 detour 时只读地选路径（不刷新自动分组的活跃时间、不轮转），探测走真实的 detour
                 // （docs/design/layers.md 第 3 节）。探测里经 DNS detour 选分组时同样不算"用到"（dns-detour.md 第 2 节）
                 let (path, result) = match key.node.detour_path(true) {
@@ -320,7 +320,7 @@ impl Scheduler {
             }
         }
         // 先通知再完成手动测试：等测完的宿主回头读分组时，看着变化的宿主也已经被叫醒
-        self.tunnel.touch();
+        self.tunnel.shared().touch();
         for d in done {
             d.finish(true);
         }

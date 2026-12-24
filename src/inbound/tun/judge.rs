@@ -166,7 +166,7 @@ pub struct Judge {
 impl Judge {
     pub fn new(tunnel: Arc<Tunnel>, inbound: Arc<str>, handoff: Arc<Handoff>) -> Self {
         Judge {
-            resets: tunnel.reset_receiver(),
+            resets: tunnel.shared().reset_receiver(),
             tunnel,
             inbound,
             pending: HashMap::new(),
@@ -264,7 +264,7 @@ impl Judge {
             self.rejected.remove(&flow);
         }
         // TCP 名额满了：accept 后也会被马上关掉，不用判。不计数（重传的 SYN 会重复算），accept 时满了才计
-        if self.tunnel.tcp_available() == 0 {
+        if self.tunnel.shared().tcp_available() == 0 {
             tracing::debug!("TCP 连接满了，丢掉 {} → {} 的 SYN", flow.client, flow.dst);
             return Out::Drop;
         }
@@ -274,7 +274,7 @@ impl Judge {
             flow.client,
             Address::from_ip(p.dst.ip(), p.dst.port()),
         );
-        let conn = self.tunnel.open_record(&meta);
+        let conn = self.tunnel.shared().open_record(&meta);
         let handle = conn.handle().clone();
         let mode = self.tunnel.router().current_mode();
         let deadline = now + CONNECT_TIMEOUT;
@@ -303,7 +303,7 @@ impl Judge {
         }
         let epoch = self.next_epoch;
         self.next_epoch += 1;
-        let task = self.tasks.spawn(self.tunnel.track(async move {
+        let task = self.tasks.spawn(self.tunnel.shared().track(async move {
             let (meta, target) = routing.await;
             (flow, epoch, meta, target)
         }));
@@ -434,7 +434,7 @@ impl Judge {
                     return Out::Drop;
                 }
                 // tcp_permit 满了时自己记一次拒绝
-                let Some(permit) = self.tunnel.tcp_permit() else {
+                let Some(permit) = self.tunnel.shared().tcp_permit() else {
                     conn.fail(&"TCP 连接满了");
                     return Out::Drop;
                 };
@@ -456,7 +456,7 @@ impl Judge {
         };
         match target {
             Ok(Target::Reject(method)) => {
-                self.tunnel.count_reject(method);
+                self.tunnel.shared().count_reject(method);
                 conn.handle().rejected();
                 conn.end(Reason::Rejected);
                 let now = Instant::now();
@@ -483,9 +483,11 @@ impl Judge {
             Ok(target) => {
                 let mut handoff = self.handoff.lock();
                 // 等 accept 的连接 accept 时各要一个 TCP 名额：不够了就别交给系统栈（accept 后会被直接丢掉）
-                if handoff.len() >= MAX_HANDOFF || self.tunnel.tcp_available() <= handoff.len() {
+                if handoff.len() >= MAX_HANDOFF
+                    || self.tunnel.shared().tcp_available() <= handoff.len()
+                {
                     drop(handoff);
-                    self.tunnel.reject(Reject::TcpConnection);
+                    self.tunnel.shared().reject(Reject::TcpConnection);
                     conn.fail(&"TCP 连接满了");
                     return Out::Drop;
                 }
@@ -677,7 +679,7 @@ route: { final: direct }",
                 Address::from_ip([192, 0, 2, 1].into(), 443),
             );
             Routed {
-                conn: tunnel.open_record(&meta),
+                conn: tunnel.shared().open_record(&meta),
                 meta,
                 target: Target::Dns,
                 deadline: expires,
@@ -696,7 +698,7 @@ route: { final: direct }",
         assert!(handoff.take(false, 1).is_none(), "到期了");
         assert!(handoff.take(false, 1).is_none(), "也取走了");
         assert!(handoff.take(false, 2).is_some());
-        let page = tunnel.connections().read(0, 16, false);
+        let page = tunnel.shared().connections().read(0, 16, false);
         let expired = page
             .connections
             .iter()

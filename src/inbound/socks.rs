@@ -38,7 +38,7 @@ pub async fn serve(
     listener: TcpListener,
     tunnel: Arc<Tunnel>,
 ) -> anyhow::Result<()> {
-    super::serve_tcp(&tag, listener, &tunnel, |stream, peer| {
+    super::serve_tcp(&tag, listener, tunnel.shared(), |stream, peer| {
         handle(stream, peer, tag.clone(), tunnel.clone())
     })
     .await
@@ -115,7 +115,7 @@ async fn associate(
 
     let client_ip = peer.ip().to_canonical();
     let mut session = tunnel.udp_session(tag);
-    let counters = tunnel.udp_counters();
+    let counters = tunnel.shared().udp_counters();
     let mut packet = Vec::new();
     let mut control_buf = [0u8; 64];
     let timeout = tunnel.udp_timeout();

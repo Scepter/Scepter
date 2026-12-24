@@ -470,9 +470,8 @@ mod tests {
 
     use super::*;
     use crate::config::Config;
-    use crate::outbound::Via;
-    use crate::outbound::ping::EchoBackend;
     use crate::outbound::wireguard::fake;
+    use crate::outbound::{Runtime, Via};
     use crate::session::{Address, Metadata, Network};
 
     /// 直通的连接绑在判决时那次运行上：运行作废（换网、外层断了）后又有人启动了新的运行，这条连接的包不能发进
@@ -489,7 +488,7 @@ outbounds: [{{ tag: direct, type: direct }}]
         ))
         .unwrap();
         let tunnel = Arc::new(crate::config::build::build(&config, &Default::default()).unwrap());
-        let wg = tunnel.endpoints().pop().unwrap();
+        let wg = tunnel.endpoints()[0].clone();
         let run = wg.prepare_for(Via::Local, tunnel.dns()).await.unwrap();
         let client: SocketAddr = "172.19.0.2:8000".parse().unwrap();
         let dst: SocketAddr = "10.77.0.9:80".parse().unwrap();
@@ -508,7 +507,7 @@ outbounds: [{{ tag: direct, type: direct }}]
             wg: wg.clone(),
             run,
             remote: dst,
-            conn: tunnel.open_record(&meta),
+            conn: tunnel.shared().open_record(&meta),
             permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
             lease: None,
         };
@@ -538,7 +537,7 @@ outbounds: [{{ tag: direct, type: direct }}]
         assert!(p.is_rst(&rsts[0]));
         assert_eq!((p.src, p.dst), (dst, client), "RST 发给客户端");
         assert!(through.is_empty());
-        let records = tunnel.connections().read(0, 64, false).connections;
+        let records = tunnel.shared().connections().read(0, 64, false).connections;
         let record = records.iter().find(|c| c.network == Network::Tcp).unwrap();
         assert_eq!(record.reason, Some(Reason::Error));
         assert!(

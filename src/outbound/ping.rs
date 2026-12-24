@@ -31,17 +31,10 @@ use crate::dial::{Budget, Held};
 pub const ECHO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 能发 ping 的出站（现在只有 direct；以后的 WireGuard 也是）。会话只通过它发请求，测试里换成假的。
-pub trait EchoBackend: Send + Sync {
+pub trait EchoBackend: super::Runtime {
     /// 发一个 Echo Request 给 `dst`，数据是 `data`。回复（在期限内）经 `reply` 交回。不等待。
     /// 返回 `WouldBlock` 是本地暂时发不了（发送缓冲满、在途太多）：只丢这一个请求；别的错误是这个出口用不了。
     fn send(&self, dst: IpAddr, data: &[u8], reply: EchoReplyTo) -> io::Result<()>;
-
-    /// 网络变了：丢掉 socket 和在途记录，下一次发送重新建。
-    fn reset(&self);
-
-    /// 停止：同 [`reset`](Self::reset)，返回所有被取消过、可能还没退出的收包任务（包括之前换网退下来的），
-    /// 调用方等它们退出（退出后 socket 才真正关掉）。
-    fn shutdown(&self) -> Vec<JoinHandle<()>>;
 }
 
 /// 回复交给谁：会话的队列，和会话用来认出是哪个 flow、哪个请求的标记。
@@ -100,6 +93,7 @@ mod unix {
 
     use super::*;
     use crate::dial::Dialer;
+    use crate::outbound::Runtime;
 
     /// 一个 socket 上最多占着多少个序号（发出到期限过去，所有会话一起）。
     const MAX_SLOTS: usize = 4096;
@@ -259,7 +253,9 @@ mod unix {
         fn send(&self, dst: IpAddr, data: &[u8], reply: EchoReplyTo) -> io::Result<()> {
             self.endpoint(dst)?.send(dst, data, reply)
         }
+    }
 
+    impl Runtime for Pinger {
         fn reset(&self) {
             // 摘除和登记收包任务在同一把锁里：并发的 shutdown 要么看到 socket 还在（自己来关），
             // 要么看到收包任务已经登记好，不会漏等
@@ -271,6 +267,11 @@ mod unix {
             }
         }
 
+        fn stop_now(&self) {
+            self.reset();
+        }
+
+        /// 返回所有被取消过、可能还没退出的收包任务，包括之前换网退下来的。
         fn shutdown(&self) -> Vec<JoinHandle<()>> {
             self.reset();
             std::mem::take(&mut *self.retired.lock().unwrap_or_else(|e| e.into_inner()))

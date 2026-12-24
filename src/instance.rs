@@ -147,7 +147,7 @@ impl Instance {
         if let Some(network) = network {
             // 默认网卡换了时关掉所有连接和 UDP 映射。监控出错不影响别的，只是不再重置
             let tunnel_ = tunnel.clone();
-            tasks.spawn(tunnel.track(async move {
+            tasks.spawn(tunnel.shared().track(async move {
                 if let Err(e) = network.watch(|| tunnel_.reset()).await {
                     tracing::warn!("监控网络变化失败，换网时已有的连接不会自动关掉: {e}");
                 }
@@ -224,7 +224,7 @@ impl Instance {
     pub async fn stop(mut self) {
         self.policy.close();
         // 之后结束的连接在连接表里记成"内核停止"
-        self.tunnel.connections().stopping();
+        self.tunnel.shared().connections().stopping();
         #[cfg(desktop)]
         self.takeovers.clear();
         // 调度器先停：它被取消后不会再开始新的测试；进行中的测试跟着它的 JoinSet 一起取消
@@ -278,10 +278,14 @@ fn listens(inbounds: &[InboundConfig]) -> impl Iterator<Item = std::net::SocketA
 fn start_scheduler(tunnel: &Arc<Tunnel>) -> JoinSet<()> {
     let mut scheduler = JoinSet::new();
     if !tunnel.groups().is_empty() {
-        scheduler.spawn(tunnel.track(crate::health::run(tunnel.clone())));
+        scheduler.spawn(tunnel.shared().track(crate::health::run(tunnel.clone())));
     }
     if tunnel.remotes().is_some() {
-        scheduler.spawn(tunnel.track(crate::resource::refresh(tunnel.clone())));
+        scheduler.spawn(
+            tunnel
+                .shared()
+                .track(crate::resource::refresh(tunnel.clone())),
+        );
     }
     scheduler
 }
@@ -290,11 +294,15 @@ fn start_scheduler(tunnel: &Arc<Tunnel>) -> JoinSet<()> {
 fn spawn(tunnel: &Arc<Tunnel>, servers: Vec<Server>) -> JoinSet<anyhow::Result<()>> {
     let mut tasks = JoinSet::new();
     for server in servers {
-        tasks.spawn(tunnel.track(server));
+        tasks.spawn(tunnel.shared().track(server));
     }
     for wg in tunnel.endpoints() {
         if wg.wants_inbound() {
-            tasks.spawn(tunnel.track(crate::outbound::wgaccept::serve(wg, tunnel.clone())));
+            tasks.spawn(
+                tunnel
+                    .shared()
+                    .track(crate::outbound::wgaccept::serve(wg.clone(), tunnel.clone())),
+            );
         }
     }
     tasks

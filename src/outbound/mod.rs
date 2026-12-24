@@ -349,7 +349,7 @@ impl Node {
         }
     }
 
-    /// 有运行状态的话是它（WireGuard 端点另外登记）：随换网 reset、随停止回收。
+    /// 有运行状态的话是它：随换网 reset、随停止回收。direct 的 ping 出口用到时才登记（tunnel/runtimes.rs）。
     /// 新加有连接、后台任务的协议要在这里登记，所以不用通配。
     pub fn runtime(&self) -> Option<Arc<dyn Runtime>> {
         match &self.kind {
@@ -358,7 +358,8 @@ impl Node {
             Kind::Socks(o) => o.stack().runtime(),
             Kind::Trojan(o) => o.stack().runtime(),
             Kind::Vless(o) => o.stack().runtime(),
-            Kind::Direct(_) | Kind::WireGuard(_) => None,
+            Kind::WireGuard(o) => Some(o.clone()),
+            Kind::Direct(_) => None,
         }
     }
 

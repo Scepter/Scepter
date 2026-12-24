@@ -20,7 +20,7 @@ use crate::dial;
 use crate::platform;
 use crate::route::RejectMethod;
 use crate::session::Metadata;
-use crate::tunnel::Tunnel;
+use crate::tunnel::{Shared, Tunnel};
 use crate::udp_stats::UdpCounters;
 
 /// 客户端的发送缓冲满了就丢，不阻塞入站收包。
@@ -143,7 +143,7 @@ async fn bind_tcp(tag: &str, listen: SocketAddr) -> anyhow::Result<TcpListener> 
 async fn serve_tcp<F, Fut>(
     tag: &str,
     listener: TcpListener,
-    tunnel: &Tunnel,
+    shared: &Shared,
     handle: F,
 ) -> anyhow::Result<()>
 where
@@ -170,13 +170,13 @@ where
                     }
                 };
                 // 满了的时候 tcp_permit 记一次拒绝（限频告警），这里不再逐条记日志
-                let Some(permit) = tunnel.tcp_permit() else {
+                let Some(permit) = shared.tcp_permit() else {
                     continue;
                 };
                 dial::configure_tcp(&stream);
                 // 每条连接一个任务，互不影响
                 let conn = handle(stream, peer);
-                conns.spawn(tunnel.track(async move {
+                conns.spawn(shared.track(async move {
                     if let Err(e) = conn.await {
                         tracing::debug!("{peer} 连接结束: {e:#}");
                     }

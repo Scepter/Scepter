@@ -125,7 +125,7 @@ fn setsockopt_on(socket: &Socket, level: i32, name: i32) -> io::Result<()> {
 
 pub async fn serve(tag: Arc<str>, listener: Listener, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
     let listen = listener.tcp.local_addr()?;
-    let tcp = super::super::serve_tcp(&tag, listener.tcp, &tunnel, |stream, peer| {
+    let tcp = super::super::serve_tcp(&tag, listener.tcp, tunnel.shared(), |stream, peer| {
         handle(stream, peer, listen.port(), tag.clone(), tunnel.clone())
     });
     let udp = serve_udp(&tag, listener.udp, &tunnel);
@@ -157,7 +157,7 @@ async fn handle(
 async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> anyhow::Result<()> {
     let port = socket.local_addr()?.port();
     let mut session = tunnel.udp_session(tag.clone());
-    let counters = tunnel.udp_counters();
+    let counters = tunnel.shared().udp_counters();
     let mut locals = LocalAddrs::new();
     let mut replies = ReplySockets::new(tunnel.udp_timeout());
     let fd = socket.as_raw_fd();

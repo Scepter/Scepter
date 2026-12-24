@@ -44,7 +44,7 @@ pub async fn bind(tag: &str, listen: SocketAddr) -> anyhow::Result<Listener> {
 }
 
 pub async fn serve(tag: Arc<str>, listener: Listener, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
-    let tcp = super::serve_tcp(&tag, listener.tcp, &tunnel, |stream, peer| {
+    let tcp = super::serve_tcp(&tag, listener.tcp, tunnel.shared(), |stream, peer| {
         handle(stream, peer, tag.clone(), tunnel.clone())
     });
     let udp = serve_udp(&tag, listener.udp, &tunnel);
@@ -74,7 +74,7 @@ async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> a
     let local = socket.local_addr()?;
     let dst = Address::from_ip(local.ip(), local.port());
     let mut session = tunnel.udp_session(tag.clone());
-    let counters = tunnel.udp_counters();
+    let counters = tunnel.shared().udp_counters();
     loop {
         // 两个方向各处理一批，原因同 socks 入站
         let mut readable = false;

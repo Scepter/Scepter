@@ -194,7 +194,7 @@ impl Tunnel {
             replies_rx,
             out: VecDeque::new(),
             sweep: Box::pin(tokio::time::sleep(SWEEP)),
-            resets: self.reset_receiver(),
+            resets: self.shared.reset_receiver(),
             wake: Arc::new(Notify::new()),
             unreachable,
             forwardable,
@@ -214,10 +214,7 @@ impl Tunnel {
         let backend = node
             .echo()
             .map_err(|why| format!("出站 {} 不支持 ICMP：{why}", node.tag))?;
-        let mut backends = self.echo_backends.lock().unwrap();
-        if !backends.iter().any(|b| Arc::ptr_eq(b, &backend)) {
-            backends.push(backend.clone());
-        }
+        self.runtimes.add(backend.clone());
         Ok(backend)
     }
 }
@@ -227,7 +224,7 @@ impl Tunnel {
     /// 测试用：之后能 ping 的节点都用 `backend` 发。
     pub fn set_echo_backend(&self, backend: Arc<dyn EchoBackend>) {
         *self.echo_override.lock().unwrap() = Some(backend.clone());
-        self.echo_backends.lock().unwrap().push(backend);
+        self.runtimes.add(backend);
     }
 }
 
@@ -242,6 +239,7 @@ impl EchoSession {
         };
         let Some(data) = self
             .tunnel
+            .shared
             .udp_buffer
             .hold_quoted(request.header, request.data)
         else {
@@ -381,13 +379,17 @@ impl EchoSession {
             Address::from_ip(key.dst, 0),
         );
         meta.echo_id = Some(key.id);
-        let conn = self.tunnel.connections.open(&meta, self.wake.clone());
+        let conn = self
+            .tunnel
+            .shared
+            .connections()
+            .open(&meta, self.wake.clone());
         let handle = conn.handle().clone();
         // 模式在首包这里只读一次：路由和记着的结果用同一个
         let mode = self.tunnel.router().current_mode();
         let tunnel = self.tunnel.clone();
         let v6 = key.dst.is_ipv6();
-        let task = self.routing.spawn(self.tunnel.track(async move {
+        let task = self.routing.spawn(self.tunnel.shared.track(async move {
             let decide = async {
                 let target = tunnel.route_in(&mut meta, &handle, mode).await?;
                 let lease = meta.fake.take();
@@ -495,7 +497,7 @@ impl EchoSession {
                 }
             }
             Ok(Verdict::Reject { method, lease }) => {
-                self.tunnel.count_reject(method);
+                self.tunnel.shared.count_reject(method);
                 let mut flow = self.remove(key).expect("刚找到");
                 flow.conn.handle().rejected();
                 flow.conn.end(Reason::Rejected);
@@ -593,7 +595,7 @@ impl EchoSession {
             flow: flow.id,
             request,
             deadline: now + ECHO_TIMEOUT,
-            budget: self.tunnel.udp_buffer.clone(),
+            budget: self.tunnel.shared.udp_buffer.clone(),
         };
         match backend.send(*target, data.data(), reply) {
             Ok(()) => {
@@ -759,7 +761,11 @@ mod tests {
             self.replies.lock().unwrap().push(reply);
             Ok(())
         }
+    }
+
+    impl crate::outbound::Runtime for Capture {
         fn reset(&self) {}
+        fn stop_now(&self) {}
         fn shutdown(&self) -> Vec<tokio::task::JoinHandle<()>> {
             Vec::new()
         }
@@ -803,7 +809,7 @@ route: { final: direct }";
         // 不让出：先提交一个新请求，再处理事件
         session.submit(request(2));
         assert!(step(&mut session).await.is_none(), "旧回复不交");
-        let page = tunnel.connections().read(0, 16, false);
+        let page = tunnel.shared.connections().read(0, 16, false);
         assert_eq!(page.connections.len(), 2, "换网后建了新 flow");
         assert_eq!(page.connections[0].reason, Some(Reason::NetworkChanged));
         // 新 flow 的回复照常交

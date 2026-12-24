@@ -202,7 +202,7 @@ fn handle(
                 return;
             }
             // 名额满了 tcp_permit 自己记一次拒绝
-            let Some(permit) = tunnel.tcp_permit() else {
+            let Some(permit) = tunnel.shared().tcp_permit() else {
                 return;
             };
             let listener = match stack.listen(wg, dst, port) {
