@@ -46,6 +46,53 @@ dns:
     assert_eq!(query("x.com", None, Purpose::Dial("direct")), "local");
 }
 
+/// 分流表的 `ssid`：跟着 Wi-Fi 变；节点解析自己时不看它（加载配置时就定下来了）。
+#[test]
+fn pick_ssid() {
+    let build = |matcher: &str| {
+        let text = format!(
+            "dns:
+  servers:
+    - {{ tag: local, address: 'udp://223.5.5.5' }}
+    - {{ tag: remote, address: 'udp://1.1.1.1' }}
+  rules: [{{ match: {matcher}, server: local }}]
+  final: remote
+inbounds: []
+outbounds: []
+route: {{ final: x }}"
+        );
+        let config = Config::parse(&text).unwrap();
+        let mut ssids = Ssids::default();
+        let sets = RuleSets::default();
+        let dialer = Dialer::default();
+        Dns::with_rule_sets(&config.dns, &config.limits, &dialer, &sets, &mut ssids)
+            .map(|dns| (dns, ssids))
+    };
+    let (dns, ssids) = build("{ ssid: Home }").unwrap();
+    let pick = |purpose| {
+        let q = Query {
+            domain: "a.test",
+            inbound: None,
+            purpose,
+            qtype: None,
+        };
+        dns.pick(&q).tag.clone()
+    };
+    assert_eq!(pick(Purpose::Client), "remote");
+    assert!(ssids.set(Some("Home")));
+    assert_eq!(pick(Purpose::Client), "local");
+    assert_eq!(pick(Purpose::Dial("direct")), "local");
+    assert_eq!(pick(Purpose::Node("hk")), "remote");
+    assert!(ssids.set(None));
+    assert_eq!(pick(Purpose::Client), "remote");
+
+    let error = |matcher| format!("{:#}", build(matcher).map(drop).unwrap_err());
+    let e = error("{ ssid: Home, purpose: node }");
+    assert!(e.contains("第 1 条 DNS 规则") && e.contains("node"), "{e}");
+    let e = error("{ ssid: [Home, ''] }");
+    assert!(e.contains("match.ssid 第 2 项"), "{e}");
+}
+
 /// 分流表也认四个域名字段，和其他条件"且"；写错时报出是第几条规则、哪个字段的第几项。
 #[test]
 fn pick_domain_fields() {
@@ -100,7 +147,13 @@ fn try_dns(yaml: &str) -> anyhow::Result<Dns> {
     let text = format!("{yaml}\ninbounds: []\noutbounds: []\nroute: {{ final: x }}");
     let config = Config::parse(&text).unwrap();
     let sets = RuleSets::load(&config.rule_sets, crate::ruleset::Sources::default())?;
-    Dns::with_rule_sets(&config.dns, &config.limits, &Dialer::default(), &sets)
+    Dns::with_rule_sets(
+        &config.dns,
+        &config.limits,
+        &Dialer::default(),
+        &sets,
+        &mut Default::default(),
+    )
 }
 
 /// rule-set 只看集合的域名部分，和其他条件"且"；只有网段的集合不能用在 DNS 规则里。

@@ -66,6 +66,7 @@ use crate::dial::{Dialer, Late};
 use crate::outbound::Outbound;
 use crate::protocol::vless;
 use crate::ruleset::RuleSets;
+use crate::ssid::{Current, Ssids};
 
 /// 交给 UDP 客户端的应答最长多少字节：IPv4 的 UDP 最多 65507 字节，SOCKS 的 UDP 头还要占地方
 /// （docs/design/dns-transport.md 3.2）。
@@ -109,6 +110,8 @@ pub struct Dns {
     /// 写了 detour 的服务器：（服务器 tag，detour 的 tag），按配置的顺序（检查环时报错的顺序稳定）。
     detours: Vec<(String, String)>,
     rules: Vec<Rule>,
+    /// 现在的 Wi-Fi，`rules` 的 `ssid` 条件用。
+    ssid: Current,
     final_server: Arc<Server>,
     upstream: Arc<Upstream>,
     /// fake-ip 的地址池（配了 fake-ip 服务器时）。
@@ -132,15 +135,22 @@ impl Dns {
     /// 没有规则集时（测试里）。
     #[cfg(test)]
     pub fn new(config: &DnsConfig, limits: &LimitsConfig, dialer: &Dialer) -> anyhow::Result<Self> {
-        Self::with_rule_sets(config, limits, dialer, &RuleSets::default())
+        Self::with_rule_sets(
+            config,
+            limits,
+            dialer,
+            &RuleSets::default(),
+            &mut Ssids::default(),
+        )
     }
 
-    /// `rule_sets` 是加载好的规则集，分流表的 `rule-set` 在里面找。
+    /// `rule_sets` 是加载好的规则集，分流表的 `rule-set` 在里面找；`ssid` 条件登记到 `ssids`。
     pub fn with_rule_sets(
         config: &DnsConfig,
         limits: &LimitsConfig,
         dialer: &Dialer,
         rule_sets: &RuleSets,
+        ssids: &mut Ssids,
     ) -> anyhow::Result<Self> {
         let mut servers = HashMap::new();
         let mut fake = None;
@@ -165,7 +175,7 @@ impl Dns {
             .iter()
             .enumerate()
             .map(|(i, r)| {
-                Rule::new(r, &servers, rule_sets)
+                Rule::new(r, &servers, rule_sets, ssids)
                     .with_context(|| format!("第 {} 条 DNS 规则", i + 1))
             })
             .collect::<anyhow::Result<_>>()?;
@@ -180,6 +190,7 @@ impl Dns {
             final_server,
             servers,
             rules,
+            ssid: ssids.current(),
             upstream: Arc::new(Upstream {
                 cache: Cache::new(limits.dns_cache),
                 flights: Arc::default(),
@@ -357,7 +368,8 @@ impl Dns {
 
     /// 命中的规则（序号，没有命中时为 None）和它选的服务器。
     fn pick_at(&self, query: &Query) -> (Option<usize>, &Arc<Server>) {
-        match self.rules.iter().position(|r| r.matches(query)) {
+        let ssid = self.ssid.get();
+        match self.rules.iter().position(|r| r.matches(query, ssid)) {
             Some(i) => (Some(i), &self.rules[i].server),
             None => (None, &self.final_server),
         }
@@ -511,6 +523,17 @@ impl Dns {
     /// 拨号复用时还要向这个服务器补查没查过的那种（[`Resolved::missing`]）。
     pub async fn resolve(&self, query: &Query<'_>, rtypes: &[RecordType]) -> Resolved {
         let server = self.pick(query).clone();
+        self.resolve_at(server, query, rtypes).await
+    }
+
+    /// 同 [`resolve`](Self::resolve)，问指定的服务器。路由补查另一种记录时用：两次的结果要合在一起，
+    /// 期间换了 Wi-Fi 也得问同一台。
+    pub async fn resolve_at(
+        &self,
+        server: Arc<Server>,
+        query: &Query<'_>,
+        rtypes: &[RecordType],
+    ) -> Resolved {
         tracing::debug!(purpose = ?query.purpose, "{} 问 {} {rtypes:?}", query.domain, server.tag);
         let name: Arc<str> = query.domain.into();
         let want = |rtype| rtypes.contains(&rtype);

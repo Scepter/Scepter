@@ -328,6 +328,35 @@ pub unsafe extern "C" fn scepter_path_updated(instance: *const Instance, index: 
     }));
 }
 
+/// 配置里有没有 `ssid` 条件，见 include/scepter.h 和 [`scepter::Control::uses_ssid`]。
+///
+/// # Safety
+/// 同 [`scepter_groups`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scepter_uses_ssid(instance: *const Instance) -> bool {
+    // SAFETY: 调用方保证
+    unsafe { instance.as_ref() }.is_some_and(|i| i.control.uses_ssid())
+}
+
+/// 现在的 Wi-Fi 叫什么，见 include/scepter.h 和 [`scepter::Control::set_ssid`]。
+///
+/// # Safety
+/// 同 [`scepter_groups`]；`ssid` 是 NULL，或者以 NUL 结尾的字符串。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scepter_set_ssid(instance: *const Instance, ssid: *const c_char) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: 调用方保证
+        let Some(instance) = (unsafe { instance.as_ref() }) else {
+            return;
+        };
+        // SAFETY: 不是 NULL 时调用方保证以 NUL 结尾。不是 UTF-8 的名字写不进配置，当作不知道
+        let ssid = (!ssid.is_null())
+            .then(|| unsafe { std::ffi::CStr::from_ptr(ssid) })
+            .and_then(|s| s.to_str().ok());
+        instance.control.set_ssid(ssid);
+    }));
+}
+
 /// 内核各项资源此刻的用量，JSON（[`scepter::Stats`]），加上包流的计数（`packet_flow`，
 /// [`scepter::PacketFlowStats`]），见 include/scepter.h。
 ///

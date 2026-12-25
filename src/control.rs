@@ -28,11 +28,20 @@ impl Control {
     }
 
     /// 网络路径有更新，`index` 是现在的默认物理网卡，0 是没有网。托管模式下由宿主调用，系统每通知一次就调一次，
-    /// 不用去重：内核自己读网卡的地址，判断是不是换了网（docs/design/network-change.md），换了就
-    /// [`network_changed`](Self::network_changed)。桌面上内核自己监控，不用调用。
-    #[cfg(target_vendor = "apple")]
+    /// 不用去重：是不是换了网由内核判断（docs/design/network-change.md）。桌面上内核自己监控，不用调用。
     pub fn path_updated(&self, index: u32) {
-        self.tunnel.path_updated((index != 0).then_some(index));
+        // 宿主只给一个默认网卡，不分 IPv4、IPv6
+        self.tunnel.path_updated([(index != 0).then_some(index); 2]);
+    }
+
+    /// 配置里有没有 `ssid` 条件：没有的话宿主不用读 Wi-Fi 的名字。
+    pub fn uses_ssid(&self) -> bool {
+        self.tunnel.uses_ssid()
+    }
+
+    /// 现在的 Wi-Fi 叫 `ssid`。None：没连 Wi-Fi，默认网卡不是 Wi-Fi，或者读不到。名字没变也可以调。
+    pub fn set_ssid(&self, ssid: Option<&str>) {
+        self.tunnel.set_ssid(ssid);
     }
 
     /// 换了网，见 docs/design/network-change.md。

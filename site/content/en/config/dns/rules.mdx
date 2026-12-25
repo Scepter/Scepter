@@ -9,6 +9,7 @@ dns:
   rules:
     - match:                         # map, required. Conditions are ANDed
         inbound: dns-in              #   inbound tag, one or a list
+        ssid: Home                   #   Wi-Fi name, one or a list
         domain: +.example.com        #   domain, one or a list
         domain-keyword: cdn          #   text, one or a list
         domain-wildcard: '*.example.com'   # wildcard, one or a list
@@ -48,6 +49,14 @@ Set under `dns`, not inside a rule. The server used when no rule matches. It can
 **Type**: inbound tag, one or a list · **Default**: any · **Required**: no
 
 The query, or the connection that triggered the lookup, came in through one of these inbounds. `node` queries and group health checks are issued by the core itself, have no inbound, and never match a rule with `inbound`.
+
+### match.ssid
+
+**Type**: Wi-Fi name, one or a list · **Default**: any · **Required**: no
+
+The Wi-Fi network the device is currently on. Syntax and supported platforms are the same as for routing rules, see [match conditions](/en/config/route/match#ssid).
+
+The server a proxy node uses is fixed when the configuration is loaded and does not follow the Wi-Fi network, so a rule with `ssid` never matches `node` queries. Combining it with `purpose: node` is a load error.
 
 ### match.domain
 

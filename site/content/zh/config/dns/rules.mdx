@@ -9,6 +9,7 @@ dns:
   rules:
     - match:                         # 映射，必填。不同条件之间为"且"
         inbound: dns-in              #   入站的 tag，一个或列表
+        ssid: Home                   #   Wi-Fi 名称，一个或列表
         domain: +.example.com        #   域名，一个或列表
         domain-keyword: cdn          #   文字，一个或列表
         domain-wildcard: '*.example.com'   # 通配符，一个或列表
@@ -48,6 +49,14 @@ dns:
 **类型**：入站的 `tag`，一个或列表　**默认**：不限　**必填**：否
 
 查询（或触发解析的连接）来自这些入站。`node` 查询和分组的健康检查由内核自己发起，没有入站，不会命中写了 `inbound` 的规则。
+
+### match.ssid
+
+**类型**：Wi-Fi 名称，一个或列表　**默认**：不限　**必填**：否
+
+设备当前连接的 Wi-Fi。写法和支持的平台与路由规则相同，见[匹配条件](/zh/config/route/match#ssid)。
+
+代理节点使用哪台服务器在加载配置时确定，不随 Wi-Fi 改变，因此写了 `ssid` 的规则不会命中 `node` 查询；与 `purpose: node` 同写时加载报错。
 
 ### match.domain
 

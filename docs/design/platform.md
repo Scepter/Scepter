@@ -91,11 +91,12 @@ TCP 全部不通（真机验证过）。网卡序号按公开的接口找（`pla
 托管模式下内核不知道自己跑在哪种宿主里（iOS 的 NE、macOS 的 NE，以后 Android 的 VpnService）。
 和平台有关的东西分成两类，都做成通用接口，不在内核里按 `target_os` 分支：
 
-1. **平台事件由宿主通知内核。** 现在只有一件：**网络路径有更新**。
+1. **平台事件由宿主通知内核。** 现在有两件：**网络路径有更新**，和 **Wi-Fi 叫什么**（只在配置里有 `ssid` 规则时）。
    - 桌面上 `Network::watch` 自己监控，换了网时调用 `Tunnel::reset`（关掉已有的连接、UDP 映射；换网前发出的 DNS 查询不再写缓存，
      已有的缓存照旧按 TTL 用，正在建立的连接有自己的时限）。托管模式没有 `Network`，由宿主通知。
    - 接口：`Control::path_updated(index)`，C 接口 `scepter_path_updated(instance, index)`，和 `scepter_groups` 等一样要和
      同一个 instance 上的其他调用串行。宿主只报告现在的默认物理网卡（0 是没有网），每次通知都报，不去重。
+   - Wi-Fi 的名字：`Control::uses_ssid()` / `set_ssid(name)`，C 接口同名。只报名字，规则的结果变没变由内核判断。
    - 是不是换了网由内核判断，和桌面是同一份代码（[network-change.md](network-change.md)）。
      iOS 上是 `apple/PacketTunnel/DefaultNetworkMonitor.swift`（`NWPathMonitor`）：`availableInterfaces` 按系统偏好排序，
      取第一个 Wi-Fi、蜂窝或有线网卡。回调在 provider 的串行队列上，核对是不是这一轮的内核，上一轮迟到的回调不会影响新的内核。

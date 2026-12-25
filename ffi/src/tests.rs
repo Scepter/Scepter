@@ -278,7 +278,14 @@ fn preview_and_preselect() {
 #[cfg(target_vendor = "apple")]
 #[test]
 fn groups_api() {
-    use super::instance::{scepter_groups, scepter_select};
+    use super::instance::{
+        scepter_groups, scepter_path_updated, scepter_select, scepter_set_ssid, scepter_uses_ssid,
+    };
+    unsafe {
+        scepter_path_updated(ptr::null(), 1);
+        scepter_set_ssid(ptr::null(), ptr::null());
+        assert!(!scepter_uses_ssid(ptr::null()));
+    }
     let mut err = ptr::null_mut();
     assert!(unsafe { scepter_groups(ptr::null(), &mut err) }.is_null());
     assert!(take(err).contains("NULL"));

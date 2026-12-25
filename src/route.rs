@@ -23,6 +23,7 @@ use crate::rule::{Common, any_of};
 use crate::ruleset::RuleSet;
 use crate::session::{Address, Metadata, Network};
 use crate::sniff::{self, Protocols};
+use crate::ssid::{Current, Ssid, Ssids};
 
 /// 一条规则命中后做什么。
 pub enum Action {
@@ -75,6 +76,8 @@ pub struct Router {
     /// 强制模式只匹配前这么多条：之后的规则都只是交给出站或拒绝，不管哪条命中，结果都是模式的出站。
     /// TCP、UDP 各算各的：只对 UDP 的劫持、改写不让 TCP 多看前面的规则（多看可能要为 ip-cidr 解析）。
     forced_scan: [usize; 2],
+    /// 现在的 Wi-Fi。
+    ssid: Current,
 }
 
 /// 一次路由走到哪了。
@@ -87,15 +90,20 @@ pub enum Verdict<'a> {
 
 /// 停在嗅探规则时的恢复点（docs/design/sniff.md 第 4 节）。前一段对 Metadata 的修改（解析结果、改写）都留在它上面。
 pub struct Resume {
-    /// 从这条规则接着匹配。
-    next: usize,
-    /// 前一段用的模式：两段用同一个。
-    mode: Mode,
-    queried: Queried,
+    progress: Progress,
     /// 这条规则的设置。
     pub rule: Arc<sniff::Rule>,
     /// 要嗅的协议，已经按连接的网络筛过（不是空的）。
     pub protocols: Protocols,
+}
+
+/// 匹配到哪了，和整条连接只取一次的东西：嗅探前后两段用同一个模式、同一个 Wi-Fi。
+struct Progress {
+    /// 从这条规则接着匹配。
+    next: usize,
+    mode: Mode,
+    ssid: Ssid,
+    queried: Queried,
 }
 
 /// 路由的结果：动作，和决定它的规则的名字（给连接表和路由日志看）。
@@ -148,7 +156,8 @@ pub struct Rule {
 
 impl Router {
     /// 规则里的引用已经由 build 解析好，这里不再查 tag。
-    pub fn new(rules: Vec<Rule>, final_outbound: Outbound, modes: Modes) -> Self {
+    /// `ssid` 读现在的 Wi-Fi，和 `rules` 登记在同一份 [`Ssids`] 里。
+    pub fn new(rules: Vec<Rule>, final_outbound: Outbound, modes: Modes, ssid: Current) -> Self {
         let scan = |network: Network| {
             rules
                 .iter()
@@ -168,6 +177,7 @@ impl Router {
             global: Decision::forward(modes.global, "mode=global"),
             direct: Decision::forward(modes.direct, "mode=direct"),
             forced_scan,
+            ssid,
         }
     }
 
@@ -208,25 +218,33 @@ impl Router {
     /// 同 [`route`](Self::route)，按调用方取好的模式 `mode`：调用方要用同一个模式标记判决结果时
     /// （ping 记着的拒绝，tunnel/echo.rs），模式只读一次。走到嗅探规则时停下（[`Verdict::Sniff`]）。
     pub async fn route_in(&self, meta: &mut Metadata, dns: &Dns, mode: Mode) -> Verdict<'_> {
-        self.run(meta, dns, mode, 0, Queried::default(), false)
-            .await
+        let progress = Progress {
+            next: 0,
+            mode,
+            ssid: self.ssid.get(),
+            queried: Queried::default(),
+        };
+        self.run(meta, dns, progress, false).await
     }
 
     /// 嗅完了，从停下的地方接着匹配。后面的嗅探规则都跳过（一条连接只读一次首包）。
     pub async fn resume(&self, meta: &mut Metadata, dns: &Dns, resume: Resume) -> Verdict<'_> {
-        self.run(meta, dns, resume.mode, resume.next, resume.queried, true)
-            .await
+        self.run(meta, dns, resume.progress, true).await
     }
 
     async fn run(
         &self,
         meta: &mut Metadata,
         dns: &Dns,
-        mode: Mode,
-        start: usize,
-        queried: Queried,
+        progress: Progress,
         sniffed: bool,
     ) -> Verdict<'_> {
+        let Progress {
+            next: start,
+            mode,
+            ssid,
+            queried,
+        } = progress;
         let forced = match mode {
             Mode::Rule => None,
             Mode::Global => Some(&self.global),
@@ -243,7 +261,12 @@ impl Router {
         {
             return forced.verdict();
         }
-        let mut ctx = Context { meta, dns, queried };
+        let mut ctx = Context {
+            meta,
+            dns,
+            ssid,
+            queried,
+        };
         for (i, rule) in rules.iter().enumerate().skip(start) {
             if let Some(sniff) = &rule.sniff {
                 // 先判不用看规则的：嗅过了、目标已经是域名、协议和网络对不上的都跳过
@@ -256,9 +279,12 @@ impl Router {
                     continue;
                 }
                 return Verdict::Sniff(Resume {
-                    next: i + 1,
-                    mode,
-                    queried: ctx.queried,
+                    progress: Progress {
+                        next: i + 1,
+                        mode,
+                        ssid,
+                        queried: ctx.queried,
+                    },
                     rule: sniff.clone(),
                     protocols,
                 });
@@ -300,6 +326,7 @@ fn families(nets: &[IpNet]) -> (bool, bool) {
 struct Context<'a> {
     meta: &'a mut Metadata,
     dns: &'a Dns,
+    ssid: Ssid,
     queried: Queried,
 }
 
@@ -380,9 +407,15 @@ impl Context<'_> {
             purpose: Purpose::Route,
             qtype: None,
         };
-        let found = self.dns.resolve(&query, need).await;
+        let found = match &self.meta.resolved {
+            Some(first) => {
+                let server = first.server.clone();
+                self.dns.resolve_at(server, &query, need).await
+            }
+            None => self.dns.resolve(&query, need).await,
+        };
         match &mut self.meta.resolved {
-            // 同一个查询选的是同一个服务器，合在一起；A 记录的还在前面
+            // 问的是同一台服务器，合在一起；A 记录的还在前面
             Some(resolved) => resolved.merge(found),
             None => self.meta.resolved = Some(found),
         }
@@ -399,10 +432,11 @@ impl Context<'_> {
 
 impl Rule {
     /// `label` 是显示用的名字：用户的规则用 [`label`] 生成，内置的规则是它的名字（比如 `system-dns`）。
-    /// `sets` 是 `m.rule_set` 引用的集合，由 build 找好。
+    /// `sets` 是 `m.rule_set` 引用的集合，由 build 找好；`ssid` 条件登记到 `ssids`。
     pub fn new(
         m: &MatchConfig,
         sets: Vec<Arc<RuleSet>>,
+        ssids: &mut Ssids,
         override_dst: Option<Address>,
         action: Option<Action>,
         label: String,
@@ -411,7 +445,7 @@ impl Rule {
             .iter()
             .map(|s| s.families())
             .fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1));
-        let common = Common::new(&m.inbound, m.domains())?;
+        let common = Common::new(&m.inbound, ssids.add(&m.ssid)?, m.domains())?;
         for (i, net) in m.ip_cidr.iter().enumerate() {
             crate::ruleset::check_net(net)
                 .with_context(|| format!("match.ip-cidr 第 {} 项 {net}", i + 1))?;
@@ -470,7 +504,7 @@ impl Rule {
         };
         // 端口几乎不花钱，先于域名组（里面可能有正则、大的名字表）判
         if !any_of(&self.port, |&p| p == meta.dst.port())
-            || !self.common.matches(Some(&meta.inbound), domain)
+            || !self.common.matches(Some(&meta.inbound), ctx.ssid, domain)
         {
             return false;
         }
@@ -518,6 +552,10 @@ pub fn label(number: usize, m: &MatchConfig) -> String {
     let mut label = format!("#{number}");
     add(&mut label, "network", &m.network);
     add(&mut label, "inbound", &m.inbound);
+    // 只说有这个条件：名字会跟着规则名进日志和连接表，日志可能会发给别人
+    if !m.ssid.is_empty() {
+        label.push_str(" ssid");
+    }
     add(&mut label, "domain", &m.domain);
     add(&mut label, "domain-keyword", &m.domain_keyword);
     add(&mut label, "domain-wildcard", &m.domain_wildcard);
@@ -565,13 +603,14 @@ mod tests {
         assert_eq!(label(2, &sets), "#2 port=443 rule-set=cn,ads");
         let fields = MatchConfig {
             domain_keyword: vec!["cdn".into()],
+            ssid: vec!["Home".into()],
             domain_wildcard: vec!["*.a.test".into()],
             domain_regex: vec![r"^r\d+$".into()],
             ..Default::default()
         };
         assert_eq!(
             label(1, &fields),
-            r"#1 domain-keyword=cdn domain-wildcard=*.a.test domain-regex=^r\d+$"
+            r"#1 ssid domain-keyword=cdn domain-wildcard=*.a.test domain-regex=^r\d+$"
         );
         let long = MatchConfig {
             domain: vec!["字".repeat(100)],

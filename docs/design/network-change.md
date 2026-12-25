@@ -1,6 +1,6 @@
-# 换网：什么时候关掉已有的连接
+# 网络环境：换网和 Wi-Fi 的名字
 
-代码：`platform/exits.rs`（判断）、`platform/monitor.rs` 和 `linux.rs`（桌面的监控）、`apple/PacketTunnel/DefaultNetworkMonitor.swift`（iOS）、`tunnel/relay.rs`（结束转发）。
+两件事：换了网，关掉已有的连接（第 1、2 节）；规则按现在连着的 Wi-Fi 匹配（第 3 节）。平台和内核怎么分工见第 5 节。
 
 相关文档：[platform.md](platform.md)（宿主接口）　[tun.md](tun.md)　[tproxy.md](tproxy.md)　[hysteria2.md](hysteria2.md) 第 6 节　[grpc.md](grpc.md)　[dns-transport.md](dns-transport.md)
 
@@ -74,7 +74,47 @@ Scepter 的 keepalive 是空闲 300 秒开始、每 75 秒一次（`dial/mod.rs`
 **为什么全部关掉，不只关用旧地址的。** 逐条关要给每条出站连接登记源地址、包一层，共用的连接（hysteria2 的 UDP）要另外接线。
 地址真的换了时，绝大多数连接本来就不通了，全部关掉的差别很小。以后发现误断明显，再改成逐条关：判断的部分不用动。
 
-## 3. 结束转发
+## 3. 按 Wi-Fi 匹配（`ssid`）
+
+```yaml
+route:
+  rules:
+    - match: { ssid: [Home, Office] }
+      action: { type: route, outbound: direct }
+dns:
+  rules:
+    - match: { ssid: Home, domain: +.lan }
+      server: router
+```
+
+路由规则和 DNS 分流表都能写，是 `rule.rs` 里两边共用的条件。列表内是"或"，和别的条件是"且"。逐字节比较，不支持通配符。
+
+**不知道名字时不命中。** 没连 Wi-Fi、默认网卡不是 Wi-Fi、系统不给、这个平台读不到，都一样，不区分。原因只进宿主的日志。
+规则没有取反，所以不需要第三种状态。
+
+**名字换成编号。** 配置里提到的名字各有一个编号，规则存编号，现在的编号放在一个原子变量里（`ssid.rs`）。匹配只比整数，
+没写 `ssid` 的规则不受影响。规则的名字里只写有 `ssid` 这个条件，不写是哪个 Wi-Fi：它会进日志和连接表。**一次判决只读一次**：判到一半换了 Wi-Fi，每条规则分开读的话，可能写 A 的和写 B 的都错过，
+连接落到兜底规则上。嗅探前后两段也用同一个；等首包时换了网，连接直接结束。
+
+**规则的结果变了才 reset。** 报来新名字时，看有没有哪个 `ssid` 条件的结果变了，变了就 `Tunnel::reset`，让已有的连接按新的结果重连。
+同名（mesh 漫游）、在同一个条件列出的两个名字之间换、在都没提到的名字之间换，都不断。
+
+**和换网的配合：**
+
+| 事件 | 名字 |
+|---|---|
+| 确认换了网（第 2 节） | 马上当作不知道，和换网合成一次 reset；报来新名字后，结果又变的话再 reset 一次（中间建的连接是按"不知道"走的） |
+| 没网了 | 不动。断一下又回到原来的 Wi-Fi，连接不受影响 |
+| 启动 | 不等名字，先按不知道走，读到了再说 |
+
+所以**兜底的规则要按"不在熟悉的 Wi-Fi 上"来写**，`ssid` 只用来放宽。名字谁都可以起，不能当作安全的依据。
+
+**节点用哪台 DNS 服务器不随 Wi-Fi 变。** 没写 `server-resolver` 的节点在加载配置时按分流表选好服务器，还要按它检查拨号依赖有没有环。
+所以带 `ssid` 的 DNS 规则不会命中 `node` 查询，明着只写 `purpose: node` 的报错。
+
+**读不到名字的平台上**，写了 `ssid` 的配置照常能用，启动时告警一次：同一份配置可以在手机和路由器上用。
+
+## 4. 结束转发
 
 换网时正在转发的 TCP 要让客户端知道是被切断的，否则没下完的内容会被当成完整的。远端中途出错也是同一个问题，一起处理：
 
@@ -90,30 +130,51 @@ Scepter 的 keepalive 是空闲 300 秒开始、每 75 秒一次（`dial/mod.rs`
 
 连接表里的结束原因照旧：换网是 `network-changed`，出错是 `error`。
 
-## 4. 各平台
+## 5. 平台和内核的分工
 
-| 平台 | 什么时候看 | 默认网卡 |
+三层，信号往上走，平台不做判断：
+
+| 层 | 管什么 | 代码 |
 |---|---|---|
-| Linux | netlink 的网卡、地址、路由通知 | main 表的默认路由 |
-| macOS | 路由套接字 | 系统的主默认路由 |
-| Windows | 路由、网卡、地址三种通知 | 跃点数最小的默认路由 |
-| iOS | `NWPathMonitor` 的每次回调 | `availableInterfaces` 里第一个物理网卡 |
-| Android（以后） | `ConnectivityManager.NetworkCallback` | 宿主给 |
+| 取信号 | 默认网卡是哪块、Wi-Fi 叫什么。每次通知都报，不去重 | 桌面：`platform/`；托管：宿主，经 `Control` / C 接口 |
+| 判断 | 换没换网，`ssid` 条件的结果变没变。纯函数，不碰系统 | `platform/exits.rs`、`ssid.rs` |
+| 动作 | reset，让名字作废 | `tunnel/network.rs`，两种信号的唯一入口：`path_updated`、`set_ssid` |
 
-地址都由内核自己用 `getifaddrs` 读，判断是同一份代码。读失败时什么都不改，等下次通知。
+地址由内核自己用 `getifaddrs` 读，不要宿主给。读失败时什么都不改，等下次通知。
+
+| 平台 | 默认网卡 | Wi-Fi 的名字 |
+|---|---|---|
+| Linux | netlink 的网卡、地址、路由通知；main 表的默认路由 | 还没有。以后在 `platform/` 加一个文件（nl80211 或者 NetworkManager） |
+| macOS 命令行 | 路由套接字；系统的主默认路由 | 读不到：要定位授权，守护进程拿不到，别的途径系统都抹掉了 |
+| macOS App（以后） | 宿主，同 iOS | 宿主用 CoreWLAN 的 `ssidDidChange`，App 要申请定位 |
+| Windows | 路由、网卡、地址三种通知；跃点数最小的默认路由 | 还没有。以后在 `platform/windows/` 加一个文件（WLAN API 有连接通知） |
+| iOS | `NWPathMonitor`（`DefaultNetworkMonitor.swift`）；`availableInterfaces` 里第一个物理网卡 | `NEHotspotNetwork.fetchCurrent`（`WiFiName.swift`） |
+| Android（以后） | 宿主，`ConnectivityManager.NetworkCallback` | 宿主，`WifiInfo`，要定位权限 |
+
+**加一个平台只加取信号的代码，** 调已有的两个入口，不动判断、规则和 reset。只有默认网卡是 Wi-Fi 时才报名字，别的时候报"没有"。
+现在不为"取信号"定 trait：桌面和宿主的调用方式不同（一个是内核里的任务，一个是外面调进来），真正共用的是入口，已经有了。
+
+已知以后可能要扩的一处：宿主的接口只报一个默认网卡，两种 IP 共用。Apple 和 Android 都是这样；真有平台分别给，再加参数，
+`Tunnel::path_updated` 本来就是分开的。C 接口（`ffi/`）现在只编译 Apple 的，Android 要另写一层绑定，调同样的 `Control`。
 
 **桌面**上只在开了 `auto-route` 的 TUN、或者有 tproxy 入站时监控（和保护 socket 是同一个 `Network`）。
 只有 socks / direct 入站时不监控：socket 不绑网卡，走哪里由系统和别的 VPN 决定，按默认网卡判断容易误断。
+以后桌面能读 Wi-Fi 名字时，取名字的任务看 `uses_ssid()` 决定起不起，不跟着这个条件走。
 
-**iOS** 上宿主只报告默认网卡，不去重：
+**iOS** 上的 C 接口：
 
 ```c
-void scepter_path_updated(const scepter_instance *instance, uint32_t index);   // 0 是没有网
+void scepter_path_updated(const scepter_instance *instance, uint32_t index);      // 0 是没有网
+bool scepter_uses_ssid(const scepter_instance *instance);                         // false 就不用读名字
+void scepter_set_ssid(const scepter_instance *instance, const char *ssid);        // NULL 是没有
 ```
 
-系统只给一个默认网卡，两种 IP 都用它；网卡上没有地址的那种 IP 算缺席。
+- 系统只给一个默认网卡，两种 IP 都用它；网卡上没有地址的那种 IP 算缺席。
+- 名字是异步读的，先报路径、再报名字。每次路径更新重读一次（系统没有"名字变了"的通知，不轮询），晚到的旧结果按次数丢掉。
+  读不到时每秒再试，3 秒内都读不到就报 NULL（路径更新不会把这 3 秒往后推）。扩展的 `wake()` 里也重新看一遍。
+- 要 `com.apple.developer.networking.wifi-info`，只签在扩展上（`PacketTunnel.entitlements`）。正在用的 VPN 是自己的，按文档不用定位权限。
 
-## 5. 不采用的做法
+## 6. 不采用的做法
 
 | 做法 | 为什么不用 |
 |---|---|
@@ -124,19 +185,23 @@ void scepter_path_updated(const scepter_instance *instance, uint32_t index);   /
 | 系统的 socket 选项 | Apple 的 `SO_NOADDRERR` 在地址刚没时就断，也管不到只收不发的；`TCP_USER_TIMEOUT` 分不清拥塞和地址没了；Linux 的 `SOCK_DESTROY` 要权限，也要内核开了这个选项 |
 | 缩短 keepalive | 手机更费电，断网稍久还会误断本来能恢复的连接 |
 
-## 6. 管不到的
+## 7. 管不到的
 
 - **两个网络给的地址恰好一样**：看不出来。直连要靠对方回 RST 或者超时；gRPC 发数据没回应时会自己发 PING，hysteria2 有保活，都能较快发现。
 - **默认网卡以外的网卡**换了地址（发往那个网段的连接绑的是它）、Linux 上 main 表没有默认路由（全靠策略路由、多 WAN）。
 - **地址很快地来回换**（A → B → A，手上一直有地址）：每换一次断一次。
-- **系统没通知**：iOS 上同一个网卡换 Wi-Fi 时 `NWPathMonitor` 一定会不会回调，要在真机上看。
+- **系统没通知**：iOS 上同一个网卡换 Wi-Fi 时 `NWPathMonitor` 是不是一定回调，要在真机上看。不回调的话，名字也不会更新。
+- **回到地址恰好一样的陌生 Wi-Fi**：读到新名字之前（一般很快，读不到时约 3 秒）还按原来的名字匹配。
+- **已有的 DNS 缓存** 按服务器分开存，换到别的服务器不会用错；同一台服务器在不同网络里回答不同的，要等 TTL。
 - hysteria2 断网超过 30 秒自己会断，和这里的规则无关。
 
-## 7. 验证
+## 8. 验证
 
 - 判断是纯函数，`platform/exits.rs` 的单元测试覆盖第 2 节的每种情况。
 - Linux 虚拟机里真的改地址、路由：换地址（直接换、隔 2 秒、先加后删）、换网卡会断，客户端看到 RST；2 秒后加回来、网卡关 5 秒、
   加地址、加 IPv6、换 IPv6 前缀、动别的网卡，连接都还能收发。
 - `tests/direct.rs`：远端中途 RST 客户端也看到 RST，正常关的还是 EOF；远端发完 50 KB 马上 RST、客户端读得慢，数据一个字节不少。
 
-**还要在真机上测的：** iPhone 换 Wi-Fi（中间断网、不断网各一次）、mesh 里走动、睡眠后醒来、Wi-Fi 和蜂窝来回切；macOS、Windows 同样的几项。
+- `ssid.rs`、`dns/tests.rs`、`tests/ssid.rs`：命中、只在结果变了时断开、换网后名字作废、断一下名字留着、节点查询不看它。
+
+**还要在真机上测的：** iPhone 上扩展没有定位权限时能不能读到名字、启动后多久能读到；换 Wi-Fi（中间断网、不断网各一次）、mesh 里走动、睡眠后醒来、Wi-Fi 和蜂窝来回切；macOS、Windows 同样的几项。

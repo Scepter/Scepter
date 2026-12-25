@@ -73,6 +73,9 @@ pub struct DnsRuleConfig {
 pub struct DnsMatchConfig {
     #[serde(default, deserialize_with = "one_or_more")]
     pub inbound: Vec<String>,
+    /// 写法同路由规则的 `ssid`。写了它就不会命中 `node` 查询：节点用哪台服务器在加载配置时就定下来了。
+    #[serde(default, deserialize_with = "one_or_more")]
+    pub ssid: Vec<String>,
     /// 写法同路由规则的 `domain`；四个域名字段之间是"或"，见 [`MatchConfig::domain`]。
     #[serde(default, deserialize_with = "one_or_more")]
     pub domain: Vec<String>,

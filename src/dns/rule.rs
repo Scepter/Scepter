@@ -9,6 +9,7 @@ use super::server::{Server, find};
 use crate::config::{DnsRuleConfig, PurposeConfig, QtypeConfig};
 use crate::rule::{Common, any_of};
 use crate::ruleset::{RuleSet, RuleSets};
+use crate::ssid::{Ssid, Ssids};
 
 /// 指向 fake-ip 的规则能写的 qtype。HTTPS、SVCB 由 fake-ip 回答空结果：
 /// 它们的 `ipv4hint` / `ipv6hint` 带着真实 IP，转发给上游的话应用可能直接连真实 IP，绕过假 IP。
@@ -71,6 +72,7 @@ impl Rule {
         config: &DnsRuleConfig,
         servers: &HashMap<String, Arc<Server>>,
         rule_sets: &RuleSets,
+        ssids: &mut Ssids,
     ) -> anyhow::Result<Self> {
         let m = &config.matcher;
         let server = find(servers, &config.server)?;
@@ -81,6 +83,14 @@ impl Rule {
                 "match.rule-set 第 {} 项：规则集 `{}` 只有网段，DNS 规则只看域名条目（选上游时还没有 IP）",
                 i + 1,
                 set.tag()
+            );
+        }
+        if !m.ssid.is_empty()
+            && !m.purpose.is_empty()
+            && m.purpose.iter().all(|&p| p == PurposeConfig::Node)
+        {
+            bail!(
+                "ssid 不能和 purpose: node 一起写：节点用哪台服务器在加载配置时就定下来了，不随 Wi-Fi 变"
             );
         }
         let client_only = m.purpose == [PurposeConfig::Client];
@@ -97,7 +107,7 @@ impl Rule {
             }
         }
         Ok(Rule {
-            common: Common::new(&m.inbound, m.domains())?,
+            common: Common::new(&m.inbound, ssids.add(&m.ssid)?, m.domains())?,
             sets,
             purpose: m.purpose.clone(),
             outbound: m.outbound.clone(),
@@ -106,14 +116,18 @@ impl Rule {
         })
     }
 
-    pub(super) fn matches(&self, query: &Query) -> bool {
+    pub(super) fn matches(&self, query: &Query, ssid: Ssid) -> bool {
+        // 节点用哪台服务器在加载配置时就定下来，还要按它检查拨号依赖：不能随 Wi-Fi 变
+        if self.common.has_ssid() && matches!(query.purpose, Purpose::Node(_)) {
+            return false;
+        }
         // 只有拨号、节点解析自己时才有"哪个出站在问"
         let outbound = match query.purpose {
             Purpose::Dial(outbound) | Purpose::Node(outbound) => Some(outbound),
             _ => None,
         };
         // 便宜的先判，规则集（可能是大名单）最后
-        self.common.matches(query.inbound, Some(query.domain))
+        self.common.matches(query.inbound, ssid, Some(query.domain))
             && any_of(&self.purpose, |&p| p == query.purpose.kind())
             && any_of(&self.qtype, |&t| Some(t) == query.qtype)
             && (self.outbound.is_empty()

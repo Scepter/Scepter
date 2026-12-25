@@ -113,7 +113,7 @@ impl Both {
         if self.b_to_a.state == State::Done || HalfClosedIdle::of(&e).is_some() {
             return e;
         }
-        io::Error::new(e.kind(), Cut(e))
+        Cut::wrap(e)
     }
 
     fn poll_both<A, B>(
@@ -201,6 +201,11 @@ impl std::error::Error for HalfClosedIdle {}
 pub struct Cut(io::Error);
 
 impl Cut {
+    /// a 还什么都没收到就结束的（转发没开始），也用它说明是被切断的。
+    pub fn wrap(e: io::Error) -> io::Error {
+        io::Error::new(e.kind(), Cut(e))
+    }
+
     /// `e` 是转发到一半出的错的话，取出原来的错误。
     pub fn of(e: &io::Error) -> Option<&io::Error> {
         e.get_ref()?.downcast_ref().map(|Cut(e)| e)

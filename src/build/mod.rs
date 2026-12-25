@@ -28,6 +28,7 @@ use crate::outbound::{Group, GroupSpec, Node, Outbound};
 use crate::resource::{RemoteSet, Remotes};
 use crate::route::{Modes, Router, Rule};
 use crate::ruleset::{Overrides, RuleSets, Sources};
+use crate::ssid::Ssids;
 use crate::storage::{FileSource, Inputs, SavedPolicy};
 use crate::tunnel::{Groups, Parts, Shared, Tunnel};
 
@@ -108,11 +109,13 @@ fn build_from(
             overrides: Some(overrides),
         },
     )?;
+    let mut ssids = Ssids::default();
     let dns = Arc::new(Dns::with_rule_sets(
         &config.dns,
         &config.limits,
         dialer,
         &rule_sets,
+        &mut ssids,
     )?);
 
     let checker = Arc::new(Checker::default());
@@ -131,7 +134,7 @@ fn build_from(
 
     let mut rules = tun_rules(config, &dns, hosted)?;
     for (i, c) in config.route.rules.iter().enumerate() {
-        let rule = build_rule(c, i + 1, &outbounds, &inbounds, &rule_sets)
+        let rule = build_rule(c, i + 1, &outbounds, &inbounds, &rule_sets, &mut ssids)
             .with_context(|| format!("第 {} 条路由规则", i + 1))?;
         if let ActionConfig::Route { outbound, .. } = &c.action
             && rule.only_udp()
@@ -178,7 +181,7 @@ fn build_from(
         global: lookup_outbound(&outbounds, targets.global)?,
         direct,
     };
-    let router = Router::new(rules, final_outbound, modes);
+    let router = Router::new(rules, final_outbound, modes, ssids.current());
 
     let nodes = || {
         outbounds.values().filter_map(|o| match o {
@@ -190,6 +193,7 @@ fn build_from(
     let parts = Parts {
         router,
         dns,
+        ssids,
         detours,
         groups,
         checker,

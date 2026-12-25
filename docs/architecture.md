@@ -70,7 +70,7 @@ src/
 │   ── 生命周期和控制 ──
 ├── instance.rs       启动、等待、停止
 ├── prepare.rs        启动前的准备和更新：要把内核整个建一遍才能检查的（远程规则集换上候选版本）
-├── control.rs        运行中的控制接口：分组、出站模式、连接、流量、换网通知
+├── control.rs        运行中的控制接口：分组、出站模式、连接、流量、网络环境（默认网卡、Wi-Fi 名字）
 ├── api/              Control API：HTTP + SSE，只通过 Control 和日志缓冲读写内核
 ├── logs.rs           最近日志的缓冲和 tracing Layer，宿主自己决定装不装
 │
@@ -89,6 +89,7 @@ src/
 ├── tunnel/
 │   ├── mod.rs        Tunnel：一份配置建出来的对象图（路由、DNS、出站、分组）
 │   ├── shared.rs     Shared：整次运行只有一份的状态（名额、连接表、网络代数、任务登记、计数）
+│   ├── network.rs    网络环境变了：默认网卡、Wi-Fi 名字的唯一入口，换网时 reset
 │   ├── dispatch.rs   路由并选到节点：反查、走规则、嗅探后续判、`pick`，TCP、UDP、ping 共用
 │   ├── tcp.rs        TCP 连接的执行：connect、serve、嗅探首包、劫持 DNS、拒绝
 │   ├── udp/          UdpSession（按来源分给映射）和 mapping（按 flow 路由、按节点共用通道）
@@ -122,7 +123,7 @@ src/
 │
 │   ── 值和算法 ──
 ├── session.rs        Address、Metadata（只放数据）、Dial（出站拨号要的信息）
-├── domain.rs、rule.rs、sniff/   域名匹配；路由和 DNS 共有的条件；从首包取域名
+├── domain.rs、rule.rs、ssid.rs、sniff/   域名匹配；路由和 DNS 共有的条件；Wi-Fi 名字；从首包取域名
 ├── packet.rs         IP 包的解析和构造，TUN 和 WireGuard 共用
 ├── budget.rs         `limits.udp-buffer` 的字节预算，占着预算排队的包 Held
 └── mode.rs、clock.rs、stats.rs、udp_stats.rs

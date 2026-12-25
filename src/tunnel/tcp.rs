@@ -206,6 +206,11 @@ impl Tunnel {
                 let resolved = tokio::select! {
                     biased;
                     () = handle.closed() => Err(closed()),
+                    // 前一段是按原来的网络判的，不能接着用
+                    e = self.network_changed(conn.epoch()) => {
+                        conn.end(Reason::NetworkChanged);
+                        return Err(relay::Cut::wrap(e));
+                    }
                     peer = self.sniff_and_dial(meta, &handle, paused, deadline, client, &mut first) => peer,
                 };
                 match resolved {
@@ -274,8 +279,14 @@ impl Tunnel {
                 () = handle.closed() => Err(closed()),
             },
             Peer::Dns => tokio::select! {
-                result = self.serve_dns(meta, &mut client) => result,
+                biased;
                 () = handle.closed() => Err(closed()),
+                // 换了网，这条连接不一定还该劫持
+                e = self.network_changed(conn.epoch()) => {
+                    conn.end(Reason::NetworkChanged);
+                    return Err(e);
+                }
+                result = self.serve_dns(meta, &mut client) => result,
             },
             Peer::Reject(..) | Peer::Sniff(..) => unreachable!("上面处理过了"),
         };

@@ -11,6 +11,7 @@ route:
   rules:
     - match:
         inbound: socks-in            # 入站 tag，一个或列表，默认不限
+        ssid: Home                   # Wi-Fi 名称，一个或列表，默认不限
         network: tcp                 # tcp、udp、icmp，一个或列表，默认不限
         port: [80, 443]              # 端口号，一个或列表，默认不限
         domain: +.example.com        # 域名，一个或列表，默认不限
@@ -42,6 +43,21 @@ match: { domain: +.example.com, domain-keyword: cdn, port: 443 }
 **类型**：入站 tag，一个或列表　**默认**：不限　**必填**：否
 
 连接进入的入站。也可以写 WireGuard 端点的 tag，表示对端主动发起的流量。引用不存在的 tag 时加载报错。
+
+### ssid
+
+**类型**：Wi-Fi 名称，一个或列表　**默认**：不限　**必填**：否
+
+设备当前连接的 Wi-Fi。逐字节比较：区分大小写，空格有效，不支持通配符。名称最长 32 字节。
+
+- 以下情况均不命中：未连接 Wi-Fi、流量默认经蜂窝或有线网络、系统未提供名称。
+- 目前只有 iOS 能读取 Wi-Fi 名称。其他平台可以加载这类配置，启动时给出警告，这些规则不会命中。
+- 切换 Wi-Fi 后，只有某条规则的结果随之改变时，才断开已有连接。同名的多个接入点（mesh）之间漫游不受影响。
+- 启动或切换网络后，在读到名称之前按“不命中”处理。短暂断开后恢复、且设备地址未变时，沿用原来的名称，直到读到新的。
+
+<Callout type="warning">
+任何人都可以建立同名的 Wi-Fi，`ssid` 不能作为安全依据。后面的规则和 `final` 应按“不在熟悉的网络中”来写。
+</Callout>
 
 ### network
 
@@ -131,6 +147,13 @@ ICMP 会跳过写了 `port` 的规则、替换目标的规则（`override` 动�
 
 ## 示例
 
+### 在家时直连
+
+```yaml
+- match: { ssid: [Home, Home-5G] }
+  action: { type: route, outbound: direct }
+```
+
 ### 限定入站、协议和端口
 
 ```yaml
@@ -183,11 +206,11 @@ ICMP 会跳过写了 `port` 的规则、替换目标的规则（`override` 动�
 
 ### 判断顺序
 
-同一条规则内，先判断不需要网络的条件：`network`、`inbound`、域名条件、`port`、名单的域名条目。其中任一不满足即跳过该规则；全部满足后，才为 `ip-cidr` 或名单的网段解析域名。为 `ip-cidr` 规则加上端口、入站等条件，可以减少不必要的解析。
+同一条规则内，先判断不需要网络的条件：`network`、`inbound`、`ssid`、域名条件、`port`、名单的域名条目。其中任一不满足即跳过该规则；全部满足后，才为 `ip-cidr` 或名单的网段解析域名。为 `ip-cidr` 规则加上端口、入站等条件，可以减少不必要的解析。
 
 ### 与 DNS 分流表的关系
 
-[DNS 分流表](/zh/config/dns/rules)的 `match` 同样包含 `inbound`、四个域名字段和 `rule-set`，写法与语义相同。DNS 选择上游时还没有 IP，因此分流表中的 `rule-set` 只比较名单的域名条目；分流表另有 `purpose`、`outbound`、`qtype` 三个条件。
+[DNS 分流表](/zh/config/dns/rules)的 `match` 同样包含 `inbound`、`ssid`、四个域名字段和 `rule-set`，写法与语义相同。DNS 选择上游时还没有 IP，因此分流表中的 `rule-set` 只比较名单的域名条目；分流表另有 `purpose`、`outbound`、`qtype` 三个条件。
 
 ## 加载时报错的写法
 
@@ -203,6 +226,7 @@ ICMP 会跳过写了 `port` 的规则、替换目标的规则（`override` 动�
 | `domain-regex: '(a'` | `正则写法不对: …`（附正则库的错误说明） |
 | `inbound: tun-in`，`tun-in` 未声明 | ``规则引用了不存在的入站 `tun-in` `` |
 | `rule-set: cn`，`cn` 未声明 | `match.rule-set` 之下：``第 1 项：规则集 `cn` 不存在`` |
+| `ssid: ''` | `match.ssid 第 1 项` 之下：`不能是空的` |
 | `match: { network: icmp, port: 80 }` | `network: icmp 不能和 port 一起写：ICMP 没有端口` |
 | `match: { network: icmp }` 配 `sniff` 动作 | `sniff 的 protocol 和规则的 network 对不上：tls、http 只对 tcp，quic 只对 udp` |
 

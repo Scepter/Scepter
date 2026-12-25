@@ -88,6 +88,10 @@ pub struct MatchConfig {
     /// 入站 tag。
     #[serde(default, deserialize_with = "one_or_more")]
     pub inbound: Vec<String>,
+    /// 现在连着的 Wi-Fi 的名字，逐字节比较。不知道名字、没连 Wi-Fi、默认网卡不是 Wi-Fi 时都不命中
+    /// （docs/design/network-change.md 第 3 节）。
+    #[serde(default, deserialize_with = "one_or_more")]
+    pub ssid: Vec<String>,
     /// `tcp`、`udp`、`icmp`（docs/design/icmp.md 第 2 节）。
     #[serde(default, deserialize_with = "one_or_more")]
     pub network: Vec<Network>,

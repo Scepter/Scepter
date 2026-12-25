@@ -11,6 +11,7 @@ route:
   rules:
     - match:
         inbound: socks-in            # inbound tag, one or a list, default: any
+        ssid: Home                   # Wi-Fi name, one or a list, default: any
         network: tcp                 # tcp, udp, icmp, one or a list, default: any
         port: [80, 443]              # port number, one or a list, default: any
         domain: +.example.com        # domain, one or a list, default: any
@@ -42,6 +43,21 @@ match: { domain: +.example.com, domain-keyword: cdn, port: 443 }
 **Type**: inbound tag, one or a list · **Default**: any · **Required**: no
 
 The inbound the connection arrived on. The tag of a WireGuard endpoint is also accepted and matches traffic started by the peer. Referring to a tag that does not exist is a load error.
+
+### ssid
+
+**Type**: Wi-Fi name, one or a list · **Default**: any · **Required**: no
+
+The Wi-Fi network the device is currently on. Compared byte by byte: case and spaces matter, and wildcards are not supported. A name is at most 32 bytes long.
+
+- It never matches when there is no Wi-Fi connection, when traffic goes out over cellular or a wired network by default, or when the system does not provide the name.
+- Only iOS can read the Wi-Fi name at present. Other platforms still load the configuration, print a warning at startup, and never match these rules.
+- After a Wi-Fi change, existing connections are closed only if the result of some rule changes. Roaming between access points with the same name (mesh) has no effect.
+- After startup or a network change, the condition does not match until the name has been read. After a short interruption that leaves the device address unchanged, the previous name stays in use until a new one is read.
+
+<Callout type="warning">
+Anyone can create a Wi-Fi network with the same name, so `ssid` is not a security check. Write the later rules and `final` for the case of an unfamiliar network.
+</Callout>
 
 ### network
 
@@ -131,6 +147,13 @@ Matches when the destination is in any of the listed [rule sets](/en/config/rule
 
 ## Examples
 
+### Direct connections at home
+
+```yaml
+- match: { ssid: [Home, Home-5G] }
+  action: { type: route, outbound: direct }
+```
+
 ### Restrict by inbound, protocol and port
 
 ```yaml
@@ -183,11 +206,11 @@ In the last two cases, the domain is used only for domain conditions and the dom
 
 ### Evaluation order
 
-Within a rule, conditions that need no network access are checked first: `network`, `inbound`, the domain condition, `port`, and the domain entries of rule sets. If any of them fails, the rule is skipped. Only when all of them pass is the domain resolved for `ip-cidr` or for IP ranges in rule sets. Adding port or inbound conditions to an `ip-cidr` rule therefore avoids unnecessary resolution.
+Within a rule, conditions that need no network access are checked first: `network`, `inbound`, `ssid`, the domain condition, `port`, and the domain entries of rule sets. If any of them fails, the rule is skipped. Only when all of them pass is the domain resolved for `ip-cidr` or for IP ranges in rule sets. Adding port or inbound conditions to an `ip-cidr` rule therefore avoids unnecessary resolution.
 
 ### Relation to DNS rules
 
-The `match` of [DNS rules](/en/config/dns/rules) also has `inbound`, the four domain fields and `rule-set`, with the same syntax and meaning. A DNS server is chosen before any IP address is known, so `rule-set` in DNS rules compares only the domain entries of each list. DNS rules also have three conditions of their own: `purpose`, `outbound` and `qtype`.
+The `match` of [DNS rules](/en/config/dns/rules) also has `inbound`, `ssid`, the four domain fields and `rule-set`, with the same syntax and meaning. A DNS server is chosen before any IP address is known, so `rule-set` in DNS rules compares only the domain entries of each list. DNS rules also have three conditions of their own: `purpose`, `outbound` and `qtype`.
 
 ## Load errors
 
@@ -201,6 +224,7 @@ The `match` of [DNS rules](/en/config/dns/rules) also has `inbound`, the four do
 | `domain-wildcard: '+.example.com'` | `+. 是 domain 的写法，通配符里用 *` | `+.` is `domain` syntax; use `*` in wildcards |
 | `domain-wildcard: '[ab].com'` | `不能有 '['：只能是字母、数字和 - _ . * ?` | `[` is not allowed; only letters, digits and `- _ . * ?` |
 | `domain-regex: '(a'` | `正则写法不对: …` followed by the regex parser's message | Invalid regular expression |
+| `ssid: ''` | under `match.ssid 第 1 项`: `不能是空的` | Item 1 of `match.ssid` must not be empty |
 | `inbound: tun-in`, `tun-in` not declared | ``规则引用了不存在的入站 `tun-in` `` | The rule refers to a nonexistent inbound `tun-in` |
 | `rule-set: cn`, `cn` not declared | under `match.rule-set`: ``第 1 项：规则集 `cn` 不存在`` | Item 1: rule set `cn` does not exist |
 | `match: { network: icmp, port: 80 }` | `network: icmp 不能和 port 一起写：ICMP 没有端口` | `network: icmp` cannot be combined with `port`; ICMP has no port |

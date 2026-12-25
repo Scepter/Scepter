@@ -6,25 +6,30 @@ import Network
 /// `NWPath.availableInterfaces` 按系统的偏好排序，取第一个物理网卡（Wi-Fi、蜂窝、有线）。
 final class DefaultNetworkMonitor {
     private let monitor = NWPathMonitor()
+    private let updated: (NWInterface?) -> Void
 
-    /// `updated` 在 `queue` 上调用，参数是默认网卡的 index，0 是没有网。
-    init(queue: DispatchQueue, updated: @escaping (UInt32) -> Void) {
+    /// `updated` 在 `queue` 上调用，参数是默认网卡，nil 是没有网。
+    init(queue: DispatchQueue, updated: @escaping (NWInterface?) -> Void) {
+        self.updated = updated
         monitor.pathUpdateHandler = { path in
             updated(Self.defaultInterface(path))
         }
         monitor.start(queue: queue)
     }
 
+    /// 不等系统通知，再报告一次。在 `queue` 上调用。
+    func refresh() {
+        updated(Self.defaultInterface(monitor.currentPath))
+    }
+
     func cancel() {
         monitor.cancel()
     }
 
-    private static func defaultInterface(_ path: NWPath) -> UInt32 {
-        guard path.status == .satisfied,
-              let interface = path.availableInterfaces.first(where: {
-                  [.wifi, .cellular, .wiredEthernet].contains($0.type)
-              })
-        else { return 0 }
-        return UInt32(interface.index)
+    private static func defaultInterface(_ path: NWPath) -> NWInterface? {
+        guard path.status == .satisfied else { return nil }
+        return path.availableInterfaces.first {
+            [.wifi, .cellular, .wiredEthernet].contains($0.type)
+        }
     }
 }

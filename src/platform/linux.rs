@@ -42,7 +42,6 @@ use socket2::SockRef;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
-use super::exits::{Exits, Snapshot};
 use super::route_ranges;
 use crate::config::{TunConfig, tun_peer};
 use crate::dial::Protect;
@@ -105,12 +104,12 @@ impl Network {
         })
     }
 
-    /// 跟着系统的通知重新读默认路由，一直运行；换了网（[`Exits::update`]）时调用 `reset`。
+    /// 跟着系统的通知重新读默认路由，一直运行；每读一次就把默认网卡（IPv4、IPv6 各自的）
+    /// 交给 `updated`，换没换网由它判断（[`Tunnel::path_updated`](crate::tunnel::Tunnel::path_updated)）。
     /// 只在收不到通知时返回错误，读路由表失败不算（等下次通知再读）。
-    pub async fn watch(&self, reset: impl Fn()) -> io::Result<()> {
+    pub async fn watch(&self, updated: impl Fn([Option<u32>; 2])) -> io::Result<()> {
         // 上次读到的默认网卡
         let mut last = None;
-        let mut exits = Exits::default();
         loop {
             match self.netlink.default_routes() {
                 Ok(default) => {
@@ -122,9 +121,7 @@ impl Network {
                         );
                         last = Some(default);
                     }
-                    if exits.changed(Snapshot::read(default)) {
-                        reset();
-                    }
+                    updated(default);
                 }
                 Err(e) => tracing::debug!("读路由表失败: {e}"),
             }

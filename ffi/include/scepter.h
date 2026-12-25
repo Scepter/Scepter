@@ -261,7 +261,7 @@ void scepter_tun_port_free(scepter_tun_port *port);
 scepter_instance *scepter_start(scepter_prepared *prepared, const scepter_tun_flow *flow, scepter_exit_fn on_exit,
                                 void *exit_ctx, scepter_tun_port **port, char **err);
 
-// 同一个 instance 上的 scepter_groups、scepter_select、scepter_mode、scepter_set_mode、scepter_probe、scepter_path_updated、scepter_stats、
+// 同一个 instance 上的 scepter_groups、scepter_select、scepter_mode、scepter_set_mode、scepter_probe、scepter_path_updated、scepter_uses_ssid、scepter_set_ssid、scepter_stats、
 // scepter_traffic、scepter_connections、scepter_close_connection、scepter_close_all_connections、scepter_stop 必须由调用方串行
 // （比如都放在同一个串行队列上），scepter_stop 之后 instance 失效。内核因为出错自己停下后（on_exit 之后），
 // 在 scepter_stop 之前仍然可以调用。除了要写盘的 scepter_select、scepter_set_mode，它们只读写内存，不等网络（耗时和分组的成员数成正比，还会写日志），
@@ -310,6 +310,15 @@ int32_t scepter_probe(const scepter_instance *instance, const char *group, const
 // （客户端会重连），换网前发出的 DNS 查询回来时不再写缓存。断一下又回到原来的网不算。第一次调用只是记下来。
 // iOS 上用 NWPathMonitor 的回调。`instance` 为 NULL 时什么都不做。
 void scepter_path_updated(const scepter_instance *instance, uint32_t index);
+
+// 配置里有没有按 Wi-Fi 名字匹配的规则（`ssid`）。没有就不用读名字。运行期间不变。
+bool scepter_uses_ssid(const scepter_instance *instance);
+
+// 现在的 Wi-Fi 叫什么。NULL：没连 Wi-Fi、默认网卡不是 Wi-Fi，或者读不到，这时 `ssid` 规则都不命中。
+// 名字没变也可以调。有规则的结果跟着变时，内核关掉已有的连接，让它们按新的结果重连。
+// 和 scepter_path_updated 配合：先报路径，再报名字。换了网时内核自己先当作不知道名字，等这里报来新的；
+// 没有网时不用报：名字留着，断一下又回到原来的 Wi-Fi 时连接不受影响。
+void scepter_set_ssid(const scepter_instance *instance, const char *ssid);
 
 // 内核各项资源此刻的用量和一共传了多少字节，JSON（用 scepter_string_free 释放；失败返回 NULL，错误写进 *err）：
 // {"upload":..,"download":..,"uptime_ms":..,"tasks":..,"tcp_connections":..,"udp_mappings":..,"udp_flows":..,"udp_channels":..,"udp_buffer":..,

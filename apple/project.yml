@@ -71,12 +71,14 @@ targets:
     platform: iOS
     sources:
       - path: PacketTunnel
-        excludes: [Info.plist]
+        excludes: [Info.plist, PacketTunnel.entitlements]
       - Shared
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zayrick.scepter.tunnel
         INFOPLIST_FILE: PacketTunnel/Info.plist
+        # 比 App 多一个读 Wi-Fi 名字的能力（ssid 规则）
+        CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
         SWIFT_OBJC_BRIDGING_HEADER: Shared/Scepter-Bridging-Header.h

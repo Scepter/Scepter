@@ -76,6 +76,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var revision: UInt64 = 0
     /// 内核运行期间监控默认网卡，每次更新都告诉内核。
     private var network: DefaultNetworkMonitor?
+    /// 配置里有 `ssid` 规则时，读 Wi-Fi 的名字告诉内核。
+    private var wifiName: WiFiName?
     #if BENCH
     /// 性能测试的采样（见 Bench/StatsSampler.swift），只在有 perf.json 时有。
     private var sampler: StatsSampler?
@@ -169,12 +171,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             state = .running(context, instance, RunInfo(id: UUID(), started: Date(), configDigest: digest))
             revision = 0
             log.write(SCEPTER_LOG_INFO, "隧道已启动")
-            network = DefaultNetworkMonitor(queue: queue) { [weak self, weak run] index in
-                // 上一轮的监控迟到的回调不能影响这一轮的内核
-                guard let self, let run, case .running(let current, let instance, _) = self.state,
-                      current.takeUnretainedValue() === run else { return }
-                scepter_path_updated(instance, index)
-            }
+            watchNetwork(run, instance: instance)
             #if BENCH
             if let perf = pump.perf {
                 sampler = StatsSampler(settings: perf, queue: queue) { [weak self] in
@@ -202,6 +199,38 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// 监控默认网卡和 Wi-Fi 的名字，都交给内核判断（docs/design/network-change.md）。在生命周期队列上调用。
+    private func watchNetwork(_ run: TunnelRun, instance: OpaquePointer) {
+        // 迟到的回调不能碰已经停掉的内核：它停止时 state 就变了，下一轮是另一个 run
+        let isCurrent = { [weak self, weak run] () -> Bool in
+            guard let self, let run, case .running(let current, _, _) = self.state else { return false }
+            return current.takeUnretainedValue() === run
+        }
+        if scepter_uses_ssid(instance) {
+            var known: Bool?
+            wifiName = WiFiName(queue: queue) { [log] name in
+                guard isCurrent() else { return }
+                // 名字不进日志：日志可能会发给别人。只在变了时记
+                if known != (name != nil) {
+                    known = name != nil
+                    log.write(SCEPTER_LOG_INFO, name == nil
+                        ? "现在没有 Wi-Fi 的名字，ssid 规则都不命中" : "读到了 Wi-Fi 的名字")
+                }
+                scepter_set_ssid(instance, name)
+            }
+        }
+        network = DefaultNetworkMonitor(queue: queue) { [weak self] interface in
+            guard isCurrent() else { return }
+            scepter_path_updated(instance, UInt32(interface?.index ?? 0))
+            self?.wifiName?.pathUpdated(interface)
+        }
+    }
+
+    /// 睡眠期间系统可能没有通知：醒来再看一次。
+    override func wake() {
+        queue.async { self.network?.refresh() }
+    }
+
     private func failStart(_ run: TunnelRun, error: Error) {
         guard case .starting(let current, let completion) = state, current === run else { return }
         run.end()
@@ -217,6 +246,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         state = .idle
         network?.cancel()
         network = nil
+        wifiName = nil
         #if BENCH
         sampler?.stop()
         sampler = nil

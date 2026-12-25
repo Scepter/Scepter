@@ -11,6 +11,7 @@ use crate::config::{ActionConfig, MatchConfig, RuleConfig, SniffConfig, tun_peer
 use crate::route::{Action, Rule};
 use crate::ruleset::RuleSets;
 use crate::session::{Address, Network};
+use crate::ssid::Ssids;
 
 /// TUN 的 `system-dns`：系统按设置把查询发给网卡的下一个地址，这些一定是 DNS 查询，
 /// 所以在所有路由规则前面隐含一条 hijack-dns 规则。`address` 已经过 [`check_tun_address`] 检查。
@@ -28,6 +29,7 @@ pub(super) fn system_dns_rule(tag: &str, address: &[IpNet]) -> anyhow::Result<Ru
     Rule::new(
         &matcher,
         Vec::new(),
+        &mut Ssids::default(),
         None,
         Some(Action::HijackDns),
         "system-dns".into(),
@@ -40,6 +42,7 @@ pub(super) fn build_rule(
     outbounds: &Outbounds,
     inbounds: &HashSet<&str>,
     rule_sets: &RuleSets,
+    ssids: &mut Ssids,
 ) -> anyhow::Result<Rule> {
     for tag in &c.matcher.inbound {
         check_inbound(inbounds, tag)?;
@@ -76,7 +79,7 @@ pub(super) fn build_rule(
         }
     }
     let label = crate::route::label(number, &c.matcher);
-    Rule::new(&c.matcher, sets, override_dst, action, label).map(|r| r.with_sniff(sniff))
+    Rule::new(&c.matcher, sets, ssids, override_dst, action, label).map(|r| r.with_sniff(sniff))
 }
 
 /// 规则的 `sniff`。协议和规则的 `network` 一个都对不上的（比如 `network: udp` 配 `tls`），这条规则永远不起作用，多半是写错了。

@@ -143,6 +143,9 @@ impl Instance {
             network,
         } = prepared;
         tunnel.begin();
+        if tunnel.uses_ssid() {
+            tracing::warn!("规则里写了 ssid，但这里读不到 Wi-Fi 的名字：这些规则都不会命中");
+        }
         let tunnel = Arc::new(tunnel);
         // 先把所有端口都监听上，全部成功后再开始服务；中途失败时，已监听的端口随 servers 一起释放，
         // 对系统的修改随 takeovers 一起撤销
@@ -157,10 +160,10 @@ impl Instance {
 
         let mut tasks = spawn(&tunnel, servers);
         if let Some(network) = network {
-            // 默认网卡换了时关掉所有连接和 UDP 映射。监控出错不影响别的，只是不再重置
+            // 换了网时关掉所有连接和 UDP 映射。监控出错不影响别的，只是不再重置
             let tunnel_ = tunnel.clone();
             tasks.spawn(tunnel.shared().track(async move {
-                if let Err(e) = network.watch(|| tunnel_.reset()).await {
+                if let Err(e) = network.watch(|default| tunnel_.path_updated(default)).await {
                     tracing::warn!("监控网络变化失败，换网时已有的连接不会自动关掉: {e}");
                 }
                 Ok(())

@@ -16,6 +16,7 @@ mod connections;
 mod dispatch;
 mod echo;
 mod history;
+mod network;
 mod rejects;
 mod relay;
 mod shared;
@@ -42,6 +43,7 @@ use crate::health::Checker;
 use crate::outbound::{Group, Outbound, Runtime, WireGuard};
 use crate::resource::{RemoteSet, Remotes};
 use crate::route::Router;
+use crate::ssid::Ssids;
 
 /// 从开始路由到连接建立，最多花多久。
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -58,6 +60,8 @@ pub struct Groups {
 pub struct Parts {
     pub router: Router,
     pub dns: Arc<Dns>,
+    /// 两张规则表里的 `ssid` 条件。
+    pub ssids: Ssids,
     /// 被 detour（DNS 服务器的、节点的）指向的出站。指向它们的都只弱引用（出站强引用着 DNS 服务器，反过来会成环），
     /// 由 Tunnel 持有：只被 detour 引用的节点也要活着（docs/design/dns-detour.md 第 3 节）。
     pub detours: Vec<Outbound>,
@@ -76,6 +80,7 @@ pub struct Tunnel {
     shared: Arc<Shared>,
     router: Router,
     dns: Arc<Dns>,
+    ssids: Ssids,
     /// 只为持有，见 [`Parts::detours`]。
     _detours: Vec<Outbound>,
     groups: Groups,
@@ -102,6 +107,7 @@ impl Tunnel {
         let Parts {
             router,
             dns,
+            ssids,
             detours,
             groups,
             checker,
@@ -115,6 +121,7 @@ impl Tunnel {
             shared,
             router,
             dns,
+            ssids,
             _detours: detours,
             groups,
             checker,
@@ -141,34 +148,6 @@ impl Tunnel {
     /// 整次运行共用的状态。
     pub fn shared(&self) -> &Arc<Shared> {
         &self.shared
-    }
-
-    /// 宿主报告现在的默认网卡（None 是没有网）：换了网就 [`reset`](Self::reset)。
-    #[cfg(target_vendor = "apple")]
-    pub fn path_updated(&self, index: Option<u32>) {
-        // 系统只给一个默认网卡，不分 IPv4、IPv6
-        let now = crate::platform::Snapshot::read([index; 2]);
-        let mut exits = self.shared.exits.lock().unwrap_or_else(|e| e.into_inner());
-        if exits.changed(now) {
-            self.reset();
-        }
-    }
-
-    /// 换了网（docs/design/network-change.md）：通知所有正在转发的连接和 UDP 映射结束，换网前发出、之后才回来的
-    /// DNS 应答不再写进缓存（已有的缓存照旧按 TTL 用）。它们的 socket 绑的还是旧网卡、用的还是旧地址，
-    /// 留着只会一直卡到超时。客户端会重连，UDP 的下一个包重新建映射。还在建立中的 TCP 连接不打断（它们有自己的时限），
-    /// 连上之后一开始转发就结束：登记时记下的网络代数对不上（`NetworkEpoch::since`）。
-    /// 桌面上由 `Network::watch` 调用，托管模式下由宿主通过 [`Control::network_changed`](crate::Control::network_changed) 调用。
-    pub fn reset(&self) {
-        self.dns.network_changed();
-        for runtime in &self.runtimes {
-            runtime.reset();
-        }
-        #[cfg(test)]
-        if let Some(backend) = &*self.echo_override.lock().unwrap() {
-            backend.reset();
-        }
-        self.shared.network.advance();
     }
 
     /// 实例被直接 drop（没有 stop）时：关掉有运行状态的出站的连接。宿主可能还拿着 `Control`（它持有 Tunnel），

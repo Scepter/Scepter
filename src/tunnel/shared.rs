@@ -4,17 +4,19 @@
 //! 旧连接还在用旧的路由和出站，但名额、连接表、换网和停止都要管到所有代，只能有一份。
 //! 所以这里不能拿着任何按配置建的对象。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TrackedFuture;
 
 use super::connections::{Connections, Registration};
+use super::network::NetworkEpoch;
 use super::rejects::{Reject, Rejects};
 use crate::budget::{Budget, ByteBudget};
 use crate::config::LimitsConfig;
+use crate::platform::Exits;
 use crate::route::RejectMethod;
 use crate::session::Metadata;
 use crate::udp_stats::UdpCounters;
@@ -46,9 +48,8 @@ pub struct Shared {
     connections: Arc<Connections>,
     tasks: TaskTracker,
     pub(super) network: NetworkEpoch,
-    /// 宿主报告的出口，见 [`Tunnel::path_updated`](super::Tunnel::path_updated)。
-    #[cfg(target_vendor = "apple")]
-    pub(super) exits: std::sync::Mutex<crate::platform::Exits>,
+    /// 上次的出口，见 [`Tunnel::path_updated`](super::Tunnel::path_updated)。
+    pub(super) exits: Mutex<Exits>,
     /// 宿主看得到的策略状态变了（出站模式、分组的选择、成员的健康状态）时发一次，见 [`touch`](Self::touch)。
     changes: watch::Sender<()>,
 }
@@ -81,51 +82,6 @@ impl Quota {
     }
 }
 
-/// 现在是第几代网络：换一次网（[`Tunnel::reset`](super::Tunnel::reset)）加一。
-pub(super) struct NetworkEpoch {
-    /// 正在转发的连接、UDP 映射收到后结束。
-    resets: watch::Sender<()>,
-    /// TCP 连接登记时记下（[`Shared::open_record`]），开始转发时对不上就是登记之后换过网，见 [`since`](Self::since)。
-    epoch: AtomicU64,
-}
-
-impl NetworkEpoch {
-    fn new() -> Self {
-        NetworkEpoch {
-            resets: watch::Sender::new(()),
-            epoch: AtomicU64::new(0),
-        }
-    }
-
-    /// 换网了。先加代数再通知：开始转发的连接先订阅再比代数，两步之间的换网也不会漏（[`since`](Self::since)）。
-    pub fn advance(&self) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        self.resets.send_replace(());
-    }
-
-    /// 等下一次换网。之前的不算。
-    pub fn next(&self) -> impl Future<Output = ()> + use<> {
-        let mut resets = self.resets.subscribe();
-        async move {
-            // 发送端归 Shared，运行期间不会出错
-            let _ = resets.changed().await;
-        }
-    }
-
-    /// 等第 `epoch` 代网络之后的下一次换网：那之后已经换过的话马上返回。
-    /// 连接在登记时记下代数，从登记起就不会漏掉换网，不管拨号花了多久。
-    pub fn since(&self, epoch: u64) -> impl Future<Output = ()> + use<> {
-        let mut resets = self.resets.subscribe();
-        // 先订阅再看代数：两步之间换的网，代数已经变了（advance 里先加代数再通知）
-        let missed = self.epoch.load(Ordering::SeqCst) != epoch;
-        async move {
-            if !missed {
-                let _ = resets.changed().await;
-            }
-        }
-    }
-}
-
 impl Shared {
     pub fn new(limits: &LimitsConfig) -> Self {
         let rejects = Arc::new(Rejects::default());
@@ -148,8 +104,7 @@ impl Shared {
             connections: Arc::new(Connections::new(limits.connection_history)),
             tasks: TaskTracker::new(),
             network: NetworkEpoch::new(),
-            #[cfg(target_vendor = "apple")]
-            exits: Default::default(),
+            exits: Mutex::default(),
             changes: watch::Sender::new(()),
         }
     }
@@ -187,7 +142,7 @@ impl Shared {
 
     /// 订阅换网：收包循环里的会话用它同步检查是不是换了网。
     pub fn reset_receiver(&self) -> watch::Receiver<()> {
-        self.network.resets.subscribe()
+        self.network.subscribe()
     }
 
     /// 出站模式、分组的选择或成员的健康状态变了：叫醒在等的宿主（[`Control::changes`](crate::Control::changes)）。
@@ -218,7 +173,7 @@ impl Shared {
     /// 在连接表里登记一条 TCP 连接（TUN 在 SYN 上路由前登记，inbound/tun/judge.rs）。记下现在是第几代网络：
     /// 登记之后（路由、拨号期间）换了网，开始转发时就结束它（[`Tunnel::serve`](super::Tunnel::serve)）。
     pub fn open_record(&self, meta: &Metadata) -> Registration {
-        let epoch = self.network.epoch.load(Ordering::SeqCst);
+        let epoch = self.network.current();
         self.connections
             .open(meta, Arc::new(Notify::new()))
             .at_epoch(epoch)

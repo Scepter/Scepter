@@ -17,6 +17,7 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     // 纯数据、编解码、算法：不知道内核的其他部分
     ("domain", ABOVE_VALUES),
     ("rule", ABOVE_VALUES),
+    ("ssid", ABOVE_VALUES),
     ("packet", ABOVE_VALUES),
     ("budget", ABOVE_VALUES),
     ("protocol", ABOVE_VALUES),
