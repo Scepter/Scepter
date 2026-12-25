@@ -84,6 +84,17 @@ final class RuleSetStore: ObservableObject {
 
     // MARK: 读
 
+    /// 磁盘上还没下载过的有几份。读不出来当作不缺：真正的错误由扩展的启动报出来。
+    static func missingOnDisk() async -> Int {
+        let result = await withBackgroundTime { gate -> Int in
+            guard let inputs = try KernelInputs.load(gate: gate) else { return 0 }
+            return try inputs.withHandle { handle in
+                try Scepter.ruleSets("读取规则集") { scepter_inputs_rule_sets(handle, &$0) }
+            }.count { $0.size == nil }
+        }
+        return (try? result.get()) ?? 0
+    }
+
     private func poll() async {
         guard vpn.isForeground else {
             diskStale = true

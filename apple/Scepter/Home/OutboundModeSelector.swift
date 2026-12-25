@@ -1,11 +1,12 @@
 import SwiftUI
 
-/// 出站模式的三张卡片：选中的占两份宽、显示名字，其余各占一份、只显示图标。
+/// 状态卡片下半部分的出站模式：选中的占两份宽、显示名字，其余各占一份、只显示图标。
+/// 只用淡色：卡片里实心的颜色只留给启动、停止的按钮。
 struct OutboundModeSelector: View {
     let selection: OutboundMode
     let select: (OutboundMode) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .body) private var cardHeight = 56.0
+    @ScaledMetric(relativeTo: .body) private var cardHeight = 44.0
     @ScaledMetric(relativeTo: .title3) private var iconWidth = 24.0
 
     var body: some View {
@@ -28,18 +29,18 @@ struct OutboundModeSelector: View {
 
     private func card(_ mode: OutboundMode, collapsedWidth: CGFloat) -> some View {
         let isSelected = selection == mode
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
         return Button {
             select(mode)
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: mode.symbol)
-                    .font(.title3.weight(.medium))
+                    .font(.body.weight(.medium))
                     .frame(width: iconWidth)
 
                 Text(mode.title)
-                    .font(.headline)
+                    .font(.subheadline.weight(.semibold))
                     .opacity(isSelected ? 1 : 0)
             }
             .fixedSize()
@@ -50,9 +51,9 @@ struct OutboundModeSelector: View {
                 height: cardHeight,
                 alignment: isSelected ? .center : .leading
             )
-            .foregroundStyle(isSelected ? .white : mode.color)
+            .foregroundStyle(isSelected ? mode.color : Color.secondary)
             .background(
-                isSelected ? mode.color : Color(.secondarySystemGroupedBackground).mix(with: mode.color, by: 0.12),
+                isSelected ? mode.color.opacity(0.16) : Color(.tertiarySystemFill),
                 in: shape
             )
             .clipShape(shape)

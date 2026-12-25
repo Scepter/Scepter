@@ -225,7 +225,7 @@ App 自己产生的失败也用同一个类型：
 | 切换失败（被拒、没发出去、预选没保存、配置换了） | 按选择项：出站模式在首页，分组在策略页 | 同一项之后成功、换了数据来源 |
 | 在线切换生效但没写进文件 | 按选择项记的"没保存"，归属同上 | 同一项之后保存成功；换了一次运行、或者回到离线（预览读的就是文件，显示的就是真实状态） |
 | 保存的文件坏了（预览时忽略） | 按文件：选择文件在策略页，模式文件在首页 | 下一份预览 |
-| 启动失败 | 发起启动的窗口弹窗（见 5.5） | 关掉弹窗 |
+| 启动失败 | 发起启动的窗口，首页的状态卡片上（见 5.5） | 下一次启动 |
 | 读系统的 VPN 配置失败、最近断开原因、流量读失败 | 首页的警告按钮 | 读成功、下一次启动 |
 
 一次刷新的成功只能清掉读取失败，不能清掉"没保存"这种和读取无关的提示。
@@ -276,4 +276,4 @@ App 用 `os.Logger`（subsystem `com.zayrick.scepter`，category `ipc`）记每�
 | `apple/Scepter/GroupPreview.swift` | 隧道没运行时按配置算出分组和出站模式、预选写文件（[groups.md](groups.md) 7.1） |
 | `apple/Scepter/Home/HomeWarnings.swift` | 首页警告（`HomeWarning.collect`，5.6） |
 | `apple/Scepter/TrafficFeed.swift`、`Home/HomeTraffic.swift` | 首页的速度和流量图 |
-| `apple/Scepter/TunnelToggle.swift`、`TunnelTabBar.swift`、`RootView.swift` | 标签栏的开始按钮：样子和动作、在切换前否决选中、启动结果弹窗 |
+| `apple/Scepter/TunnelPhase.swift`、`Home/TunnelCard.swift` | 首页的状态卡片：阶段（未连接、启动中、加载资源、已连接……）、启动和停止、启动失败的原因 |

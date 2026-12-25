@@ -133,6 +133,9 @@ final class TunnelController: ObservableObject {
     /// 读到过 VPN 配置（或者确认没有）。之前状态未知：显示预览，但不能预选。
     @Published private(set) var loaded = false
     @Published private(set) var busy = false
+    /// 连接中，启动要等的规则集还差几份没下载（见 `watchRuleSets`）。不缺、还不知道都是 0。
+    @Published private(set) var missingRuleSets = 0
+    private var ruleSetWatch: Task<Void, Never>?
     /// 读系统里的 VPN 配置失败（读成功、或者启动时重新保存后清掉）。启动本身的失败由 `start()` 交给发起的人。
     @Published private(set) var profileError: String?
     @Published private(set) var disconnectError: String?
@@ -204,7 +207,7 @@ final class TunnelController: ObservableObject {
     private var commands: Task<Void, Never>?
     /// 每次测速的编号：迟到的回复只认自己那一次。
     /// 有一次启动从受理到有结果之间（比 `busy` 长：等结果期间不算忙，照样可以取消）。
-    private var starting = false
+    @Published private(set) var starting = false
     /// 最近一次连上的是哪一段在线期间（`offlineEpoch`）。在状态变化时就记下：连上后马上又断开，
     /// 等结果的一方被叫醒时只看得到断开，靠它知道这次其实连上过。
     private var connectedEpoch: Int?
@@ -244,6 +247,9 @@ final class TunnelController: ObservableObject {
 
     /// 隧道没在运行（也没在连接、断开），显示预览。
     var offline: Bool { status == .invalid || status == .disconnected }
+
+    /// 这次连上的时间，系统记的。
+    var connectedSince: Date? { manager?.connection.connectedDate }
 
     /// 读到过 VPN 配置，而且确实没在运行。界面上「未连接」「隧道没有运行」只看它：
     /// 读到之前状态是 `.invalid`，VPN 其实可能开着（App 重开时），不能先说没连再改口。
@@ -434,6 +440,7 @@ final class TunnelController: ObservableObject {
         if new == .connected { connectedEpoch = offlineEpoch }
         // 不再是连上的：测速按钮不再转圈（结果照旧显示上一轮的）
         if new != .connected { probing = [:] }
+        watchRuleSets()
         if offline, let connection {
             fetchDisconnectError(connection)
         } else {
@@ -441,6 +448,28 @@ final class TunnelController: ObservableObject {
             disconnectError = nil
         }
         scheduleRefresh("status")
+    }
+
+    /// 扩展启动时先下载缺的规则集（docs/design/rule-set.md 7.4），系统只报「连接中」。下载好一份就存一份，
+    /// 所以连接中看磁盘上还缺几份就知道进度。只读，不联网。读一次要解析所有名单：正常的启动不到一秒，
+    /// 等一秒还没连上才看；不缺了就不再看。
+    private func watchRuleSets() {
+        ruleSetWatch?.cancel()
+        ruleSetWatch = nil
+        missingRuleSets = 0
+        guard status == .connecting else { return }
+        ruleSetWatch = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            while !Task.isCancelled {
+                if self?.active == true {
+                    let missing = await RuleSetStore.missingOnDisk()
+                    guard !Task.isCancelled else { return }
+                    self?.missingRuleSets = missing
+                    if missing == 0 { return }
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 
     private func fetchDisconnectError(_ connection: NEVPNConnection) {
