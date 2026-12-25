@@ -23,7 +23,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use super::ACCEPT_ERROR_DELAY;
 use crate::dial;
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::{Reply, ReplyKind, Tunnel};
+use crate::tunnel::{Live, Reply, ReplyKind};
 use crate::udp_stats::UdpCounters;
 
 pub struct Listener {
@@ -43,11 +43,11 @@ pub async fn bind(tag: &str, listen: SocketAddr) -> anyhow::Result<Listener> {
     Ok(Listener { tcp, udp })
 }
 
-pub async fn serve(tag: Arc<str>, listener: Listener, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
-    let tcp = super::serve_tcp(&tag, listener.tcp, tunnel.shared(), |stream, peer| {
-        handle(stream, peer, tag.clone(), tunnel.clone())
+pub async fn serve(tag: Arc<str>, listener: Listener, live: Arc<Live>) -> anyhow::Result<()> {
+    let tcp = super::serve_tcp(&tag, listener.tcp, live.shared(), |stream, peer| {
+        handle(stream, peer, tag.clone(), live.clone())
     });
-    let udp = serve_udp(&tag, listener.udp, &tunnel);
+    let udp = serve_udp(&tag, listener.udp, &live);
     tokio::try_join!(tcp, udp).map(|_| ())
 }
 
@@ -55,13 +55,13 @@ async fn handle(
     mut stream: TcpStream,
     peer: SocketAddr,
     tag: Arc<str>,
-    tunnel: Arc<Tunnel>,
+    live: Arc<Live>,
 ) -> anyhow::Result<()> {
     // 监听 0.0.0.0 时，local_addr 是客户端实际连的那个 IP
     let local = stream.local_addr()?;
     let dst = Address::from_ip(local.ip(), local.port());
     let meta = Metadata::new(tag, Network::Tcp, peer, dst);
-    super::relay_tcp(&tunnel, meta, &mut stream).await
+    super::relay_tcp(&live.current(), meta, &mut stream).await
 }
 
 /// 所有客户端共用一个 [`UdpSession`](crate::tunnel)，每个来源一个映射。
@@ -70,11 +70,11 @@ async fn handle(
 /// 监听 0.0.0.0 时，UDP 拿不到客户端实际发往哪个 IP（要 IP_PKTINFO，暂时没做），目标就是
 /// 0.0.0.0:端口，回包也从系统选的地址发出。只靠路由规则按入站劫持 DNS 时这不影响什么；
 /// 要按目标 IP 分流，或者机器有多个地址、客户端认源地址时，监听具体的 IP。
-async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> anyhow::Result<()> {
+async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, live: &Live) -> anyhow::Result<()> {
     let local = socket.local_addr()?;
     let dst = Address::from_ip(local.ip(), local.port());
-    let mut session = tunnel.udp_session(tag.clone());
-    let counters = tunnel.shared().udp_counters();
+    let mut session = live.udp_session(tag.clone());
+    let counters = live.shared().udp_counters();
     loop {
         // 两个方向各处理一批，原因同 socks 入站
         let mut readable = false;

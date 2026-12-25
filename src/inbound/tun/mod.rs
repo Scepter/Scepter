@@ -49,7 +49,7 @@ use crate::config::{TunConfig, tun_peer};
 use crate::packet::{self, Proto};
 use crate::platform::{self, TunDevice};
 use crate::session::Address;
-use crate::tunnel::{EchoEvent, EchoRequest, EchoSession, Reply, ReplyKind, Tunnel, UdpSession};
+use crate::tunnel::{EchoEvent, EchoRequest, EchoSession, Live, Reply, ReplyKind, UdpSession};
 
 /// 网卡刚建好时地址可能还没生效（比如还在做重复地址检测），监听会报"地址不可用"，最多再试几次。
 const LISTEN_RETRIES: u32 = 3;
@@ -225,7 +225,7 @@ pub async fn serve<D: TunDevice>(
     config: &TunConfig,
     device: D,
     ifaces: Vec<Iface>,
-    tunnel: Arc<Tunnel>,
+    live: Arc<Live>,
 ) -> anyhow::Result<()> {
     let tag: Arc<str> = config.tag.as_str().into();
     let mut sides = Vec::new();
@@ -237,18 +237,17 @@ pub async fn serve<D: TunDevice>(
     for Iface { side, listener } in ifaces {
         let (peer, nat, v6) = (side.peer, side.nat.clone(), side.is_v6());
         sides.push(side);
-        let (tunnel, handoff) = (tunnel.clone(), handoff.clone());
+        let (shared, handoff) = (live.shared().clone(), handoff.clone());
         let name = tag.clone();
-        tasks.spawn(tunnel.shared().clone().track(async move {
-            let limits = tunnel.shared().clone();
-            super::serve_tcp(&name, listener, &limits, move |stream, from| {
+        tasks.spawn(live.shared().track(async move {
+            super::serve_tcp(&name, listener, &shared, move |stream, from| {
                 let accepted = Accepted {
                     peer_ip: peer,
                     nat: nat.clone(),
                     v6,
                     handoff: handoff.clone(),
                 };
-                handle_tcp(stream, from, accepted, tunnel.clone())
+                handle_tcp(stream, from, accepted)
             })
             .await
         }));
@@ -259,9 +258,8 @@ pub async fn serve<D: TunDevice>(
         mtu: config.mtu().into(),
     };
     tasks.spawn(
-        tunnel
-            .shared()
-            .track(forward(tag, device, stack, tunnel.clone(), handoff)),
+        live.shared()
+            .track(forward(tag, device, stack, live.clone(), handoff)),
     );
     tasks.join_next().await.expect("有任务")??;
     bail!("TUN 入站意外结束")
@@ -411,15 +409,15 @@ async fn forward<D: TunDevice>(
     tag: Arc<str>,
     device: D,
     stack: Stack,
-    tunnel: Arc<Tunnel>,
+    live: Arc<Live>,
     handoff: Arc<Handoff>,
 ) -> anyhow::Result<()> {
-    let session = tunnel.udp_session(tag.clone());
-    let judge = Judge::new(tunnel.clone(), tag.clone(), handoff);
+    let session = live.udp_session(tag.clone());
+    let judge = Judge::new(&live, tag.clone(), handoff);
     // UDP 的拒绝和 ping 的不可达共用一个总限频；实际 ping 的地址（fake-ip 解析出的）也要过网卡的转发检查
     let nets: Vec<IpNet> = stack.sides.iter().map(|s| s.net).collect();
     let forwardable = Arc::new(move |ip: IpAddr| forwardable(nets.iter(), ip));
-    let echo = tunnel.echo_session(tag.clone(), session.unreachable_limit(), forwardable);
+    let echo = live.echo_session(tag.clone(), session.unreachable_limit(), forwardable);
     Engine {
         tag,
         device: &device,
@@ -429,7 +427,7 @@ async fn forward<D: TunDevice>(
         echo,
         fragments: Reassembler::default(),
         fragment_id: 0,
-        resets: tunnel.shared().reset_receiver(),
+        resets: live.shared().reset_receiver(),
         buf: vec![0u8; u16::MAX.into()],
         drops: Drops::default(),
         read_resume: None,
@@ -924,7 +922,6 @@ async fn handle_tcp(
     mut stream: TcpStream,
     peer: SocketAddr,
     accepted: Accepted,
-    tunnel: Arc<Tunnel>,
 ) -> anyhow::Result<()> {
     if peer.ip() != accepted.peer_ip {
         bail!("不是从网卡转发来的连接");
@@ -937,10 +934,14 @@ async fn handle_tcp(
         let _ = stream.set_zero_linger();
         bail!("{} → {} 握手完成时路由结果已经过期", flow.client, flow.dst);
     };
-    let connected = tunnel
+    let connected = routed
+        .tunnel
         .connect_routed(&routed.meta, routed.conn, routed.target, routed.deadline)
         .await?;
-    let served = tunnel.serve(&mut routed.meta, connected, &mut stream).await;
+    let served = routed
+        .tunnel
+        .serve(&mut routed.meta, connected, &mut stream)
+        .await;
     super::reset_if_needed(&stream, served).await?;
     Ok(())
 }

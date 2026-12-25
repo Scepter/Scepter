@@ -182,6 +182,21 @@ impl Group {
         })
     }
 
+    /// 重载时从旧配置里同名的分组接过来：都是自动分组，它选中的成员还在就先用它；它正在被用到就算这个也用到了，
+    /// 调度器一启动就测一轮。
+    pub fn inherit(&self, old: &Group) {
+        let (Some(auto), true) = (self.auto(), old.is_auto()) else {
+            return;
+        };
+        if let Ok(index) = self.index_of(old.peek().tag()) {
+            self.selected.store(index, Ordering::Relaxed);
+        }
+        if old.is_active(old.checker.now_ms()) {
+            auto.last_pick
+                .store(self.checker.now_ms(), Ordering::Relaxed);
+        }
+    }
+
     pub fn interval(&self) -> Duration {
         self.interval
     }

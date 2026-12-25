@@ -1,7 +1,7 @@
 //! 把配置组装成运行时对象：解析 tag 引用、检查交叉引用，得到一个 [`Tunnel`]。
 //!
 //! 引用全部在这里变成对象（比如路由规则直接拿着出站的 `Arc`），运行时不再按字符串查找。
-//! 启动和以后的热更新都走这一条路径：先在旁边把新的对象图建好，成功了才替换。
+//! 启动和重载都走这一条路径：先在旁边把新的对象图建好，成功了才替换（docs/design/reload.md）。
 
 mod graph;
 mod plan;
@@ -30,7 +30,7 @@ use crate::route::{Modes, Router, Rule};
 use crate::ruleset::{Overrides, RuleSets, Sources};
 use crate::ssid::Ssids;
 use crate::storage::{FileSource, Inputs, SavedPolicy};
-use crate::tunnel::{Groups, Parts, Shared, Tunnel};
+use crate::tunnel::{Carry, Groups, Parts, Shared, Tunnel};
 
 /// 测试用：桌面、没有保存的选择、名单都从磁盘读。
 #[cfg(test)]
@@ -42,6 +42,7 @@ pub fn build(config: &Config, dialer: &Dialer) -> anyhow::Result<Tunnel> {
         dialer,
         false,
         &Overrides::new(),
+        None,
     )
 }
 
@@ -51,12 +52,14 @@ pub fn build(config: &Config, dialer: &Dialer) -> anyhow::Result<Tunnel> {
 /// - 文件从哪读、保存的分组选择和出站模式都在 `inputs` 里；
 /// - `hosted`：托管模式（见 `Instance::start_hosted`），网卡、路由、DNS 都由 App 设置：要正好一个 TUN 入站，
 ///   而且不能开 `strict-route`；
-/// - `overrides`：远程名单换成候选版本或待下载（docs/design/rule-set.md 7.4），空的是都从缓存目录读当前版本。
+/// - `overrides`：远程名单换成候选版本或待下载（docs/design/rule-set.md 7.4），空的是都从缓存目录读当前版本；
+/// - `carry`：重载配置时从正在运行的那一份接过来的状态（docs/design/reload.md 第 4 节），第一次启动是 None。
 pub(crate) fn build_with(
     inputs: &Inputs,
     dialer: &Dialer,
     hosted: bool,
     overrides: &Overrides,
+    carry: Option<&Carry>,
 ) -> anyhow::Result<Tunnel> {
     let files = inputs.files.as_ref();
     build_from(
@@ -66,6 +69,7 @@ pub(crate) fn build_with(
         dialer,
         hosted,
         overrides,
+        carry,
     )
 }
 
@@ -76,6 +80,7 @@ fn build_from(
     dialer: &Dialer,
     hosted: bool,
     overrides: &Overrides,
+    carry: Option<&Carry>,
 ) -> anyhow::Result<Tunnel> {
     config.limits.check()?;
     if let Some(api) = &config.control_api {
@@ -116,10 +121,14 @@ fn build_from(
         dialer,
         &rule_sets,
         &mut ssids,
+        carry.map(|c| &*c.dns),
     )?);
 
     let checker = Arc::new(Checker::default());
-    let shared = Arc::new(Shared::new(&config.limits));
+    let shared = match carry {
+        Some(carry) => carry.shared.clone(),
+        None => Arc::new(Shared::new(&config.limits)),
+    };
     let budget = shared.budget();
     let index = plan::index(config)?;
     let (outbounds, groups) = build_outbounds(

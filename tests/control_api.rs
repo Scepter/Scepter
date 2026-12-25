@@ -418,7 +418,7 @@ async fn runtime_mode_and_errors() {
     let setup = Setup::new().await;
     let mut client = setup.client().await;
     let runtime = client.get("/v1/runtime").await;
-    assert_eq!(runtime["api_version"], "1.1");
+    assert_eq!(runtime["api_version"], "1.2");
     assert_eq!(runtime["features"], json!(["logs"]));
     let run = runtime["run_id"].as_str().unwrap().to_string();
     assert!(runtime["uptime_ms"].is_u64() && runtime["started_at"].is_u64());

@@ -28,6 +28,12 @@ iPhone 和 Mac 在同一个局域网。`bench.json` 的 `server` 写成 `<Mac �
 App 连这个域名时，系统 DNS 由 fake-ip 回答，连接假 IP 进入隧道，内核反查回域名、经上游解析成局域网 IP、按规则 direct 出去。
 这和真实使用的路径一样。步骤里 `distinct: true` 时每个连接用不同的子域名（`bN.<server>`），各占一个假 IP 和一次上游解析。
 
+`reload` 步骤轮流换上 `configs` 里的配置（共享目录里的文件名）`count` 次，每次隔 `seconds` 秒，同时有 `streams` 条下载；每次的耗时、
+旧连接通不通、更早的断没断各记一行。换的是 `config.yaml`，跑完要自己恢复。
+
+配置用真实 IP 解析、又排除了局域网网段时，流量不进隧道：`server` 写一个测试地址（比如 198.51.100.7），配置里加规则改写到 Mac。
+用采样里 `kernel.download` 核对流量真的经过了隧道。
+
 步骤类型：`idle`、`download`/`upload`（`streams` 条连接各传 `bytes`）、`hold`（同时开着 `count` 条连接，收到服务器的 ok 才算通）、
 `udp`（`count` 个 socket，各每秒 `pps` 个 `size` 字节的包，统计回显）、`dns`（查 `count` 个不同的域名，并发 `concurrency`）。
 

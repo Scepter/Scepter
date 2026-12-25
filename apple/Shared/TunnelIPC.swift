@@ -9,15 +9,16 @@ enum TunnelIPC {
     /// 3：加了出站模式（docs/design/mode.md）。
     /// 4：流量图改成读内核按秒的流水账（`traffic`，替换了 `stats`），离开首页、App 在后台期间也连续。
     /// 5：测速可以只测一个成员。旧的扩展不认识 `member`，会当成测整组，所以要换版本。
-    static let version = 5
+    /// 6：加了重载配置（docs/design/reload.md）。
+    static let version = 6
 }
 
-/// 扩展每次成功启动内核时生成，停止时丢掉。带状态的回复都带着它。
+/// 扩展每次成功启动内核、重载配置时生成，停止时丢掉。带状态的回复都带着它。
 /// 只用 `id` 判断是不是同一次运行；`started` 是墙钟，只用于显示，不用来比较新旧（时钟可能被调）。
 struct RunInfo: Codable, Equatable, Sendable {
     let id: UUID
     let started: Date
-    /// 这次运行用的配置内容的 SHA-256：和磁盘上的不一样时，新配置下次启动使用。
+    /// 这次运行用的配置内容的 SHA-256：和磁盘上的不一样时，新配置还没用上（重载，或者下次启动使用）。
     let configDigest: Data
 }
 
@@ -55,6 +56,8 @@ enum TunnelCommand: Codable, Sendable {
     case closeAllConnections
     /// 读扩展进程的日志缓冲 `since` 之后的日志。
     case logs(since: UInt64, limit: Int)
+    /// 重读配置文件并换上（docs/design/reload.md），换好了才回复新的运行的快照。规则集要先由 App 下好。
+    case reload
     /// 读首页流量图的数据：内核按秒的流水账里 `since`（上一次的 `to`）之后已经结束的秒和现在的累计
     /// （docs/design/connections.md 第 7 节）。游标属于请求带的 `run`：和现在这次运行对不上时扩展当成第一次读。
     case traffic(since: UInt64?)
@@ -63,7 +66,7 @@ enum TunnelCommand: Codable, Sendable {
     var mutates: Bool {
         switch self {
         case .groups, .connections, .logs, .traffic: false
-        case .select, .setMode, .probe, .closeConnection, .closeAllConnections: true
+        case .select, .setMode, .probe, .closeConnection, .closeAllConnections, .reload: true
         }
     }
 
@@ -78,6 +81,7 @@ enum TunnelCommand: Codable, Sendable {
         case .closeConnection: "closeConnection"
         case .closeAllConnections: "closeAllConnections"
         case .logs: "logs"
+        case .reload: "reload"
         case .traffic: "traffic"
         }
     }
@@ -126,6 +130,8 @@ struct TunnelFailure: Codable, Error, LocalizedError, Sendable {
         case invalid
         /// 内核返回的错误。
         case kernel
+        /// 重载：改动里有要重新连接才能生效的，现在的没动。
+        case restartRequired
         /// 长操作没做完就停了。
         case interrupted
         /// App 一侧：没发出去（`sendProviderMessage` 抛错）。扩展肯定没收到，命令没有执行。

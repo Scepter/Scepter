@@ -16,6 +16,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub type ExitFn = extern "C" fn(ctx: *mut c_void, msg: *const c_char);
 pub type ProbeFn = extern "C" fn(ctx: *mut c_void, ok: i32);
+pub type ReloadFn =
+    extern "C" fn(ctx: *mut c_void, status: i32, digest: *const u8, msg: *const c_char);
 pub type TunWriteFn = extern "C" fn(ctx: *mut c_void, packets: *const Packet, count: usize) -> bool;
 pub type TunResumeFn = extern "C" fn(ctx: *mut c_void, pause_id: u64);
 
@@ -570,6 +572,72 @@ pub unsafe extern "C" fn scepter_probe(
         instance.control.probe(group, member, move |ok| {
             done(ctx as *mut c_void, i32::from(ok))
         })?;
+        Ok(0)
+    });
+    // SAFETY: 调用方保证
+    unsafe { finish(result, err) }.unwrap_or(-1)
+}
+
+/// `scepter_reload_status`。
+const RELOADED: i32 = 0;
+const RELOAD_RESTART: i32 = 1;
+const RELOAD_FAILED: i32 = 2;
+
+/// 重载的完成通知：正好调一次。没调就被丢掉（运行时关了）时报失败。
+struct ReloadDone(Option<(ReloadFn, usize)>);
+
+impl ReloadDone {
+    fn finish(mut self, result: anyhow::Result<scepter::Reloaded>) {
+        match result {
+            Ok(done) => self.call(RELOADED, done.digest.as_ref(), None),
+            Err(e) => {
+                let status = match e.is::<scepter::RestartRequired>() {
+                    true => RELOAD_RESTART,
+                    false => RELOAD_FAILED,
+                };
+                self.call(status, None, Some(&format!("{e:#}")));
+            }
+        }
+    }
+
+    fn call(&mut self, status: i32, digest: Option<&[u8; 32]>, msg: Option<&str>) {
+        if let Some((done, ctx)) = self.0.take() {
+            let msg = msg.map(|m| to_cstring(m.as_bytes().to_vec()));
+            done(
+                ctx as *mut c_void,
+                status,
+                digest.map_or(ptr::null(), |d| d.as_ptr()),
+                msg.as_ref().map_or(ptr::null(), |m| m.as_ptr()),
+            );
+        }
+    }
+}
+
+impl Drop for ReloadDone {
+    fn drop(&mut self) {
+        self.call(RELOAD_FAILED, None, Some("内核已经停止"));
+    }
+}
+
+/// 重载配置，见头文件。受理返回 0，之后 `done` 正好调一次；失败返回 -1，`done` 不调。
+///
+/// # Safety
+/// 同 [`scepter_groups`]；`ctx` 由调用方保证在 `done` 调用之前可用。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scepter_reload(
+    instance: *const Instance,
+    done: Option<ReloadFn>,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> i32 {
+    let result = guard(|| {
+        // SAFETY: 调用方保证
+        let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
+        let done = ReloadDone(Some((done.context("done 是 NULL")?, ctx as usize)));
+        let control = instance.control.clone();
+        instance
+            .runtime
+            .spawn(async move { done.finish(control.reload().await) });
         Ok(0)
     });
     // SAFETY: 调用方保证

@@ -349,6 +349,7 @@ route: {{ final: direct }}"
         &Dialer::default(),
         true,
         &Overrides::new(),
+        None,
     );
     // 离线预览和启动共用分组规则（docs/design/groups.md 第 8 节）：这些配置只有分组可能写错，
     // 两条路径要么都失败，要么得到相同的分组
@@ -1170,6 +1171,7 @@ route: { final: direct }";
         &Dialer::default(),
         true,
         &Overrides::new(),
+        None,
     );
     assert!(hosted.is_ok());
 }

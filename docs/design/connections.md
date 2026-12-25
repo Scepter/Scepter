@@ -49,7 +49,7 @@ iOS 上 App 经 IPC 拉取（[app-ipc.md](app-ipc.md) 第 6 节），Control API
 | `end`、`reason`、`error` | 关闭后才有：结束的墙钟、原因、错误文本（最长 256 字节） |
 
 原因：`done`（正常结束）、`error`（带 `error`）、`closed`（被宿主关闭）、`idle`（UDP flow 空闲删掉；TCP 半关闭以后两个方向都太久没有数据）、
-`network-changed`（换网）、`stopped`（内核停止）、`rejected`（被规则拒绝，字节是 0/0，UDP 的下行也是已知的 0）。
+`network-changed`（换网）、`reloaded`（重载了配置，见 [reload.md](reload.md)）、`stopped`（内核停止）、`rejected`（被规则拒绝，字节是 0/0，UDP 的下行也是已知的 0）。
 
 不做：进程归属（iOS 拿不到）、实际连上的对端地址。
 

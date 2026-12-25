@@ -23,8 +23,26 @@ struct ConfigurationPage: View {
                 }
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    if vpn.importedWhileRunning { Text("新配置下次启动时使用") }
+                    if vpn.importedWhileRunning { Text("隧道还在用原来的配置") }
+                    if let error = vpn.applyError { Text(error).foregroundStyle(.red) }
                     if let error = vpn.configError { Text(error).foregroundStyle(.red) }
+                }
+            }
+
+            if vpn.importedWhileRunning || vpn.applying {
+                Section {
+                    Button {
+                        vpn.applyConfig()
+                    } label: {
+                        HStack {
+                            Label("立即应用", systemImage: "checkmark.circle")
+                            Spacer()
+                            if vpn.applying { ProgressView() }
+                        }
+                    }
+                    .disabled(vpn.applying)
+                } footer: {
+                    Text("不用重新连接，正在传输的 TCP 连接不会断")
                 }
             }
 

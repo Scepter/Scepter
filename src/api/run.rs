@@ -19,6 +19,8 @@ pub(super) struct Run {
     /// 墙钟，Unix 毫秒，只用来显示。
     pub started_at: u64,
     pub control: Control,
+    /// 建的时候是第几份配置，见 [`is_current`](Self::is_current)。
+    generation: u64,
     pub probes: Arc<Probes>,
     pub hub: GroupsHub,
 }
@@ -26,14 +28,29 @@ pub(super) struct Run {
 impl Run {
     pub fn new(control: Control) -> Self {
         let probes = Arc::new(Probes::default());
+        let generation = control.generation();
         Run {
             id: random_id(),
             started_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64),
             hub: GroupsHub::new(&control, &probes),
+            generation,
             control,
             probes,
+        }
+    }
+
+    /// 还是不是现在的配置。重载以后是另一次运行（新的 id）：分组可能全变了，记着的下标、进度都不能再用。
+    pub fn is_current(&self) -> bool {
+        self.generation == self.control.generation()
+    }
+
+    /// 重载以后的那一次：新的身份。连接、流量接着记，所以开始的时间也接着算。
+    pub fn renewed(&self) -> Self {
+        Run {
+            started_at: self.started_at,
+            ..Run::new(self.control.clone())
         }
     }
 
@@ -206,6 +223,10 @@ impl GroupsHub {
         hub.probes.borrow_and_update();
         hub.checked = Some(Instant::now());
         let groups = run.groups();
+        // 读的时候已经重载了：不是这一次运行的分组
+        if !run.is_current() {
+            return hub.version;
+        }
         let version = hub.version + 1;
         let mut changed = false;
         for (index, group) in groups.iter().enumerate() {

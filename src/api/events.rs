@@ -299,6 +299,11 @@ impl Stream<'_> {
             let now = Instant::now();
             let ready = |at: Option<Instant>| at.is_some_and(|at| at <= now);
             if let Some(run) = run {
+                // 重载过了：不等通知，马上换成新的一次运行
+                if !run.is_current() {
+                    self.shared.renew();
+                    return Ok(End::RunChanged);
+                }
                 if ready(due.mode) {
                     due.mode = None;
                     self.mode(run, &mut mode_sent).await?;
@@ -354,7 +359,7 @@ impl Stream<'_> {
     /// 出站模式变了才发（第一次一定发）。
     async fn mode(&mut self, run: &Run, sent: &mut Option<Mode>) -> std::io::Result<()> {
         let info = run.control.mode();
-        if *sent == Some(info.mode) {
+        if *sent == Some(info.mode) || !run.is_current() {
             return Ok(());
         }
         *sent = Some(info.mode);

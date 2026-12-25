@@ -46,7 +46,7 @@ App 只持有可以随时丢掉的显示快照，靠拉取校准，从不把一�
 ```
 
 - **先解最小信封 `{ version, id }`，再解正文。** 两端都这样做：版本不同、正文解不开时，也能带着 `id` 回一个旧端也看得懂的 `unsupported`。
-- `version`：协议版本，现在是 5（2 加了连接表和日志，3 加了出站模式，4 的流量图改读内核按秒的流水账，5 的测速可以只测一个成员）。**App 更新后，旧的扩展进程会一直跑到隧道重启**，两边版本不一致是正常情况，不是 bug。三种情况分开：
+- `version`：协议版本，现在是 6（2 加了连接表和日志，3 加了出站模式，4 的流量图改读内核按秒的流水账，5 的测速可以只测一个成员，6 加了重载配置）。**App 更新后，旧的扩展进程会一直跑到隧道重启**，两边版本不一致是正常情况，不是 bug。三种情况分开：
 
   | 情况 | 哪一端发现 | 提示 |
   |---|---|---|
@@ -61,7 +61,7 @@ App 只持有可以随时丢掉的显示快照，靠拉取校准，从不把一�
 
 ### 3.2 运行身份和版本
 
-扩展每次成功启动内核时生成一份 `RunInfo { id: UUID, started: Date, configDigest: SHA-256 }`，停止时丢掉。
+扩展每次成功启动内核、重载配置时生成一份 `RunInfo { id: UUID, started: Date, configDigest: SHA-256 }`，停止时丢掉。
 所有带状态的回复都带上：
 
 ```
@@ -115,6 +115,7 @@ App 自己产生的失败也用同一个类型：
 | `select(group, member)` | 有，带 run | `selected` | 顺序：内核切换 → 持锁写选择文件（等锁最多 2 秒，写失败放进 `saveError`，切换仍然生效）→ 取一份快照 → 回复。切换生效之后不再回 `failure`：快照取不到时 `snapshot` 是空的，切换和保存的结果照样回。快照只是**当时的采样**：外层自动分组由内核异步重新算，可能还没跟上，App 过 0.5 秒再补读一次 |
 | `setMode(mode)` | 有，带 run | `selected` | 同 `select`：内核切换出站模式 → 持锁写 `mode.json` → 取一份快照（带着模式）→ 回复（[mode.md](mode.md)） |
 | `probe(group, member?)`（`member` 是 nil 时测整组） | 有，带 run | `groups` 或 `failure(interrupted)` | 受理后先不回复；内核测完时回调投递到扩展队列，在队列上**再核对还是不是这一次运行**，是就取一份快照回复，否则回 `interrupted` |
+| `reload` | 有，带 run | `groups` 或 `failure(restartRequired)` 等 | 重读配置文件并换上（[reload.md](reload.md)）。受理后先不回复，内核做完时回调投递到扩展队列。换上了就换一个 `RunInfo`（新的 `id` 和摘要，`started` 不变），回复新运行的快照，App 再校准一次。扩展不下载规则集，App 要先下好 |
 | `connections(since, limit, active)` | 无 | `connections(run, page)` | 连接表的一页（`scepter_connections`，最多 64 条），游标属于 `run`。契约见 [connections.md](connections.md) 第 4 节 |
 | `closeConnection(id)` / `closeAllConnections` | 有，带 run | `closing(accepted)` | 请求关闭，受理了几条；受理不等于已经关闭，下一次读连接表才看到结果。结果未知时不重发 |
 | `traffic(since)` | 无，带 run | `traffic(run, page)` | 首页流量图的一页（`scepter_traffic`）：内核按秒的流水账里 `since` 之后已经结束的秒，加上现在的累计和连接数。游标属于请求带的 `run`，和现在这次运行对不上时扩展当第一次读、给全量。App 首页看得见时每秒读一次（对准内核的整秒，用回复的 `sampled_ms` 换算），离开期间的秒回来时补上。契约见 [connections.md](connections.md) 第 7 节 |

@@ -141,7 +141,7 @@ route:
 
 ## 7. 和其他设计的关系
 
-- **provider**：第一版 provider 只提供普通节点，不提供 endpoint（[providers.md](providers.md)）。endpoint 持有私钥、监听端口和长期的对端状态，不能随一次订阅刷新再建一份同端口的设备。热更新时配置相同的复用同一个运行时；撤销对端、换密钥要明确终止旧授权。端口交接、失败回滚、撤销都定义好之前，不开放 endpoint 热更新（[architecture.md](../architecture.md) 6.4）。
+- **provider**：第一版 provider 只提供普通节点，不提供 endpoint（[providers.md](providers.md)）。endpoint 持有私钥、监听端口和长期的对端状态，不能随一次订阅刷新再建一份同端口的设备。重载配置时先停旧的端点再起新的，经过它的连接断开（[reload.md](reload.md)）；配置相同时复用同一个设备以后再做（[architecture.md](../architecture.md) 6.4）。
 - **模式**：endpoint 的出站侧就是普通节点，按 [mode.md](mode.md) 替换；`accept` 不受模式影响（上一节）。
 - **ICMP**：Echo 经 WireGuard 时内层源是 endpoint 的地址，回复按转换表换回（[icmp.md](icmp.md)）。
 

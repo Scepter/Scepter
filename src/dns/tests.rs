@@ -65,8 +65,15 @@ route: {{ final: x }}"
         let mut ssids = Ssids::default();
         let sets = RuleSets::default();
         let dialer = Dialer::default();
-        Dns::with_rule_sets(&config.dns, &config.limits, &dialer, &sets, &mut ssids)
-            .map(|dns| (dns, ssids))
+        Dns::with_rule_sets(
+            &config.dns,
+            &config.limits,
+            &dialer,
+            &sets,
+            &mut ssids,
+            None,
+        )
+        .map(|dns| (dns, ssids))
     };
     let (dns, ssids) = build("{ ssid: Home }").unwrap();
     let pick = |purpose| {
@@ -153,6 +160,7 @@ fn try_dns(yaml: &str) -> anyhow::Result<Dns> {
         &Dialer::default(),
         &sets,
         &mut Default::default(),
+        None,
     )
 }
 

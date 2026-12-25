@@ -6,6 +6,7 @@
 //!
 //! 状态按寿命分成两份：[`Tunnel`] 是按一份配置建出来的对象图（路由、DNS、出站、分组），
 //! [`Shared`] 是整次运行只有一份的（名额、连接表、换网、任务登记），见 docs/architecture.md 第 3 节。
+//! 正在用哪一份配置由 [`Live`] 记着，重载时换。
 //!
 //! UDP 没有连接，按 flow 处理，见 [`udp`]。
 //!
@@ -16,6 +17,7 @@ mod connections;
 mod dispatch;
 mod echo;
 mod history;
+mod live;
 mod network;
 mod rejects;
 mod relay;
@@ -27,6 +29,7 @@ pub use self::connections::{ConnectionInfo, ConnectionPage, Reason};
 pub(crate) use self::connections::{Handle, Registration};
 pub(crate) use self::dispatch::{Paused, Target};
 pub use self::echo::{EchoEvent, EchoRequest, EchoSession};
+pub use self::live::{Carry, Live, Retiree};
 pub use self::rejects::Reject;
 pub use self::shared::Shared;
 #[cfg(test)]
@@ -37,6 +40,8 @@ pub use self::udp::{Reply, ReplyKind, UdpSession};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
+
 use crate::config::LimitsConfig;
 use crate::dns::Dns;
 use crate::health::Checker;
@@ -44,6 +49,7 @@ use crate::outbound::{Group, Outbound, Runtime, WireGuard};
 use crate::resource::{RemoteSet, Remotes};
 use crate::route::Router;
 use crate::ssid::Ssids;
+use crate::storage::Choice;
 
 /// 从开始路由到连接建立，最多花多久。
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -76,7 +82,9 @@ pub struct Parts {
     pub remotes: Option<Arc<Remotes>>,
 }
 
+/// 一份配置。重载时另建一份换上，见 [`live`]。
 pub struct Tunnel {
+    lifetime: live::Lifetime,
     shared: Arc<Shared>,
     router: Router,
     dns: Arc<Dns>,
@@ -118,6 +126,7 @@ impl Tunnel {
         // DNS 经 detour 用报文通道问上游时，发的包也用 udp-buffer 的预算（docs/design/dns-detour.md 第 5 节）
         dns.bind_budget(shared.budget().clone());
         Tunnel {
+            lifetime: live::Lifetime::new(),
             shared,
             router,
             dns,
@@ -150,24 +159,46 @@ impl Tunnel {
         &self.shared
     }
 
-    /// 实例被直接 drop（没有 stop）时：关掉有运行状态的出站的连接。宿主可能还拿着 `Control`（它持有 Tunnel），
-    /// 不关的话 hysteria2 的连接会一直保活、跳端口。之后（入站任务还没完全结束时）也不再建新连接。
-    /// 可能不在运行时里：只做同步的关闭。
-    pub(crate) fn close_runtimes(&self) {
+    /// 同步地关掉有运行状态的出站和 DNS，之后不再建新连接，见 [`Live::close_runtimes`]。
+    fn close_runtimes(&self) {
         for runtime in &self.runtimes {
             runtime.stop_now();
         }
+        self.dns.close();
     }
 
     /// 等所有登记过的任务结束，再收掉有运行状态的出站。调用前要先取消任务（停掉入站），否则会一直等下去。
     pub async fn shutdown(&self) {
         self.shared.finished().await;
-        // 先全部停掉、收齐句柄再等：等的途中被取消时，后面的也已经停了（端口还回去了）
-        let tasks: Vec<_> = self.runtimes.iter().flat_map(|r| r.shutdown()).collect();
-        for task in tasks {
-            let _ = task.await;
+        shut_down(&self.runtimes, &self.dns).await;
+    }
+
+    /// 执行一次显式的切换。之后路由的连接用新的，已有的不受影响。目标不对时什么都不变。
+    pub fn apply(&self, choice: &Choice) -> anyhow::Result<()> {
+        match choice {
+            Choice::Member { group, member } => self.group(group)?.select(member),
+            Choice::Mode(mode) => {
+                self.router.set_mode(*mode);
+                Ok(())
+            }
         }
-        self.dns.close();
+    }
+
+    /// 自动分组接着用 `old` 里同名的分组选中的成员（还在的话），不会一重载就先落到第一个成员上，它可能是坏的。
+    /// 测试结果不带过来：同名的节点可能已经是另一台服务器。`old` 里还在用的分组马上重测一轮。
+    pub fn inherit_choices(&self, old: &Tunnel) {
+        for group in self.groups() {
+            if let Ok(before) = old.group(group.tag()) {
+                group.inherit(before);
+            }
+        }
+    }
+
+    pub fn group(&self, tag: &str) -> anyhow::Result<&Arc<Group>> {
+        self.groups()
+            .iter()
+            .find(|g| g.tag() == tag)
+            .with_context(|| format!("分组 `{tag}` 不存在"))
     }
 
     /// 现在各项资源用了多少，见 [`Stats`](crate::Stats)。只读计数，很快。
@@ -224,6 +255,15 @@ impl Tunnel {
     pub fn udp_timeout(&self) -> Duration {
         self.udp_timeout
     }
+}
+
+/// 停掉一份配置的后台任务，等它们退出。先全部停掉、收齐句柄再等：等的途中被取消时，后面的也已经停了（端口还回去了）。
+async fn shut_down(runtimes: &[Arc<dyn Runtime>], dns: &Dns) {
+    let tasks: Vec<_> = runtimes.iter().flat_map(|r| r.shutdown()).collect();
+    for task in tasks {
+        let _ = task.await;
+    }
+    dns.close();
 }
 
 #[cfg(test)]

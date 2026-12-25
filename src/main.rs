@@ -48,25 +48,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     // 远程规则集：先下载还没有的（启动本身不联网，docs/design/rule-set.md 7.5）
-    let report = inputs
-        .update_resources(scepter::UpdateRequest {
-            tags: None,
-            all: false,
-            hosted: false,
-            // 下面 Prepared::new 就要检查
-            verify: false,
-            cancel: Default::default(),
-        })
-        .await?;
-    if !report.ready {
-        let failed: Vec<String> = report
-            .items
-            .iter()
-            .filter_map(|i| i.error.as_ref().map(|e| format!("规则集 {}：{e}", i.tag)))
-            .chain(report.check_error.clone())
-            .collect();
-        anyhow::bail!("远程规则集没准备好：{}", failed.join("；"));
-    }
+    inputs.download_missing(Default::default()).await?;
 
     // Control API 先监听（地址被占用时和入站一样启动失败），内核启动好了再把这一次运行交给它
     let api = match &inputs.config().control_api {
@@ -74,6 +56,8 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
 
+    // 改系统路由之前就接管信号：脚本看到「已启动」马上发来的不能把进程直接杀掉
+    let mut signals = Signals::new()?;
     let mut instance = scepter::Instance::start(scepter::Prepared::new(inputs)?).await?;
     if let Some(api) = &api {
         api.started(instance.control());
@@ -82,9 +66,13 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("已启动");
 
     // 内核出错或收到退出信号，都先停干净再退出：开了 auto-route 时要把路由、DNS 改回来
+    let control = instance.control();
     let result = tokio::select! {
         result = instance.wait() => result,
-        signal = exit_signal() => signal.map(|name| tracing::info!("收到 {name}，正在停止")),
+        name = signals.exit(&control) => {
+            tracing::info!("收到 {name}，正在停止");
+            Ok(())
+        }
     };
     // 先让接口知道这次运行结束了（开着的事件流收到 stopped），再停内核，最后断开接口的连接
     if let Some(api) = &api {
@@ -97,30 +85,122 @@ async fn main() -> anyhow::Result<()> {
     result
 }
 
-/// 等退出信号，返回信号的名字：Ctrl+C，Unix 上还有 SIGTERM（systemd、kill 的默认信号），
-/// Windows 上还有关闭控制台窗口、注销和关机（系统只等几秒，停不完也比不改回路由好）。
-#[cfg(desktop)]
-async fn exit_signal() -> anyhow::Result<&'static str> {
-    #[cfg(unix)]
-    {
+/// 进程的信号：要退出的，和（Unix）要重载的 SIGHUP。
+#[cfg(all(desktop, unix))]
+struct Signals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+    /// 控制终端。它关掉时系统发的也是 SIGHUP，这时要退出，不是重载。
+    /// 启动时 SIGHUP 是忽略的（`nohup`）就不看它：终端关掉也接着跑，那时多重载一次没有坏处。
+    terminal: Option<std::fs::File>,
+}
+
+#[cfg(all(desktop, unix))]
+impl Signals {
+    fn new() -> std::io::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate())?;
-        tokio::select! {
-            r = tokio::signal::ctrl_c() => r.map(|()| "Ctrl+C"),
-            _ = term.recv() => Ok("SIGTERM"),
-        }
-        .map_err(Into::into)
+        // SAFETY: 只读现在的设置，全零的 sigaction 是合法的值
+        let detached = unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now) == 0
+                && now.sa_sigaction == libc::SIG_IGN
+        };
+        Ok(Signals {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+            terminal: if detached { None } else { terminal() },
+        })
     }
-    #[cfg(windows)]
-    {
-        use tokio::signal::windows::{ctrl_close, ctrl_logoff, ctrl_shutdown};
-        let (mut close, mut logoff, mut shutdown) =
-            (ctrl_close()?, ctrl_logoff()?, ctrl_shutdown()?);
+
+    /// 等到要退出，返回信号的名字：Ctrl+C，SIGTERM（systemd、kill 的默认信号），终端关掉。
+    /// 期间每收到一次 SIGHUP 就重载一次配置，结果由内核记进日志。
+    async fn exit(&mut self, control: &scepter::Control) -> &'static str {
+        loop {
+            tokio::select! {
+                _ = self.interrupt.recv() => return "Ctrl+C",
+                _ = self.terminate.recv() => return "SIGTERM",
+                _ = self.hangup.recv() => {}
+            }
+            if self.terminal.as_ref().is_some_and(closed) {
+                return "终端关闭";
+            }
+            tracing::info!("收到 SIGHUP，重载配置");
+            // 不在这里等：重载可能要下载，期间还要能收别的信号。同时来几次的内核自己排队
+            let control = control.clone();
+            tokio::spawn(async move { control.reload().await });
+        }
+    }
+}
+
+/// 控制终端。沙箱里可能打不开 `/dev/tty`，这时用标准输入输出里的。
+#[cfg(all(desktop, unix))]
+fn terminal() -> Option<std::fs::File> {
+    use std::io::IsTerminal;
+    use std::os::fd::{AsFd, BorrowedFd};
+    fn copy(fd: BorrowedFd<'_>) -> Option<std::fs::File> {
+        let fd = fd.is_terminal().then(|| fd.try_clone_to_owned().ok())??;
+        Some(fd.into())
+    }
+    let tty = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty");
+    tty.ok()
+        .or_else(|| copy(std::io::stdin().as_fd()))
+        .or_else(|| copy(std::io::stdout().as_fd()))
+        .or_else(|| copy(std::io::stderr().as_fd()))
+}
+
+/// 终端已经断开了。Linux 上 poll 报挂断；macOS 的 poll 不支持 `/dev/tty`，写（零字节）会报 EIO。
+#[cfg(all(desktop, unix))]
+fn closed(terminal: &std::fs::File) -> bool {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: terminal.as_raw_fd(),
+        // macOS 上什么都不等就不报挂断
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: 只有一个，调用期间有效；超时是 0，不等待
+    unsafe { libc::poll(&mut fd, 1, 0) };
+    let mut terminal = terminal;
+    fd.revents & libc::POLLHUP != 0
+        || terminal
+            .write(&[])
+            .is_err_and(|e| e.raw_os_error() == Some(libc::EIO))
+}
+
+/// 进程的信号。Windows 没有要求重载的信号，用 Control API。
+#[cfg(windows)]
+struct Signals {
+    interrupt: tokio::signal::windows::CtrlC,
+    close: tokio::signal::windows::CtrlClose,
+    logoff: tokio::signal::windows::CtrlLogoff,
+    shutdown: tokio::signal::windows::CtrlShutdown,
+}
+
+#[cfg(windows)]
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::windows::{ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+        Ok(Signals {
+            interrupt: ctrl_c()?,
+            close: ctrl_close()?,
+            logoff: ctrl_logoff()?,
+            shutdown: ctrl_shutdown()?,
+        })
+    }
+
+    /// 等到要退出，返回原因：Ctrl+C，关闭控制台窗口、注销和关机（系统只等几秒，停不完也比不改回路由好）。
+    async fn exit(&mut self, _: &scepter::Control) -> &'static str {
         tokio::select! {
-            r = tokio::signal::ctrl_c() => r.map(|()| "Ctrl+C").map_err(Into::into),
-            _ = close.recv() => Ok("关闭窗口"),
-            _ = logoff.recv() => Ok("注销"),
-            _ = shutdown.recv() => Ok("关机"),
+            _ = self.interrupt.recv() => "Ctrl+C",
+            _ = self.close.recv() => "关闭窗口",
+            _ = self.logoff.recv() => "注销",
+            _ = self.shutdown.recv() => "关机",
         }
     }
 }

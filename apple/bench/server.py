@@ -4,6 +4,7 @@
 TCP（默认 9001），第一行是命令：
   D <n>   发 n 个字节然后关闭（下载）
   U       一直读到对方关闭写方向，回复收到的字节数（上传）
+  E       每收到一行原样发回（测连接还通不通）
   H       回复 ok，然后一直开着，直到对方关闭（测同时开着的连接）
 UDP（默认 9002）：原样回显。
 """
@@ -32,6 +33,10 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
                 total += len(chunk)
             writer.write(f"{total}\n".encode())
             await writer.drain()
+        elif line[0] == "E":
+            while echo := await reader.readline():
+                writer.write(echo)
+                await writer.drain()
         elif line[0] == "H":
             writer.write(b"ok\n")
             await writer.drain()

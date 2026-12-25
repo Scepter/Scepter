@@ -12,7 +12,7 @@ use crate::dial;
 use crate::protocol::socks5;
 use crate::route::RejectMethod;
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::{Reply, ReplyKind, Tunnel};
+use crate::tunnel::{Live, Reply, ReplyKind};
 use crate::udp_stats::UdpCounters;
 
 /// 从连上来到读出目标地址，最多等多久。
@@ -33,13 +33,9 @@ pub async fn bind(tag: &str, listen: SocketAddr) -> anyhow::Result<TcpListener> 
 }
 
 /// socks5 入站（只支持无认证；CONNECT 和 UDP ASSOCIATE）。
-pub async fn serve(
-    tag: Arc<str>,
-    listener: TcpListener,
-    tunnel: Arc<Tunnel>,
-) -> anyhow::Result<()> {
-    super::serve_tcp(&tag, listener, tunnel.shared(), |stream, peer| {
-        handle(stream, peer, tag.clone(), tunnel.clone())
+pub async fn serve(tag: Arc<str>, listener: TcpListener, live: Arc<Live>) -> anyhow::Result<()> {
+    super::serve_tcp(&tag, listener, live.shared(), |stream, peer| {
+        handle(stream, peer, tag.clone(), live.clone())
     })
     .await
 }
@@ -48,7 +44,7 @@ async fn handle(
     mut stream: TcpStream,
     peer: SocketAddr,
     tag: Arc<str>,
-    tunnel: Arc<Tunnel>,
+    live: Arc<Live>,
 ) -> anyhow::Result<()> {
     // 握手阶段要有时间限制：否则客户端连上来一个字节都不发，就能一直占着这个连接
     let request = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut stream))
@@ -56,10 +52,11 @@ async fn handle(
         .context("握手超时")??;
     let dst = match request {
         Request::Connect(dst) => dst,
-        Request::UdpAssociate => return associate(stream, peer, tag, tunnel).await,
+        Request::UdpAssociate => return associate(stream, peer, tag, live).await,
     };
 
     // 3. 交给 Tunnel：路由、出站、连接。连上之后才回复成功
+    let tunnel = live.current();
     let mut meta = Metadata::new(tag, Network::Tcp, peer, dst);
     let target = match tunnel.connect(&mut meta).await {
         Ok(target) => target,
@@ -85,13 +82,13 @@ async fn handle(
 
 /// UDP ASSOCIATE：给这个客户端开一个 UDP 端口，在上面收发带 socks5 包头的 UDP 包。
 /// TCP 控制连接一断，这个关联和它的所有 flow 就结束（RFC 1928 第 7 节）。
-/// 客户端 [`udp_timeout`](Tunnel::udp_timeout) 没发 UDP 包（包括一直不发第一个包）
+/// 客户端 [`udp_timeout`](crate::tunnel::Tunnel::udp_timeout) 没发 UDP 包（包括一直不发第一个包）
 /// 也结束：这时它的映射都已经过期了，留着关联只是白占端口。只算客户端发的包，原因同映射。
 async fn associate(
     mut control: TcpStream,
     peer: SocketAddr,
     tag: Arc<str>,
-    tunnel: Arc<Tunnel>,
+    live: Arc<Live>,
 ) -> anyhow::Result<()> {
     // 绑在控制连接的本地 IP 上：入站监听 0.0.0.0 时，
     // 回复给客户端的必须是一个它连得上的具体地址
@@ -114,11 +111,11 @@ async fn associate(
     tracing::debug!("{peer} 的 UDP 关联在 {bound}");
 
     let client_ip = peer.ip().to_canonical();
-    let mut session = tunnel.udp_session(tag);
-    let counters = tunnel.shared().udp_counters();
+    let mut session = live.udp_session(tag);
+    let counters = live.shared().udp_counters();
     let mut packet = Vec::new();
     let mut control_buf = [0u8; 64];
-    let timeout = tunnel.udp_timeout();
+    let timeout = live.current().udp_timeout();
     let idle = tokio::time::sleep(timeout);
     tokio::pin!(idle);
     loop {

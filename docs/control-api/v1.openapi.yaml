@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Scepter Control API
-  version: "1.1"
+  version: "1.2"
   summary: 运行中的 Scepter 内核的管理接口。
   description: |
     HTTP/1.1 + JSON，实时数据用 SSE（`GET /v1/events`）。设计和约定见 docs/design/control-api.md。
@@ -40,6 +40,23 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Runtime" }
         "401": { $ref: "#/components/responses/Problem" }
+
+  /v1/reload:
+    post:
+      tags: [runtime]
+      operationId: reload
+      summary: 重读配置文件并换上
+      description: |
+        做完才回复。成功后是新的一次运行（新的 `run_id`）。失败（409）时什么都没变：
+        `restart_required` 是改动里有要重启才能生效的，`reload_failed` 是别的原因，都看 `detail`。
+      parameters: [{ $ref: "#/components/parameters/Run" }]
+      responses:
+        "200":
+          description: 换上以后的运行信息
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Runtime" }
+        default: { $ref: "#/components/responses/Problem" }
 
   /v1/mode:
     get:
@@ -454,7 +471,7 @@ components:
       type: object
       required: [api_version, scepter_version, process_id, run_id, started_at, uptime_ms, features]
       properties:
-        api_version: { type: string, examples: ["1.1"] }
+        api_version: { type: string, examples: ["1.2"] }
         scepter_version: { type: string }
         process_id: { type: string }
         run_id: { type: [string, "null"] }
@@ -613,7 +630,7 @@ components:
         ended_at: { type: [integer, "null"] }
         reason:
           type: [string, "null"]
-          examples: [done, error, closed, idle, network-changed, stopped, rejected]
+          examples: [done, error, closed, idle, network-changed, reloaded, stopped, rejected]
         error: { type: [string, "null"] }
 
     Counters:

@@ -138,6 +138,15 @@ const RESERVED: [&str; 9] = [
 ];
 
 impl FakeIp {
+    /// 地址段、槽数、保留期都一样：重载配置时接着用原来的池，发出去的假 IP 还认得。
+    pub fn same_pool(&self, other: &FakeIp) -> bool {
+        let net = |range: &Option<Range>| range.as_ref().map(|r| r.net);
+        net(&self.v4) == net(&other.v4)
+            && net(&self.v6) == net(&other.v6)
+            && self.slots == other.slots
+            && self.keep == other.keep
+    }
+
     /// `limit` 是槽数的上限（`limits.fake-ip`），实际槽数还不超过每个池能发的地址数。
     /// `keep` 是用过的地址至少保留多久。
     pub fn new(

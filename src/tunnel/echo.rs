@@ -25,7 +25,7 @@ use tokio::time::{Instant, Sleep};
 
 use super::connections::{Reason, Registration};
 use super::udp::{UNREACHABLE_PAYLOAD, UnreachableLimit};
-use super::{CONNECT_TIMEOUT, Target, Tunnel};
+use super::{CONNECT_TIMEOUT, Live, Target, Tunnel};
 use crate::budget::Held;
 use crate::dns::Lease;
 use crate::mode::Mode;
@@ -150,7 +150,9 @@ pub type Forwardable = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
 /// 一块网卡的 ping 会话，见模块说明。
 pub struct EchoSession {
+    /// 现在的配置，和它被换掉的通知（重载时所有 flow 重新路由）。
     tunnel: Arc<Tunnel>,
+    tunnels: watch::Receiver<Arc<Tunnel>>,
     inbound: Arc<str>,
     flows: HashMap<Key, Flow>,
     /// flow 编号 → key。
@@ -172,18 +174,21 @@ pub struct EchoSession {
     forwardable: Forwardable,
 }
 
-impl Tunnel {
+impl Live {
     /// 一块 TUN 网卡的 ping 会话。`unreachable` 是同一块网卡 UDP 会话的不可达总限频（共用）；
     /// `forwardable` 判断实际 ping 的地址能不能发。
     pub fn echo_session(
-        self: &Arc<Self>,
+        &self,
         inbound: Arc<str>,
         unreachable: Arc<UnreachableLimit>,
         forwardable: Forwardable,
     ) -> EchoSession {
         let (replies_tx, replies_rx) = mpsc::channel(REPLY_QUEUE);
+        let (tunnel, tunnels) = self.follow();
         EchoSession {
-            tunnel: self.clone(),
+            resets: tunnel.shared.reset_receiver(),
+            tunnel,
+            tunnels,
             inbound,
             flows: HashMap::new(),
             ids: HashMap::new(),
@@ -195,13 +200,14 @@ impl Tunnel {
             replies_rx,
             out: VecDeque::new(),
             sweep: Box::pin(tokio::time::sleep(SWEEP)),
-            resets: self.shared.reset_receiver(),
             wake: Arc::new(Notify::new()),
             unreachable,
             forwardable,
         }
     }
+}
 
+impl Tunnel {
     /// 节点能 ping 的话是它的后端，不能的话是原因。测试里可以换成假的。
     fn echo_backend(&self, node: &crate::outbound::Node) -> Result<Arc<dyn EchoBackend>, String> {
         #[cfg(test)]
@@ -326,18 +332,28 @@ impl EchoSession {
                 () = self.wake.notified() => self.close_requested(),
                 Ok(()) = self.resets.changed() => {
                     self.resets.mark_unchanged();
-                    self.reset();
+                    self.reset(Reason::NetworkChanged);
                 }
+                Ok(()) = self.tunnels.changed() => self.follow(),
             }
         }
     }
 
-    /// 不等待地看一下是不是换了网，换了就先清掉旧的 flow 和事件。
+    /// 不等待地看一下是不是换了网、重载了，是就先清掉旧的 flow 和事件。
     fn check_reset(&mut self) {
         if self.resets.has_changed().unwrap_or(false) {
             self.resets.mark_unchanged();
-            self.reset();
+            self.reset(Reason::NetworkChanged);
         }
+        if self.tunnels.has_changed().unwrap_or(false) {
+            self.follow();
+        }
+    }
+
+    /// 换到新的配置，flow 都重新路由。
+    fn follow(&mut self) {
+        self.tunnel = self.tunnels.borrow_and_update().clone();
+        self.reset(Reason::Reloaded);
     }
 
     /// `key` 最近被拒绝 / 不支持、还算数：丢掉这个请求（按限频回不可达），返回 None；不算数就把请求还回去。
@@ -714,13 +730,13 @@ impl EchoSession {
         }
     }
 
-    /// 网络变了：所有 flow 结束、在途请求作废（之后到的回复对不上编号），排着的事件也不交了。
-    /// 出口丢掉旧 socket 由 Tunnel 统一做（[`Tunnel::reset`]）。
-    fn reset(&mut self) {
+    /// 网络变了、重载了：所有 flow 结束、在途请求作废（之后到的回复对不上编号），排着的事件也不交了。
+    /// 换网时出口丢掉旧 socket 由 [`Live::reset`] 统一做。
+    fn reset(&mut self, reason: Reason) {
         let keys: Vec<Key> = self.flows.keys().copied().collect();
         for key in keys {
             if let Some(mut flow) = self.remove(key) {
-                flow.conn.end(Reason::NetworkChanged);
+                flow.conn.end(reason);
             }
         }
         self.refused.clear();
@@ -797,7 +813,11 @@ route: { final: direct }";
         let tunnel = Arc::new(crate::build::build(&config, &Default::default()).unwrap());
         let backend = Arc::new(Capture::default());
         tunnel.set_echo_backend(backend.clone());
-        let mut session = tunnel.echo_session("tun".into(), Arc::default(), Arc::new(|_| true));
+        let mut session = Live::new(tunnel.clone()).echo_session(
+            "tun".into(),
+            Arc::default(),
+            Arc::new(|_| true),
+        );
         session.submit(request(1));
         assert!(step(&mut session).await.is_none(), "路由、发出，还没有回复");
         let old = backend.replies.lock().unwrap().pop().unwrap();

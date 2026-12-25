@@ -157,8 +157,14 @@ pub fn lock_path(files: &FileSource) -> PathBuf {
 }
 
 /// 运行中的刷新：一个串行任务，到点下载，只写候选版本（下次启动时本地准备再检查、提升）。
-/// 失败退避；换网（`Tunnel::reset`）时退避中的立即重试。
-pub async fn refresh(remotes: Arc<Remotes>, dns: Arc<Dns>, mut resets: watch::Receiver<()>) {
+/// 失败退避；换网（`Live::reset`）时退避中的立即重试。
+/// `cancel` 触发后尽快返回，正在写的缓存写完；要等它返回，不要直接取消任务。
+pub async fn refresh(
+    remotes: Arc<Remotes>,
+    dns: Arc<Dns>,
+    mut resets: watch::Receiver<()>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
     let start = Instant::now();
     let now = cache::now();
     // 每份名单：下次什么时候、连续失败几次。第一次的等待限制在 0..=interval：
@@ -177,7 +183,6 @@ pub async fn refresh(remotes: Arc<Remotes>, dns: Arc<Dns>, mut resets: watch::Re
             (start.checked_add(wait).unwrap_or(start), 0)
         })
         .collect();
-    let never = tokio_util::sync::CancellationToken::new();
     loop {
         let (i, at) = plan
             .iter()
@@ -186,6 +191,7 @@ pub async fn refresh(remotes: Arc<Remotes>, dns: Arc<Dns>, mut resets: watch::Re
             .map(|(i, (at, _))| (i, *at))
             .expect("至少一份");
         tokio::select! {
+            () = cancel.cancelled() => return,
             _ = tokio::time::sleep_until(at) => {}
             changed = resets.changed() => {
                 if changed.is_err() {
@@ -211,7 +217,7 @@ pub async fn refresh(remotes: Arc<Remotes>, dns: Arc<Dns>, mut resets: watch::Re
                         lock: &remotes.lock,
                         fetcher: &Net,
                         budget: &budget,
-                        cancel: &never,
+                        cancel: &cancel,
                     };
                     fetch_one(set, &ctx, true).await
                 }
@@ -223,6 +229,9 @@ pub async fn refresh(remotes: Arc<Remotes>, dns: Arc<Dns>, mut resets: watch::Re
                 error: Some(format!("{e:#}")),
             },
         };
+        if cancel.is_cancelled() {
+            return;
+        }
         let now = Instant::now();
         match item.error {
             None => plan[i] = (now.checked_add(set.interval).unwrap_or(now), 0),

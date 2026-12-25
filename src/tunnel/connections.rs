@@ -193,6 +193,8 @@ pub enum Reason {
     /// 空闲结束：UDP flow 空闲删掉了；TCP 半关闭以后两个方向都太久没有数据（tunnel/relay.rs 的 `HALF_CLOSE_IDLE`）。
     Idle,
     NetworkChanged,
+    /// 重载了配置：只留给已经在转发的 TCP，见 [`Live`](super::Live)。
+    Reloaded,
     Stopped,
     /// 被规则拒绝（docs/design/reject.md）。
     Rejected,

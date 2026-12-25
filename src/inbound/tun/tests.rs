@@ -131,7 +131,8 @@ struct Host {
     sent: mpsc::UnboundedReceiver<Vec<u8>>,
     /// TCP 监听的端口。测试里监听在 127.0.0.1 上，只用来占一个端口，不会真的收到连接
     port: u16,
-    tunnel: Arc<Tunnel>,
+    tunnel: Arc<crate::tunnel::Tunnel>,
+    live: Arc<crate::tunnel::Live>,
     /// 入站的任务：出错结束时能看到错误。
     serving: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -181,8 +182,14 @@ limits: {limits}"
         let mut inputs = crate::Inputs::from(Config::parse(text).unwrap());
         // 假网卡由测试交给入站，和托管模式一样（桌面模式在 macOS 上不支持 system-dns）
         let tunnel = Arc::new(
-            crate::build::build_with(&inputs, &Default::default(), true, &Default::default())
-                .unwrap(),
+            crate::build::build_with(
+                &inputs,
+                &Default::default(),
+                true,
+                &Default::default(),
+                None,
+            )
+            .unwrap(),
         );
         let Some(InboundConfig::Tun(config)) = inputs.config.inbounds.pop() else {
             unreachable!()
@@ -197,7 +204,8 @@ limits: {limits}"
         let listener6 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let iface6 = Iface::new("fdfe::1/126".parse().unwrap(), listener6).unwrap();
         let ifaces = vec![iface, iface6];
-        let serving = tunnel.clone();
+        let live = crate::tunnel::Live::new(tunnel.clone());
+        let serving = live.clone();
         let (wire, serving) = if let Nic::Flow = nic {
             let (batches, resumes) = (Arc::default(), Arc::default());
             let flow = platform::TunPort::new(FlowHost {
@@ -230,6 +238,7 @@ limits: {limits}"
             sent,
             port,
             tunnel,
+            live,
             serving,
         }
     }
@@ -1781,4 +1790,86 @@ route:
         .expect("入站该结束了")
         .unwrap();
     assert!(format!("{:#}", result.unwrap_err()).contains("从 TUN 网卡收包失败"));
+}
+
+/// 重载：记着的拒绝、ping flow、UDP 映射都不算数了，同一个来源发往同一个目标的按新规则走；
+/// 已经交给系统栈、等 accept 的 SYN 照旧用判它的那份配置。
+#[tokio::test]
+async fn reload_reroutes() {
+    let dns = udp_server(fake_dns).await;
+    let (a, b) = (
+        udp_server(|_| b"A".to_vec()).await,
+        udp_server(|_| b"B".to_vec()).await,
+    );
+    let text = |rules: &str| {
+        format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://{dns}' }}], final: d }}
+inbounds: [{{ tag: tun-in, type: tun, system-dns: true, mtu: {MTU}, address: [172.19.0.1/30, 'fdfe::1/126'] }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ rules: [{rules}], final: direct }}"
+        )
+    };
+    let udp_to = |to: SocketAddr| {
+        format!(
+            "{{ match: {{ network: udp, ip-cidr: 192.0.2.1/32 }}, action: {{ type: override, target: '{to}' }} }}"
+        )
+    };
+    let reject = "{ match: { ip-cidr: 198.51.100.0/24 }, action: { type: reject } }";
+    let mut host = Host::from_text(&text(&format!("{}, {reject}", udp_to(a)))).await;
+    let client = v4(CLIENT, 40000);
+    let (remote, refused) = (v4([192, 0, 2, 1], 9000), v4([198, 51, 100, 1], 443));
+
+    host.send(udp(client, remote, b"x")).await;
+    let (p, packet) = host.next().await;
+    assert_eq!(p.payload(&packet), b"A");
+    host.send(syn(client, refused, false)).await;
+    let (p, packet) = host.next().await;
+    assert!(p.is_rst(&packet), "旧规则拒绝");
+    host.send(echo_request(CLIENT, [198, 51, 100, 1], 1, 1, b"x"))
+        .await;
+    let icmp = host.next_raw().await;
+    assert_eq!((icmp[20], icmp[21]), (3, 1), "主机不可达");
+    // 判完、写回了网卡，还没 accept
+    let waiting = v4(CLIENT, 40001);
+    host.send(syn(waiting, v4([192, 0, 2, 7], 443), false))
+        .await;
+    host.next().await;
+
+    let inputs = crate::Inputs::from(Config::parse(&text(&udp_to(b))).unwrap());
+    let next = Arc::new(
+        crate::build::build_with(
+            &inputs,
+            &Default::default(),
+            true,
+            &Default::default(),
+            Some(&host.tunnel.carry()),
+        )
+        .unwrap(),
+    );
+    let backend = FakeEcho::new(true);
+    next.set_echo_backend(backend.clone());
+    host.live.publish(next);
+
+    host.send(udp(client, remote, b"x")).await;
+    let (p, packet) = host.next().await;
+    assert_eq!(p.payload(&packet), b"B");
+    // 同一个 SYN（同一个序号）重传：不再按记着的拒绝回 RST，交给系统栈
+    host.send(syn(client, refused, false)).await;
+    let (p, packet) = host.next().await;
+    assert!(
+        !p.is_rst(&packet) && p.dst.port() == host.port,
+        "{:?}",
+        p.dst
+    );
+    host.send(echo_request(CLIENT, [198, 51, 100, 1], 1, 2, b"x"))
+        .await;
+    assert_eq!(host.next_raw().await[20], 0, "Echo Reply");
+
+    let page = host.tunnel.shared().connections().read(0, 64, false);
+    let pending = page
+        .connections
+        .iter()
+        .find(|c| c.source == waiting.to_string())
+        .unwrap();
+    assert_eq!(pending.reason, None, "等 accept 的还在");
 }

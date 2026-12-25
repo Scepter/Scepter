@@ -69,9 +69,11 @@ src/
 │
 │   ── 生命周期和控制 ──
 ├── instance.rs       启动、等待、停止
+├── reload.rs         重载配置，和跟着配置走的后台任务（docs/design/reload.md）
 ├── prepare.rs        启动前的准备和更新：要把内核整个建一遍才能检查的（远程规则集换上候选版本）
 ├── control.rs        运行中的控制接口：分组、出站模式、连接、流量、网络环境（默认网卡、Wi-Fi 名字）
 ├── api/              Control API：HTTP + SSE，只通过 Control 和日志缓冲读写内核
+├── blocking.rs       同步的重活放到阻塞线程上，能取消
 ├── logs.rs           最近日志的缓冲和 tracing Layer，宿主自己决定装不装
 │
 │   ── 组装 ──
@@ -88,8 +90,9 @@ src/
 │   ── 数据面 ──
 ├── tunnel/
 │   ├── mod.rs        Tunnel：一份配置建出来的对象图（路由、DNS、出站、分组）
+│   ├── live.rs       Live：正在用哪一份 Tunnel，重载时怎么换、旧的怎么让位和回收
 │   ├── shared.rs     Shared：整次运行只有一份的状态（名额、连接表、网络代数、任务登记、计数）
-│   ├── network.rs    网络环境变了：默认网卡、Wi-Fi 名字的唯一入口，换网时 reset
+│   ├── network.rs    网络代数，换网时一份配置要丢掉什么（入口在 live.rs）
 │   ├── dispatch.rs   路由并选到节点：反查、走规则、嗅探后续判、`pick`，TCP、UDP、ping 共用
 │   ├── tcp.rs        TCP 连接的执行：connect、serve、嗅探首包、劫持 DNS、拒绝
 │   ├── udp/          UdpSession（按来源分给映射）和 mapping（按 flow 路由、按节点共用通道）
@@ -146,7 +149,7 @@ src/
 | 一次网络 | 各自的"代次" | DNS 的连接池和在途查询、QUIC 连接、WireGuard 的一次运行（`Running`）、UDP 映射 |
 | 一条连接、一个 flow | `Registration`、`Picked`、`Paused` | 登记时的网络代数，选定的整条拨号路径，停在嗅探规则的路由 |
 
-现在一次运行只有一份配置，两者一起生灭；分开是为了热更新（6.4）。新加的状态先问一句：**换一份配置时它该不该留下**，
+重载时换的就是 `Tunnel` 这一层，正在用哪一份由 `tunnel::Live` 记着（[design/reload.md](design/reload.md)）。新加的状态先问一句：**换一份配置时它该不该留下**，
 该留的放 `Shared`，而且 `Shared` 不能拿着任何按配置建的对象。
 
 有运行状态的出站（自己的 socket、连接、后台任务）实现 `outbound::Runtime`，由 `Node::runtime` 交出来，
@@ -158,11 +161,11 @@ src/
 ### 3.2 谁能用谁
 
 ```text
-api ─▶ control ◀─ instance ─▶ prepare ─▶ build
-          │          │                     │ 组装
-          │          ▼                     ▼
-          │       inbound ─────────────▶ tunnel ─▶ route、health
-          └────────────────────────────────▲
+api ─▶ control ─▶ reload ◀─ instance ─▶ prepare ─▶ build
+                     │（也用 prepare）│                │ 组装
+                     │                ▼                ▼
+                     │             inbound ────────▶ tunnel ─▶ route、health
+                     └────────────────────────────────▲
                                            │
                                            ▼
                                  dns ◀──▶ outbound ─▶ transport、protocol ─▶ dial ─▶ budget、session
@@ -208,7 +211,7 @@ api ─▶ control ◀─ instance ─▶ prepare ─▶ build
 
 1. **所有向外的 socket 都经过 `dial`。** 出站、代理节点、DNS 上游都一样。以后 Android 的 protect 只需要接在这一处。
 2. **出站返回 `Stream`，不返回 `TcpStream`。** 协议握手写成"在任意流上进行"（见 `outbound/socks.rs` 的 `handshake`），以后 TLS、detour 才能叠上去。
-3. **引用在 `build` 里解析一次。** 新增引用（分组成员、detour、DNS 的 detour）都在这里变成对象，也在这里检查成环。启动和热更新走同一条路径。
+3. **引用在 `build` 里解析一次。** 新增引用（分组成员、detour、DNS 的 detour）都在这里变成对象，也在这里检查成环。启动和重载走同一条路径。
 4. **规则分两类：终点和修改。** 每条规则恰好一个 `action`，它的 `type` 决定是哪一类：`route`、`hijack-dns`、`reject` 是终点，命中就结束，结果是一个 `Action`，由 Tunnel 执行；新的终点是加一种 `type`、一个 `Action` 分支，加上 Tunnel 里的执行。`override`、`sniff` 是修改类，只改连接的数据（`Metadata`），然后继续匹配，在 Router 里做。路由可以改 `Metadata`，但不碰网络（DNS 解析除外）。详见 6.5。
 5. **`Metadata` 只放数据。** 新字段先想清楚它是不是连接本身的信息；执行过程中的状态（比如"是否已尝试解析"）放在执行的那一方（`route.rs` 的 `Context`）。
 
@@ -216,7 +219,7 @@ api ─▶ control ◀─ instance ─▶ prepare ─▶ build
 
 ## 6. 以后的设计
 
-这里先写下各项功能的边界。已经实现的在小节里注明（6.1、6.2、6.3、6.6，6.4 的远程规则集，6.5 的 `override` 和嗅探）；还没做的落地时照着做，不提前写代码。
+这里先写下各项功能的边界。已经实现的在小节里注明（6.1、6.2、6.3、6.6，6.4 的重载，6.5 的 `override` 和嗅探）；还没做的落地时照着做，不提前写代码。
 
 ### 6.1 UDP
 
@@ -253,32 +256,16 @@ selector、url-test、fallback、load-balance 和健康检查（`health/`）已�
 
 DNS 和出站互相依赖（解析节点要 DNS，DNS 走 detour 要出站），排不成严格的上下层；靠这张图保证不成环。
 
-### 6.4 provider 与热更新
+### 6.4 provider 与重载
 
-一份配置对应一个 `Tunnel`；整次运行共用的在 `Shared`（第 3 节），已经分开。换配置时用同一个 `Shared` 再建一个 `Tunnel`。
+重载已经实现，见 [design/reload.md](design/reload.md)：一份配置对应一个 `Tunnel`，换的时候用同一个 `Shared` 另建一个，建好了一次换上；长期活着的拿 `Live`。还没做的：
 
 | 问题 | 设计 |
 |---|---|
-| 构建 | 新配置（手写 + 各 provider 的片段）在旁边完整跑一遍 `build`，得到新的 `Tunnel`。失败就丢掉，继续用旧的 |
-| 谁拿着"当前的" | 不能只换 `Instance` 里的那一份：监听循环、`UdpSession`、`EchoSession`、TUN 的 `Judge`、`Control` 都比一份配置活得长。它们改成拿一个能取到当前 `Tunnel` 的句柄 |
-| 什么时候取 | 新 TCP 连接、TUN 的新 SYN、新 UDP 映射、新 ping flow、客户端的每次 DNS 查询，各取一次。之后整个过程（路由、嗅探后续判、拨号、转发）用同一个 `Arc<Tunnel>`：`Paused` 里记的是规则的下标，换了一份就对不上。TUN 从 SYN 交到 accept 的判决、直通的 TCP、ping flow 也要带着它。已有连接、映射的每个包都不取 |
-| 劫持的 DNS 连接、映射 | 路由归旧的，里面每次查询用当前的 DNS：两件事要分开存 |
-| 内部的 DNS 查询 | 跟着发起它的那次操作，不取当前的：依赖图是按一份配置检查的 |
-| 已有的 UDP 映射 | 用到结束，里面新的 flow 也用旧的：通道按节点的 tag 共用，两份配置里同一个 tag 可能是不同的服务器 |
-| 不能用 `reset` 换配置 | `reset` 是换网，会关掉正在转发的连接和所有外层连接。换配置时旧的 QUIC、gRPC 连接留给旧连接用完，再随旧的 `Tunnel` 回收 |
-| fake-ip | 地址池移到 `Shared`，新旧共用一个：复制一份的话，两边会各自回收、把同一个假 IP 发给不同的域名。地址段、容量变了要重启 |
-| DNS 缓存 | 第一版跟着配置重建：现在的键是服务器在配置里的序号，换个顺序就会对错。要跨配置留着，键得换成服务器的实际身份（地址、TLS、ECS、detour） |
-| 分组的选择、出站模式 | 用户选过的按 id 留着；发布之前按最新的再应用一遍，构建期间的切换不能丢 |
-| 健康结果 | 节点的地址、口令、路径都没变才留着，只看 tag 不够。调度器跟着配置走 |
-| `dns-inflight`、`probes` | 也是整次运行的上限，到时移进 `Shared`。移的时候保持现在拿名额的顺序：经 detour 时，拨号之前不占着、截断重查之前先还（直连的重查沿用原来的），不然名额少时会互相等死 |
-| WireGuard 端点 | 配置没变也不能直接拿来用：它绑着旧配置的 DNS 服务器和 detour。先把"设备"和"这份配置里的绑定"拆开，之前端点变了要重启 |
-| 启动和构建分开 | 第一次启动才新建 `Shared`、调 `Tunnel::begin`；之后的构建用现有的 `Shared` |
-| 换网 | 还在用的每一份配置都要失效（DNS、`Runtime`），网络代数只加一次 |
-| 旧配置的回收 | 不能调 `Tunnel::shutdown`：它等的是整次运行的任务。最后一个用它的连接结束后，还要停掉它的后台任务（`Runtime::shutdown`），只靠 `Arc` 归零不够。内存受限时同时最多一份旧的，还没放完就推迟下一次 |
-| 入站 | 第一版不随配置变化（[providers.md](design/providers.md) 第 3 节） |
-| 远程规则集 | 和 provider 共用资源层，更新同样是换一整代（[rule-set.md](design/rule-set.md) 第 7 节）。已实现的是前一半：运行中下载候选版本（`resource/remote.rs`），下次启动才换上（`prepare.rs`） |
-
-先开放只改规则、规则集的更新：不动监听、出站和端点，影响面最小，又能把上面的机制都走一遍。
+| provider | 新配置 = 手写的 + 各 provider 的片段，走同一条重载的路 |
+| 远程规则集 | 运行中下载的候选版本现在等下一次重载或启动才换上（`prepare.rs`）；以后下载成功就自己触发一次 |
+| WireGuard 端点 | 现在每次重载都换一个设备，经过它的连接断开。要不断，先把"设备"和"这份配置里的绑定"（DNS 服务器、detour）拆开 |
+| 入站 | 不随配置变化，变了要重启（[providers.md](design/providers.md) 第 3 节） |
 
 ---
 

@@ -16,7 +16,7 @@ const SECRET_MIN: usize = 16;
 /// 令牌最长多少字节（要放进一个请求头）。
 const SECRET_MAX: usize = 512;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ControlApiConfig {
     pub listen: ControlListen,

@@ -10,21 +10,18 @@ use crate::dial::Dialer;
 use crate::inbound::{self, Server};
 #[cfg(desktop)]
 use crate::platform;
+use crate::reload::{Core, Source};
 use crate::storage::{FileSource, Inputs, PolicyWriter};
-use crate::tunnel::Tunnel;
+use crate::tunnel::{Live, Tunnel};
 
 /// 一个正在运行的内核实例。
 ///
 /// 直接 drop 也会中止所有任务（JoinSet 的行为），但不会等它们结束；需要干净退出时用 [`stop`](Self::stop)。
 pub struct Instance {
-    tunnel: Arc<Tunnel>,
-    /// 用户的显式切换都经过它，所有 [`Control`] 共用这一个。
-    policy: Arc<PolicyWriter>,
+    /// 跟着配置走的，和怎么换（reload.rs），所有 [`Control`] 共用这一个。
+    core: Arc<Core>,
     /// 入站，还有开了自动路由时的网络监控。
     tasks: JoinSet<anyhow::Result<()>>,
-    /// 分组的健康检查调度器（见 health/scheduler.rs）。单独放：它永远不会自己结束，
-    /// 放进 `tasks` 的话入站全都结束时 `wait` 也不会返回；停止时第一个取消它。
-    scheduler: JoinSet<()>,
     /// TUN 入站对系统的修改（路由、DNS、防火墙），drop 时撤销。
     #[cfg(desktop)]
     takeovers: Vec<platform::Takeover>,
@@ -39,6 +36,7 @@ pub struct Prepared {
     inbounds: Vec<InboundConfig>,
     /// 开了 auto-route 时：内核自己的 socket 绑定物理网卡，也监控默认网卡的变化。
     network: Option<Arc<platform::Network>>,
+    reload: Option<Source>,
 }
 
 #[cfg(desktop)]
@@ -69,18 +67,21 @@ impl Prepared {
                 .filter_map(InboundConfig::listen)
                 .chain(api),
         );
-        let tunnel = crate::prepare::prepare_local(&inputs, &dialer, false, &Default::default())?;
-        // 接受对端主动访问的 WireGuard 端点也是入站
-        if config.inbounds.is_empty() && !tunnel.endpoints().iter().any(|wg| wg.wants_inbound()) {
-            anyhow::bail!("没有配置任何入站");
-        }
+        let tunnel =
+            crate::prepare::prepare_local(&inputs, &dialer, false, &Default::default(), None)?;
+        config.check_inbounds()?;
         Ok(Prepared {
+            reload: Source::new(&inputs, dialer, None),
             tunnel,
             policy: writer(inputs.files.as_ref()),
             inbounds: inputs.config.inbounds,
             network,
         })
     }
+}
+
+fn accepts_peers(tunnel: &Tunnel) -> bool {
+    tunnel.endpoints().iter().any(|wg| wg.wants_inbound())
 }
 
 /// 托管模式下准备好的实例，同 [`Prepared`]，另带 App 要给网卡做的设置（[`settings`](Self::settings)）。
@@ -95,6 +96,8 @@ pub struct HostedPrepared {
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     inbounds: Vec<InboundConfig>,
     settings: HostedTun,
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    reload: Option<Source>,
 }
 
 impl HostedPrepared {
@@ -115,9 +118,11 @@ impl HostedPrepared {
                 .iter()
                 .filter_map(InboundConfig::listen),
         );
-        let tunnel = crate::prepare::prepare_local(&inputs, &dialer, true, cancel)?;
+        let tunnel = crate::prepare::prepare_local(&inputs, &dialer, true, cancel, None)?;
+        let settings = inputs.config.hosted_tun();
         Ok(HostedPrepared {
-            settings: inputs.config.hosted_tun(),
+            reload: Source::new(&inputs, dialer, Some(settings.clone())),
+            settings,
             tunnel,
             policy: writer(inputs.files.as_ref()),
             inbounds: inputs.config.inbounds,
@@ -141,38 +146,37 @@ impl Instance {
             policy,
             inbounds,
             network,
+            reload,
         } = prepared;
         tunnel.begin();
         if tunnel.uses_ssid() {
             tracing::warn!("规则里写了 ssid，但这里读不到 Wi-Fi 的名字：这些规则都不会命中");
         }
-        let tunnel = Arc::new(tunnel);
+        let live = Live::new(Arc::new(tunnel));
         // 先把所有端口都监听上，全部成功后再开始服务；中途失败时，已监听的端口随 servers 一起释放，
         // 对系统的修改随 takeovers 一起撤销
         let mut servers = Vec::new();
         let mut takeovers = Vec::new();
         for inbound in inbounds {
             let (server, takeover) =
-                inbound::bind(inbound, tunnel.clone(), network.as_deref()).await?;
+                inbound::bind(inbound, live.clone(), network.as_deref()).await?;
             servers.push(server);
             takeovers.extend(takeover);
         }
 
-        let mut tasks = spawn(&tunnel, servers);
+        let mut tasks = spawn(&live, servers);
         if let Some(network) = network {
             // 换了网时关掉所有连接和 UDP 映射。监控出错不影响别的，只是不再重置
-            let tunnel_ = tunnel.clone();
-            tasks.spawn(tunnel.shared().track(async move {
-                if let Err(e) = network.watch(|default| tunnel_.path_updated(default)).await {
+            let watched = live.clone();
+            tasks.spawn(live.shared().track(async move {
+                if let Err(e) = network.watch(|default| watched.path_updated(default)).await {
                     tracing::warn!("监控网络变化失败，换网时已有的连接不会自动关掉: {e}");
                 }
                 Ok(())
             }));
         }
         Ok(Instance {
-            scheduler: start_scheduler(&tunnel),
-            tunnel,
-            policy: Arc::new(policy),
+            core: Core::start(live, policy, reload),
             tasks,
             takeovers,
         })
@@ -197,19 +201,18 @@ impl Instance {
             mut tunnel,
             policy,
             inbounds,
+            reload,
             ..
         } = prepared;
         tunnel.begin();
-        let tunnel = Arc::new(tunnel);
+        let live = Live::new(Arc::new(tunnel));
         let mut servers = Vec::new();
         for inbound in inbounds {
-            servers.push(inbound::bind_hosted(inbound, tunnel.clone(), &port).await?);
+            servers.push(inbound::bind_hosted(inbound, live.clone(), &port).await?);
         }
         Ok(Instance {
-            tasks: spawn(&tunnel, servers),
-            scheduler: start_scheduler(&tunnel),
-            tunnel,
-            policy: Arc::new(policy),
+            tasks: spawn(&live, servers),
+            core: Core::start(live, policy, reload),
             #[cfg(desktop)]
             takeovers: Vec::new(),
         })
@@ -217,13 +220,22 @@ impl Instance {
 
     /// 控制接口，可以在 `Instance` 移走（比如交给等待它的任务）之前取出来。
     pub fn control(&self) -> Control {
-        Control::new(self.tunnel.clone(), self.policy.clone())
+        Control::new(self.core.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn core(&self) -> &Arc<Core> {
+        &self.core
     }
 
     /// 等待内核出错。入站正常情况下一直运行，所以这个函数只会在某个入站出错时返回。
     pub async fn wait(&mut self) -> anyhow::Result<()> {
         while let Some(result) = self.tasks.join_next().await {
             result??;
+        }
+        // 没有别的入站，只有 WireGuard 端点接受对端访问：它们随配置换，不在上面
+        if accepts_peers(&self.core.live.current()) {
+            std::future::pending::<()>().await;
         }
         Ok(())
     }
@@ -237,30 +249,33 @@ impl Instance {
     /// 先撤销对系统的修改（路由不再指向 TUN），再停入站。
     /// 之后的切换都不执行；正在保存的那一次写完再返回。
     pub async fn stop(mut self) {
-        self.policy.close();
+        self.core.policy.close();
+        let live = self.core.live.clone();
         // 之后结束的连接在连接表里记成"内核停止"
-        self.tunnel.shared().connections().stopping();
+        live.shared().connections().stopping();
         #[cfg(desktop)]
         self.takeovers.clear();
-        // 调度器先停：它被取消后不会再开始新的测试；进行中的测试跟着它的 JoinSet 一起取消
-        self.scheduler.shutdown().await;
+        // 调度器先停：它被取消后不会再开始新的测试；进行中的测试跟着它的 JoinSet 一起取消。
+        // 之后不会再换配置，下面停的就是最后一份
+        let retired = self.core.stop().await;
         self.tasks.shutdown().await;
-        self.tunnel.shutdown().await;
+        live.current().shutdown().await;
+        retired.finish().await;
         // 放在最后：慢的磁盘不推迟撤销对系统的修改
-        self.policy.drain().await;
+        self.core.policy.drain().await;
         tracing::info!("已停止");
     }
 }
 
 impl Drop for Instance {
-    /// 直接 drop 时任务随 JoinSet 中止；有自己连接的出站（hysteria2）另外关掉，见 [`Tunnel::close_runtimes`]。
+    /// 直接 drop 时任务随 JoinSet 中止；有自己连接的出站（hysteria2）另外关掉，见 [`Live::close_runtimes`]。
     fn drop(&mut self) {
-        self.policy.close();
+        self.core.policy.close();
         // 先撤销对系统的修改（同 stop），再随字段的 drop 中止任务：规则还在、监听已经没了的话，
         // 该接管的流量会被丢掉
         #[cfg(desktop)]
         self.takeovers.clear();
-        self.tunnel.close_runtimes();
+        self.core.abandon();
     }
 }
 
@@ -268,37 +283,11 @@ fn writer(files: Option<&FileSource>) -> PolicyWriter {
     PolicyWriter::new(files.map(FileSource::policy))
 }
 
-/// 入站都监听好之后才开始健康检查和远程规则集的刷新：`build` 不起任务（预检也会 build）。
-/// 没有分组时不起健康检查（也就没有可测的），没有远程规则集时不起刷新。
-fn start_scheduler(tunnel: &Arc<Tunnel>) -> JoinSet<()> {
-    let mut scheduler = JoinSet::new();
-    if !tunnel.groups().is_empty() {
-        scheduler.spawn(tunnel.shared().track(crate::health::run(tunnel.clone())));
-    }
-    if let Some(remotes) = tunnel.remotes() {
-        scheduler.spawn(tunnel.shared().track(crate::resource::refresh(
-            remotes.clone(),
-            tunnel.dns_arc().clone(),
-            tunnel.shared().reset_receiver(),
-        )));
-    }
-    scheduler
-}
-
-/// 开始运行已经监听好的入站，和要接受对端主动访问的 WireGuard 端点（docs/design/endpoint.md 第 6 节）。
-fn spawn(tunnel: &Arc<Tunnel>, servers: Vec<Server>) -> JoinSet<anyhow::Result<()>> {
+/// 开始运行已经监听好的入站。
+fn spawn(live: &Live, servers: Vec<Server>) -> JoinSet<anyhow::Result<()>> {
     let mut tasks = JoinSet::new();
     for server in servers {
-        tasks.spawn(tunnel.shared().track(server));
-    }
-    for wg in tunnel.endpoints() {
-        if wg.wants_inbound() {
-            tasks.spawn(
-                tunnel
-                    .shared()
-                    .track(inbound::endpoint::serve(wg.clone(), tunnel.clone())),
-            );
-        }
+        tasks.spawn(live.shared().track(server));
     }
     tasks
 }

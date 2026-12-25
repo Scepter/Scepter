@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
+use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -19,7 +20,7 @@ use super::model::{self, Problem};
 use super::pages::{self, ConnCursor};
 use super::run::{Run, random_id};
 use crate::config::{ControlApiConfig, ControlListen};
-use crate::control::Control;
+use crate::control::{Control, RestartRequired};
 use crate::logs::{LogBuffer, LogLevel};
 use crate::mode::Mode;
 use crate::storage::{Persistence, Stopped};
@@ -59,6 +60,8 @@ const CORS_HEADERS: &str = "Authorization, Content-Type, Last-Event-ID, Scepter-
 pub struct Server {
     shared: Arc<Shared>,
     tasks: TaskTracker,
+    /// 监听时所在的运行时。
+    runtime: Handle,
     local: Option<SocketAddr>,
     /// Unix socket 的文件，和绑定时它的设备号、inode：停止时还是这一个才删。
     socket: Option<(PathBuf, u64, u64)>,
@@ -160,6 +163,7 @@ impl Server {
         Ok(Server {
             shared,
             tasks,
+            runtime: Handle::current(),
             local,
             socket,
         })
@@ -171,10 +175,22 @@ impl Server {
     }
 
     /// 内核启动好了：之后的请求读写这一次运行。开着的事件流收到新的 `hello`。
+    ///
+    /// 重载了配置也当成新的一次运行：有新的身份，开着的事件流再收一遍 `hello`。
     pub fn started(&self, control: Control) {
+        let changes = control.changes();
         self.shared
             .run
             .send_replace(Some(Arc::new(Run::new(control))));
+        let shared = self.shared.clone();
+        let follow = async move {
+            tokio::select! {
+                () = shared.closing.cancelled() => {}
+                () = follow_reloads(&shared, changes) => {}
+            }
+        };
+        // 调用的线程可能不在运行时里
+        self.tasks.spawn_on(follow, &self.runtime);
     }
 
     /// 内核要停了（在 `Instance::stop` 之前调）：之后要内核的端点回 `503 not_running`，事件流收到 `stopped`。
@@ -413,6 +429,18 @@ struct SetSelection {
     member: String,
 }
 
+/// 内核的策略状态每变一次就看看是不是重载了，到这次运行结束。
+async fn follow_reloads(shared: &Shared, mut changes: watch::Receiver<()>) {
+    let mut run = shared.run.subscribe();
+    while run.borrow_and_update().is_some() {
+        shared.renew();
+        tokio::select! {
+            changed = changes.changed() => if changed.is_err() { return },
+            changed = run.changed() => if changed.is_err() { return },
+        }
+    }
+}
+
 impl Shared {
     fn table(&self) -> std::sync::MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
@@ -449,7 +477,9 @@ impl Shared {
             .is_some_and(|token| same_secret(token.as_bytes(), secret.as_bytes()))
     }
 
+    /// 现在这一次运行。刚重载完、通知还没到的也在这里换掉。
     pub fn current(&self) -> Option<Arc<Run>> {
+        self.renew();
         self.run.borrow().clone()
     }
 
@@ -504,6 +534,34 @@ impl Shared {
         finish(self.route(request, &path).await)
     }
 
+    /// 重载过了就换成新的一次运行。
+    pub fn renew(&self) {
+        self.run.send_if_modified(|run| match run {
+            Some(old) if !old.is_current() => {
+                *run = Some(Arc::new(old.renewed()));
+                true
+            }
+            _ => false,
+        });
+    }
+
+    async fn reload(&self, request: &Request) -> Handled {
+        let run = self.writing(request)?;
+        if let Err(e) = run.control.reload().await {
+            if e.is::<Stopped>() {
+                return Err(Problem::not_running());
+            }
+            let code = match e.is::<RestartRequired>() {
+                true => "restart_required",
+                false => "reload_failed",
+            };
+            return Err(Problem::new(409, code, format!("{e:#}")));
+        }
+        // 回复里就是新的 run_id
+        self.renew();
+        self.runtime()
+    }
+
     async fn route(&self, request: &Request, path: &[&str]) -> Handled {
         use Method::{Delete, Get, Post, Put};
         // HEAD 同 GET，正文由连接那一层去掉
@@ -523,6 +581,8 @@ impl Shared {
         match (path, method) {
             (["v1", "runtime"], Get) => self.runtime(),
             (["v1", "runtime"], _) => allow("GET, HEAD"),
+            (["v1", "reload"], Post) => self.reload(request).await,
+            (["v1", "reload"], _) => allow("POST"),
             (["v1", "mode"], Get) => self.mode(request),
             (["v1", "mode"], Put) => self.set_mode(request).await,
             (["v1", "mode"], _) => allow("GET, HEAD, PUT"),
@@ -566,6 +626,22 @@ impl Shared {
                 "Scepter-Run 指的那一次运行已经不是现在这一次",
             )),
             _ => Ok(run),
+        }
+    }
+
+    /// 在现在这一次运行上读和配置有关的东西。读的时候正好重载了，读到的可能是别的配置：重来一次
+    /// （带了 `Scepter-Run` 的这时就对不上了）。
+    fn read<T>(
+        &self,
+        request: &Request,
+        read: impl Fn(&Arc<Run>) -> Result<T, Problem>,
+    ) -> Result<(Arc<Run>, T), Problem> {
+        loop {
+            let run = self.running(request)?;
+            let value = read(&run);
+            if run.is_current() {
+                return Ok((run, value?));
+            }
         }
     }
 
@@ -623,11 +699,8 @@ impl Shared {
     }
 
     fn mode(&self, request: &Request) -> Handled {
-        let run = self.running(request)?;
-        Ok(json(
-            200,
-            &model::ModeState::new(&run.id, run.control.mode()),
-        ))
+        let (run, mode) = self.read(request, |run| Ok(run.control.mode()))?;
+        Ok(json(200, &model::ModeState::new(&run.id, mode)))
     }
 
     /// 切换要等保存（等锁、写盘），放到阻塞线程上。客户端断开、服务停止都不打断已经开始的：
@@ -658,12 +731,12 @@ impl Shared {
     }
 
     fn groups(&self, request: &Request) -> Handled {
-        let run = self.running(request)?;
+        let (run, groups) = self.read(request, |run| Ok(run.groups()))?;
         Ok(json(
             200,
             &model::Groups {
                 run_id: &run.id,
-                groups: run.groups(),
+                groups,
             },
         ))
     }
@@ -677,10 +750,18 @@ impl Shared {
             .ok_or_else(|| Problem::not_found(format!("没有分组 `{id}`")))
     }
 
-    fn group_response(run: &Run, status: u16, id: &str) -> Handled {
-        let (_, group) = Self::find(run, id)?;
+    /// 操作之后再读一遍 `before`。期间重载了的话读到的是别的配置，还用原来那份。
+    fn reread(run: &Run, before: model::Group) -> model::Group {
+        match Self::find(run, &before.id) {
+            Ok((_, now)) if run.is_current() => now,
+            _ => before,
+        }
+    }
+
+    fn group(&self, request: &Request, id: &str) -> Handled {
+        let (run, (_, group)) = self.read(request, |run| Self::find(run, id))?;
         Ok(json(
-            status,
+            200,
             &model::OneGroup {
                 run_id: &run.id,
                 group,
@@ -688,15 +769,10 @@ impl Shared {
         ))
     }
 
-    fn group(&self, request: &Request, id: &str) -> Handled {
-        let run = self.running(request)?;
-        Self::group_response(&run, 200, id)
-    }
-
     async fn select(&self, request: &Request, id: &str) -> Handled {
-        let run = self.writing(request)?;
+        self.writing(request)?;
         let SetSelection { member } = Self::body(request)?;
-        let (_, group) = Self::find(&run, id)?;
+        let (run, (_, group)) = self.read(request, |run| Self::find(run, id))?;
         if group.kind != "selector" {
             return Err(Problem::new(
                 409,
@@ -711,9 +787,9 @@ impl Shared {
                 format!("`{member}` 不是分组 `{id}` 的直接成员"),
             ));
         };
-        let (group, tag) = (group.tag, target.tag.clone());
-        let persistence = Self::change(&run, move |control| control.select(&group, &tag)).await?;
-        let (_, mut group) = Self::find(&run, id)?;
+        let (name, tag) = (group.tag.clone(), target.tag.clone());
+        let persistence = Self::change(&run, move |control| control.select(&name, &tag)).await?;
+        let mut group = Self::reread(&run, group);
         // 同 set_mode
         group.selected = Some(member);
         let state = model::OneGroup {
@@ -725,20 +801,25 @@ impl Shared {
 
     /// 测整个分组；给了 `member` 就只测这一个直接成员。
     fn probe(&self, request: &Request, id: &str, member: Option<&str>) -> Handled {
-        let run = self.writing(request)?;
-        let (index, group) = Self::find(&run, id)?;
-        let member = member
-            .map(|id| group.members.iter().position(|m| m.id == id))
-            .map(|at| at.ok_or_else(|| Problem::not_found("分组里没有这个成员")))
-            .transpose()?;
-        let tags = (&*group.tag, member.map(|at| &*group.members[at].tag));
-        // 内核不受理就是在停了
-        let accepted = run
-            .probes
-            .request(&run.control, (index, member), tags)
-            .map_err(|_| Problem::not_running())?;
+        self.writing(request)?;
+        let (run, group, member, accepted) = loop {
+            let (run, (index, group)) = self.read(request, |run| Self::find(run, id))?;
+            let member = member
+                .map(|id| group.members.iter().position(|m| m.id == id))
+                .map(|at| at.ok_or_else(|| Problem::not_found("分组里没有这个成员")))
+                .transpose()?;
+            let tags = (&*group.tag, member.map(|at| &*group.members[at].tag));
+            let accepted = run.probes.request(&run.control, (index, member), tags);
+            match accepted {
+                Ok(accepted) => break (run, group, member, accepted),
+                // 刚好重载了，原来的调度器停了：在新的上再来
+                Err(_) if !run.is_current() => {}
+                // 内核不受理就是在停了
+                Err(_) => return Err(Problem::not_running()),
+            }
+        };
         // 成员是现在的样子，进度是受理那一刻的：客户端要等的是自己这一轮的编号
-        let (_, mut group) = Self::find(&run, id)?;
+        let mut group = Self::reread(&run, group);
         match member {
             None => group.probe = accepted.into(),
             Some(at) => group.members[at].probe = Some(accepted.into()),

@@ -98,7 +98,7 @@ pub struct Group {
 - **`Outbound::pick() -> io::Result<Picked>`**：从这里一路选到叶节点，`Picked` 里是叶节点和一路经过的分组（日志直接用它，不为了日志再选一次）。build 保证无环，循环一定会结束。
   `pick` 是"真的要用"：会推进 load-balance、刷新分组的空闲时间。面板、重新计算用另外的只读方法，不推进、不刷新。
   选择只读内存里的状态（一个原子下标、健康表的一次查询），不等网络，不会让首个连接等测速。
-- **选中状态放在 `Group` 里，按下标记。** 下标只在这一份 `Tunnel` 里有意义；对外（FFI、持久化）一律用 id（现在就是 tag）。以后热更新时，从旧的 `Tunnel` 读出各组选中的 id，交给新的 `build`（[architecture.md](../architecture.md) 6.4）。
+- **选中状态放在 `Group` 里，按下标记。** 下标只在这一份 `Tunnel` 里有意义；对外（FFI、持久化）一律用 id（现在就是 tag）。重载时按 id 带到新的 `Tunnel`（[reload.md](reload.md) 第 4 节）。
 
 ### 3.1 在哪里选
 
@@ -329,7 +329,7 @@ iOS：App 通过 `NETunnelProviderSession.sendProviderMessage` 发命令，扩�
 | 4 | UDP 通道总数上限；load-balance（轮询） | 读状态不前进；同一个 flow 多次发包只选一次 |
 | 5 | 分组规划；`Inputs::preview` / `scepter_preview`；App 链接静态库；离线显示和预选；选择文件的跨进程锁（7、7.1） | Rust：合法配置下，预览（`scepter_preview`）和运行时快照（`Control::groups`）的分组顺序（书写顺序）、种类、成员、初始选中、`ui` 逐项相同（无保存、成员删了、分组删了、嵌套、16 层、NFC/NFD 两个不同 tag）；不合法的（重复成员、`default` 写错加有效保存、没选中的成员成环、17 层、自动分组经过 load-balance）两条路径都拒绝；连续预览两次 load-balance 结果相同。跨进程：用同步点固定"App 提交在先""NE 取快照在先"两种顺序；两个进程改不同分组都保留；点击后配置被替换时放弃；在线切换后断开，预览显示新选择。App 的 link map 里没有 TUN |
 
-以后：provider 查询成员、热更新时带过选中项、UDP 探测、按网络（TCP/UDP）分别选、切换时中断已有连接、一致性哈希。
+以后：provider 查询成员、UDP 探测、按网络（TCP/UDP）分别选、切换时中断已有连接、一致性哈希。
 
 ---
 

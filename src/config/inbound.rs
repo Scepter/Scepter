@@ -93,7 +93,7 @@ impl Config {
 }
 
 /// `type` 字段决定是哪一种入站。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum InboundConfig {
     Socks {
@@ -118,7 +118,7 @@ pub enum InboundConfig {
 
 /// 哪些流量进网卡由系统路由表决定。默认内核不改路由表（只有网卡自己的网段），
 /// 开了 `auto-route` 才把默认路由指向网卡。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct TunConfig {
     pub tag: String,

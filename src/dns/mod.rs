@@ -45,6 +45,7 @@ pub use self::server::Server;
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, bail};
@@ -117,7 +118,9 @@ pub struct Dns {
     /// fake-ip 的地址池（配了 fake-ip 服务器时）。
     fake: Option<Arc<FakeIp>>,
     /// real-ip 反查表（开了 `reverse-mapping` 时）。
-    reverse: Option<Reverse>,
+    reverse: Option<Arc<Reverse>>,
+    /// 见 [`retire`](Self::retire)。
+    retired: AtomicBool,
 }
 
 /// 连接目标是 IP 时，它对应的域名（[`Dns::reverse`]）。
@@ -141,24 +144,30 @@ impl Dns {
             dialer,
             &RuleSets::default(),
             &mut Ssids::default(),
+            None,
         )
     }
 
     /// `rule_sets` 是加载好的规则集，分流表的 `rule-set` 在里面找；`ssid` 条件登记到 `ssids`。
+    ///
+    /// `old`：重载配置时是正在运行的那一份。fake-ip 的地址池没变就共用同一个（各用各的会把同一个假 IP 发给不同的
+    /// 域名）；real-ip 反查表也接着用：客户端还缓存着应答，不会马上重新查。DNS 缓存不留，它按服务器的序号记。
     pub fn with_rule_sets(
         config: &DnsConfig,
         limits: &LimitsConfig,
         dialer: &Dialer,
         rule_sets: &RuleSets,
         ssids: &mut Ssids,
+        old: Option<&Dns>,
     ) -> anyhow::Result<Self> {
+        let old_fake = old.and_then(|dns| dns.fake.as_ref());
         let mut servers = HashMap::new();
         let mut fake = None;
         for (id, c) in config.servers.iter().enumerate() {
             if c.tag == POLICY {
                 bail!("DNS 服务器不能叫 `{POLICY}`，这个名字留给直连出站的 resolve.server");
             }
-            let server = Arc::new(Server::new(id, c, limits, dialer)?);
+            let server = Arc::new(Server::new(id, c, limits, dialer, old_fake)?);
             if let Some(pool) = server.fake() {
                 // 映射表全内核一份：两个池的话，连接反查时还得猜是哪个
                 if fake.replace(pool.clone()).is_some() {
@@ -212,9 +221,12 @@ impl Dns {
                 .filter_map(|c| Some((c.tag.clone(), c.detour.clone()?)))
                 .collect(),
             fake,
-            reverse: config
-                .reverse_mapping
-                .then(|| Reverse::new(limits.reverse_mapping)),
+            retired: AtomicBool::new(false),
+            // 容量不用比：重载时 `limits` 不能变
+            reverse: config.reverse_mapping.then(|| {
+                old.and_then(|dns| dns.reverse.clone())
+                    .unwrap_or_else(|| Arc::new(Reverse::new(limits.reverse_mapping)))
+            }),
         })
     }
 
@@ -229,6 +241,15 @@ impl Dns {
         self.upstream.cache.network_changed(false);
         self.upstream.flights.clear();
         self.upstream.ech.network_changed();
+    }
+
+    /// 重载，马上要换下来了：客户端的查询照样回答，但不再记进反查表。那张表新的配置接着用，
+    /// 旧的应答不能盖掉新的记录。已经开始的查询由代次拦住，还没开始的由 `retired` 拦住。
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        if let Some(reverse) = &self.reverse {
+            reverse.network_changed();
+        }
     }
 
     /// 写了 detour 的服务器的 tag，按配置的顺序。
@@ -417,7 +438,9 @@ impl Dns {
         };
         let ecs = server.ecs.as_ref();
         let added = ecs.and_then(|ecs| message::plan_client_subnet(request, ecs, limit));
-        let generation = self.reverse.as_ref().map_or(0, Reverse::generation);
+        // 先取代次再看有没有换下来，和 retire 的顺序相反：两边总有一个拦得住
+        let generation = self.reverse.as_ref().map(|r| r.generation());
+        let generation = generation.filter(|_| !self.retired.load(Ordering::SeqCst));
         // 回显要和实际发出去的 ECS 一样：我们加的，或者客户端自己带的
         let sent = match (ecs, added) {
             (Some(ecs), Some(_)) => Some(ecs.value()),
@@ -490,7 +513,13 @@ impl Dns {
 
     /// 看一眼上游给客户端的应答里的 IP：开了 real-ip 反查就记下来；有落在假 IP 段里的就返回 false，
     /// 不能交给客户端，否则它连过来时会被当成映射表里别的域名。没配 fake-ip、也没开反查时不解析应答。
-    fn observe(&self, response: &[u8], question: &Question, domain: &str, generation: u64) -> bool {
+    fn observe(
+        &self,
+        response: &[u8],
+        question: &Question,
+        domain: &str,
+        generation: Option<u64>,
+    ) -> bool {
         if self.fake.is_none() && self.reverse.is_none() {
             return true;
         }
@@ -508,7 +537,9 @@ impl Dns {
             tracing::warn!("上游给 {domain} 的地址 {ip} 落在 fake-ip 地址池里，回答 SERVFAIL");
             return false;
         }
-        if let (Some(reverse), Some(ttl)) = (&self.reverse, answer.ttl) {
+        if let (Some(reverse), Some(ttl), Some(generation)) =
+            (&self.reverse, answer.ttl, generation)
+        {
             reverse.insert(&answer.ips, domain, ttl, generation);
         }
         true

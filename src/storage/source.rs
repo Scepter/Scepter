@@ -1,5 +1,6 @@
 //! 文件来源 [`FileSource`] 和一次取定的输入 [`Inputs`]。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -69,8 +70,27 @@ impl FileSource {
         defaults: &Defaults,
         access: Access<'_>,
     ) -> anyhow::Result<Option<Inputs>> {
+        self.load_by(defaults, access, || self.read_config())
+    }
+
+    /// 重载时再读一遍。配置要是普通文件：管道读过就没了，再读会一直等，停止也等不完。
+    pub(crate) fn load_again(
+        &self,
+        defaults: &Defaults,
+        access: Access<'_>,
+    ) -> anyhow::Result<Inputs> {
+        self.load_by(defaults, access, || self.read_regular())?
+            .with_context(|| format!("没有配置文件 {}", self.config.display()))
+    }
+
+    fn load_by(
+        &self,
+        defaults: &Defaults,
+        access: Access<'_>,
+        read: impl FnOnce() -> anyhow::Result<Option<Vec<u8>>>,
+    ) -> anyhow::Result<Option<Inputs>> {
         let store = self.policy();
-        let Some((bytes, raw)) = store.read_with(access, || self.read_config())? else {
+        let Some((bytes, raw)) = store.read_with(access, read)? else {
             return Ok(None);
         };
         let digest = Sha256::digest(&bytes).into();
@@ -92,6 +112,7 @@ impl FileSource {
         Ok(Some(Inputs {
             config,
             files: Some(self.clone()),
+            defaults: defaults.clone(),
             saved,
             digest: Some(digest),
             problems,
@@ -120,6 +141,31 @@ impl FileSource {
         Ok(true)
     }
 
+    /// 同 [`read_config`](Self::read_config)，不是普通文件时报错，任何时候都不会卡住：
+    /// 看的是打开的那一个，不是路径，看完再被换掉也不要紧。
+    fn read_regular(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        let failed = || format!("读取配置 {} 失败", self.config.display());
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // 没有写端的 FIFO 不能把打开卡住
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let mut file = match options.open(&self.config) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(failed),
+        };
+        if !file.metadata().with_context(failed)?.is_file() {
+            bail!("配置不是普通文件，不能重载");
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).with_context(failed)?;
+        Ok(Some(bytes))
+    }
+
     /// 位置是宿主给的：可以是符号链接，也可以是管道。
     fn read_config(&self) -> anyhow::Result<Option<Vec<u8>>> {
         match std::fs::read(&self.config) {
@@ -138,6 +184,8 @@ impl FileSource {
 pub struct Inputs {
     pub(crate) config: Config,
     pub(crate) files: Option<FileSource>,
+    /// 解析时用的默认值，重载时再用一次。
+    pub(crate) defaults: Defaults,
     pub(crate) saved: SavedPolicy,
     digest: Option<[u8; 32]>,
     pub(crate) problems: PolicyProblems,
@@ -148,6 +196,7 @@ impl From<Config> for Inputs {
         Inputs {
             config,
             files: None,
+            defaults: Defaults::default(),
             saved: SavedPolicy::default(),
             digest: None,
             problems: PolicyProblems::default(),

@@ -22,11 +22,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use self::mapping::Mapping;
 use super::connections::Handle;
-use super::{Reject, Tunnel};
+use super::{Live, Reject, Shared, Tunnel};
 use crate::budget::Held;
 use crate::dns::Via;
 use crate::packet::unreachable_allowed;
@@ -71,8 +72,13 @@ impl Reply {
 
 /// 一组 NAT 映射，归一个入站会话所有（比如一次 socks5 UDP ASSOCIATE）。
 /// drop 时它的所有映射、通道一起结束。
+///
+/// 它可能一直开着，跨过重载：每个新映射用当时的配置，重载时已有的映射都结束，下一个包重新建。
 pub struct UdpSession {
+    shared: Arc<Shared>,
+    /// 现在的配置，和它被换掉的通知。
     tunnel: Arc<Tunnel>,
+    tunnels: watch::Receiver<Arc<Tunnel>>,
     inbound: Arc<str>,
     /// 每个来源一个映射，这里是它的包队列。映射结束时由 [`recv`](Self::recv) 删掉。
     mappings: HashMap<SocketAddr, mpsc::Sender<(Address, Held)>>,
@@ -86,12 +92,30 @@ pub struct UdpSession {
     reply_rx: mpsc::Receiver<Reply>,
 }
 
-impl Tunnel {
+impl Live {
     /// `inbound` 是入站的 tag。
+    pub fn udp_session(&self, inbound: Arc<str>) -> UdpSession {
+        let (tunnel, tunnels) = self.follow();
+        UdpSession::new(tunnel, tunnels, inbound)
+    }
+}
+
+impl Tunnel {
+    /// 只用这一份配置的会话：重载后不换到新的，已有的映射结束，新来的包也马上丢掉。
     pub fn udp_session(self: &Arc<Self>, inbound: Arc<str>) -> UdpSession {
+        // 发送端没了，永远不会有变化
+        let (_, tunnels) = watch::channel(self.clone());
+        UdpSession::new(self.clone(), tunnels, inbound)
+    }
+}
+
+impl UdpSession {
+    fn new(tunnel: Arc<Tunnel>, tunnels: watch::Receiver<Arc<Tunnel>>, inbound: Arc<str>) -> Self {
         let (reply_tx, reply_rx) = mpsc::channel(REPLY_QUEUE);
         UdpSession {
-            tunnel: self.clone(),
+            shared: tunnel.shared.clone(),
+            tunnel,
+            tunnels,
             inbound,
             mappings: HashMap::new(),
             tasks: JoinSet::new(),
@@ -100,16 +124,29 @@ impl Tunnel {
             reply_rx,
         }
     }
-}
 
-impl UdpSession {
     pub(crate) fn counters(&self) -> &crate::udp_stats::UdpCounters {
-        self.tunnel.shared.udp_counters()
+        self.shared.udp_counters()
     }
 
-    /// 这个会话的 ICMP 不可达总限频，同一块网卡的 ping 会话共用（[`Tunnel::echo_session`](super::Tunnel::echo_session)）。
+    /// 这个会话的 ICMP 不可达总限频，同一块网卡的 ping 会话共用（[`Live::echo_session`](super::Live::echo_session)）。
     pub(crate) fn unreachable_limit(&self) -> Arc<UnreachableLimit> {
         self.replies.unreachable.clone()
+    }
+
+    /// 重载了就换到新的配置：已有的映射不再收包，它们自己也会结束（`Lifetime::retired`）。
+    fn follow(&mut self) {
+        // 只读一个原子数，每个包看一次不贵
+        if self.tunnels.has_changed().unwrap_or(false) {
+            self.switch();
+        }
+    }
+
+    fn switch(&mut self) {
+        // 发布的一方接着也会触发，这里先做：映射看到的是重载，不是会话关闭
+        self.tunnel.lifetime.retired.cancel();
+        self.tunnel = self.tunnels.borrow_and_update().clone();
+        self.mappings.clear();
     }
 
     /// 交给 Tunnel 一个包：`source` 发往 `dst`。不会等待，队列满了、预算不够或者映射太多时丢包。
@@ -127,12 +164,11 @@ impl UdpSession {
         header: &[u8],
         payload: &[u8],
     ) {
+        self.follow();
         if let Some(queue) = self.mappings.get(&source) {
             match queue.try_reserve() {
                 Ok(slot) => {
-                    if let Some(payload) =
-                        self.tunnel.shared.udp_buffer.hold_quoted(header, payload)
-                    {
+                    if let Some(payload) = self.shared.udp_buffer.hold_quoted(header, payload) {
                         slot.send((dst, payload));
                     }
                     return;
@@ -147,11 +183,11 @@ impl UdpSession {
             }
         }
 
-        let Some(permit) = self.tunnel.shared.udp_mappings.take() else {
-            self.tunnel.shared.reject(Reject::UdpMapping);
+        let Some(permit) = self.shared.udp_mappings.take() else {
+            self.shared.reject(Reject::UdpMapping);
             return;
         };
-        let Some(payload) = self.tunnel.shared.udp_buffer.hold_quoted(header, payload) else {
+        let Some(payload) = self.shared.udp_buffer.hold_quoted(header, payload) else {
             return;
         };
         let packet = (dst, payload);
@@ -165,7 +201,7 @@ impl UdpSession {
             self.replies.clone(),
         );
         let run = mapping.run(rx, permit);
-        self.tasks.spawn(self.tunnel.shared.track(async move {
+        self.tasks.spawn(self.shared.track(async move {
             run.await;
             source
         }));
@@ -177,32 +213,32 @@ impl UdpSession {
     /// 查询一密，映射名额就被占满，DNS 和其他 UDP 一起断（真机实测）。
     /// 不会等待：同时在答的查询太多（`Tunnel::system_dns_concurrency`）、预算不够时丢掉，客户端会重试。
     pub fn submit_dns(&mut self, client: SocketAddr, dst: SocketAddr, query: &[u8]) {
+        self.follow();
         if self.dns.len() >= self.tunnel.system_dns_concurrency {
             // 答完了、还没被 recv 回收的不算
             while let Some(done) = self.dns.try_join_next() {
                 dns_done(done);
             }
             if self.dns.len() >= self.tunnel.system_dns_concurrency {
-                self.tunnel.shared.reject(Reject::SystemDns);
+                self.shared.reject(Reject::SystemDns);
                 return;
             }
         }
-        let Some(query) = self.tunnel.shared.udp_buffer.hold(query) else {
+        let Some(query) = self.shared.udp_buffer.hold(query) else {
             return;
         };
-        self.tunnel
-            .shared
-            .connections()
-            .count_upload(query.data().len());
+        self.shared.connections().count_upload(query.data().len());
         let tunnel = self.tunnel.clone();
         let inbound = self.inbound.clone();
         let replies = self.replies.tx.clone();
-        // 网络变了（Tunnel::reset）时和映射一样结束：上游查询的 socket 还在旧网卡上
+        // 网络变了（Live::reset）、重载了时和映射一样结束：上游查询的 socket 还在旧网卡上
         let reset = tunnel.shared.network.next();
-        self.dns.spawn(self.tunnel.shared.track(async move {
+        self.dns.spawn(self.shared.track(async move {
             tokio::select! {
-                () = answer_dns(&tunnel, &inbound, client, Address::Ip(dst), query, &replies, None) => {}
+                biased;
+                () = tunnel.lifetime.retired.cancelled() => {}
                 () = reset => {}
+                () = answer_dns(&tunnel, &inbound, client, Address::Ip(dst), query, &replies, None) => {}
             }
         }));
     }
@@ -243,6 +279,8 @@ impl UdpSession {
                     }
                 },
                 Some(done) = self.dns.join_next() => dns_done(done),
+                // 没有包来时也要放掉旧的配置
+                Ok(()) = self.tunnels.changed() => self.switch(),
             }
         }
     }

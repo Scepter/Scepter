@@ -36,6 +36,7 @@ const REASONS: Record<string, string> = {
   closed: '手动断开',
   idle: '空闲超时',
   'network-changed': '网络切换',
+  reloaded: '配置重载',
   stopped: '内核停止',
   rejected: '规则拒绝',
 }

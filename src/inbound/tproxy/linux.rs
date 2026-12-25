@@ -19,7 +19,7 @@ use crate::dial;
 use crate::inbound::{ACCEPT_ERROR_DELAY, Throttle};
 use crate::platform::SOCKET_MARK;
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::{Reply, ReplyKind, Tunnel};
+use crate::tunnel::{Live, Reply, ReplyKind};
 use crate::udp_stats::UdpCounters;
 
 /// 回包 socket 最多缓存多少个（每个占一个 fd）。实际上限还按进程能开的 fd 数算，见 [`reply_capacity`]。
@@ -123,12 +123,12 @@ fn setsockopt_on(socket: &Socket, level: i32, name: i32) -> io::Result<()> {
     }
 }
 
-pub async fn serve(tag: Arc<str>, listener: Listener, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
+pub async fn serve(tag: Arc<str>, listener: Listener, live: Arc<Live>) -> anyhow::Result<()> {
     let listen = listener.tcp.local_addr()?;
-    let tcp = super::super::serve_tcp(&tag, listener.tcp, tunnel.shared(), |stream, peer| {
-        handle(stream, peer, listen.port(), tag.clone(), tunnel.clone())
+    let tcp = super::super::serve_tcp(&tag, listener.tcp, live.shared(), |stream, peer| {
+        handle(stream, peer, listen.port(), tag.clone(), live.clone())
     });
-    let udp = serve_udp(&tag, listener.udp, &tunnel);
+    let udp = serve_udp(&tag, listener.udp, &live);
     tokio::try_join!(tcp, udp).map(|_| ())
 }
 
@@ -137,7 +137,7 @@ async fn handle(
     peer: SocketAddr,
     port: u16,
     tag: Arc<str>,
-    tunnel: Arc<Tunnel>,
+    live: Arc<Live>,
 ) -> anyhow::Result<()> {
     // TPROXY 不改包头：连接的本地地址就是客户端原来连的地址
     let local = orig::canonical(stream.local_addr()?);
@@ -150,16 +150,16 @@ async fn handle(
     }
     let dst = Address::from_ip(local.ip(), local.port());
     let meta = Metadata::new(tag, Network::Tcp, orig::canonical(peer), dst);
-    super::super::relay_tcp(&tunnel, meta, &mut stream).await
+    super::super::relay_tcp(&live.current(), meta, &mut stream).await
 }
 
 /// 所有客户端共用一个 UdpSession，每个来源一个映射；回包按发送方经 [`ReplySockets`] 发出。
-async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, tunnel: &Arc<Tunnel>) -> anyhow::Result<()> {
+async fn serve_udp(tag: &Arc<str>, socket: UdpSocket, live: &Live) -> anyhow::Result<()> {
     let port = socket.local_addr()?.port();
-    let mut session = tunnel.udp_session(tag.clone());
-    let counters = tunnel.shared().udp_counters();
+    let mut session = live.udp_session(tag.clone());
+    let counters = live.shared().udp_counters();
     let mut locals = LocalAddrs::new();
-    let mut replies = ReplySockets::new(tunnel.udp_timeout());
+    let mut replies = ReplySockets::new(live.current().udp_timeout());
     let fd = socket.as_raw_fd();
     loop {
         // 本机地址变了（换网、加了 VPN）：已经绑在新的本机地址上的回包 socket 马上关掉

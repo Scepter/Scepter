@@ -243,6 +243,7 @@ private extension Connection {
             case "closed": return "被关闭"
             case "idle": return "空闲结束"
             case "network-changed": return "换网时关闭"
+            case "reloaded": return "重载配置时关闭"
             case "stopped": return "隧道停止"
             case "rejected": return "规则拒绝"
             default: return reason ?? "已结束"

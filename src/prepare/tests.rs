@@ -106,14 +106,14 @@ async fn update(config: &Inputs, fake: &Fake, all: bool) -> UpdateReport {
         verify: true,
         cancel: Default::default(),
     };
-    update_with(config, &Dialer::default(), req, fake)
+    update_with(config, &Dialer::default(), req, fake, false)
         .await
         .unwrap()
 }
 
 /// 启动前的本地准备，返回要启动的那份运行时对象。
 fn start(config: &Inputs) -> anyhow::Result<Tunnel> {
-    prepare_local(config, &Dialer::default(), false, &Default::default())
+    prepare_local(config, &Dialer::default(), false, &Default::default(), None)
 }
 
 /// 要启动的运行时对象里，第一份名单（DNS 规则引用的那份）有没有 `name`。
@@ -320,7 +320,7 @@ async fn a_shrinking_candidate_can_rescue_the_required_ones() {
         ("a", ok(&regexes(10, "A"), None)),
         ("b", ok(&regexes(40, "B"), None)),
     ]);
-    update_with(&config, &Dialer::default(), req, &fake)
+    update_with(&config, &Dialer::default(), req, &fake, false)
         .await
         .unwrap();
     // c 的当前版本没了，重新下载到 20 条（必需）
@@ -444,7 +444,7 @@ async fn heavy_work_leaves_the_runtime_free() {
         text.push_str(&format!("    - +.host{i}.example.com\n"));
     }
     let pending = Overrides::from([("a".to_string(), Override::Pending)]);
-    let temp = build_with(&config, &Dialer::default(), false, &pending).unwrap();
+    let temp = build_with(&config, &Dialer::default(), false, &pending, None).unwrap();
     let cache = Cache::open(&config.files.as_ref().unwrap().cache).unwrap();
     let fake = Fake::new(vec![("a", ok(&text, None))]);
     let (budget, lock) = (

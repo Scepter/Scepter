@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 
+use crate::blocking::blocking;
 use crate::dns::Dns;
 use crate::resource::cache::{Cache, Version};
 use crate::resource::http::{BodyBudget, Response};
@@ -132,6 +133,7 @@ pub(crate) struct FetchCtx<'a> {
 /// 下载一份、在锁内合并进清单（更新、刷新共用）。`conditional`：有可用的最新版本时带它的 ETag。
 /// 下载前记下基准（当时最新的版本的摘要）；下完加锁重读：最新的版本变了就作废这次结果，也不记失败。
 /// 读写缓存、检查原文这些同步的工作都在阻塞线程上做（[`blocking`]）。
+/// `cancel` 触发后尽快返回；已经开始的合并照样做完，返回之后不再写缓存。
 pub(crate) async fn fetch_one(
     set: &RemoteSet,
     ctx: &FetchCtx<'_>,
@@ -147,7 +149,7 @@ pub(crate) async fn fetch_one(
     } = *ctx;
     let latest = {
         let (cache, tag, raw) = (cache.clone(), set.tag.clone(), set.raw.clone());
-        blocking(move || {
+        blocking(cancel, move || {
             let m = cache.manifest(&tag, &raw)?;
             Ok(latest(&cache, &m).cloned())
         })
@@ -170,11 +172,16 @@ pub(crate) async fn fetch_one(
     // 正文从共用的额度里扣了多少：这一份用完（写进缓存或者丢掉）就还
     let mut taken = 0;
     let downloaded: anyhow::Result<Option<Fetched>> = async {
-        match fetcher.fetch(set, dns, etag.as_deref(), budget).await? {
+        let response = tokio::select! {
+            biased;
+            () = cancel.cancelled() => bail!(CANCELLED),
+            response = fetcher.fetch(set, dns, etag.as_deref(), budget) => response?,
+        };
+        match response {
             Response::NotModified => Ok(None),
             Response::Ok { body, etag } => {
                 taken = body.len();
-                let (text, skipped) = blocking(move || check_body(body)).await?;
+                let (text, skipped) = blocking(cancel, move || check_body(body)).await?;
                 Ok(Some(Fetched {
                     text,
                     etag,
@@ -184,7 +191,11 @@ pub(crate) async fn fetch_one(
         }
     }
     .await;
-    let item = merge(set, cache, lock, base, downloaded, cancel).await;
+    // 取消了：不算这份名单下载失败，不记进清单
+    let item = match cancel.is_cancelled() {
+        true => ItemResult::cancelled(set.tag.clone()),
+        false => merge(set, cache, lock, base, downloaded, cancel).await,
+    };
     budget.release(taken);
     item
 }
@@ -195,19 +206,6 @@ fn latest<'m>(cache: &Cache, m: &'m cache::Manifest) -> Option<&'m Version> {
         .as_ref()
         .filter(|v| cache.intact(v, SOURCE_LIMIT))
         .or_else(|| m.current.as_ref().filter(|v| cache.intact(v, SOURCE_LIMIT)))
-}
-
-/// 在阻塞线程上跑一段同步的工作：读写缓存（整份核对正文、写正文和清单、fsync）、检查下载的原文。
-/// 不占着运行时的工作线程：iOS 的扩展只有两个，刷新一份几 MiB 的名单这些加起来几十毫秒，
-/// 在工作线程上跑的话，期间排在这个线程上的转发、DNS 应答都要等。
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-) -> anyhow::Result<T> {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(result) => result,
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-        Err(e) => Err(anyhow::anyhow!("后台任务没有完成: {e}")),
-    }
 }
 
 /// 在锁内把一次下载的结果合并进清单（[`fetch_one`] 的后半）。锁跟着阻塞线程上的那段工作，做完才放：
@@ -231,7 +229,7 @@ async fn merge(
         Err(e) => return failed(e),
     };
     let (cache, tag, raw) = (cache.clone(), set.tag.clone(), set.raw.clone());
-    blocking(move || {
+    blocking(cancel, move || {
         let _lock = lock;
         merge_locked(&cache, &tag, &raw, base, downloaded)
     })

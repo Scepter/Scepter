@@ -399,7 +399,7 @@ impl Mapping {
         }
     }
 
-    /// `_permit` 是映射的名额，任务结束时还回去。网络变了（[`Tunnel::reset`]）时也结束，
+    /// `_permit` 是映射的名额，任务结束时还回去。网络变了（[`Live::reset`](super::super::Live::reset)）、重载了时也结束，
     /// 通道和子任务跟着一起关掉，下一个包重新建映射。
     pub(super) async fn run(
         mut self,
@@ -411,12 +411,20 @@ impl Mapping {
         let idle = tokio::time::sleep(self.idle_timeout());
         let reset = self.tunnel.shared.network.next();
         let wake = self.wake.clone();
+        let retired = self.tunnel.lifetime.retired.clone();
         tokio::pin!(idle, reset);
         let ended = loop {
             tokio::select! {
+                // 换下来的配置不再往外发：排着的包、做完的子任务都不要了
+                () = retired.cancelled() => break Ok(Reason::Reloaded),
                 packet = rx.recv() => {
-                    // 会话关闭了
-                    let Some(first) = packet else { break Ok(Reason::Done) };
+                    if retired.is_cancelled() {
+                        break Ok(Reason::Reloaded);
+                    }
+                    let Some(first) = packet else {
+                        // 会话关闭了
+                        break Ok(Reason::Done);
+                    };
                     // 一次唤醒把已经排着的包一起处理（最多 BATCH 个），之后再看计时器和子任务的事件
                     let mut left = BATCH - 1;
                     active = self.send_batch(first, &mut || {
@@ -425,6 +433,7 @@ impl Mapping {
                     });
                 }
                 Some(joined) = self.tasks.join_next() => match joined {
+                    Ok(_) if retired.is_cancelled() => break Ok(Reason::Reloaded),
                     Ok(event) => self.handle(event),
                     // 删掉的通道的收包任务
                     Err(e) if e.is_cancelled() => {}
@@ -490,7 +499,15 @@ impl Mapping {
 
     /// 子任务也算内核的任务，[`Instance::stop`](crate::Instance::stop) 要等它们结束。
     fn spawn(&mut self, task: impl Future<Output = Event> + Send + 'static) -> AbortHandle {
-        self.tasks.spawn(self.tunnel.shared.track(task))
+        // 换下来以后什么都不再做，也不等映射来取消。映射看到换下来就结束，不看这个事件
+        let retired = self.tunnel.lifetime.retired.clone();
+        self.tasks.spawn(self.tunnel.shared.track(async move {
+            tokio::select! {
+                biased;
+                () = retired.cancelled() => Event::Answered,
+                event = task => event,
+            }
+        }))
     }
 
     /// 客户端发来的一批包：`first`，和之后从 `more` 里不等待地取到的。整批只取一次时间，返回这个时间。

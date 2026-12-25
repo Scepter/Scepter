@@ -18,7 +18,7 @@
 
 | 资源 | 读 | 写 |
 |---|---|---|
-| 运行（`runtime`） | 版本、这一次运行的身份、能力 | — |
+| 运行（`runtime`） | 版本、这一次运行的身份、能力 | 重载配置 |
 | 出站模式（`mode`） | 现在的模式、两个强制模式的目标 | 切换 |
 | 分组（`groups`） | 成员、健康状态、现在的选择、手动测试的进度 | selector 手动切换；立即测一轮 |
 | 连接（`connections`） | 按游标读变化；按 ID 问计数 | 关闭一条、关闭全部 |
@@ -29,7 +29,7 @@
 
 v1 不做（以后各自单独设计，不在 v1 里留半成品）：
 
-- 读写、重载配置；重启、停止内核。运行态的命令和"换一份配置"的权限、失败后果都不一样。
+- 读写配置的内容；重启、停止内核。重载只让内核重读它自己的那份文件，不收内容。
 - 规则列表、DNS 查询、规则集刷新、清缓存。
 - TLS。要经过不可信的网络时放在反向代理或隧道后面（第 3 节）。
 - 条件写（`If-Match`）。以后加可选的条件写是兼容的；现在带了条件的写请求明确拒绝，不当成没带（4.5）。
@@ -132,6 +132,8 @@ control-api:
 | 405 | `method_not_allowed` | 带 `Allow` |
 | 409 | `stale_run` | `Scepter-Run` 指的运行不是现在这一次（4.4） |
 | 409 | `not_selectable` | 分组不是 selector |
+| 409 | `restart_required` | 重载：改动里有要重启才能生效的，`detail` 列出是哪几项 |
+| 409 | `reload_failed` | 重载：配置读不了、有错、规则集下载不了，或者这个实例不能重载，`detail` 是原因 |
 | 415 | `unsupported_media_type` | 请求体不是 JSON |
 | 422 | `invalid_member` | 切换时请求体里的成员不是这个分组的直接成员 |
 | 429 | `too_many_streams` | 事件流满了（第 7 节） |
@@ -143,7 +145,7 @@ HTTP 层的拒绝（请求头太长 431、请求体太长 413、不支持的传�
 
 ### 4.4 运行身份
 
-一次运行（`Instance` 从启动到停止）有一个 `run_id`，进程有一个 `process_id`（都是随机的不透明字符串）。
+一次运行（`Instance` 从启动或者上一次重载，到停止或者下一次重载）有一个 `run_id`，进程有一个 `process_id`（都是随机的不透明字符串）。
 连接、流量的游标只在一次运行里有意义；日志缓冲属于进程，它的游标跟着 `process_id`。
 
 - 带运行状态的响应都有 `run_id`。客户端发现它变了，丢掉手上这次运行的所有东西。
@@ -164,13 +166,20 @@ HTTP 层的拒绝（请求头太长 431、请求体太长 413、不支持的传�
 ### 5.1 `GET /v1/runtime`
 
 ```json
-{ "api_version": "1.1", "scepter_version": "0.1.0", "process_id": "9a3b89b844772d86",
+{ "api_version": "1.2", "scepter_version": "0.1.0", "process_id": "9a3b89b844772d86",
   "run_id": "0c695e43406c56b5", "started_at": 1797676530661, "uptime_ms": 1405, "features": ["logs"] }
 ```
 
 - `api_version`：`主.次`，次版本只随兼容的增加而增加。
 - `features`：这个进程上可选的能力（现在只有 `logs`：宿主装了日志缓冲）。
 - 没有运行中的内核时 `run_id`、`started_at`、`uptime_ms` 是 `null`，这个端点仍然 200。
+
+#### `POST /v1/reload`
+
+重读配置文件并换上（[reload.md](reload.md)），做完才回复：成功是 200 和上面的 `runtime`，里面是**新的** `run_id`；开着的事件流收到
+`stopped` 和新的 `hello`。失败是 409，什么都没变。没有请求体。可能要等下载新加的远程规则集；断开连接不会取消已经开始的重载。
+
+连接表和流量跨过重载接着记，但客户端照运行身份的规矩从头读一遍。
 
 ### 5.2 模式
 
@@ -270,7 +279,7 @@ HTTP 层的拒绝（请求头太长 431、请求体太长 413、不支持的传�
 ```
 
 字段含义同 [connections.md](connections.md) 第 2 节。`download` 为 `null` 是没法按这条算（共用通道的 UDP），不是 0。
-`phase`：`connecting` / `active` / `closed`；`reason`：`done`、`error`、`closed`、`idle`、`network-changed`、`stopped`、`rejected`。
+`phase`：`connecting` / `active` / `closed`；`reason`：`done`、`error`、`closed`、`idle`、`network-changed`、`reloaded`、`stopped`、`rejected`。
 
 `GET /v1/connections/counters?ids=<id>,<id>,…`（最多 64 个）
 

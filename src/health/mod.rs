@@ -296,7 +296,7 @@ impl Health {
         );
     }
 
-    /// 只留下还在配置里的节点和条件（以后热更新时用；现在一份 Tunnel 用到底）。
+    /// 记着多少项。
     #[cfg(test)]
     fn len(&self) -> usize {
         let records = self.records.lock().unwrap();

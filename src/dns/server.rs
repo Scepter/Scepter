@@ -66,6 +66,7 @@ impl Server {
         config: &DnsServerConfig,
         limits: &LimitsConfig,
         dialer: &Dialer,
+        old_fake: Option<&Arc<FakeIp>>,
     ) -> anyhow::Result<Self> {
         let tag = &config.tag;
         if config.kind == Some(DnsServerKind::FakeIp) {
@@ -85,7 +86,10 @@ impl Server {
             return Ok(Server {
                 tag: tag.clone(),
                 id,
-                kind: Kind::Fake(Arc::new(fake)),
+                kind: Kind::Fake(match old_fake {
+                    Some(old) if old.same_pool(&fake) => old.clone(),
+                    _ => Arc::new(fake),
+                }),
                 ecs: None,
                 detour: None,
             });

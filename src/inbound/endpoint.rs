@@ -31,11 +31,13 @@ const MAX_HANDSHAKES: usize = 64;
 /// 握手最多等多久。
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
-/// 一个端点的主动访问，一直运行到入站停止。连接的任务归这里（停止时跟着取消），各占一个 `tcp-connections` 名额。
-pub async fn serve(wg: Arc<WireGuard>, tunnel: Arc<Tunnel>) -> anyhow::Result<()> {
+/// 端点 `wg` 的主动访问，`tunnel` 是它所在的配置：一直运行到停止，或者重载换掉了这份配置。
+/// 连接的任务归这里（停止时跟着取消），各占一个 `tcp-connections` 名额。
+pub async fn serve(wg: Arc<WireGuard>, tunnel: Arc<Tunnel>) {
     let (tx, mut rx) = mpsc::channel(QUEUE);
     wg.set_inbound(tx);
     let tag: Arc<str> = wg.tag().into();
+    // 会话只用这一份配置：准入是按它判的，放行的包不能走进新配置的规则
     let mut session = tunnel.udp_session(tag.clone());
     let (done_tx, mut done_rx) = mpsc::unbounded_channel();
     let mut state = State {
@@ -219,7 +221,7 @@ fn handle(
                 key,
                 done: state.done.clone(),
             };
-            let (tunnel, tag, task_stack) = (tunnel.clone(), tag.clone(), stack.clone());
+            let (serving, tag, task_stack) = (tunnel.clone(), tag.clone(), stack.clone());
             let wg = wg.clone();
             let task = async move {
                 let _permit = permit;
@@ -238,8 +240,8 @@ fn handle(
                     }
                     let mut meta =
                         Metadata::new(tag, Network::Tcp, remote, Address::from_ip(dst, port));
-                    let connected = tunnel.connect(&mut meta).await?;
-                    let served = tunnel.serve(&mut meta, connected, &mut stream).await;
+                    let connected = serving.connect(&mut meta).await?;
+                    let served = serving.serve(&mut meta, connected, &mut stream).await;
                     // 和系统 TCP 的入站一样，serve 要客户端看到 RST 的（嗅探后才被拒绝、对端还在等数据时
                     // 转发被切断）发 RST
                     if served.as_ref().is_err_and(needs_reset) {
@@ -253,7 +255,8 @@ fn handle(
                     tracing::debug!("WireGuard 对端主动的连接结束: {e}");
                 }
             };
-            state.tasks.spawn(task);
+            // 登记：停止时要等它们真正结束
+            state.tasks.spawn(tunnel.shared().track(task));
             stack.deliver(packet);
         }
         _ => {}

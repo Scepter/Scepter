@@ -17,7 +17,7 @@ use crate::mode::{Mode, ModeInfo};
 use crate::session::Network;
 use crate::tunnel::Reason;
 
-pub(super) const API_VERSION: &str = "1.1";
+pub(super) const API_VERSION: &str = "1.2";
 
 /// 错误（RFC 9457）。`code` 是稳定的；`detail` 给人看。
 #[derive(Debug, Serialize)]

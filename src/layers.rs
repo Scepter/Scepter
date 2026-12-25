@@ -10,7 +10,9 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     ("mode", ABOVE_VALUES),
     (
         "health",
-        &["inbound", "instance", "control", "api", "prepare", "build"],
+        &[
+            "inbound", "instance", "reload", "control", "api", "prepare", "build",
+        ],
     ),
     ("ruleset", RUNNING),
     ("platform", ABOVE_DIAL),
@@ -36,15 +38,17 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     ("route", RUNNING),
     (
         "tunnel",
-        &["inbound", "instance", "control", "api", "prepare", "build"],
+        &[
+            "inbound", "instance", "reload", "control", "api", "prepare", "build",
+        ],
     ),
     (
         "inbound",
-        &["instance", "control", "api", "prepare", "build"],
+        &["instance", "reload", "control", "api", "prepare", "build"],
     ),
     (
         "build",
-        &["inbound", "instance", "control", "api", "prepare"],
+        &["inbound", "instance", "reload", "control", "api", "prepare"],
     ),
 ];
 
@@ -54,9 +58,11 @@ const FREE: &[&str] = &[
     "main",
     "layers",
     "instance",
+    "reload",
     "control",
     "api",
     "prepare",
+    "blocking",
     "logs",
     "clock",
     "udp_stats",
@@ -64,15 +70,15 @@ const FREE: &[&str] = &[
 
 /// 一次运行才有的：数据面入口、入站、生命周期、组装。
 const RUNNING: &[&str] = &[
-    "tunnel", "inbound", "instance", "control", "api", "prepare", "build",
+    "tunnel", "inbound", "instance", "reload", "control", "api", "prepare", "build",
 ];
 const ABOVE_DIAL: &[&str] = &[
     "dns", "outbound", "route", "health", "resource", "storage", "tunnel", "inbound", "instance",
-    "control", "api", "prepare", "build",
+    "reload", "control", "api", "prepare", "build",
 ];
 const ABOVE_CONFIG: &[&str] = &[
-    "dns", "outbound", "health", "resource", "storage", "tunnel", "inbound", "instance", "control",
-    "api", "prepare", "build",
+    "dns", "outbound", "health", "resource", "storage", "tunnel", "inbound", "instance", "reload",
+    "control", "api", "prepare", "build",
 ];
 const ABOVE_VALUES: &[&str] = &[
     "config",
@@ -87,6 +93,7 @@ const ABOVE_VALUES: &[&str] = &[
     "tunnel",
     "inbound",
     "instance",
+    "reload",
     "control",
     "api",
     "prepare",

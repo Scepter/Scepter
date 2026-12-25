@@ -40,7 +40,7 @@ use crate::outbound::WireGuard;
 use crate::packet::{self, Packet};
 use crate::route::RejectMethod;
 use crate::session::{Address, Metadata, Network};
-use crate::tunnel::{CONNECT_TIMEOUT, Reason, Registration, Reject, Target, Tunnel};
+use crate::tunnel::{CONNECT_TIMEOUT, Live, Reason, Registration, Reject, Target, Tunnel};
 
 /// 同时等判决的 SYN 最多几个，满了丢掉新的（客户端约 1 秒后重传）。
 const MAX_PENDING: usize = 512;
@@ -71,6 +71,8 @@ pub struct Handoff {
 
 /// 一条路由完、还没 accept 的连接。
 pub struct Routed {
+    /// 判它的那份配置，拨号、转发接着用：重载以后 `target` 在新的配置里对不上。
+    pub tunnel: Arc<Tunnel>,
     pub meta: Metadata,
     pub conn: Registration,
     pub target: Target,
@@ -142,7 +144,9 @@ type Routing = Pin<Box<dyn Future<Output = (Metadata, io::Result<Decision>)> + S
 
 /// 一块网卡的 SYN 判决，归 TUN 的收包循环所有。
 pub struct Judge {
+    /// 现在的配置，和它被换掉的通知。
     tunnel: Arc<Tunnel>,
+    tunnels: watch::Receiver<Arc<Tunnel>>,
     inbound: Arc<str>,
     pending: HashMap<Flow, Pending>,
     pending_bytes: usize,
@@ -164,10 +168,12 @@ pub struct Judge {
 }
 
 impl Judge {
-    pub fn new(tunnel: Arc<Tunnel>, inbound: Arc<str>, handoff: Arc<Handoff>) -> Self {
+    pub fn new(live: &Live, inbound: Arc<str>, handoff: Arc<Handoff>) -> Self {
+        let (tunnel, tunnels) = live.follow();
         Judge {
             resets: tunnel.shared().reset_receiver(),
             tunnel,
+            tunnels,
             inbound,
             pending: HashMap::new(),
             pending_bytes: 0,
@@ -345,6 +351,7 @@ impl Judge {
                     self.resets.mark_unchanged();
                     self.reset();
                 }
+                Ok(()) = self.tunnels.changed() => self.follow(),
                 () = &mut self.sweep, if busy => {
                     self.expire(Instant::now());
                     self.sweep.as_mut().reset(Instant::now() + SWEEP);
@@ -506,6 +513,7 @@ impl Judge {
                 handoff.insert(
                     (side.is_v6(), port),
                     Routed {
+                        tunnel: self.tunnel.clone(),
                         meta,
                         conn,
                         target,
@@ -582,21 +590,35 @@ impl Judge {
             self.resets.mark_unchanged();
             self.reset();
         }
+        if self.tunnels.has_changed().unwrap_or(false) {
+            self.follow();
+        }
     }
 
     /// 换网：还在判的、等 accept 的都作废（客户端重传的 SYN 按新网络重新判），记着的拒绝也不算了。
     fn reset(&mut self) {
-        for (_, mut pending) in self.pending.drain() {
-            pending.task.abort();
-            pending.conn.end(Reason::NetworkChanged);
-        }
-        self.pending_bytes = 0;
-        self.task_flows.clear();
         for (_, mut routed) in self.handoff.lock().drain() {
             routed.conn.end(Reason::NetworkChanged);
         }
+        self.forget(Reason::NetworkChanged);
+    }
+
+    /// 重载了，换到新的配置：还在判的重新判，记着的拒绝不算了，直通的连接结束（WireGuard 换了一个，旧的已经停了）。
+    /// 等 accept 的已经判完，照旧接着走（[`Routed::tunnel`]）。
+    fn follow(&mut self) {
+        self.tunnel = self.tunnels.borrow_and_update().clone();
+        self.forget(Reason::Reloaded);
+    }
+
+    fn forget(&mut self, reason: Reason) {
+        for (_, mut pending) in self.pending.drain() {
+            pending.task.abort();
+            pending.conn.end(reason);
+        }
+        self.pending_bytes = 0;
+        self.task_flows.clear();
         self.rejected.clear();
-        let rsts = self.through.reset();
+        let rsts = self.through.reset(reason);
         self.out.extend(rsts);
     }
 }
@@ -664,13 +686,16 @@ outbounds: [{ tag: direct, type: direct }]
 route: { final: direct }",
         )
         .unwrap();
-        let tunnel = crate::build::build_with(
-            &config.into(),
-            &Default::default(),
-            true,
-            &Default::default(),
-        )
-        .unwrap();
+        let tunnel = Arc::new(
+            crate::build::build_with(
+                &config.into(),
+                &Default::default(),
+                true,
+                &Default::default(),
+                None,
+            )
+            .unwrap(),
+        );
         let routed = |port: u16, expires: Instant| {
             let meta = Metadata::new(
                 "tun-in".into(),
@@ -679,6 +704,7 @@ route: { final: direct }",
                 Address::from_ip([192, 0, 2, 1].into(), 443),
             );
             Routed {
+                tunnel: tunnel.clone(),
                 conn: tunnel.shared().open_record(&meta),
                 meta,
                 target: Target::Dns,

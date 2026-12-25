@@ -9,7 +9,7 @@ import UIKit
 struct BenchPlan: Decodable {
     static let file = "bench.json"
     static let output = "bench-events.jsonl"
-    static let kinds: Set<String> = ["idle", "download", "upload", "hold", "udp", "dns"]
+    static let kinds: Set<String> = ["idle", "download", "upload", "hold", "udp", "dns", "reload"]
 
     /// 压测服务器的域名（经过 fake-ip 和内核的解析），比如 `192-168-1-2.sslip.io`。
     let server: String
@@ -29,6 +29,8 @@ struct BenchPlan: Decodable {
         var pps: Double?
         var size: Int?
         var concurrency: Int?
+        /// reload：轮流换上的配置，共享目录里的文件名。
+        var configs: [String]?
         /// udp、hold、dns：每个连接用不同的子域名（不同的假 IP）。
         var distinct: Bool?
         /// 这一步结束后歇多久（让连接、映射回收），默认 5 秒。
@@ -70,6 +72,9 @@ final class BenchRunner: ObservableObject {
     /// 有步骤超时过：它的连接可能还在收发，会干扰之后的测试，重启 App 之前不再跑。
     @Published private(set) var poisoned = false
 
+    /// reload 步骤用它。
+    weak var vpn: TunnelController?
+
     private let queue = DispatchQueue(label: "com.zayrick.scepter.bench", attributes: .concurrent)
 
     /// 重新读 `bench.json`。
@@ -97,6 +102,7 @@ final class BenchRunner: ObservableObject {
         autoran = true
         reload()
         guard let plan else { return }
+        self.vpn = vpn
         let tunnel = !arguments.contains("-novpn")
         let idle = { vpn.status == .disconnected || vpn.status == .invalid }
         // 上一轮没断开（比如 App 被中途结束）时先断开：每一轮都要是新的扩展进程、用这一轮推送的配置
@@ -192,6 +198,88 @@ final class BenchRunner: ObservableObject {
 
     nonisolated private static func host(_ plan: BenchPlan, _ i: Int, distinct: Bool) -> NWEndpoint.Host {
         NWEndpoint.Host(distinct ? "b\(i).\(plan.server)" : plan.server)
+    }
+
+    /// 换 `count` 次配置（每次隔 `seconds` 秒），同时一直有 `streams` 条下载。每次之前开一条连接，换完看：
+    /// 它还通不通（应该通），上一次之前开的断了没有（应该断了），新的连接要多久。每次的结果各记一行。
+    private func reloads(_ step: BenchPlan.Step, plan: BenchPlan, tcp: NWEndpoint.Port) async throws -> [String: Any] {
+        guard let vpn, let configs = step.configs, !configs.isEmpty else { throw scepterError("reload 要写 configs") }
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(plan.server), port: tcp)
+        let queue = queue
+        let echo = { @Sendable (c: Conn) async -> Bool in
+            guard (try? await c.send(Data("ping\n".utf8))) != nil else { return false }
+            return (try? await c.readLine(timeout: 3)) == "ping"
+        }
+        let open = { @Sendable () async throws -> Conn in
+            let c = try await Conn.open(endpoint, .tcp, queue)
+            try await c.send(Data("E\n".utf8))
+            return c
+        }
+        let done = Counter(), cut = Counter()
+        let bytes = step.bytes ?? 20_000_000
+        let load = Task.detached {
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<(step.streams ?? 0) {
+                    group.addTask {
+                        while !Task.isCancelled {
+                            guard let c = try? await Conn.open(endpoint, .tcp, queue) else { cut.add(1); continue }
+                            defer { c.cancel() }
+                            guard (try? await c.send(Data("D \(bytes)\n".utf8))) != nil,
+                                  (try? await c.readAll()) == bytes else { cut.add(1); continue }
+                            done.add(1)
+                        }
+                    }
+                }
+            }
+        }
+        defer { load.cancel() }
+        var older: Conn?
+        var failures = 0, kept = 0, closed = 0
+        var times: [Double] = []
+        let count = step.count ?? 10
+        for i in 0..<count {
+            try Task.checkCancellation()
+            let conn = try await open()
+            guard await echo(conn) else { throw scepterError("回显不通") }
+            try await Self.install(configs[i % configs.count])
+            vpn.reloadConfig()
+            let start = Date()
+            vpn.applyConfig()
+            while vpn.applying {
+                guard Date().timeIntervalSince(start) < 90 else { throw scepterError("重载没有结束") }
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            let ms = Date().timeIntervalSince(start) * 1000
+            let error = vpn.applyError
+            let alive = await echo(conn)
+            var fresh: Double?
+            let began = Date()
+            if let c = try? await open(), await echo(c) { fresh = Date().timeIntervalSince(began) * 1000; c.cancel() }
+            var gone: Bool?
+            if let older { gone = await !echo(older); older.cancel() }
+            if error == nil { times.append(ms) } else { failures += 1 }
+            if alive { kept += 1 }
+            if gone == true { closed += 1 }
+            record(["event": "reload", "step": step.name, "n": i, "ms": ms, "error": error ?? NSNull(), "alive": alive,
+                    "older_closed": gone ?? NSNull(), "fresh_ms": fresh ?? NSNull()])
+            older = conn
+            try await Task.sleep(for: .seconds(step.seconds ?? 3))
+        }
+        older?.cancel()
+        times.sort()
+        return ["count": count, "failed": failures, "kept": kept, "older_closed": closed,
+                "median_ms": times.isEmpty ? 0 : times[times.count / 2], "max_ms": times.last ?? 0,
+                "downloads": done.value, "downloads_cut": cut.value]
+    }
+
+    /// 把共享目录里的 `name` 换成现在的配置。
+    private static func install(_ name: String) async throws {
+        try await withBackgroundTime { gate in
+            let data = try Data(contentsOf: AppGroup.file(name))
+            try SharedLock.run(gate: gate) {
+                try data.write(to: AppGroup.file(AppGroup.configFile), options: .atomic)
+            }
+        }.get()
     }
 
     private func perform(_ step: BenchPlan.Step, plan: BenchPlan) async throws -> [String: Any] {
@@ -345,6 +433,9 @@ final class BenchRunner: ObservableObject {
             let elapsed = Date().timeIntervalSince(start)
             return ["ok": latencies.count, "failed": failed, "qps": Double(count) / elapsed,
                     "p50_ms": p(0.5) * 1000, "p99_ms": p(0.99) * 1000]
+
+        case "reload":
+            return try await reloads(step, plan: plan, tcp: tcp)
 
         default:
             throw scepterError("不认识的步骤类型 \(step.kind)")

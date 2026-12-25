@@ -105,6 +105,18 @@ impl Config {
             .chain(self.groups.iter().map(Target::Group))
     }
 
+    /// 要有入站。会接受对端访问的端点也是（和 `WireGuard::wants_inbound` 一样）。
+    /// 准备之前就要检查：准备会换上下载好的规则集新版本。
+    pub(crate) fn check_inbounds(&self) -> anyhow::Result<()> {
+        let accepts = |c: &EndpointConfig| match c {
+            EndpointConfig::Wireguard(wg) => wg.listen_port.is_some() || !wg.accept.is_empty(),
+        };
+        if self.inbounds.is_empty() && !self.endpoints.iter().any(accepts) {
+            anyhow::bail!("没有配置任何入站");
+        }
+        Ok(())
+    }
+
     /// 从文本解析，没写的项用桌面的默认值。只收文本、不读文件；从文件读用
     /// [`FileSource::load`](crate::FileSource::load)。
     pub fn parse(text: &str) -> anyhow::Result<Self> {

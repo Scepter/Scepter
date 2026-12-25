@@ -57,6 +57,30 @@ private let rustProbeDone: @convention(c) (UnsafeMutableRawPointer?, Int32) -> V
     probe.done(ok == 1)
 }
 
+/// 等重载做完再回复 App 的 `.reload`。
+private final class ReloadReply {
+    /// 参数是新配置的摘要，或者没换成的原因。在内核的线程上调。
+    let done: (Result<Data, TunnelFailure>) -> Void
+
+    init(_ done: @escaping (Result<Data, TunnelFailure>) -> Void) {
+        self.done = done
+    }
+}
+
+/// 内核重载完（换上了，或者没换成）时调，正好一次。在内核的线程上：指针只在这里有效，复制了再投递出去。
+private let rustReloadDone: @convention(c) (
+    UnsafeMutableRawPointer?, Int32, UnsafePointer<UInt8>?, UnsafePointer<CChar>?
+) -> Void = { context, status, digest, message in
+    guard let context else { return }
+    let reload = Unmanaged<ReloadReply>.fromOpaque(context).takeRetainedValue()
+    if UInt32(bitPattern: status) == SCEPTER_RELOADED.rawValue, let digest {
+        return reload.done(.success(Data(bytes: digest, count: 32)))
+    }
+    let restart = UInt32(bitPattern: status) == SCEPTER_RELOAD_RESTART.rawValue
+    let reason = message.map { String(cString: $0) } ?? "没有给出原因"
+    reload.done(.failure(TunnelFailure(restart ? .restartRequired : .kernel, reason)))
+}
+
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private enum State {
         case idle
@@ -201,28 +225,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// 监控默认网卡和 Wi-Fi 的名字，都交给内核判断（docs/design/network-change.md）。在生命周期队列上调用。
     private func watchNetwork(_ run: TunnelRun, instance: OpaquePointer) {
-        // 迟到的回调不能碰已经停掉的内核：它停止时 state 就变了，下一轮是另一个 run
-        let isCurrent = { [weak self, weak run] () -> Bool in
-            guard let self, let run, case .running(let current, _, _) = self.state else { return false }
-            return current.takeUnretainedValue() === run
-        }
-        if scepter_uses_ssid(instance) {
-            var known: Bool?
-            wifiName = WiFiName(queue: queue) { [log] name in
-                guard isCurrent() else { return }
-                // 名字不进日志：日志可能会发给别人。只在变了时记
-                if known != (name != nil) {
-                    known = name != nil
-                    log.write(SCEPTER_LOG_INFO, name == nil
-                        ? "现在没有 Wi-Fi 的名字，ssid 规则都不命中" : "读到了 Wi-Fi 的名字")
-                }
-                scepter_set_ssid(instance, name)
-            }
-        }
-        network = DefaultNetworkMonitor(queue: queue) { [weak self] interface in
-            guard isCurrent() else { return }
+        watchWiFi(run, instance: instance)
+        network = DefaultNetworkMonitor(queue: queue) { [weak self, weak run] interface in
+            guard let self, self.isCurrent(run) else { return }
             scepter_path_updated(instance, UInt32(interface?.index ?? 0))
-            self?.wifiName?.pathUpdated(interface)
+            self.wifiName?.pathUpdated(interface)
+        }
+    }
+
+    /// 现在运行的还是不是 `run`。迟到的回调不能碰已经停掉的内核：它停止时 state 就变了，下一轮是另一个 run。
+    private func isCurrent(_ run: TunnelRun?) -> Bool {
+        guard let run, case .running(let current, _, _) = state else { return false }
+        return current.takeUnretainedValue() === run
+    }
+
+    /// 配置里有 `ssid` 规则、还没在读 Wi-Fi 的名字时开始读。启动后、每次重载后各看一次。
+    private func watchWiFi(_ run: TunnelRun, instance: OpaquePointer) {
+        guard wifiName == nil, scepter_uses_ssid(instance) else { return }
+        var known: Bool?
+        wifiName = WiFiName(queue: queue) { [weak self, weak run, log] name in
+            guard let self, self.isCurrent(run) else { return }
+            // 名字不进日志：日志可能会发给别人。只在变了时记
+            if known != (name != nil) {
+                known = name != nil
+                log.write(SCEPTER_LOG_INFO, name == nil
+                    ? "现在没有 Wi-Fi 的名字，ssid 规则都不命中" : "读到了 Wi-Fi 的名字")
+            }
+            scepter_set_ssid(instance, name)
         }
     }
 
@@ -376,6 +405,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 throw TunnelFailure(.invalid, rustFailure("切换出站模式", detail).localizedDescription)
             }
             replySwitched(instance, run, unsaved, reply)
+        case .reload:
+            let reload = ReloadReply { [weak self] result in
+                guard let self else { return reply(.failure(TunnelFailure(.interrupted, "重载中断"))) }
+                self.queue.async { self.reloaded(result, run: run, reply: reply) }
+            }
+            let context = Unmanaged.passRetained(reload)
+            var detail: UnsafeMutablePointer<CChar>?
+            guard scepter_reload(instance, rustReloadDone, context.toOpaque(), &detail) == 0 else {
+                context.release()
+                throw TunnelFailure(.kernel, rustFailure("重载配置", detail).localizedDescription)
+            }
+            // 受理了：换好或者没换成时由 rustReloadDone 回复
         case .connections(let since, let limit, let active):
             let limit = UInt32(clamping: min(limit, Self.connectionPage))
             let page: ConnectionPage = try rustJSON("读连接") {
@@ -397,6 +438,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             reply(.traffic(run: run, page: page))
         case .logs:
             break // 上面已经回复
+        }
+    }
+
+    /// 重载有结果了。换上了就是新的一次运行（分组可能全变了）：连接和流量接着记，所以开始的时间不变。在队列上调。
+    private func reloaded(_ result: Result<Data, TunnelFailure>, run: RunInfo, reply: (TunnelResult) -> Void) {
+        guard case .running(let context, let instance, let current) = state, current.id == run.id else {
+            return reply(.failure(TunnelFailure(.interrupted, "重载期间隧道停了")))
+        }
+        do {
+            let digest = try result.get()
+            let next = RunInfo(id: UUID(), started: run.started, configDigest: digest)
+            state = .running(context, instance, next)
+            revision = 0
+            log.write(SCEPTER_LOG_INFO, "已换上新的配置")
+            watchWiFi(context.takeUnretainedValue(), instance: instance)
+            reply(.groups(try snapshot(instance, next)))
+        } catch {
+            let failure = error as? TunnelFailure ?? TunnelFailure(.kernel, error.localizedDescription)
+            reply(.failure(failure))
         }
     }
 

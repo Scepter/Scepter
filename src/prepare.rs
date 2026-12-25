@@ -23,7 +23,7 @@ use crate::resource::{RemoteUrl, check_interval, lock_path};
 use crate::ruleset::{Override, Overrides, SOURCE_LIMIT, TOTAL_SOURCE_LIMIT};
 use crate::storage::fs::CANCELLED;
 use crate::storage::{FileSource, Inputs};
-use crate::tunnel::Tunnel;
+use crate::tunnel::{Carry, Tunnel};
 
 /// 准备时同时下载几份。
 const PREPARE_CONCURRENCY: usize = 6;
@@ -94,6 +94,7 @@ struct Checker<'a> {
     inputs: &'a Inputs,
     dialer: &'a Dialer,
     hosted: bool,
+    carry: Option<&'a Carry>,
 }
 
 impl Checker<'_> {
@@ -105,7 +106,13 @@ impl Checker<'_> {
                 (slots[i].tag.clone(), Override::Candidate(version))
             })
             .collect();
-        build_with(self.inputs, self.dialer, self.hosted, &overrides)
+        build_with(
+            self.inputs,
+            self.dialer,
+            self.hosted,
+            &overrides,
+            self.carry,
+        )
     }
 
     /// 决定换上哪些候选（docs/design/rule-set.md 7.4 的 ②）：检查的就是最终要用的那一组。
@@ -173,11 +180,13 @@ fn missing(slots: &[Slot]) -> Vec<String> {
 ///
 /// `cancel` 触发后返回错误、不再改缓存：开始时、等锁时、提交前都看。等锁的过程中这一轮启动已经被停止的，
 /// 不能再按它的配置换上或丢掉候选。提交（写一组清单）是一个整体，开始了就做完，不回滚。
+/// `carry` 同 [`build_with`]。
 pub(crate) fn prepare_local(
     inputs: &Inputs,
     dialer: &Dialer,
     hosted: bool,
     cancel: &tokio_util::sync::CancellationToken,
+    carry: Option<&Carry>,
 ) -> anyhow::Result<Tunnel> {
     let live = || {
         if cancel.is_cancelled() {
@@ -188,7 +197,7 @@ pub(crate) fn prepare_local(
     live()?;
     // 没有要换的候选：照常建，建完再看一次取消（建要几十毫秒）
     let build = || {
-        let tunnel = build_with(inputs, dialer, hosted, &Overrides::new())?;
+        let tunnel = build_with(inputs, dialer, hosted, &Overrides::new(), carry)?;
         live()?;
         Ok(tunnel)
     };
@@ -210,6 +219,7 @@ pub(crate) fn prepare_local(
         inputs,
         dialer,
         hosted,
+        carry,
     };
     let required: Vec<usize> = (0..slots.len()).filter(|&i| !slots[i].current).collect();
     let with_candidate: Vec<usize> = (0..slots.len())
@@ -267,6 +277,52 @@ pub(crate) fn prepare_local(
 }
 
 impl Inputs {
+    /// 下载还没有可用版本的远程规则集，启动、重载之前用：准备本身不联网。有一份没下载成功就报错。
+    /// 必须在 tokio 运行时里调用。
+    pub async fn download_missing(
+        &self,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()> {
+        self.download_with(&bootstrap_dialer(&self.config), cancel, false)
+            .await
+    }
+
+    /// 同 [`download_missing`](Self::download_missing)，用 `dialer` 建连接：重载时是正在运行的实例的。
+    pub(crate) async fn download_missing_via(
+        &self,
+        dialer: &Dialer,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()> {
+        self.download_with(dialer, cancel, true).await
+    }
+
+    async fn download_with(
+        &self,
+        dialer: &Dialer,
+        cancel: tokio_util::sync::CancellationToken,
+        live: bool,
+    ) -> anyhow::Result<()> {
+        let request = UpdateRequest {
+            tags: None,
+            all: false,
+            hosted: false,
+            // 随后的准备就要检查
+            verify: false,
+            cancel,
+        };
+        let report = update_with(self, dialer, request, &Net, live).await?;
+        if report.ready {
+            return Ok(());
+        }
+        let failed: Vec<String> = report
+            .items
+            .iter()
+            .filter_map(|i| i.error.as_ref().map(|e| format!("规则集 {}：{e}", i.tag)))
+            .chain(report.check_error)
+            .collect();
+        bail!("远程规则集没准备好：{}", failed.join("；"));
+    }
+
     /// 更新远程规则集（docs/design/rule-set.md 7.5）：不需要实例、不开隧道也行，下载的只写成候选版本，
     /// 下次启动的本地准备再换上。必须在 tokio 运行时里调用。
     pub async fn update_resources(
@@ -325,7 +381,7 @@ fn cancelled(items: Vec<ItemResult>, missing: Vec<String>) -> UpdateReport {
 /// 更新（docs/design/rule-set.md 7.5）：不需要实例，联网下载选中的名单，只写成候选；
 /// 最后做一次只读的整份检查，告诉调用方下次启动能不能用。
 async fn update(inputs: &Inputs, req: UpdateRequest<'_>) -> anyhow::Result<UpdateReport> {
-    update_with(inputs, &bootstrap_dialer(&inputs.config), req, &Net).await
+    update_with(inputs, &bootstrap_dialer(&inputs.config), req, &Net, false).await
 }
 
 /// 实例还没启动时下载用的 [`Dialer`]。Linux 上有 tproxy 入站（或者 TUN 的自动路由）时打上内核自己 socket
@@ -344,11 +400,13 @@ fn bootstrap_dialer(config: &Config) -> Dialer {
     Dialer::default()
 }
 
+/// `live`：有实例正在运行。它的 WireGuard 正用着同一把私钥、同一个端口，下载用的临时对象不能再起一个。
 async fn update_with(
     inputs: &Inputs,
     dialer: &Dialer,
     req: UpdateRequest<'_>,
     fetcher: &dyn Fetcher,
+    live: bool,
 ) -> anyhow::Result<UpdateReport> {
     if remotes(&inputs.config).is_empty() {
         return Ok(UpdateReport {
@@ -396,10 +454,13 @@ async fn update_with(
                 .map(|s| (s.tag.clone(), Override::Pending))
                 .collect()
         };
-        let build = |overrides: &Overrides| build_with(inputs, dialer, req.hosted, overrides);
+        let build = |overrides: &Overrides| build_with(inputs, dialer, req.hosted, overrides, None);
         let temp = build(&pending(false))
             .or_else(|_| build(&pending(true)))
             .context("准备下载远程规则集")?;
+        if live {
+            temp.stop_endpoints();
+        }
         // 同时在内存里的正文合计不超过名单原文的合计上限
         let budget = BodyBudget::new(TOTAL_SOURCE_LIMIT);
         let (temp, cancel) = (&temp, &req.cancel);
@@ -417,19 +478,15 @@ async fn update_with(
             if !targets.contains(&set.tag) {
                 continue;
             }
-            jobs.push(Box::pin(async move {
-                let job = fetch_one(set, ctx, true);
-                tokio::select! {
-                    item = job => item,
-                    _ = cancel.cancelled() => ItemResult::cancelled(set.tag.clone()),
-                }
-            }));
+            jobs.push(Box::pin(fetch_one(set, ctx, true)));
         }
         // 每份单独出结果：一份失败不影响其他份
         items = stream::iter(jobs)
             .buffer_unordered(PREPARE_CONCURRENCY)
             .collect::<Vec<_>>()
             .await;
+        // 连接还要告诉对方关闭：等它们做完
+        temp.shutdown().await;
         for item in &items {
             match &item.error {
                 None => {}
@@ -448,6 +505,7 @@ async fn update_with(
             inputs,
             dialer,
             hosted: req.hosted,
+            carry: None,
         };
         // 只读的检查：建出来的运行时对象马上放掉
         match checker.decide(&slots, true).map(|(chosen, _)| chosen) {

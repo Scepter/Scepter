@@ -24,6 +24,7 @@ Scepter routes TCP and UDP traffic by rule. It runs from the command line on Lin
 - **DNS**: separate resolution for client queries, routing, direct dials and node addresses. Plain and encrypted upstreams, with Fake-IP.
 - **Groups**: manual selection, lowest latency, fallback and load balancing.
 - **Full-cone UDP**: one source keeps the same external address across destinations when it uses the same outbound.
+- **Config reload**: apply an edited config with `kill -HUP` or the Control API. Existing TCP connections stay up, and a broken config leaves the old one running.
 - **Control API**: manage a running core over HTTP, or use the [web panel](panel/).
 
 ## Quick start

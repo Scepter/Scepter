@@ -1,7 +1,7 @@
 //! 一次运行里只有一份的状态：名额、连接表、网络代数、任务登记、计数。
 //!
-//! 和按配置建出来的那部分（[`Tunnel`](super::Tunnel) 的路由、DNS、出站）分开，是因为寿命不同：以后换一代配置时
-//! 旧连接还在用旧的路由和出站，但名额、连接表、换网和停止都要管到所有代，只能有一份。
+//! 和按配置建出来的那部分（[`Tunnel`](super::Tunnel) 的路由、DNS、出站）分开，是因为寿命不同：重载以后
+//! 旧连接还在用旧的路由和出站（[`Live`](super::Live)），但名额、连接表、换网和停止都要管到新旧两份，只能有一份。
 //! 所以这里不能拿着任何按配置建的对象。
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,11 +12,11 @@ use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TrackedFuture;
 
 use super::connections::{Connections, Registration};
+use super::live::Surroundings;
 use super::network::NetworkEpoch;
 use super::rejects::{Reject, Rejects};
 use crate::budget::{Budget, ByteBudget};
 use crate::config::LimitsConfig;
-use crate::platform::Exits;
 use crate::route::RejectMethod;
 use crate::session::Metadata;
 use crate::udp_stats::UdpCounters;
@@ -48,8 +48,8 @@ pub struct Shared {
     connections: Arc<Connections>,
     tasks: TaskTracker,
     pub(super) network: NetworkEpoch,
-    /// 上次的出口，见 [`Tunnel::path_updated`](super::Tunnel::path_updated)。
-    pub(super) exits: Mutex<Exits>,
+    /// 上次的出口、Wi-Fi 的名字，见 [`Live::path_updated`](super::Live::path_updated)。
+    pub(super) around: Mutex<Surroundings>,
     /// 宿主看得到的策略状态变了（出站模式、分组的选择、成员的健康状态）时发一次，见 [`touch`](Self::touch)。
     changes: watch::Sender<()>,
 }
@@ -104,7 +104,7 @@ impl Shared {
             connections: Arc::new(Connections::new(limits.connection_history)),
             tasks: TaskTracker::new(),
             network: NetworkEpoch::new(),
-            exits: Mutex::default(),
+            around: Mutex::default(),
             changes: watch::Sender::new(()),
         }
     }
@@ -138,6 +138,12 @@ impl Shared {
     pub(super) async fn finished(&self) {
         self.tasks.close();
         self.tasks.wait().await;
+    }
+
+    /// 现在是第几代网络。
+    #[cfg(test)]
+    pub fn epoch(&self) -> u64 {
+        self.network.current()
     }
 
     /// 订阅换网：收包循环里的会话用它同步检查是不是换了网。

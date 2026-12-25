@@ -105,7 +105,14 @@ export interface Connection {
   phase: Known<'connecting' | 'active' | 'closed'>
   ended_at: number | null
   reason: Known<
-    'done' | 'error' | 'closed' | 'idle' | 'network-changed' | 'stopped' | 'rejected'
+    | 'done'
+    | 'error'
+    | 'closed'
+    | 'idle'
+    | 'network-changed'
+    | 'reloaded'
+    | 'stopped'
+    | 'rejected'
   > | null
   error: string | null
 }

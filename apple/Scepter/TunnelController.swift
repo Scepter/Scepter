@@ -142,6 +142,10 @@ final class TunnelController: ObservableObject {
     let resources = ResourceStore()
     /// 启动前正在下载缺的规则集（可以取消，见 `cancelPreparing`）。
     @Published private(set) var preparingResources = false
+    /// 正在让运行中的隧道换上新配置。
+    @Published private(set) var applying = false
+    /// 上一次没换成的原因。
+    @Published private(set) var applyError: String?
     /// 这次启动前的下载被取消了。
     private var preparingCancelled = false
     @Published private(set) var configError: String?
@@ -257,7 +261,7 @@ final class TunnelController: ObservableObject {
         return status == .connected ? .live : nil
     }
 
-    /// 隧道运行中，用的配置和磁盘上现在的不一样：新配置下次启动使用。由运行身份里的摘要判断，App 重开后也对。
+    /// 隧道运行中，用的配置和磁盘上现在的不一样：新配置还没用上（`applyConfig`，或者下次启动）。由运行身份里的摘要判断，App 重开后也对。
     var importedWhileRunning: Bool {
         guard !offline, let running = policy?.live?.run.configDigest, let config else { return false }
         return running != config.digest
@@ -635,6 +639,51 @@ final class TunnelController: ObservableObject {
         stoppedEpoch = offlineEpoch
         connection.stopVPNTunnel()
         updateStatus()
+    }
+
+    /// 让运行中的隧道换上磁盘上的配置，不用重新连接（docs/design/reload.md）。没换成时原来的照常运行，原因在 `applyError`。
+    /// 排在之前点的切换后面：它们属于现在这次运行，换上以后运行就换了。
+    func applyConfig() {
+        guard !applying, !busy, status == .connected, case .live(let run)? = policy?.origin else { return }
+        applying = true
+        applyError = nil
+        enqueue { [weak self] in
+            guard let self else { return }
+            self.applyError = await self.reload(run)
+            self.applying = false
+        }
+    }
+
+    /// 返回没换成的原因。
+    private func reload(_ run: UUID) async -> String? {
+        if let imported = await imports?.value, !imported { return "导入配置失败" }
+        do {
+            // 扩展不下载规则集：缺的在这里先下好
+            guard let digest = try GroupPreview.currentDigest() else { return "还没有导入配置" }
+            if let problem = await prepareResources(digest) { return problem }
+        } catch {
+            return "读不出配置文件：\(error.localizedDescription)"
+        }
+        guard await ready(for: run) else { return "没和扩展同步上，下拉重试" }
+        do {
+            _ = try await request(.reload, run: run, timeout: 60)
+        } catch let failure as TunnelFailure {
+            switch failure.kind {
+            case .restartRequired: return "\(failure.message)。重新连接后使用"
+            case .transport:
+                // 结果未知：重读一次就知道换没换
+                scheduleRefresh("reload")
+                return "不确定换上了没有：\(failure.message)"
+            case .staleConfiguration: recoverStale()
+            default: break
+            }
+            return failure.message
+        } catch {
+            return error.localizedDescription
+        }
+        // 已经是新的一次运行：由校准换过去
+        scheduleRefresh("reload")
+        return nil
     }
 
     /// 重读配置文件（手动、导入后）：没运行时也重新预览；运行中仍显示扩展正在用的分组。

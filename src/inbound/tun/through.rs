@@ -339,13 +339,13 @@ impl Through {
         out
     }
 
-    /// 网络变了：所有连接结束（客户端重连时按新网络重新判），给客户端发 RST（隧道已经停了，远端那边发不出去）。
-    pub fn reset(&mut self) -> Vec<Vec<u8>> {
+    /// 网络变了、重载了：所有连接结束（客户端重连时重新判），给客户端发 RST（隧道已经停了，远端那边发不出去）。
+    pub fn reset(&mut self, reason: Reason) -> Vec<Vec<u8>> {
         let flows: Vec<Flow> = self.flows.keys().copied().collect();
         let mut out = Vec::new();
         for flow in flows {
             out.extend(self.abort(flow));
-            self.remove(flow, Reason::NetworkChanged);
+            self.remove(flow, reason);
         }
         out
     }

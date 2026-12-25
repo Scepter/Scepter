@@ -11,7 +11,7 @@ use crate::dial;
 
 /// 资源上限，整个内核共用（不分入站）。都可以不写：桌面上的默认值是 [`Default`]，
 /// 内存受限的环境（iOS 的 Network Extension）是 [`constrained`](Self::constrained)，由宿主层选（[`Defaults`]）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimitsConfig {
     /// 最多同时有多少个 UDP NAT 映射（每个来源一个），满了丢掉新来源的包。
     /// 映射每经过一个出站就有一个通道（一个 socket，见 `udp_channels`）。

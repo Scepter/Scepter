@@ -400,7 +400,10 @@ impl WireGuard {
             return Ok(());
         }
         if self.closed.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "内核在停止"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!("WireGuard {} 已经停用", self.tag),
+            ));
         }
         // 坏了的那次运行（外层断了、收包出错）：和换网一样整个作废（增代、关掉 UDP 通道），收包任务可能还没来得及做
         let old = self

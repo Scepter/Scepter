@@ -21,7 +21,7 @@ use crate::dial;
 use crate::platform;
 use crate::route::RejectMethod;
 use crate::session::Metadata;
-use crate::tunnel::{Shared, Tunnel};
+use crate::tunnel::{Live, Shared, Tunnel};
 use crate::udp_stats::UdpCounters;
 
 /// 客户端的发送缓冲满了就丢，不阻塞入站收包。
@@ -47,16 +47,16 @@ pub type Server = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
 #[cfg(desktop)]
 pub async fn bind(
     config: InboundConfig,
-    tunnel: Arc<Tunnel>,
+    live: Arc<Live>,
     network: Option<&platform::Network>,
 ) -> anyhow::Result<(Server, Option<platform::Takeover>)> {
     Ok(match config {
         InboundConfig::Tun(config) => {
             let (device, ifaces, takeover) = tun::open(&config, network).await?;
-            let server = async move { tun::serve(&config, device, ifaces, tunnel).await };
+            let server = async move { tun::serve(&config, device, ifaces, live).await };
             (Box::pin(server), Some(takeover))
         }
-        config => (bind_listener(config, tunnel).await?, None),
+        config => (bind_listener(config, live).await?, None),
     })
 }
 
@@ -65,35 +65,35 @@ pub async fn bind(
 #[cfg(target_vendor = "apple")]
 pub async fn bind_hosted(
     config: InboundConfig,
-    tunnel: Arc<Tunnel>,
+    live: Arc<Live>,
     port: &Arc<crate::platform::TunPort>,
 ) -> anyhow::Result<Server> {
     match config {
         InboundConfig::Tun(config) => {
             let (device, ifaces) = tun::adopt(&config, port.clone()).await?;
             Ok(Box::pin(async move {
-                tun::serve(&config, device, ifaces, tunnel).await
+                tun::serve(&config, device, ifaces, live).await
             }))
         }
-        config => bind_listener(config, tunnel).await,
+        config => bind_listener(config, live).await,
     }
 }
 
 /// 监听端口的入站（socks、direct、tproxy）。
-async fn bind_listener(config: InboundConfig, tunnel: Arc<Tunnel>) -> anyhow::Result<Server> {
+async fn bind_listener(config: InboundConfig, live: Arc<Live>) -> anyhow::Result<Server> {
     Ok(match config {
         InboundConfig::Socks { tag, listen } => {
             let listener = socks::bind(&tag, listen).await?;
-            Box::pin(socks::serve(tag.into(), listener, tunnel))
+            Box::pin(socks::serve(tag.into(), listener, live))
         }
         InboundConfig::Direct { tag, listen } => {
             let listener = direct::bind(&tag, listen).await?;
-            Box::pin(direct::serve(tag.into(), listener, tunnel))
+            Box::pin(direct::serve(tag.into(), listener, live))
         }
         #[cfg(target_os = "linux")]
         InboundConfig::Tproxy { tag, listen } => {
             let listener = tproxy::bind(&tag, listen).await?;
-            Box::pin(tproxy::serve(tag.into(), listener, tunnel))
+            Box::pin(tproxy::serve(tag.into(), listener, live))
         }
         #[cfg(not(target_os = "linux"))]
         InboundConfig::Tproxy { tag, .. } => anyhow::bail!("入站 {tag}：tproxy 入站只支持 Linux"),

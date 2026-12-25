@@ -35,6 +35,14 @@ pub(crate) struct SavedPolicy {
     pub mode: Option<Mode>,
 }
 
+impl SavedPolicy {
+    /// 用这一份盖住 `older`，没有的照旧。
+    fn overlay(&self, older: &mut SavedPolicy) {
+        older.selections.extend(self.selections.clone());
+        older.mode = self.mode.or(older.mode);
+    }
+}
+
 /// 保存的文件读不出来或者坏了：当作没有，照常启动、预览，原因放在这里。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct PolicyProblems {
@@ -249,6 +257,9 @@ impl Raw {
 pub(crate) struct PolicyWriter {
     store: Option<PolicyStore>,
     serial: Mutex<()>,
+    /// 这次运行里切换过的，不管保存成功没有：重载时在新的配置上再做一遍。锁住它的时候只改内存、不写盘，
+    /// 而且换配置也在这把锁里（[`replay`](Self::replay)）：切换不会落在已经换下来的那一份上。
+    chosen: Mutex<SavedPolicy>,
     /// 停止的一方异步地等，不占线程：宿主的阻塞线程可能只有一个，正被 `stop` 的调用方占着。
     state: watch::Sender<WriterState>,
 }
@@ -274,6 +285,7 @@ impl PolicyWriter {
         PolicyWriter {
             store,
             serial: Mutex::new(()),
+            chosen: Mutex::default(),
             state: watch::Sender::default(),
         }
     }
@@ -295,7 +307,16 @@ impl PolicyWriter {
             return Err(Stopped.into());
         }
         let _busy = Busy(&self.state);
-        apply()?;
+        {
+            let mut chosen = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
+            apply()?;
+            match choice {
+                Choice::Mode(mode) => chosen.mode = Some(*mode),
+                Choice::Member { group, member } => {
+                    chosen.selections.insert(group.clone(), member.clone());
+                }
+            }
+        }
         let Some(store) = &self.store else {
             return Ok(Persistence::Disabled);
         };
@@ -314,6 +335,35 @@ impl PolicyWriter {
                 Persistence::Failed(e)
             }
         })
+    }
+
+    /// 用这次运行里切换过的盖住磁盘上读到的 `saved`：没能保存的话磁盘上是更早的选择。
+    pub fn overlay(&self, saved: &mut SavedPolicy) {
+        self.chosen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .overlay(saved);
+    }
+
+    /// 重载：把用户的选择交给 `each`，再 `publish` 换上新的配置。中间不会有别的切换。
+    ///
+    /// `saved` 是磁盘上读到的，这次运行里切换过的盖住它：没能保存的话磁盘上是更早的选择，
+    /// 切换到的成员没了时要用新配置的默认，不能退回到那个。
+    pub fn replay<T>(
+        &self,
+        mut saved: SavedPolicy,
+        mut each: impl FnMut(Choice),
+        publish: impl FnOnce() -> T,
+    ) -> T {
+        let chosen = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
+        chosen.overlay(&mut saved);
+        if let Some(mode) = saved.mode {
+            each(Choice::Mode(mode));
+        }
+        for (group, member) in saved.selections {
+            each(Choice::Member { group, member });
+        }
+        publish()
     }
 
     /// 之后的切换都不执行。

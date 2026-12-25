@@ -207,8 +207,8 @@ impl Tunnel {
                     biased;
                     () = handle.closed() => Err(closed()),
                     // 前一段是按原来的网络判的，不能接着用
-                    e = self.network_changed(conn.epoch()) => {
-                        conn.end(Reason::NetworkChanged);
+                    e = self.interrupted(conn.epoch()) => {
+                        conn.end(Interrupted::reason(&e));
                         return Err(relay::Cut::wrap(e));
                     }
                     peer = self.sniff_and_dial(meta, &handle, paused, deadline, client, &mut first) => peer,
@@ -248,6 +248,7 @@ impl Tunnel {
                     () = drain(client) => {}
                     () = tokio::time::sleep_until(wait.deadline) => {}
                     () = wait.reset => conn.end(Reason::NetworkChanged),
+                    () = self.lifetime.cut.cancelled() => conn.end(Reason::Reloaded),
                     () = handle.closed() => conn.end(Reason::Closed),
                 }
             }
@@ -262,7 +263,7 @@ impl Tunnel {
             // 一边关闭写方向后，另一个方向继续转发，直到两边都结束。换网从登记时算：路由、拨号期间换了网，
             // socket 绑的可能是旧网卡，一开始转发就结束
             Peer::Remote(mut remote) => tokio::select! {
-                copied = relay::copy_bidirectional(&mut client, &mut remote, self.relay_buffer, self.network_changed(conn.epoch())) => match copied {
+                copied = relay::copy_bidirectional(&mut client, &mut remote, self.relay_buffer, self.interrupted(conn.epoch())) => match copied {
                     // 半关闭以后太久没有数据（relay.rs 的 HALF_CLOSE_IDLE）：空闲结束，记成 idle，不算出错。
                     // 发给客户端的都交完了就正常关；客户端还在等数据时把错误交给入站，让它用 RST 关（needs_reset），
                     // 免得客户端读到 EOF、把截断的回复当成完整的
@@ -270,8 +271,8 @@ impl Tunnel {
                         conn.end(Reason::Idle);
                         return if to_client_done { Ok(()) } else { Err(e) };
                     }
-                    Err(e) if NetworkChanged::is(&e) => {
-                        conn.end(Reason::NetworkChanged);
+                    Err(e) if let Some(interrupted) = Interrupted::of(&e) => {
+                        conn.end(interrupted.into());
                         return Err(e);
                     }
                     copied => copied.map(drop),
@@ -282,9 +283,14 @@ impl Tunnel {
                 biased;
                 () = handle.closed() => Err(closed()),
                 // 换了网，这条连接不一定还该劫持
-                e = self.network_changed(conn.epoch()) => {
-                    conn.end(Reason::NetworkChanged);
+                e = self.interrupted(conn.epoch()) => {
+                    conn.end(Interrupted::reason(&e));
                     return Err(e);
+                }
+                // 重载了：客户端再连上来，用新的 DNS 回答
+                () = self.lifetime.retired.cancelled() => {
+                    conn.end(Reason::Reloaded);
+                    return Ok(());
                 }
                 result = self.serve_dns(meta, &mut client) => result,
             },
@@ -296,12 +302,17 @@ impl Tunnel {
         result
     }
 
-    /// 第 `epoch` 代网络之后换了网时完成，给转发当结束的原因。
-    fn network_changed(&self, epoch: u64) -> impl Future<Output = io::Error> + use<> {
+    /// 正在转发的连接该结束时完成，给转发当结束的原因：第 `epoch` 代网络之后换了网，
+    /// 或者这份配置换下来以后又换了一次（旧的最多留一份）。
+    fn interrupted(&self, epoch: u64) -> impl Future<Output = io::Error> + use<> {
         let changed = self.shared.network.since(epoch);
+        let cut = self.lifetime.cut.clone();
         async move {
-            changed.await;
-            io::Error::new(io::ErrorKind::ConnectionAborted, NetworkChanged)
+            let why = tokio::select! {
+                () = changed => Interrupted::Network,
+                () = cut.cancelled() => Interrupted::Reload,
+            };
+            io::Error::new(io::ErrorKind::ConnectionAborted, why)
         }
     }
 
@@ -371,24 +382,43 @@ pub fn needs_reset(e: &io::Error) -> bool {
         || relay::Cut::of(e).is_some_and(|e| !NoCloseNotify::is(e))
 }
 
-/// 换网时关掉正在转发的连接，[`Tunnel::serve`] 返回的错误（包在 `ConnectionAborted` 里）。
-#[derive(Debug)]
-struct NetworkChanged;
+/// 换网、重载时关掉正在转发的连接，[`Tunnel::serve`] 返回的错误（包在 `ConnectionAborted` 里）。
+#[derive(Clone, Copy, Debug)]
+enum Interrupted {
+    Network,
+    Reload,
+}
 
-impl NetworkChanged {
-    fn is(e: &io::Error) -> bool {
+impl Interrupted {
+    fn of(e: &io::Error) -> Option<Self> {
         let e = relay::Cut::of(e).unwrap_or(e);
-        e.get_ref().is_some_and(|inner| inner.is::<Self>())
+        e.get_ref()?.downcast_ref().copied()
+    }
+
+    fn reason(e: &io::Error) -> Reason {
+        Self::of(e).map_or(Reason::Error, Reason::from)
     }
 }
 
-impl fmt::Display for NetworkChanged {
+impl From<Interrupted> for Reason {
+    fn from(why: Interrupted) -> Self {
+        match why {
+            Interrupted::Network => Reason::NetworkChanged,
+            Interrupted::Reload => Reason::Reloaded,
+        }
+    }
+}
+
+impl fmt::Display for Interrupted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("网络变了，关闭连接")
+        f.write_str(match self {
+            Interrupted::Network => "网络变了，关闭连接",
+            Interrupted::Reload => "又重载了一次配置，关闭还在用更早那份的连接",
+        })
     }
 }
 
-impl std::error::Error for NetworkChanged {}
+impl std::error::Error for Interrupted {}
 
 /// 嗅探后才被拒绝（`default`）时 [`Tunnel::serve`] 返回的错误（包在 `ConnectionRefused` 里）：这时已经回复过客户端
 /// （socks5 的成功、TUN 的握手），入站零 linger 关闭，客户端看到 RST（[`needs_reset`]）。

@@ -83,6 +83,13 @@ fn take(s: *mut c_char) -> String {
 }
 
 fn prepare(config: &str) -> *mut super::super::Prepared {
+    let (prepared, dir) = prepare_in_dir(config);
+    // 启动不再读文件
+    std::fs::remove_dir_all(&dir).unwrap();
+    prepared
+}
+
+fn prepare_in_dir(config: &str) -> (*mut super::super::Prepared, std::path::PathBuf) {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -102,10 +109,18 @@ fn prepare(config: &str) -> *mut super::super::Prepared {
     };
     assert!(!inputs.is_null(), "{}", take(err));
     let prepared = unsafe { super::super::scepter_prepare(inputs, ptr::null(), &mut err) };
-    // 启动不再读文件
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(!prepared.is_null(), "{}", take(err));
-    prepared
+    (prepared, dir)
+}
+
+extern "C" fn record_reload(ctx: *mut c_void, status: i32, digest: *const u8, msg: *const c_char) {
+    let sender = ctx as *const std::sync::Mutex<Vec<(i32, bool, Option<String>)>>;
+    let msg = (!msg.is_null()).then(|| {
+        let msg = unsafe { CStr::from_ptr(msg) };
+        msg.to_string_lossy().into_owned()
+    });
+    let mut calls = unsafe { &*sender }.lock().unwrap();
+    calls.push((status, !digest.is_null(), msg));
 }
 
 fn packet(data: &[u8], family: i32) -> Packet {
@@ -371,4 +386,71 @@ route: {{ final: direct }}"
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(recorder.calls(), calls, "停止后不再回调");
     unsafe { scepter_tun_port_free(port) };
+}
+
+/// 重载：换上了给新的摘要；要重启的、出错的给原因，什么都没变；停止时还没做完的也通知，每次正好一次。
+#[test]
+fn reload_contract() {
+    let Some(ip) = lan_ipv4() else {
+        return eprintln!("没有局域网地址，跳过");
+    };
+    let config = |extra: &str, mtu: u32| {
+        format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: [{{ tag: t, type: tun, mtu: {mtu}, address: ['{ip}/16'] }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route: {{ final: direct }}
+{extra}"
+        )
+    };
+    let (prepared, dir) = prepare_in_dir(&config("", 1500));
+    let recorder = Recorder::default();
+    let flow = recorder.flow();
+    let (mut port, mut err) = (ptr::null_mut(), ptr::null_mut());
+    let instance =
+        unsafe { scepter_start(prepared, &flow, None, ptr::null_mut(), &mut port, &mut err) };
+    assert!(!instance.is_null(), "{}", take(err));
+    unsafe { super::super::scepter_prepared_free(prepared) };
+
+    let calls: std::sync::Mutex<Vec<(i32, bool, Option<String>)>> = Default::default();
+    let reload = |text: &str| {
+        std::fs::write(dir.join("config.yaml"), text).unwrap();
+        let ctx = &calls as *const _ as *mut c_void;
+        let mut err = ptr::null_mut();
+        let accepted = unsafe { scepter_reload(instance, Some(record_reload), ctx, &mut err) };
+        assert_eq!(accepted, 0);
+    };
+    let wait = |n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.lock().unwrap().len() < n {
+            assert!(Instant::now() < deadline, "等不到回调");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        calls.lock().unwrap()[n - 1].clone()
+    };
+    let group = "groups: [{ tag: g, type: selector, members: [direct] }]";
+    reload(&config(group, 1500));
+    assert_eq!(wait(1), (RELOADED, true, None));
+    let groups = take(unsafe { scepter_groups(instance, &mut err) });
+    assert!(groups.contains("\"g\""), "{groups}");
+    reload(&config("", 1400));
+    let (status, digest, msg) = wait(2);
+    assert_eq!((status, digest), (RELOAD_RESTART, false));
+    assert!(msg.unwrap().contains("入站 t"));
+    reload("坏的");
+    let (status, digest, msg) = wait(3);
+    assert_eq!((status, digest), (RELOAD_FAILED, false));
+    assert!(msg.is_some());
+    // 扩展不下载：缺的规则集直接报错
+    reload(&config(
+        "rule-sets: [{ tag: list, url: 'https://192.0.2.1/list.yaml' }]",
+        1500,
+    ));
+    assert!(wait(4).2.unwrap().contains("还没下载"));
+
+    reload(&config("", 1500));
+    unsafe { scepter_stop(instance) };
+    assert_eq!(calls.lock().unwrap().len(), 5, "停止返回之前都通知了");
+    unsafe { scepter_tun_port_free(port) };
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -305,6 +305,24 @@ typedef void (*scepter_probe_fn)(void *ctx, int32_t ok);
 int32_t scepter_probe(const scepter_instance *instance, const char *group, const char *member,
                       scepter_probe_fn done, void *ctx, char **err);
 
+// 重载的结果。
+typedef enum {
+    SCEPTER_RELOADED = 0,         // 换上了
+    SCEPTER_RELOAD_RESTART = 1,   // 改动里有要重启才能生效的，msg 说明是哪几项；什么都没变
+    SCEPTER_RELOAD_FAILED = 2,    // 别的原因没换成；什么都没变
+} scepter_reload_status;
+
+// 重载完成的通知。换上了时 `digest` 是新配置文件的摘要（32 字节，同 scepter_inputs_digest），`msg` 是 NULL；
+// 没换成时 `digest` 是 NULL，`msg` 是原因。两个指针只在回调期间有效。
+// 在内核的线程上调用，可能早于 scepter_reload 返回。回调里只能把消息投递出去然后马上返回，不能调用本实例的函数。
+typedef void (*scepter_reload_fn)(void *ctx, int32_t status, const uint8_t *digest, const char *msg);
+
+// 重载配置：重读启动时的那份配置文件，整份检查、建好以后一次换上（docs/design/reload.md）。已经在转发的 TCP 连接不断，
+// 其余的按新配置重来。不下载规则集：缺的要先用 scepter_update_resources 下好。
+// 受理返回 0，之后 `done` 正好调一次，最晚在 scepter_stop 返回之前；失败返回 -1，错误写进 *err，`done` 不调。
+// `ctx` 要一直有效，直到 `done` 被调用。换上以后分组、scepter_uses_ssid 的结果都可能变了，要重新读。
+int32_t scepter_reload(const scepter_instance *instance, scepter_reload_fn done, void *ctx, char **err);
+
 // 网络路径有更新：`index` 是现在的默认物理网卡（Wi-Fi、蜂窝、有线），0 是没有网。系统每通知一次就调一次，不用去重。
 // 内核自己读这块网卡的地址，判断是不是换了网（换了网卡，或者网卡没换、地址换了）：换了就关掉正在转发的连接和 UDP 映射
 // （客户端会重连），换网前发出的 DNS 查询回来时不再写缓存。断一下又回到原来的网不算。第一次调用只是记下来。
@@ -372,7 +390,7 @@ char *scepter_traffic(const scepter_instance *instance, bool has_since, uint64_t
 //    "end":1733000005000,"reason":"closed","error":".."}],
 //  "next":42,"more":false,"gap":false,"sampled":5000,"active":[[7,1200,53000],[9,80,null]]}
 // domain、domainSource、override、resolved、rule、end、reason、error 没有时不出现。phase 是 connecting、active
-// 或 closed；reason 是 done、error、closed、idle、network-changed、stopped。download 为 null：没法按这条连接算
+// 或 closed；reason 是 done、error、closed、idle、network-changed、reloaded、stopped。download 为 null：没法按这条连接算
 // （共用通道的 UDP flow）。gap：since 之后有关闭记录被挤掉了。active 是 [id, upload, download]，按 id 排；
 // sampled 是读的时候这次运行开始多久了（毫秒，同 scepter_stats 的 uptime_ms），算每条连接的速度用。
 char *scepter_connections(const scepter_instance *instance, uint64_t since, uint32_t limit, bool with_active,

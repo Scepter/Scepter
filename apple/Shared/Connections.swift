@@ -40,7 +40,7 @@ struct Connection: Codable, Equatable, Identifiable, Sendable {
     /// connecting、active 或 closed。
     let phase: String
     let end: UInt64?
-    /// done、error、closed、idle、network-changed、stopped。
+    /// done、error、closed、idle、network-changed、reloaded、stopped。
     let reason: String?
     let error: String?
 }

@@ -489,7 +489,7 @@ route: {{ final: wg }}",
 struct Listener {
     wg: Arc<WireGuard>,
     tunnel: Arc<crate::tunnel::Tunnel>,
-    serving: JoinHandle<anyhow::Result<()>>,
+    serving: JoinHandle<()>,
 }
 
 impl Listener {
