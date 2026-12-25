@@ -261,7 +261,7 @@ void scepter_tun_port_free(scepter_tun_port *port);
 scepter_instance *scepter_start(scepter_prepared *prepared, const scepter_tun_flow *flow, scepter_exit_fn on_exit,
                                 void *exit_ctx, scepter_tun_port **port, char **err);
 
-// 同一个 instance 上的 scepter_groups、scepter_select、scepter_mode、scepter_set_mode、scepter_probe、scepter_network_changed、scepter_stats、
+// 同一个 instance 上的 scepter_groups、scepter_select、scepter_mode、scepter_set_mode、scepter_probe、scepter_path_updated、scepter_stats、
 // scepter_traffic、scepter_connections、scepter_close_connection、scepter_close_all_connections、scepter_stop 必须由调用方串行
 // （比如都放在同一个串行队列上），scepter_stop 之后 instance 失效。内核因为出错自己停下后（on_exit 之后），
 // 在 scepter_stop 之前仍然可以调用。除了要写盘的 scepter_select、scepter_set_mode，它们只读写内存，不等网络（耗时和分组的成员数成正比，还会写日志），
@@ -305,10 +305,11 @@ typedef void (*scepter_probe_fn)(void *ctx, int32_t ok);
 int32_t scepter_probe(const scepter_instance *instance, const char *group, const char *member,
                       scepter_probe_fn done, void *ctx, char **err);
 
-// 默认网络换了（比如 Wi-Fi 换成蜂窝）：关掉正在转发的连接和 UDP 映射（客户端会重连），换网前发出的 DNS 查询
-// 回来时不再写缓存。只在默认网卡真的变了时调用：第一次读到不算，同一个网卡重复的通知去掉；没网了、又有网了各算一次。
-// iOS 上可以用 NWPathMonitor 判断。`instance` 为 NULL 时什么都不做。
-void scepter_network_changed(const scepter_instance *instance);
+// 网络路径有更新：`index` 是现在的默认物理网卡（Wi-Fi、蜂窝、有线），0 是没有网。系统每通知一次就调一次，不用去重。
+// 内核自己读这块网卡的地址，判断是不是换了网（换了网卡，或者网卡没换、地址换了）：换了就关掉正在转发的连接和 UDP 映射
+// （客户端会重连），换网前发出的 DNS 查询回来时不再写缓存。断一下又回到原来的网不算。第一次调用只是记下来。
+// iOS 上用 NWPathMonitor 的回调。`instance` 为 NULL 时什么都不做。
+void scepter_path_updated(const scepter_instance *instance, uint32_t index);
 
 // 内核各项资源此刻的用量和一共传了多少字节，JSON（用 scepter_string_free 释放；失败返回 NULL，错误写进 *err）：
 // {"upload":..,"download":..,"uptime_ms":..,"tasks":..,"tcp_connections":..,"udp_mappings":..,"udp_flows":..,"udp_channels":..,"udp_buffer":..,

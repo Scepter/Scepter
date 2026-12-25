@@ -670,6 +670,7 @@ async fn eof_without_close_notify() {
     assert_eq!(&buf, b"partial");
     let e = s.read(&mut [0u8; 16]).await.unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(NoCloseNotify::is(&e));
 }
 
 /// 用 boring 自己签证书：可以选签名的哈希（SHA-1）和 CA 层级。

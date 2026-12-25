@@ -240,9 +240,10 @@ fn handle(
                         Metadata::new(tag, Network::Tcp, remote, Address::from_ip(dst, port));
                     let connected = tunnel.connect(&mut meta).await?;
                     let served = tunnel.serve(&mut meta, connected, &mut stream).await;
-                    // 和系统 TCP 的入站一样，serve 要客户端看到 RST 的（嗅探后才被拒绝、半关闭空闲被切断时
-                    // 对端还在等数据）发 RST
+                    // 和系统 TCP 的入站一样，serve 要客户端看到 RST 的（嗅探后才被拒绝、对端还在等数据时
+                    // 转发被切断）发 RST
                     if served.as_ref().is_err_and(needs_reset) {
+                        super::sent(|| Some(stream.unsent())).await;
                         stream.reset();
                     }
                     served

@@ -121,7 +121,7 @@ IPv4。之后和 direct 入站一样交给 `relay_tcp`（路由、拒绝时零 l
 
 配了 tproxy 入站时创建 `platform::Network`，交给 `Dialer`：所有出站、DNS 上游、健康检查、WireGuard、规则集刷新的 socket 都打它。
 监听、回包 socket 也打（第 2 节）。规则里 OUTPUT 和 PREROUTING 都要先放过这个标记，否则 Scepter 自己的连接会被接管回自己。
-`Network` 同时监控默认网卡，换了时关掉已有的连接和 UDP 映射。
+`Network` 同时监控有没有换网，换了关掉已有的连接和 UDP 映射（[network-change.md](network-change.md)）。
 
 实例启动之前下载规则集（CLI 先下载缺的再启动）用的 socket 也打：规则一直在，不打标记的连接会被接管进还没有的监听，下载失败、实例启动不了。
 

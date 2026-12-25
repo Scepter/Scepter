@@ -118,7 +118,7 @@ src/
 ├── protocol/         协议编解码，入站和出站共用（socks5、trojan、vless、hysteria2、h3）
 ├── transport/        叠在任意流上的传输层：TLS（BoringSSL）、WebSocket、gRPC；quic/ 是 hysteria2 用的 QUIC 部件
 ├── dial/             所有向外的 socket 都从这里建：Dialer、Happy Eyeballs（race）、报文通道 Packet（packet）
-├── platform/         跟操作系统打交道：TunDevice、打开网卡、自动路由和系统 DNS、防回环（Network）、默认网卡监控
+├── platform/         跟操作系统打交道：TunDevice、打开网卡、自动路由和系统 DNS、防回环（Network）、换网监控
 │
 │   ── 值和算法 ──
 ├── session.rs        Address、Metadata（只放数据）、Dial（出站拨号要的信息）
@@ -344,7 +344,7 @@ ping 走路由规则已经实现（[design/icmp.md](design/icmp.md)，`tunnel/ec
 | direct 入站监听 `0.0.0.0` 时，UDP 拿不到客户端实际发往的 IP，目标记成 `0.0.0.0:端口`，回包从系统选的地址发出 | 需要时用 IP_PKTINFO 拿目标地址、按它回包 |
 | TUN 写网卡在收包循环里就地写，没有单独的写任务：网卡写满时（Windows 的 tun-rs 会重试最多约 5 秒）两个方向一起停；写失败、系统的队列满了（ENOSPC、ENOBUFS）只丢那一个包，计数后限频报汇总 | 真遇到写阻塞拖慢收包时再拆出写任务 |
 | Windows 上 direct 还不能 ping（回不可达） | 用 IP Helper 的 `IcmpSendEcho2Ex` / `Icmp6SendEcho2`，要能取消、限制在途数，见 [design/icmp.md](design/icmp.md) 第 5 节 |
-| 自动路由时默认网卡变了，已有的 TCP 连接和 UDP 映射全部关掉，客户端重连时走新网卡；正在建立的 TCP 连接不打断（有自己的时限），连上之后一开始转发就关掉：连接登记时记下网络的代数，登记之后换过网就不再转发 | 不打算迁移连接 |
+| 自动路由、tproxy 时换了网（默认网卡或者它的地址变了，[design/network-change.md](design/network-change.md)），已有的 TCP 连接和 UDP 映射全部关掉，客户端重连时走新网卡；正在建立的 TCP 连接不打断（有自己的时限），连上之后一开始转发就关掉：连接登记时记下网络的代数，登记之后换过网就不再转发 | 不打算迁移连接 |
 | 内核自己的解析（路由、直连拨号）不过滤落在 fake-ip 地址池里的结果：上游本身是另一个 fake-ip 系统（比如路由器上的代理）时，这类地址经物理网卡出去是能用的。但桌面上不开 `auto-route`、手动把同一网段路由进本机 TUN 时，direct 拨这种地址会绕回本机，被当成映射表里别的域名。客户端查询的应答落在池里时回答 SERVFAIL | 两个 fake-ip 系统叠在一起时，地址池要错开 |
 | fake-ip 映射表不落盘，重启后靠随机起始代数让旧地址多半变成 miss（README 第 7 节第 8 条） | 需要时持久化（发号前先落盘预留一段代数） |
 | fake-ip 的 UDP flow 独占通道（回包要换回假 IP），失去跨目标的 EIM，经过 socks5 时每个 flow 多一次 UDP ASSOCIATE；回包的发送方一律是"假 IP:原端口"，对方换端口回复的协议（TFTP）不通 | 需要时按 flow 记下对方实际端口 |

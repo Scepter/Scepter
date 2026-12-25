@@ -46,6 +46,9 @@ pub struct Shared {
     connections: Arc<Connections>,
     tasks: TaskTracker,
     pub(super) network: NetworkEpoch,
+    /// 宿主报告的出口，见 [`Tunnel::path_updated`](super::Tunnel::path_updated)。
+    #[cfg(target_vendor = "apple")]
+    pub(super) exits: std::sync::Mutex<crate::platform::Exits>,
     /// 宿主看得到的策略状态变了（出站模式、分组的选择、成员的健康状态）时发一次，见 [`touch`](Self::touch)。
     changes: watch::Sender<()>,
 }
@@ -145,6 +148,8 @@ impl Shared {
             connections: Arc::new(Connections::new(limits.connection_history)),
             tasks: TaskTracker::new(),
             network: NetworkEpoch::new(),
+            #[cfg(target_vendor = "apple")]
+            exits: Default::default(),
             changes: watch::Sender::new(()),
         }
     }

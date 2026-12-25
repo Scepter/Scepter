@@ -27,8 +27,15 @@ impl Control {
         Control { tunnel, policy }
     }
 
-    /// 默认网络换了，见 docs/design/platform.md「宿主接口」。托管模式下宿主检测到默认网卡变了时调用
-    /// （第一次读到不算，同一个网卡不重复调用）；桌面上内核自己监控，不用调用。
+    /// 网络路径有更新，`index` 是现在的默认物理网卡，0 是没有网。托管模式下由宿主调用，系统每通知一次就调一次，
+    /// 不用去重：内核自己读网卡的地址，判断是不是换了网（docs/design/network-change.md），换了就
+    /// [`network_changed`](Self::network_changed)。桌面上内核自己监控，不用调用。
+    #[cfg(target_vendor = "apple")]
+    pub fn path_updated(&self, index: u32) {
+        self.tunnel.path_updated((index != 0).then_some(index));
+    }
+
+    /// 换了网，见 docs/design/network-change.md。
     /// 关掉正在转发的连接和 UDP 映射，换网前发出的 DNS 查询回来时不再写缓存（[`Tunnel::reset`]）。
     pub fn network_changed(&self) {
         self.tunnel.reset();

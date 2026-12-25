@@ -314,16 +314,16 @@ pub unsafe extern "C" fn scepter_groups(
     unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
 }
 
-/// 默认网络换了，见 include/scepter.h 和 [`scepter::Control::network_changed`]。
+/// 网络路径有更新，见 include/scepter.h 和 [`scepter::Control::path_updated`]。
 ///
 /// # Safety
 /// 同 [`scepter_groups`]。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scepter_network_changed(instance: *const Instance) {
+pub unsafe extern "C" fn scepter_path_updated(instance: *const Instance, index: u32) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: 调用方保证
         if let Some(instance) = unsafe { instance.as_ref() } {
-            instance.control.network_changed();
+            instance.control.path_updated(index);
         }
     }));
 }

@@ -143,7 +143,18 @@ impl Tunnel {
         &self.shared
     }
 
-    /// 默认网卡换了：通知所有正在转发的连接和 UDP 映射结束，换网前发出、之后才回来的
+    /// 宿主报告现在的默认网卡（None 是没有网）：换了网就 [`reset`](Self::reset)。
+    #[cfg(target_vendor = "apple")]
+    pub fn path_updated(&self, index: Option<u32>) {
+        // 系统只给一个默认网卡，不分 IPv4、IPv6
+        let now = crate::platform::Snapshot::read([index; 2]);
+        let mut exits = self.shared.exits.lock().unwrap_or_else(|e| e.into_inner());
+        if exits.changed(now) {
+            self.reset();
+        }
+    }
+
+    /// 换了网（docs/design/network-change.md）：通知所有正在转发的连接和 UDP 映射结束，换网前发出、之后才回来的
     /// DNS 应答不再写进缓存（已有的缓存照旧按 TTL 用）。它们的 socket 绑的还是旧网卡、用的还是旧地址，
     /// 留着只会一直卡到超时。客户端会重连，UDP 的下一个包重新建映射。还在建立中的 TCP 连接不打断（它们有自己的时限），
     /// 连上之后一开始转发就结束：登记时记下的网络代数对不上（`NetworkEpoch::since`）。

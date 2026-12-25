@@ -52,13 +52,26 @@ const HALF_CLOSE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 双向转发 `a` 和 `b`，每个方向的缓冲最大 `max` 字节（不小于 [`START`]）。返回两个方向各转发了多少字节。
 /// 半关闭以后空闲太久时返回 `TimedOut`，里面是 [`HalfClosedIdle`]（说了发给 `a` 的方向完成了没有）。
-pub async fn copy_bidirectional<A, B>(a: &mut A, b: &mut B, max: usize) -> io::Result<(u64, u64)>
+/// 别的错误，发给 `a` 的方向还没完成时包在 [`Cut`] 里（`ErrorKind` 不变）。
+///
+/// `stop` 完成时马上以它的错误结束，同样区分要不要包 [`Cut`]。
+pub async fn copy_bidirectional<A, B>(
+    a: &mut A,
+    b: &mut B,
+    max: usize,
+    stop: impl Future<Output = io::Error>,
+) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
     let mut both = Both::new(max);
-    std::future::poll_fn(|cx| both.poll(cx, a, b)).await
+    let mut stop = std::pin::pin!(stop);
+    std::future::poll_fn(|cx| match stop.as_mut().poll(cx) {
+        Poll::Ready(e) => Poll::Ready(Err(both.cut(e))),
+        Poll::Pending => both.poll(cx, a, b),
+    })
+    .await
 }
 
 /// 两个方向。每次轮流先 poll 哪个：两个方向共用任务的协作式预算，总先 poll 同一个的话，
@@ -82,6 +95,28 @@ impl Both {
     }
 
     fn poll<A, B>(
+        &mut self,
+        cx: &mut Context<'_>,
+        a: &mut A,
+        b: &mut B,
+    ) -> Poll<io::Result<(u64, u64)>>
+    where
+        A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+        B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    {
+        let result = ready!(self.poll_both(cx, a, b));
+        Poll::Ready(result.map_err(|e| self.cut(e)))
+    }
+
+    /// 发给 a 的方向还没完成时把 `e` 包在 [`Cut`] 里。
+    fn cut(&self, e: io::Error) -> io::Error {
+        if self.b_to_a.state == State::Done || HalfClosedIdle::of(&e).is_some() {
+            return e;
+        }
+        io::Error::new(e.kind(), Cut(e))
+    }
+
+    fn poll_both<A, B>(
         &mut self,
         cx: &mut Context<'_>,
         a: &mut A,
@@ -159,6 +194,30 @@ impl std::fmt::Display for HalfClosedIdle {
 }
 
 impl std::error::Error for HalfClosedIdle {}
+
+/// 转发出错时，发给 a 的方向还没完成：a 拿到的数据是被切断的，要让它知道，不能当成对方正常结束。
+/// 里面是原来的错误。[`copy_bidirectional`] 返回的错误里带着它，[`Cut::of`] 取出来。
+#[derive(Debug)]
+pub struct Cut(io::Error);
+
+impl Cut {
+    /// `e` 是转发到一半出的错的话，取出原来的错误。
+    pub fn of(e: &io::Error) -> Option<&io::Error> {
+        e.get_ref()?.downcast_ref().map(|Cut(e)| e)
+    }
+}
+
+impl std::fmt::Display for Cut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for Cut {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
 
 /// 一个方向：读 → 写完 → 再读；读到 EOF 后 flush、shutdown 写端。
 struct Direction {

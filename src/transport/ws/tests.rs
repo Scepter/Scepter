@@ -470,6 +470,68 @@ async fn truncated() {
     }
 }
 
+/// 底层是 TLS、对方没发 close_notify 就关了：帧之间原样报上去（可能只是对方不发），帧中间换成截断的错。
+#[tokio::test]
+async fn truncated_without_close_notify() {
+    use crate::transport::tls::NoCloseNotify;
+
+    /// EOF 换成 TLS 层报的那种错。
+    struct Tls(tokio::io::DuplexStream);
+
+    impl AsyncRead for Tls {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            ready!(Pin::new(&mut self.0).poll_read(cx, buf))?;
+            if buf.filled().len() == before {
+                let e = io::Error::new(io::ErrorKind::UnexpectedEof, NoCloseNotify);
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Tls {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, data)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    let whole = frame(true, OP_BINARY, b"abc");
+    for (out, unclear) in [
+        (whole.clone(), true),
+        // 半个负载、半个帧头、没收完的分片
+        (whole[..3].to_vec(), false),
+        (whole[..1].to_vec(), false),
+        (frame(false, OP_BINARY, b"abc"), false),
+    ] {
+        let (client, server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let (_, mut s) = accept(server).await;
+            s.get_mut().write_all(&out).await.unwrap();
+        });
+        let mut ws = connect(Tls(client), &request()).await.unwrap();
+        let e = ws.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(NoCloseNotify::is(&e), unclear, "{e}");
+    }
+}
+
 /// 协议错误：文本帧、服务器加掩码、孤立的续帧、分片中间开新消息、close 只有 1 字节。
 #[tokio::test]
 async fn protocol_errors() {

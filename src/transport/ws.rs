@@ -34,6 +34,8 @@ use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Instant, Sleep};
 
+use super::tls::NoCloseNotify;
+
 /// 握手的响应头最长多少字节。
 const MAX_RESPONSE_HEAD: usize = 8 * 1024;
 /// 一个帧最多带多少数据。整个帧（2 字节头、2 字节长度、4 字节掩码，加载荷）正好是一条 TLS 记录的上限 16 KiB：
@@ -256,6 +258,10 @@ fn check_response(head: &[u8], key: &str, protocol: Option<&str>) -> io::Result<
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn truncated() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "WebSocket 帧没收完连接就断了")
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -668,13 +674,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                         // 缓冲空了：直接读进调用方的缓冲，不多拷一次
                         let dst = out.initialize_unfilled_to(want);
                         let mut read = ReadBuf::new(dst);
-                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut read))?;
+                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut read))
+                            .map_err(|e| NoCloseNotify::or_truncated(e, truncated))?;
                         let n = read.filled().len();
                         if n == 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "WebSocket 帧没收完连接就断了",
-                            )));
+                            return Poll::Ready(Err(truncated()));
                         }
                         out.advance(n);
                         n
@@ -694,13 +698,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                             head
                         }
                         _ => {
-                            if !ready!(this.poll_fill(cx))? {
-                                // 只有正好在帧之间才算正常结束；半个帧头、控制帧、没收完的分片消息都是被截断了
-                                if this.rpos < this.rbuf.len() || this.fragmented {
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::UnexpectedEof,
-                                        "WebSocket 帧没收完连接就断了",
-                                    )));
+                            // 只有正好在帧之间才算正常结束；半个帧头、控制帧、没收完的分片消息都是被截断了
+                            let partial = this.rpos < this.rbuf.len() || this.fragmented;
+                            let filled = ready!(this.poll_fill(cx)).map_err(|e| {
+                                if partial {
+                                    NoCloseNotify::or_truncated(e, truncated)
+                                } else {
+                                    e
+                                }
+                            })?;
+                            if !filled {
+                                if partial {
+                                    return Poll::Ready(Err(truncated()));
                                 }
                                 this.eof = true;
                             }

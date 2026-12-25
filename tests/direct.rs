@@ -342,3 +342,77 @@ route: {{ {rules}final: direct }}"
     let hijack = "rules: [{ match: { inbound: in }, action: { type: hijack-dns } }], ";
     assert!(prepare(config(hijack)).is_ok(), "有规则接住就不报错");
 }
+
+/// 远端发完回复马上 RST，客户端读得慢：已经转发的不丢，之后才看到 RST。
+#[tokio::test]
+async fn reset_waits_for_slow_client() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote = listener.local_addr().unwrap();
+    let port = free_port().await;
+    let instance = forward(port, remote).await;
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut far, _) = listener.accept().await.unwrap();
+    // 比两边 socket 的缓冲小得多：客户端不读，内核也写得完
+    const SIZE: usize = 50_000;
+    far.write_all(&vec![7; SIZE]).await.unwrap();
+    // 等内核都写进客户端的 socket，远端再 RST；客户端这时还一个字节没读
+    let forwarded = async {
+        while instance.control().stats().download < SIZE as u64 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(TIMEOUT, forwarded).await.unwrap();
+    far.set_zero_linger().unwrap();
+    drop(far);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut got = Vec::new();
+    let end = tokio::time::timeout(TIMEOUT, client.read_to_end(&mut got))
+        .await
+        .unwrap();
+    assert_eq!(got.len(), SIZE);
+    assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+/// 把 `port` 收到的连接都转发到 `remote`。
+async fn forward(port: u16, remote: SocketAddr) -> scepter::Instance {
+    start(&format!(
+        "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: [{{ tag: in, type: direct, listen: '127.0.0.1:{port}' }}]
+outbounds: [{{ tag: direct, type: direct }}]
+route:
+  rules:
+    - {{ match: {{ inbound: in }}, action: {{ type: route, outbound: direct, override: '{remote}' }} }}
+  final: direct"
+    ))
+    .await
+}
+
+/// 远端发到一半 RST：客户端读到发过的数据以后也看到 RST，不是 EOF（那样会把截断的内容当成完整的）。
+/// 远端正常关的还是 EOF。
+#[tokio::test]
+async fn remote_reset_reaches_client() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote = listener.local_addr().unwrap();
+    let port = free_port().await;
+    let _instance = forward(port, remote).await;
+    for reset in [true, false] {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (mut far, _) = listener.accept().await.unwrap();
+        far.write_all(b"part").await.unwrap();
+        let mut got = [0u8; 4];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"part");
+        if reset {
+            far.set_zero_linger().unwrap();
+        }
+        drop(far);
+        let end = tokio::time::timeout(TIMEOUT, client.read(&mut got))
+            .await
+            .unwrap();
+        if reset {
+            assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+        } else {
+            assert_eq!(end.unwrap(), 0);
+        }
+    }
+}

@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::vless::{Reply, poll_some};
 use crate::protocol::vless::Uuid;
-use crate::transport::tls::TlsStream;
+use crate::transport::tls::{NoCloseNotify, TlsStream};
 
 /// 块的命令：后面还有块。
 const CONTINUE: u8 = 0;
@@ -133,7 +133,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Vision<S> {
                 Read::Plain => return Pin::new(&mut self.tls).poll_read(cx, buf),
                 Read::Direct => return self.tls.get_mut().poll_read_raw(cx, buf),
                 Read::Head(head, have, need) => {
-                    let n = ready!(poll_some(&mut self.tls, cx, &mut head[*have..*need]))?;
+                    let started = *have > 0;
+                    let n = ready!(poll_some(&mut self.tls, cx, &mut head[*have..*need]))
+                        .map_err(|e| if started { mid_block(e) } else { e })?;
                     if n == 0 {
                         // 块之间关闭是正常的：内层不是 TLS、很快就说完了
                         return Poll::Ready(match have {
@@ -163,7 +165,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Vision<S> {
                 } => {
                     let want = buf.remaining().min(*n);
                     let part = buf.initialize_unfilled_to(want);
-                    let got = ready!(poll_some(&mut self.tls, cx, part))?;
+                    let got = ready!(poll_some(&mut self.tls, cx, part)).map_err(mid_block)?;
                     if got == 0 {
                         return Poll::Ready(Err(truncated()));
                     }
@@ -177,7 +179,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Vision<S> {
                 } => {
                     let mut scratch = [0; 512];
                     let want = scratch.len().min(*n);
-                    let got = ready!(poll_some(&mut self.tls, cx, &mut scratch[..want]))?;
+                    let got = ready!(poll_some(&mut self.tls, cx, &mut scratch[..want]))
+                        .map_err(mid_block)?;
                     if got == 0 {
                         return Poll::Ready(Err(truncated()));
                     }
@@ -193,6 +196,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Vision<S> {
             }
         }
     }
+}
+
+/// 块收到一半时读出的错。
+fn mid_block(e: io::Error) -> io::Error {
+    NoCloseNotify::or_truncated(e, truncated)
 }
 
 fn truncated() -> io::Error {

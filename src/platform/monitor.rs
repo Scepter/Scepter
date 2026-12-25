@@ -2,7 +2,7 @@
 //!
 //! 开了自动路由，系统的默认路由指向 TUN，内核自己的 socket 要绑定物理网卡才不会绕回来。
 //! 绑哪块要跟着系统走（换 Wi-Fi、插网线）：[`Network::watch`] 收到系统的通知就重新读路由表和网卡地址，
-//! 新的 socket 绑新的网卡；默认网卡换了时，已有的连接全部关掉（[`Tunnel::reset`](crate::tunnel::Tunnel::reset)）。
+//! 新的 socket 绑新的网卡；换了网（[`Exits`]）时，已有的连接全部关掉（[`Tunnel::reset`](crate::tunnel::Tunnel::reset)）。
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use ipnet::IpNet;
 use socket2::SockRef;
 
+use super::exits::{Exits, Snapshot};
 use super::net::Interfaces;
 use crate::dial::Protect;
 
@@ -43,11 +44,12 @@ impl Network {
         *self.current.lock().expect("没有 panic") = None;
     }
 
-    /// 跟着系统的通知重新读网卡情况，一直运行；默认网卡换了时调用 `reset`。
+    /// 跟着系统的通知重新读网卡情况，一直运行；换了网（[`Exits::update`]）时调用 `reset`。
     /// 只在收不到通知时返回错误，读网卡情况失败不算（下次建 socket 时再读）。
     pub async fn watch(&self, reset: impl Fn()) -> io::Result<()> {
         // 上次读到的默认网卡
         let mut last = None;
+        let mut exits = Exits::default();
         loop {
             match sys::scan(self.tun.load(Ordering::Relaxed)) {
                 Ok(new) => {
@@ -59,10 +61,10 @@ impl Network {
                             name(default[0]),
                             name(default[1])
                         );
-                        if last.is_some() {
-                            reset();
-                        }
                         last = Some(default);
+                    }
+                    if exits.changed(Snapshot::read(default)) {
+                        reset();
                     }
                 }
                 Err(e) => {

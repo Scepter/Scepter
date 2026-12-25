@@ -273,12 +273,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
         {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "TLS 连接没有 close_notify 就断了",
+                NoCloseNotify,
             )));
         }
         Poll::Ready(Ok(()))
     }
 }
+
+/// 对方没发 close_notify 就关了 TCP：[`TlsStream`] 读到时报的 `UnexpectedEof` 里带着它。
+/// 可能是截断，也可能只是对方的实现不发（不少服务器这样关），分不清。
+#[derive(Debug)]
+pub struct NoCloseNotify;
+
+impl NoCloseNotify {
+    pub fn is(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|inner| inner.is::<NoCloseNotify>())
+    }
+
+    /// 上层协议正收到一半（半个帧、半个块）时用：这时对方关了一定是截断，不再是"分不清"，换成 `truncated`。
+    pub fn or_truncated(e: io::Error, truncated: impl FnOnce() -> io::Error) -> io::Error {
+        if Self::is(&e) { truncated() } else { e }
+    }
+}
+
+impl std::fmt::Display for NoCloseNotify {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TLS 连接没有 close_notify 就断了")
+    }
+}
+
+impl std::error::Error for NoCloseNotify {}
 
 /// 收到过对方的 close_notify 没有。
 fn close_notify_received(ssl: &boring::ssl::SslRef) -> bool {

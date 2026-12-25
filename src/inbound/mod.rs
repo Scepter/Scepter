@@ -116,19 +116,67 @@ async fn relay_tcp(
         tracing::debug!("{} 设置零 linger 失败: {e}", meta.source);
     }
     let served = tunnel.serve(&mut meta, connected, stream).await;
-    Ok(reset_if_needed(stream, served)?)
+    Ok(reset_if_needed(stream, served).await?)
 }
 
 /// [`Tunnel::serve`] 要客户端看到 RST 的（[`crate::tunnel::needs_reset`]：嗅探后才拒绝，docs/design/sniff.md 4.1；
-/// 半关闭空闲被切断时客户端还在等数据）：零 linger 关闭。
-fn reset_if_needed(stream: &TcpStream, served: std::io::Result<()>) -> std::io::Result<()> {
+/// 客户端还在等数据时转发被切断）：零 linger 关闭。
+///
+/// 零 linger 会丢掉发送缓冲里还没送到的，所以先等它们送完：远端可能发完整个回复再 RST，直连时客户端照样收得全。
+async fn reset_if_needed(stream: &TcpStream, served: std::io::Result<()>) -> std::io::Result<()> {
     if let Err(e) = &served
         && crate::tunnel::needs_reset(e)
-        && let Err(e) = stream.set_zero_linger()
     {
-        tracing::debug!("设置零 linger 失败: {e}");
+        sent(|| unsent(stream)).await;
+        if let Err(e) = stream.set_zero_linger() {
+            tracing::debug!("设置零 linger 失败: {e}");
+        }
     }
     served
+}
+
+/// 最多等 [`SENT_WAIT`]，到 `unsent`（发送缓冲里还有多少字节没送到）是 0。读不出来（None）时只等
+/// [`SENT_BLIND`]：本机的客户端一般早就收完了。
+async fn sent(unsent: impl Fn() -> Option<usize>) {
+    let deadline = tokio::time::Instant::now() + SENT_WAIT;
+    loop {
+        match unsent() {
+            Some(0) => return,
+            Some(_) if tokio::time::Instant::now() >= deadline => return,
+            Some(_) => tokio::time::sleep(SENT_POLL).await,
+            None => return tokio::time::sleep(SENT_BLIND).await,
+        }
+    }
+}
+
+const SENT_WAIT: Duration = Duration::from_secs(10);
+const SENT_POLL: Duration = Duration::from_millis(10);
+const SENT_BLIND: Duration = Duration::from_millis(500);
+
+/// 发送缓冲里还没被对方确认的字节数。Windows 上没有现成的读法，是 None。
+fn unsent(stream: &TcpStream) -> Option<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let mut n: libc::c_int = 0;
+        // SAFETY: fd 在 stream 活着时有效，两种调用都只写一个 int
+        #[cfg(target_vendor = "apple")]
+        let result = unsafe {
+            let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+            let value = (&raw mut n).cast();
+            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_NWRITE, value, &mut len)
+        };
+        // SAFETY: 同上
+        #[cfg(not(target_vendor = "apple"))]
+        let result = unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &mut n) };
+        (result == 0).then_some(usize::try_from(n).unwrap_or(0))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        None
+    }
 }
 
 /// 监听 TCP 端口。和 `serve_tcp` 分开，是为了让"端口被占用"这类错误在启动时就返回给调用方，

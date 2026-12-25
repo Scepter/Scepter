@@ -18,6 +18,7 @@ use crate::health::Key;
 use crate::route::RejectMethod;
 use crate::session::Metadata;
 use crate::sniff::{Found, Protocols, Sniffed};
+use crate::transport::tls::NoCloseNotify;
 
 /// `method: drop` 的 TCP 连接最多挂多久（从判决起，收到数据不续期），docs/design/reject.md 第 4 节。
 pub const DROP_WAIT: Duration = Duration::from_secs(30);
@@ -256,7 +257,7 @@ impl Tunnel {
             // 一边关闭写方向后，另一个方向继续转发，直到两边都结束。换网从登记时算：路由、拨号期间换了网，
             // socket 绑的可能是旧网卡，一开始转发就结束
             Peer::Remote(mut remote) => tokio::select! {
-                copied = relay::copy_bidirectional(&mut client, &mut remote, self.relay_buffer) => match copied {
+                copied = relay::copy_bidirectional(&mut client, &mut remote, self.relay_buffer, self.network_changed(conn.epoch())) => match copied {
                     // 半关闭以后太久没有数据（relay.rs 的 HALF_CLOSE_IDLE）：空闲结束，记成 idle，不算出错。
                     // 发给客户端的都交完了就正常关；客户端还在等数据时把错误交给入站，让它用 RST 关（needs_reset），
                     // 免得客户端读到 EOF、把截断的回复当成完整的
@@ -264,12 +265,12 @@ impl Tunnel {
                         conn.end(Reason::Idle);
                         return if to_client_done { Ok(()) } else { Err(e) };
                     }
+                    Err(e) if NetworkChanged::is(&e) => {
+                        conn.end(Reason::NetworkChanged);
+                        return Err(e);
+                    }
                     copied => copied.map(drop),
                 },
-                () = self.shared.network.since(conn.epoch()) => {
-                    conn.end(Reason::NetworkChanged);
-                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "网络变了，关闭连接"));
-                }
                 () = handle.closed() => Err(closed()),
             },
             Peer::Dns => tokio::select! {
@@ -282,6 +283,15 @@ impl Tunnel {
             conn.fail(e);
         }
         result
+    }
+
+    /// 第 `epoch` 代网络之后换了网时完成，给转发当结束的原因。
+    fn network_changed(&self, epoch: u64) -> impl Future<Output = io::Error> + use<> {
+        let changed = self.shared.network.since(epoch);
+        async move {
+            changed.await;
+            io::Error::new(io::ErrorKind::ConnectionAborted, NetworkChanged)
+        }
     }
 
     /// 读首包、嗅探，从停下的地方接着路由，再按结果拨号（docs/design/sniff.md 4.1）。读出的字节留在 `first` 里。
@@ -341,10 +351,33 @@ impl Tunnel {
 /// [`Tunnel::serve`] 返回的这个错误要入站用 RST 结束客户端（零 linger 关闭），不能正常关：
 /// - 嗅探后才被规则拒绝（`default`，[`RejectedAfterSniff`]）：已经回复过客户端，RST 才表示拒绝；
 /// - 半关闭以后空闲被切断时客户端还在等数据（relay.rs 的 `HalfClosedIdle`）：正常关的话客户端读到 EOF，
-///   会把截断的回复当成完整的。
+///   会把截断的回复当成完整的；
+/// - 转发到一半出错、换了网（relay.rs 的 `Cut`），同理。对方没发 close_notify 就关了 TLS 的除外：
+///   不少服务器正常结束时也这样关，用 RST 会把完整的回复弄坏，还是正常关。
 pub fn needs_reset(e: &io::Error) -> bool {
-    RejectedAfterSniff::is(e) || relay::HalfClosedIdle::of(e).is_some_and(|idle| !idle.to_a_done)
+    RejectedAfterSniff::is(e)
+        || relay::HalfClosedIdle::of(e).is_some_and(|idle| !idle.to_a_done)
+        || relay::Cut::of(e).is_some_and(|e| !NoCloseNotify::is(e))
 }
+
+/// 换网时关掉正在转发的连接，[`Tunnel::serve`] 返回的错误（包在 `ConnectionAborted` 里）。
+#[derive(Debug)]
+struct NetworkChanged;
+
+impl NetworkChanged {
+    fn is(e: &io::Error) -> bool {
+        let e = relay::Cut::of(e).unwrap_or(e);
+        e.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+impl fmt::Display for NetworkChanged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("网络变了，关闭连接")
+    }
+}
+
+impl std::error::Error for NetworkChanged {}
 
 /// 嗅探后才被拒绝（`default`）时 [`Tunnel::serve`] 返回的错误（包在 `ConnectionRefused` 里）：这时已经回复过客户端
 /// （socks5 的成功、TUN 的握手），入站零 linger 关闭，客户端看到 RST（[`needs_reset`]）。

@@ -18,6 +18,7 @@ use crate::dial::{Dialer, Packet, Stream};
 use crate::dns::Dns;
 use crate::protocol::vless::{self, Uuid};
 use crate::session::Address;
+use crate::transport::tls::NoCloseNotify;
 
 pub struct Vless {
     uuid: Uuid,
@@ -162,7 +163,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for Reply<S> {
             match &mut this.state {
                 ReplyState::Done => return Pin::new(&mut this.inner).poll_read(cx, buf),
                 ReplyState::Head(head, have) => {
-                    let n = ready!(poll_some(&mut this.inner, cx, &mut head[*have..]))?;
+                    let started = *have > 0;
+                    let n = ready!(poll_some(&mut this.inner, cx, &mut head[*have..]))
+                        .map_err(|e| if started { mid_reply(e) } else { e })?;
                     if n == 0 {
                         // 一个字节都没回就关了（UUID 不对、目标连不上）：和 trojan 一样当成对方关了连接
                         return Poll::Ready(match have {
@@ -178,7 +181,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for Reply<S> {
                 ReplyState::Skip(0) => this.state = ReplyState::Done,
                 ReplyState::Skip(left) => {
                     let mut addons = [0; 255];
-                    let n = ready!(poll_some(&mut this.inner, cx, &mut addons[..*left]))?;
+                    let n = ready!(poll_some(&mut this.inner, cx, &mut addons[..*left]))
+                        .map_err(mid_reply)?;
                     if n == 0 {
                         return Poll::Ready(Err(truncated()));
                     }
@@ -187,6 +191,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for Reply<S> {
             }
         }
     }
+}
+
+/// 应答收到一半时读出的错。
+fn mid_reply(e: io::Error) -> io::Error {
+    NoCloseNotify::or_truncated(e, truncated)
 }
 
 fn truncated() -> io::Error {

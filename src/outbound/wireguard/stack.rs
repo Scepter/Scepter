@@ -593,6 +593,15 @@ pub struct WgStream {
 }
 
 impl WgStream {
+    /// 发送缓冲里还没被对端确认的字节数。
+    pub fn unsent(&self) -> usize {
+        let inner = self.stack.lock();
+        if self.stack.is_dead() {
+            return 0;
+        }
+        inner.sockets.get::<tcp::Socket>(self.handle).send_queue()
+    }
+
     /// 发 RST 关闭（系统 TCP 的零 linger 关闭）：对端看到连接被重置，不是正常结束。
     pub fn reset(mut self) {
         self.reset = true;

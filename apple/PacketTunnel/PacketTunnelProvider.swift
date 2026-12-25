@@ -74,7 +74,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var state = State.idle
     /// 这次运行里取过的快照数（docs/design/app-ipc.md 3.2）。只在队列上改。
     private var revision: UInt64 = 0
-    /// 内核运行期间监控默认网络，换了时通知内核。
+    /// 内核运行期间监控默认网卡，每次更新都告诉内核。
     private var network: DefaultNetworkMonitor?
     #if BENCH
     /// 性能测试的采样（见 Bench/StatsSampler.swift），只在有 perf.json 时有。
@@ -169,12 +169,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             state = .running(context, instance, RunInfo(id: UUID(), started: Date(), configDigest: digest))
             revision = 0
             log.write(SCEPTER_LOG_INFO, "隧道已启动")
-            network = DefaultNetworkMonitor(queue: queue) { [weak self, weak run] in
-                // 上一轮的监控迟到的回调不能重置这一轮的内核
+            network = DefaultNetworkMonitor(queue: queue) { [weak self, weak run] index in
+                // 上一轮的监控迟到的回调不能影响这一轮的内核
                 guard let self, let run, case .running(let current, let instance, _) = self.state,
                       current.takeUnretainedValue() === run else { return }
-                self.log.write(SCEPTER_LOG_INFO, "默认网络换了，关掉已有的连接")
-                scepter_network_changed(instance)
+                scepter_path_updated(instance, index)
             }
             #if BENCH
             if let perf = pump.perf {

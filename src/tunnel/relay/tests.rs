@@ -9,7 +9,13 @@ async fn half_close_and_counts() {
     let (mut client, mut client_end) = tokio::io::duplex(64);
     let (mut remote_end, mut remote) = tokio::io::duplex(64);
     let relay = tokio::spawn(async move {
-        copy_bidirectional(&mut client_end, &mut remote_end, 32 << 10).await
+        copy_bidirectional(
+            &mut client_end,
+            &mut remote_end,
+            32 << 10,
+            std::future::pending(),
+        )
+        .await
     });
     client.write_all(b"hello").await.unwrap();
     client.shutdown().await.unwrap();
@@ -30,7 +36,13 @@ async fn large_transfer_intact() {
     let (mut client, mut client_end) = tokio::io::duplex(256 << 10);
     let (mut remote_end, mut remote) = tokio::io::duplex(256 << 10);
     tokio::spawn(async move {
-        let _ = copy_bidirectional(&mut client_end, &mut remote_end, 64 << 10).await;
+        let _ = copy_bidirectional(
+            &mut client_end,
+            &mut remote_end,
+            64 << 10,
+            std::future::pending(),
+        )
+        .await;
     });
     let data: Vec<u8> = (0..4 << 20).map(|i: u32| (i * 7 + i / 251) as u8).collect();
     let sent = data.clone();
@@ -52,10 +64,15 @@ async fn large_transfer_intact() {
 async fn half_closed_idle_ends() {
     let (mut client, mut client_end) = tokio::io::duplex(64);
     let (mut remote_end, mut remote) = tokio::io::duplex(64);
-    let relay =
-        tokio::spawn(
-            async move { copy_bidirectional(&mut client_end, &mut remote_end, START).await },
-        );
+    let relay = tokio::spawn(async move {
+        copy_bidirectional(
+            &mut client_end,
+            &mut remote_end,
+            START,
+            std::future::pending(),
+        )
+        .await
+    });
     tokio::time::sleep(HALF_CLOSE_IDLE * 3).await;
     assert!(!relay.is_finished(), "两个方向都开着，不结束");
     // 远端关了写方向；本地客户端读到了 EOF，但不关也不写
@@ -80,10 +97,15 @@ async fn half_closed_idle_ends() {
 async fn half_closed_idle_while_client_waits() {
     let (mut client, mut client_end) = tokio::io::duplex(64);
     let (mut remote_end, mut remote) = tokio::io::duplex(64);
-    let relay =
-        tokio::spawn(
-            async move { copy_bidirectional(&mut client_end, &mut remote_end, START).await },
-        );
+    let relay = tokio::spawn(async move {
+        copy_bidirectional(
+            &mut client_end,
+            &mut remote_end,
+            START,
+            std::future::pending(),
+        )
+        .await
+    });
     client.write_all(b"req").await.unwrap();
     client.shutdown().await.unwrap();
     let mut got = Vec::new();
@@ -469,7 +491,7 @@ async fn read_error_does_not_lose_ws_tail() {
         };
         let mut ws = crate::transport::ws::connect(near, &request).await.unwrap();
         let mut client = ThenReset(script.into());
-        let e = copy_bidirectional(&mut client, &mut ws, START)
+        let e = copy_bidirectional(&mut client, &mut ws, START, std::future::pending())
             .await
             .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
@@ -562,4 +584,61 @@ async fn both_directions_progress() {
         tokio::task::yield_now().await;
     }
     assert!(both.a_to_b.amt > 0 && both.b_to_a.amt > 0);
+}
+
+/// 只会读出错的一端：`UnexpectedEof` 或者 `ConnectionReset`，写照常。
+struct Broken(Option<io::Error>);
+
+impl AsyncRead for Broken {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.0.take().map_or(Poll::Pending, |e| Poll::Ready(Err(e)))
+    }
+}
+
+impl AsyncWrite for Broken {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(b.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// b 读到一半出错：带着 `Cut`，取得出原来的错误，种类、文字不变。
+#[tokio::test]
+async fn cut_while_a_waits() {
+    let (_client, mut a) = tokio::io::duplex(64);
+    let mut b = Broken(Some(io::Error::new(io::ErrorKind::ConnectionReset, "断了")));
+    let e = copy_bidirectional(&mut a, &mut b, START, std::future::pending())
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+    assert_eq!(e.to_string(), "断了");
+    assert_eq!(Cut::of(&e).unwrap().to_string(), "断了");
+}
+
+/// 发给 a 的方向已经完成、之后 a 才出错：a 没有被切断，不带 `Cut`。
+#[tokio::test]
+async fn error_after_a_is_done() {
+    let (mut far, mut b) = tokio::io::duplex(64);
+    far.shutdown().await.unwrap();
+    let mut a = Broken(None);
+    let mut both = Both::new(START);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(both.poll(&mut cx, &mut a, &mut b).is_pending());
+    a.0 = Some(io::Error::new(io::ErrorKind::ConnectionReset, "断了"));
+    let Poll::Ready(Err(e)) = both.poll(&mut cx, &mut a, &mut b) else {
+        panic!("应该出错");
+    };
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+    assert!(Cut::of(&e).is_none());
 }

@@ -1,6 +1,6 @@
 # 对接系统：从 Apple NE 和 Android VpnService 得到的启发
 
-相关文档：[tun.md](tun.md)
+相关文档：[tun.md](tun.md)　[network-change.md](network-change.md)
 
 前提：
 - Apple Network Extension：NE 只能在 App 的扩展里运行，内核不能自己打开 TUN。网卡由系统按扩展的设置建好，
@@ -30,7 +30,7 @@
 | 能力 | 代码 | 说明 |
 |---|---|---|
 | 收发 IP 包 | `TunDevice` | 桌面上是 tun-rs 的网卡，托管模式下是宿主的包流（`hosted.rs` 的 `TunPort` / `PortDevice`），测试里两种都有 |
-| 保护 socket | `Network`，实现 `dial::Protect` | 只在开了 `auto-route` 时创建，交给 `Dialer`。Windows、macOS 绑默认网卡（`monitor.rs`），Linux 打标记。它还监控默认网卡，换了时让 `Tunnel` 关掉已有的连接和 UDP 映射（`Instance` 里一个单独的任务）。Android 以后换成调 App 的 `protect(fd)` |
+| 保护 socket | `Network`，实现 `dial::Protect` | 只在开了 `auto-route` 时创建，交给 `Dialer`。Windows、macOS 绑默认网卡（`monitor.rs`），Linux 打标记。它还监控有没有换网，换了让 `Tunnel` 关掉已有的连接和 UDP 映射（`Instance` 里一个单独的任务，[network-change.md](network-change.md)）。Android 以后换成调 App 的 `protect(fd)` |
 | 对系统的修改 | `Takeover` | TUN 打开后创建：路由、系统 DNS、Windows 防火墙。由几部分组成，各自 drop 时撤销，所以中途失败也会撤销已经做的。`Instance::stop` 先撤销它，再停入站 |
 | 算路由、挑网卡 | `net.rs` | 不碰系统，三个平台共用，有单元测试 |
 
@@ -91,16 +91,15 @@ TCP 全部不通（真机验证过）。网卡序号按公开的接口找（`pla
 托管模式下内核不知道自己跑在哪种宿主里（iOS 的 NE、macOS 的 NE，以后 Android 的 VpnService）。
 和平台有关的东西分成两类，都做成通用接口，不在内核里按 `target_os` 分支：
 
-1. **平台事件由宿主通知内核。** 现在只有一件：**默认网络换了**。
-   - 桌面上 `Network::watch` 自己监控，换了时调用 `Tunnel::reset`（关掉已有的连接、UDP 映射；换网前发出的 DNS 查询不再写缓存）。
-     托管模式没有 `Network`，由宿主通知；不通知的话换网后旧连接要等超时，换网前的 DNS 应答还会写进缓存。
-   - 接口：`Control::network_changed()`（就是 `Tunnel::reset`），C 接口 `scepter_network_changed(instance)`，
-     和 `scepter_groups` 等一样要和同一个 instance 上的其他调用串行。效果：通知正在转发的连接和 UDP 映射结束，
-     换网前发出的 DNS 查询回来时不再写缓存；已有的缓存照旧按 TTL 用，正在建立的连接有自己的时限。
-   - 语义和桌面一致：只在**默认网卡变了**时调用，宿主负责去重。第一次读到只当基线；没网了、又有网了各算一次。
-     iOS 上是 `apple/PacketTunnel/DefaultNetworkMonitor.swift`（`NWPathMonitor`）：`availableInterfaces` 按系统偏好排序，取第一个 Wi-Fi、蜂窝或有线网卡，按 index 比较。
-     同一个网卡上换了 Wi-Fi 而中间没断网时认不出来。回调在 provider 的串行队列上，核对是不是这一轮的内核，
-     上一轮迟到的回调不会重置新的内核。Android 以后用 `ConnectivityManager.NetworkCallback`。
+1. **平台事件由宿主通知内核。** 现在只有一件：**网络路径有更新**。
+   - 桌面上 `Network::watch` 自己监控，换了网时调用 `Tunnel::reset`（关掉已有的连接、UDP 映射；换网前发出的 DNS 查询不再写缓存，
+     已有的缓存照旧按 TTL 用，正在建立的连接有自己的时限）。托管模式没有 `Network`，由宿主通知。
+   - 接口：`Control::path_updated(index)`，C 接口 `scepter_path_updated(instance, index)`，和 `scepter_groups` 等一样要和
+     同一个 instance 上的其他调用串行。宿主只报告现在的默认物理网卡（0 是没有网），每次通知都报，不去重。
+   - 是不是换了网由内核判断，和桌面是同一份代码（[network-change.md](network-change.md)）。
+     iOS 上是 `apple/PacketTunnel/DefaultNetworkMonitor.swift`（`NWPathMonitor`）：`availableInterfaces` 按系统偏好排序，
+     取第一个 Wi-Fi、蜂窝或有线网卡。回调在 provider 的串行队列上，核对是不是这一轮的内核，上一轮迟到的回调不会影响新的内核。
+     Android 以后用 `ConnectivityManager.NetworkCallback`。
 2. **平台决定的默认值由宿主层按平台选一份 `Defaults`，用户配置里写了的照旧优先。**
    - `scepter::Defaults { limits, tun_mtu }`：`Defaults::default()` 是现在的桌面默认值；
      `with_constrained_limits()` 换成内存受限环境的 `limits`（iOS NE 约 50 MB，取值见 README 第 4.7 节"受限环境"一列）；

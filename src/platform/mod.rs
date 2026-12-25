@@ -13,6 +13,8 @@
 
 #[cfg(target_vendor = "apple")]
 mod apple;
+#[cfg(any(desktop, target_vendor = "apple"))]
+mod exits;
 // 测试里各个系统都用它当网卡
 #[cfg(any(target_vendor = "apple", test))]
 mod hosted;
@@ -37,6 +39,8 @@ use ipnet::IpNet;
 
 #[cfg(target_vendor = "apple")]
 pub use self::apple::tunnel_interface;
+#[cfg(target_vendor = "apple")]
+pub use self::exits::{Exits, Snapshot};
 #[cfg(target_vendor = "apple")]
 pub use self::hosted::PacketFlowStats;
 #[cfg(any(target_vendor = "apple", test))]

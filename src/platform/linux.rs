@@ -1,7 +1,7 @@
 //! Linux：策略路由（ip rule）+ 单独的路由表；系统 DNS 交给 systemd-resolved。
 //!
 //! 防回环不用挑网卡：内核自己的 socket 打上标记 [`MARK`]，第一条规则让带标记的包跳过 TUN 的规则，
-//! 照常查 main 表，新连接自然走新的默认网卡。监控（[`Network::watch`]）只为了在默认网卡换了时
+//! 照常查 main 表，新连接自然走新的默认网卡。监控（[`Network::watch`]）只为了在换了网时
 //! 关掉已有的连接，和别的系统一样。
 //!
 //! 每种 IP 的规则（优先级从 [`PRIORITY`] 开始，越小越先看）：
@@ -42,6 +42,7 @@ use socket2::SockRef;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
+use super::exits::{Exits, Snapshot};
 use super::route_ranges;
 use crate::config::{TunConfig, tun_peer};
 use crate::dial::Protect;
@@ -104,25 +105,27 @@ impl Network {
         })
     }
 
-    /// 跟着系统的通知重新读默认路由，一直运行；默认网卡换了时调用 `reset`。
+    /// 跟着系统的通知重新读默认路由，一直运行；换了网（[`Exits::update`]）时调用 `reset`。
     /// 只在收不到通知时返回错误，读路由表失败不算（等下次通知再读）。
     pub async fn watch(&self, reset: impl Fn()) -> io::Result<()> {
         // 上次读到的默认网卡
         let mut last = None;
+        let mut exits = Exits::default();
         loop {
             match self.netlink.default_routes() {
-                Ok(default) if last != Some(default) => {
-                    tracing::info!(
-                        "默认网卡：IPv4 {}，IPv6 {}",
-                        name(default[0]),
-                        name(default[1])
-                    );
-                    if last.is_some() {
+                Ok(default) => {
+                    if last != Some(default) {
+                        tracing::info!(
+                            "默认网卡：IPv4 {}，IPv6 {}",
+                            name(default[0]),
+                            name(default[1])
+                        );
+                        last = Some(default);
+                    }
+                    if exits.changed(Snapshot::read(default)) {
                         reset();
                     }
-                    last = Some(default);
                 }
-                Ok(_) => {}
                 Err(e) => tracing::debug!("读路由表失败: {e}"),
             }
             self.changed().await?;

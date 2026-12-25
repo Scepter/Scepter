@@ -69,7 +69,9 @@ async fn reset_before_serve_closes() {
     )
     .await
     .expect("登记之后的换网漏掉了");
-    assert_eq!(served.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    let e = served.unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+    assert!(needs_reset(&e), "客户端不能把没收完的当成完整的");
     let page = tunnel.shared.connections().read(0, 16, false);
     assert_eq!(
         page.connections.last().unwrap().reason,
@@ -137,6 +139,75 @@ async fn half_closed_cut_resets_waiting_client() {
         (info.reason, info.error.as_deref()),
         (Some(Reason::Idle), None)
     );
+}
+
+/// 换网时发给客户端的方向已经完成（客户端收到了 EOF）：记成换网，但不用 RST，回复是完整的。
+#[tokio::test]
+async fn reset_after_reply_is_done() {
+    let (dns, _) = recording_dns(None, None).await;
+    let tunnel = tunnel_with(dns, "[]");
+    let addr = "127.0.0.1:1".parse().unwrap();
+    let mut meta = Metadata::new("in".into(), Network::Tcp, addr, Address::Ip(addr));
+    let (mut client, mut user) = tokio::io::duplex(64);
+    let (remote, mut far) = tokio::io::duplex(64);
+    let connected = Connected {
+        peer: Peer::Remote(Box::new(remote)),
+        conn: tunnel.shared.open_record(&meta),
+    };
+    let serving = {
+        let tunnel = tunnel.clone();
+        tokio::spawn(async move { tunnel.serve(&mut meta, connected, &mut client).await })
+    };
+    far.write_all(b"done").await.unwrap();
+    far.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    user.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, b"done");
+    tunnel.reset();
+    let e = serving.await.unwrap().unwrap_err();
+    assert!(!needs_reset(&e), "{e}");
+    let page = tunnel.shared.connections().read(0, 16, false);
+    let info = page.connections.last().unwrap();
+    assert_eq!(info.reason, Some(Reason::NetworkChanged));
+}
+
+/// 一读就报这个错。
+struct FailingRead(Option<io::Error>);
+
+impl tokio::io::AsyncRead for FailingRead {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Err(self.0.take().expect("只读一次")))
+    }
+}
+
+/// 转发到一半出错，客户端要看到 RST；TLS 对端没发 close_notify 就关了的照旧正常关。
+#[test]
+fn cut_needs_reset() {
+    use crate::transport::tls::NoCloseNotify;
+    let run = |e: io::Error| {
+        let (_client, mut a) = tokio::io::duplex(64);
+        let mut b = tokio::io::join(FailingRead(Some(e)), tokio::io::sink());
+        let mut relay = std::pin::pin!(relay::copy_bidirectional(
+            &mut a,
+            &mut b,
+            relay::START,
+            std::future::pending()
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match relay.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(result) => result.unwrap_err(),
+            std::task::Poll::Pending => panic!("应该出错"),
+        }
+    };
+    assert!(needs_reset(&run(io::ErrorKind::ConnectionReset.into())));
+    // 别的层报的截断（gRPC 没有收尾、ws 没有关闭帧……）
+    assert!(needs_reset(&run(io::ErrorKind::UnexpectedEof.into())));
+    let e = io::Error::new(io::ErrorKind::UnexpectedEof, NoCloseNotify);
+    assert!(!needs_reset(&run(e)));
 }
 
 /// 假上游：A 回答 `v4`，AAAA 回答 `v6`（None 是没有记录），记下问过的记录类型。
