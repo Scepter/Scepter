@@ -26,12 +26,19 @@
 
 | | `FileSource::at(配置文件)`（CLI） | `FileSource::shared(root, cache)`（iOS） |
 |---|---|---|
-| 主配置 | 给的文件 | `root/config.yaml` |
+| 主配置 | 给的文件 | `root/configs/<编号>/config.yaml`，用哪一份看 `root/current` |
 | 资源 | 配置文件所在的目录 | `root` |
-| 状态 | `.scepter-state/<配置文件名>/` | `root` |
+| 分组选择 | `.scepter-state/<配置文件名>/` | 那份配置的目录 |
+| 出站模式、锁 | 同上 | `root`，几份配置共用 |
 | 缓存 | `.scepter-cache/` | `cache` |
 
 - CLI 的状态按配置文件名分开：同一个目录里的两份配置可能有同名的分组，意思却不一样。改内容不影响，改文件名就是另一份。
+- iOS 可以有好几份配置，每份一个目录，整个目录就是这份配置的全部：删配置就是删目录。
+  - `current` 是一行编号（目录名）。换配置就是持锁替换它；内核**每次读输入时**在锁里看它，所以换了以后重载就换到另一份。
+    取定的 `Inputs` 记着是哪一份：之后再换 `current`，迟到的预选、运行中的切换仍然写进原来那一份。
+  - 没有 `current` 时，`root` 自己就是唯一一份配置的目录（`root/config.yaml`）：老版本留下的能直接启动，App 打开后搬进 `configs/default/`。
+  - `info.json` 是 App 存的名字，内核不读；没有就用目录名。编号不随改名变，运行中也能改名。
+  - 分组选择分开存：两份配置可能有同名的分组，意思却不一样。出站模式不分：它是用户现在想怎么走，不属于哪份配置。
 - iOS 的 `root` 是 App Group 的 `Library/Scepter/`，`cache` 是 `Library/Caches/Scepter/`。
 - 路径在构造时变成绝对路径。启动、读取都不建状态目录，第一次保存时才建：配置放在只读的地方照样能启动。
   目录还没有就是从来没选过；有目录但不能写时，只读地打开锁文件，照样和写的一方互斥。
@@ -92,7 +99,7 @@
 App 和扩展共用 `root`。旧的 Swift 实现里的这些保证都要保住：
 
 1. **启动的一致快照**：配置、选择、模式在同一次持 `shared.lock` 时读出（`scepter_load`）。App 在这之前提交的这一轮就生效，之后的留给下一轮。
-   `RunInfo.configDigest` 来自这一份输入，不另外再读。App 导入配置时，最后的替换也持这把锁（Swift 的 `SharedLock`，同一个文件、同一种 `flock`）。
+   `RunInfo.configDigest` 来自这一份输入，不另外再读。App 增删、更换配置和换 `current` 也持这把锁（Swift 的 `SharedLock`，同一个文件、同一种 `flock`），见 `ConfigurationLibrary`。
 2. **持着锁时不能被挂起**：App 在共享容器里持着文件锁被挂起会被系统杀掉（0xdead10cc）。锁在内核里，后台时间在 Swift 里，
    所以有 `LockGate`：每次试着加锁**之前** `enter`，没拿到、或者放开锁**之后** `leave`。后台时间用完后 `enter` 返回 false，不再去试；
    已经在锁里的（只读写小文件）做完、放开锁，Swift 才交还后台时间。解析配置在锁外。

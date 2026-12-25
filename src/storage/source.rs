@@ -7,11 +7,17 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use sha2::{Digest, Sha256};
 
-use super::fs::Access;
+use super::fs::{self, Access};
 use super::policy::{Choice, PolicyProblems, PolicyStore, SavedPolicy};
 use crate::config::{Config, Defaults};
 use crate::resource::{self, Cache, RuleSetStatus};
 use crate::ruleset::{RuleSets, Sources};
+
+/// 用哪一份配置，在 `root` 里。
+const CURRENT: &str = "current";
+const CURRENT_LIMIT: usize = 256;
+/// 放各份配置的目录，在 `root` 里。
+const CONFIGS: &str = "configs";
 
 /// 内核的文件在哪。只能由宿主给，配置里不能写。路径在构造时定下来，之后换工作目录不影响。
 #[derive(Debug, Clone)]
@@ -21,6 +27,10 @@ pub struct FileSource {
     pub(crate) resources: PathBuf,
     /// 丢了就找不回来的数据。
     state: PathBuf,
+    /// 只跟着这份配置的状态（分组选择）。只有一份配置时就是 `state`。
+    own: PathBuf,
+    /// 有好几份配置可以换（[`shared`](Self::shared)）：每次读输入时在 `state` 里看用哪一份。
+    many: bool,
     /// 可以重新下载的数据，随时可能被清掉。
     pub(crate) cache: PathBuf,
 }
@@ -35,28 +45,60 @@ impl FileSource {
         let (Some(dir), Some(name)) = (config.parent(), config.file_name()) else {
             bail!("{} 不是文件的路径", config.display());
         };
+        let state = dir.join(".scepter-state").join(name);
         Ok(FileSource {
             resources: dir.into(),
-            state: dir.join(".scepter-state").join(name),
+            own: state.clone(),
+            state,
+            many: false,
             cache: dir.join(".scepter-cache"),
             config,
         })
     }
 
-    /// 一个专用的目录（iOS 的 App Group）：`root` 里是 `config.yaml`、规则集文件和状态，不能被系统清理；
+    /// 一个专用的目录（iOS 的 App Group）：`root` 里是配置、规则集文件和状态，不能被系统清理；
     /// `cache` 是可以被清理的缓存目录。
+    ///
+    /// 可以有好几份配置，各在 `root/configs/<编号>/` 里，分组选择也在那里；`root/current` 写着用哪一份的编号，
+    /// 由宿主持锁替换。没有 `current` 时用 `root/config.yaml`，分组选择就在 `root` 里。
+    /// 每次读输入时重新看，重载也是：换了 `current` 再重载就换到另一份。
     pub fn shared(root: impl AsRef<Path>, cache: impl AsRef<Path>) -> anyhow::Result<Self> {
         let root = std::path::absolute(root).context("数据目录")?;
         Ok(FileSource {
             config: root.join("config.yaml"),
             resources: root.clone(),
+            own: root.clone(),
             state: root,
+            many: true,
             cache: std::path::absolute(cache).context("缓存目录")?,
         })
     }
 
     pub(crate) fn policy(&self) -> PolicyStore {
-        PolicyStore::new(&self.state)
+        PolicyStore::new(&self.state, &self.own)
+    }
+
+    /// 定下现在用的是哪一份配置，要持锁。
+    fn resolve(&self) -> anyhow::Result<FileSource> {
+        let mut files = self.clone();
+        if !self.many {
+            return Ok(files);
+        }
+        let current = fs::read_strict(&self.state.join(CURRENT), CURRENT_LIMIT)
+            .context("读不出现在用哪一份配置")?;
+        files.own = match &current {
+            None => self.state.clone(),
+            Some(id) => {
+                let id = std::str::from_utf8(id).unwrap_or_default().trim();
+                // 只能是 configs 里的一个目录名
+                if id.is_empty() || id.starts_with('.') || id.contains(['/', '\\', '\0']) {
+                    bail!("{CURRENT} 里的配置编号不对");
+                }
+                self.state.join(CONFIGS).join(id)
+            }
+        };
+        files.config = files.own.join("config.yaml");
+        Ok(files)
     }
 
     /// 读配置和保存的策略。没有配置文件时报错。
@@ -73,7 +115,7 @@ impl FileSource {
         defaults: &Defaults,
         access: Access<'_>,
     ) -> anyhow::Result<Option<Inputs>> {
-        self.load_by(defaults, access, || self.read_config())
+        self.load_by(defaults, access, Self::read_config)
     }
 
     /// 重载时再读一遍。配置要是普通文件：管道读过就没了，再读会一直等，停止也等不完。
@@ -82,7 +124,7 @@ impl FileSource {
         defaults: &Defaults,
         access: Access<'_>,
     ) -> anyhow::Result<Inputs> {
-        self.load_by(defaults, access, || self.read_regular())?
+        self.load_by(defaults, access, Self::read_regular)?
             .with_context(|| format!("没有配置文件 {}", self.config.display()))
     }
 
@@ -90,12 +132,17 @@ impl FileSource {
         &self,
         defaults: &Defaults,
         access: Access<'_>,
-        read: impl FnOnce() -> anyhow::Result<Option<Vec<u8>>>,
+        read: impl FnOnce(&Self) -> anyhow::Result<Option<Vec<u8>>>,
     ) -> anyhow::Result<Option<Inputs>> {
-        let store = self.policy();
-        let Some((bytes, raw)) = store.read_with(access, read)? else {
+        let read = || {
+            let files = self.resolve()?;
+            let bytes = read(&files)?;
+            Ok(bytes.map(|bytes| ((bytes, files.clone()), files.policy())))
+        };
+        let Some(((bytes, files), raw)) = self.policy().read_with(access, read)? else {
             return Ok(None);
         };
+        let store = files.policy();
         let digest = Sha256::digest(&bytes).into();
         let text = std::str::from_utf8(&bytes).context("配置要用 UTF-8 编码")?;
         let config = Config::parse_with(text, defaults)?;
@@ -114,7 +161,7 @@ impl FileSource {
         let (saved, problems) = raw.parse();
         Ok(Some(Inputs {
             config,
-            files: Some(self.clone()),
+            files: Some(files),
             defaults: defaults.clone(),
             saved,
             digest: Some(digest),

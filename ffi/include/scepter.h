@@ -81,9 +81,11 @@ typedef struct {
 // 这两个要等别的线程上用着它的调用都返回之后才能调。
 typedef struct scepter_inputs scepter_inputs;
 
-// 读出输入。`root` 是数据目录：config.yaml、规则集的 path 相对它，内核把选择（selections.json）、模式（mode.json）
-// 和锁文件（shared.lock）也放在这里，不能被系统清理。`cache` 是可以被清理的缓存目录（url 的规则集下载到这里）。
-// 配置和选择在同一次持锁（shared.lock，flock）里读出来；替换 config.yaml 的一方也要拿着这把锁。
+// 读出输入。`root` 是数据目录，不能被系统清理：规则集的 path 相对它，内核把模式（mode.json）和锁文件（shared.lock）放在这里。
+// 每份配置一个目录 configs/<编号>/，里面是 config.yaml 和内核存的选择（selections.json）；current 写着用哪一份的编号，
+// 每次读输入（包括 scepter_reload）时重新看。没有 current 时 root 自己就是唯一一份配置的目录。
+// `cache` 是可以被清理的缓存目录（url 的规则集下载到这里）。
+// 配置和选择在同一次持锁（shared.lock，flock）里读出来；替换 config.yaml、current 的一方也要拿着这把锁。
 // 没有配置文件时返回 NULL、*err 也是 NULL；失败返回 NULL，错误写进 *err。
 // 选择、模式的文件坏了或读不出来不算失败：当作没有，原因在 scepter_preview 的 problems 里，启动时记一条警告。
 // `gate` 可以是 NULL：最多等 10 秒的锁；不是 NULL 时等多久由它决定。`cancel` 可以是 NULL。
@@ -316,7 +318,7 @@ typedef enum {
 // 在内核的线程上调用，可能早于 scepter_reload 返回。回调里只能把消息投递出去然后马上返回，不能调用本实例的函数。
 typedef void (*scepter_reload_fn)(void *ctx, int32_t status, const uint8_t *digest, const char *msg);
 
-// 重载配置：重读启动时的那份配置文件，整份检查、建好以后一次换上（docs/design/reload.md）。已经在转发的 TCP 连接不断，
+// 重载配置：重读现在选中的那份配置文件，整份检查、建好以后一次换上（docs/design/reload.md）。已经在转发的 TCP 连接不断，
 // 其余的按新配置重来。可能要等下载新加的远程规则集。
 // 受理返回 0，之后 `done` 正好调一次，最晚在 scepter_stop 返回之前；失败返回 -1，错误写进 *err，`done` 不调。
 // `ctx` 要一直有效，直到 `done` 被调用。换上以后分组、scepter_uses_ssid 的结果都可能变了，要重新读。

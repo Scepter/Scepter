@@ -33,15 +33,17 @@ xcrun devicectl device install app --device '<UDID>' \
 
 ## 配置
 
-可以把 `apple/config-ios.yaml` 传到设备的「文件」，在 Scepter 点「导入配置文件」。也可以先打开一次 Scepter，让 App 创建共享目录，再从 Mac 推送配置。配置和日志都放在 `Library/Scepter/`，因为 `devicectl` 只能访问共享容器的 `Library/`。
+可以把 `apple/config-ios.yaml` 传到设备的「文件」，在 Scepter 的「设置 → 配置文件」里导入。可以有好几份，点一份就用它。
+
+也可以先打开一次 Scepter，让 App 创建共享目录，再从 Mac 推送配置：每份是 `configs/` 下的一个目录，目录名随意，没改过名字时也是显示的名字。配置和日志都放在 `Library/Scepter/`，因为 `devicectl` 只能访问共享容器的 `Library/`。
 
 ```sh
 xcrun devicectl device copy to --device '<UDID>' \
   --domain-type appGroupDataContainer --domain-identifier group.com.zayrick.scepter \
-  --source apple/config-ios.yaml --destination Library/Scepter/config.yaml
+  --source apple/config-ios.yaml --destination Library/Scepter/configs/test/config.yaml
 ```
 
-推送后切回 Scepter，在「预览配置」核对内容。
+推送后切回 Scepter，在「配置文件」页选中它；左滑「查看」可以核对内容。App 回到前台时自动重读，不用手动刷新。推送到已有的目录就是换掉内容。
 
 ## 验证 IPv4 直连和系统 DNS
 
@@ -110,11 +112,12 @@ ping、换网和停止时序用了临时诊断代码。常规构建不延迟写�
 - 首次安装、还没有 VPN 配置时，导入 `config-ios.yaml` 后「策略」页显示 `select`，选中 `direct`，可以切换。
 - 断开状态下把 `select` 切到 `proxy`，立即点「启动」：连上后扩展读到的第一份分组就是 `proxy`，日志里第一条经过 `select` 的连接走 `proxy`。
 - 连着时在线切回 `direct`，断开：预览显示 `direct`（选择文件已被扩展更新）。
-- 连着时导入新配置：分组仍是扩展在用的，副标题提示「新配置下次启动时使用」；断开后显示新配置的分组。
+- 连着时替换正在用的配置：分组仍是扩展在用的，副标题提示「新配置下次启动时使用」；断开后显示新配置的分组。
+- 连着时点另一份配置：不断线换过去，分组换成那一份的，用的是那一份自己选过的节点。
 - 用 `devicectl` 推送一份分组写错的配置，回到 App：策略页保留之前的分组、顶部提示没能同步（第一次打开时整页显示错误），不能切换，「启动」后扩展报同样的错。
 - NE 先取快照、App 后提交：断开时从系统设置里打开 VPN，App 收到状态通知前在 Scepter 里切换（窗口很短，可在 `KernelInputs.load` 后加断点卡住扩展）。本轮运行值是旧的，磁盘上是新的；连上后 App 显示运行值，下次启动用新的。
 - 两个写入者改不同分组：配置里放两个 selector A、B。断开时把 A 切到非默认项，启动，在线把 B 切到非默认项，断开：预览里 A、B 都是切过的（扩展写文件时重读了它，没有用启动时的旧内容盖掉 A）。
-- 点击之后、写入之前换了配置：断开时切换分组，同时在另一个窗口（iPad）导入另一份配置：切换被放弃，提示「配置已经换了，请重新选择」，文件里没有这次的选择。
+- 点击之后、写入之前换了配置：断开时切换分组，同时在另一个窗口（iPad）替换这份配置：切换被放弃，提示「配置已经换了，请重新选择」，文件里没有这次的选择。
 
 App 和扩展的交互（[app-ipc.md](../docs/design/app-ipc.md)）也还没在真机上验证过。App 一侧的请求日志在 Mac 的「控制台」里选中设备，按 subsystem `com.zayrick.scepter`、category `ipc` 过滤：
 

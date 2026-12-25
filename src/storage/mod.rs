@@ -13,5 +13,5 @@ mod source;
 
 pub use fs::{Access, LockGate};
 pub use policy::{Choice, Persistence, PolicyProblems, Selections, Stopped};
-pub(crate) use policy::{PolicyWriter, SavedPolicy};
+pub(crate) use policy::{PolicyStore, PolicyWriter, SavedPolicy};
 pub use source::{FileSource, Inputs};

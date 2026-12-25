@@ -66,6 +66,49 @@ outbounds: [{ tag: a, type: direct }, { tag: b, type: direct }]
 groups: [{ tag: auto, type: url-test, members: [a, b], url: 'http://127.0.0.1:1/' }]
 route: { final: auto }";
 
+/// 换到另一份配置再重载：这次运行里选过的不带过去，用那一份自己保存的；之后的切换存到那一份。
+#[tokio::test]
+async fn switches_config() {
+    const TWO: &str = "dns: { servers: [{ tag: d, address: 'udp://127.0.0.1:1' }], final: d }
+inbounds: [{ tag: in, type: socks, listen: '127.0.0.1:0' }]
+outbounds: [{ tag: a, type: direct }, { tag: b, type: direct }, { tag: c, type: direct }]
+groups: [{ tag: proxy, type: selector, members: [a, b, c] }]
+route: { final: proxy }";
+    let dir = std::env::temp_dir().join(format!("scepter-core-many-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let saved = |id: &str| dir.join("configs").join(id).join("selections.json");
+    for id in ["home", "work"] {
+        std::fs::create_dir_all(dir.join("configs").join(id)).unwrap();
+        std::fs::write(dir.join("configs").join(id).join("config.yaml"), TWO).unwrap();
+    }
+    std::fs::write(saved("work"), r#"[{"group":"proxy","member":"c"}]"#).unwrap();
+    std::fs::write(dir.join("current"), "home").unwrap();
+    let files = FileSource::shared(&dir, dir.join("cache")).unwrap();
+    let inputs = files.load(&Default::default()).unwrap();
+    let instance = Instance::start(Prepared::new(inputs).await.unwrap())
+        .await
+        .unwrap();
+    let control = instance.control();
+    let selected = || control.groups()[0].selected.clone();
+    control.select("proxy", "b").unwrap();
+    control.set_mode(crate::Mode::Global).unwrap();
+
+    std::fs::write(dir.join("current"), "work").unwrap();
+    control.reload().await.unwrap();
+    assert_eq!(selected(), "c");
+    assert_eq!(control.mode().mode, crate::Mode::Global, "出站模式共用");
+    control.select("proxy", "a").unwrap();
+    let text = |id| std::fs::read_to_string(saved(id)).unwrap();
+    assert!(text("work").contains(r#""a""#), "{}", text("work"));
+    assert!(text("home").contains(r#""b""#), "{}", text("home"));
+
+    std::fs::write(dir.join("current"), "home").unwrap();
+    control.reload().await.unwrap();
+    assert_eq!(selected(), "b");
+    instance.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 没有连接在用的旧配置整个释放，回收任务也结束。
 #[tokio::test]
 async fn old_config_is_released() {

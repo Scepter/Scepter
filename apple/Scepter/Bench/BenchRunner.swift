@@ -242,7 +242,7 @@ final class BenchRunner: ObservableObject {
             let conn = try await open()
             guard await echo(conn) else { throw scepterError("回显不通") }
             try await Self.install(configs[i % configs.count])
-            vpn.reloadConfig()
+            vpn.configurationsChanged()
             let start = Date()
             vpn.applyConfig()
             while vpn.applying {
@@ -272,12 +272,12 @@ final class BenchRunner: ObservableObject {
                 "downloads": done.value, "downloads_cut": cut.value]
     }
 
-    /// 把共享目录里的 `name` 换成现在的配置。
+    /// 用共享目录里的 `name` 换掉现在选中的配置的内容。
     private static func install(_ name: String) async throws {
         try await withBackgroundTime { gate in
             let data = try Data(contentsOf: AppGroup.file(name))
             try SharedLock.run(gate: gate) {
-                try data.write(to: AppGroup.file(AppGroup.configFile), options: .atomic)
+                try data.write(to: ConfigurationLibrary.currentFile(), options: .atomic)
             }
         }.get()
     }

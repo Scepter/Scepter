@@ -155,7 +155,7 @@ enum GroupPreview {
     /// 现在的配置文件的摘要，没有配置时是 nil，读不出来抛错。不持锁（只用来判断启动前的保存失败还算不算数）。
     static func currentDigest() throws -> Data? {
         do {
-            return configDigest(try Data(contentsOf: AppGroup.file(AppGroup.configFile)))
+            return configDigest(try Data(contentsOf: ConfigurationLibrary.currentFile()))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         }

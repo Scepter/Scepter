@@ -5,6 +5,7 @@ enum AppGroup {
     static let providerID = "com.zayrick.scepter.tunnel"
     static let configFile = "config.yaml"
     static let logFile = "scepter.log"
+    /// 只有一份配置的版本记的文件名，升级时用一次（`ConfigurationLibrary.migrate`）。
     static let importedNameKey = "importedConfigName"
 
     static func file(_ name: String) throws -> URL {

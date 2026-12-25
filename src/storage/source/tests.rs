@@ -181,6 +181,55 @@ fn rejects_conflicts() {
     assert!(!dir.state("mode.json").exists());
 }
 
+/// 几份配置：`current` 决定用哪一份，分组选择各存各的，出站模式共用；取定之后再换不影响已经取定的。
+#[test]
+fn switches_between_configs() {
+    let dir = Dir::new("state-many");
+    let root = &dir.0;
+    let files = FileSource::shared(root, root.join("cache")).unwrap();
+    let try_load = || files.load_with(&Defaults::default(), Access::default());
+    let load = || try_load().unwrap().unwrap();
+    let proxy = || {
+        let preview = load().preview().unwrap();
+        (
+            preview.groups[0].selected.clone().unwrap(),
+            preview.mode.mode,
+        )
+    };
+    let current = |id: &str| std::fs::write(root.join("current"), id).unwrap();
+    // 没有 current：root 里的那一份
+    assert!(try_load().unwrap().is_none());
+    std::fs::write(root.join("config.yaml"), CONFIG).unwrap();
+    assert_eq!(proxy(), ("a".into(), Mode::Rule));
+
+    for id in ["home", "work"] {
+        std::fs::create_dir_all(root.join("configs").join(id)).unwrap();
+        std::fs::write(root.join("configs").join(id).join("config.yaml"), CONFIG).unwrap();
+    }
+    current("home\n");
+    let home = load();
+    let save = |choice| home.preselect(&choice, Access::default()).unwrap();
+    current("work");
+    assert_eq!(save(member("proxy", "b")), Preselected::Saved);
+    assert_eq!(save(Choice::Mode(Mode::Global)), Preselected::Saved);
+    assert_eq!(proxy(), ("a".into(), Mode::Global), "存在 home 里");
+    current("home");
+    assert_eq!(proxy(), ("b".into(), Mode::Global));
+    assert!(root.join("configs/home/selections.json").exists());
+    assert!(!root.join("selections.json").exists());
+
+    current("gone");
+    assert!(try_load().unwrap().is_none());
+    for bad in ["", "..", "../home", "a/b"] {
+        current(bad);
+        assert!(try_load().is_err(), "{bad:?}");
+    }
+    // 配置已经删掉：不重新建它的目录
+    std::fs::remove_dir_all(root.join("configs/home")).unwrap();
+    assert_eq!(save(member("proxy", "a")), Preselected::ConfigChanged);
+    assert!(!root.join("configs/home").exists());
+}
+
 /// 不能写状态目录时照样读得到保存的。
 #[cfg(unix)]
 #[test]

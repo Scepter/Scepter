@@ -1,4 +1,4 @@
-//! 重载配置（docs/design/reload.md）：重读宿主给的那份配置文件，在旁边建好，再一次换上。
+//! 重载配置（docs/design/reload.md）：重读宿主给的那份配置文件（有好几份时是现在选中的），在旁边建好，再一次换上。
 //!
 //! 换上之前出任何错都什么也不改。换上之后不会再出错：入站、名额、控制接口都不随配置换，
 //! 它们变了就不重载，告诉用户要重启（[`RestartRequired`]）。
@@ -18,7 +18,7 @@ use crate::config::{Config, ControlApiConfig, Defaults, HostedTun, InboundConfig
 use crate::dial::Dialer;
 use crate::inbound;
 use crate::resource::{RuleSetStatus, Wanted};
-use crate::storage::{Access, FileSource, Inputs, PolicyWriter, SavedPolicy, Stopped};
+use crate::storage::{Access, FileSource, Inputs, PolicyStore, PolicyWriter, SavedPolicy, Stopped};
 use crate::tunnel::{Live, Retiree, Tunnel};
 
 /// 改动里有不能在运行中换的，每一项说明是什么。现在的配置没动。
@@ -219,7 +219,8 @@ impl Core {
         let reloaded = match result {
             Ok((next, inputs)) => {
                 let digest = inputs.digest();
-                self.publish(next, inputs.saved.clone())
+                let store = inputs.files.as_ref().map(FileSource::policy);
+                self.publish(next, store, inputs.saved.clone())
                     .map(|()| Reloaded { digest })
             }
             Err(e) => Err(e),
@@ -282,12 +283,18 @@ impl Core {
             return Err(RestartRequired(vec!["网卡的设置变了".into()]).into());
         }
         // 接着的下载可能经过分组：要走用户现在选的出口
-        self.policy.overlay(&mut inputs.saved);
+        let store = inputs.files.as_ref().map(FileSource::policy);
+        self.policy.overlay(store.as_ref(), &mut inputs.saved);
         Ok(inputs)
     }
 
     /// 换上 `next`。从这里开始不会失败，也不等待。
-    fn publish(&self, next: Tunnel, saved: SavedPolicy) -> anyhow::Result<()> {
+    fn publish(
+        &self,
+        next: Tunnel,
+        store: Option<PolicyStore>,
+        saved: SavedPolicy,
+    ) -> anyhow::Result<()> {
         let mut tasks = self.tasks();
         let Some(tasks) = tasks.as_mut() else {
             return Err(Stopped.into());
@@ -296,6 +303,7 @@ impl Core {
         // 建好就算开始运行，换上以后马上就能测速；真的跑起来要等换上：它们可能经过 WireGuard，那时旧的才停
         let checker = checker(&next);
         let old = self.policy.replay(
+            store,
             saved,
             |choice| {
                 // 分组、成员不在新的配置里了：按新配置的默认

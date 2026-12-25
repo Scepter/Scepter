@@ -139,13 +139,15 @@ final class TunnelController: ObservableObject {
     /// 读系统里的 VPN 配置失败（读成功、或者启动时重新保存后清掉）。启动本身的失败由 `start()` 交给发起的人。
     @Published private(set) var profileError: String?
     @Published private(set) var disconnectError: String?
-    /// 导入的配置文件（所有窗口共用一份）。
-    @Published private(set) var config: ConfigurationFile?
+    /// 所有配置，按名字排。
+    @Published private(set) var configs: [Configuration] = []
+    /// 选中的那份：下次启动、重载用它。
+    @Published private(set) var config: Configuration?
     /// 规则集页的状态。
     private(set) lazy var ruleSets = RuleSetStore(vpn: self)
     /// 正在让运行中的隧道换上新配置。
     @Published private(set) var applying = false
-    /// 上一次没换成的原因。
+    /// 上一次没换成的原因，到下一次换、换选中的配置、重新连接为止。
     @Published private(set) var applyError: String?
     @Published private(set) var configError: String?
 
@@ -216,8 +218,9 @@ final class TunnelController: ObservableObject {
     private var probeToken = 0
     private var choiceToken = 0
 
-    /// 导入配置按顺序一个接一个地做，启动等它们完成（否则扩展可能先读到旧的配置）。结果是最后一次导入成不成功。
-    private var imports: Task<Bool, Never>?
+    /// 对配置的改动（导入、选中、删除……）按顺序一个接一个地做，启动等它们完成（否则扩展可能先读到旧的配置）。
+    /// 结果是最后一次成不成功。
+    private var configChanges: Task<Bool, Never>?
     /// 离线预选按点击的顺序一个接一个地写（连点 B、C，最后是 C）。不随状态变化丢掉：
     /// 启动要等已经受理的都写完，否则扩展可能先读到旧的选择（docs/design/groups.md 第 7 节）。
     private var commits: Task<Void, Never>?
@@ -265,8 +268,18 @@ final class TunnelController: ObservableObject {
 
     /// 隧道运行中，用的配置和磁盘上现在的不一样：新配置还没用上（`applyConfig`，或者下次启动）。由运行身份里的摘要判断，App 重开后也对。
     var importedWhileRunning: Bool {
-        guard !offline, let running = policy?.live?.run.configDigest, let config else { return false }
-        return running != config.digest
+        guard let runningDigest, let config else { return false }
+        return runningDigest != config.digest
+    }
+
+    /// 隧道正在用的配置的摘要。没在运行、还没问到是 nil。
+    var runningDigest: Data? { offline ? nil : policy?.live?.run.configDigest }
+
+    /// 隧道开着时，选中的和正在用的不能删；还不知道正在用哪一份时都不能删。
+    func canDelete(_ item: Configuration) -> Bool {
+        if offline { return true }
+        guard let runningDigest else { return false }
+        return item.id != config?.id && item.digest != runningDigest
     }
 
     /// 现在受不受理切换 selector 和出站模式。只决定点击算不算数，界面不随它变（docs/design/app-ipc.md 5.6）。
@@ -338,6 +351,9 @@ final class TunnelController: ObservableObject {
     func resume() async {
         installObservers()
         readConfig()
+        if ConfigurationLibrary.needsMigration() {
+            await changeConfigs { gate in try ConfigurationLibrary.migrate(gate: gate) }
+        }
         if manager == nil {
             await reloadManager()
         } else {
@@ -436,7 +452,10 @@ final class TunnelController: ObservableObject {
         // 等状态的（启动的结果、排队的命令）自己再看一遍
         defer { wake() }
         ipcLog.info("VPN 状态 \(new.rawValue, privacy: .public)")
-        if wasOffline && !offline { offlineEpoch += 1 }
+        if wasOffline && !offline {
+            offlineEpoch += 1
+            applyError = nil
+        }
         if new == .connected { connectedEpoch = offlineEpoch }
         // 不再是连上的：测速按钮不再转圈（结果照旧显示上一轮的）
         if new != .connected { probing = [:] }
@@ -517,11 +536,11 @@ final class TunnelController: ObservableObject {
         busy = true
         defer { busy = false }
         disconnectError = nil
-        // 等已经受理的导入、预选都写完。还有没保存成功的就先报错，不带着旧的选择启动；再按一次才启动
-        if let imported = await imports?.value, !imported {
+        // 等已经受理的配置改动、预选都写完。还有没保存成功的就先报错，不带着旧的选择启动；再按一次才启动
+        if let changed = await configChanges?.value, !changed {
             // 只拦一次：再按就用现在的配置启动
-            imports = nil
-            return .failed("导入配置失败，这次没有启动；再按一次用现在的配置启动")
+            configChanges = nil
+            return .failed("上一次改动配置没有成功，这次没有启动；再按一次用现在选中的配置启动")
         }
         await commits?.value
         await ruleSets.stopOfflineUpdate()
@@ -631,7 +650,7 @@ final class TunnelController: ObservableObject {
 
     /// 返回没换成的原因。
     private func reload(_ run: UUID) async -> String? {
-        if let imported = await imports?.value, !imported { return "导入配置失败" }
+        if let changed = await configChanges?.value, !changed { return "上一次改动配置没有成功" }
         do {
             guard try GroupPreview.currentDigest() != nil else { return "还没有导入配置" }
         } catch {
@@ -659,38 +678,75 @@ final class TunnelController: ObservableObject {
         return nil
     }
 
-    /// 重读配置文件（手动、导入后）：没运行时也重新预览；运行中仍显示扩展正在用的分组。
-    func reloadConfig() {
+    /// 配置改过了：重读列表。没运行时也重新预览；运行中仍显示扩展正在用的分组。
+    func configurationsChanged() {
         readConfig()
         if target == .preview { scheduleRefresh("config") }
     }
 
     private func readConfig() {
         do {
-            config = try ConfigurationFile.current()
-            configError = nil
+            let listing = try ConfigurationLibrary.load()
+            configs = listing.items
+            config = listing.items.first { $0.id == listing.current }
+            configError = listing.error
         } catch {
+            configs = []
             config = nil
             configError = error.localizedDescription
         }
     }
 
-    /// 导入配置，排在之前的导入后面。
-    func importConfig(_ url: URL) async {
-        let previous = imports
+    /// 导入成新的一份。还没有选中的就选中它，有就不动。
+    func importConfig(_ url: URL, name: String) async {
+        await changeConfigs { gate in try ConfigurationLibrary.add(url, name: name, gate: gate) }
+    }
+
+    /// 用文件换掉一份的内容。隧道正用着它时不自动换上（`importedWhileRunning`）。
+    func replaceConfig(_ item: Configuration, with url: URL) async {
+        await changeConfigs { gate in try ConfigurationLibrary.replace(item.id, with: url, gate: gate) }
+    }
+
+    /// 选中一份。隧道连着时马上换上，不用重新连接。
+    func selectConfig(_ item: Configuration) async {
+        guard !applying, item.id != config?.id else { return }
+        applyError = nil
+        let selected = await changeConfigs { gate in try ConfigurationLibrary.select(item.id, gate: gate) }
+        // 等的时候又选了别的：由那一次换
+        if selected, config?.id == item.id { applyConfig() }
+    }
+
+    func renameConfig(_ item: Configuration, to name: String) async {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != item.name else { return }
+        guard !configs.contains(where: { $0.name == name }) else {
+            configError = "已经有一份配置叫「\(name)」"
+            return
+        }
+        await changeConfigs { _ in try ConfigurationLibrary.rename(item.id, to: name) }
+    }
+
+    /// 删掉一份。删的是选中的，就选中剩下的第一份。
+    func deleteConfig(_ item: Configuration) async {
+        guard canDelete(item) else { return }
+        let next = configs.first { $0.id != item.id }?.id
+        await changeConfigs { gate in try ConfigurationLibrary.delete(item.id, next: next, gate: gate) }
+    }
+
+    /// 改动配置，排在之前的改动后面，做完重读列表。返回成不成功，没成的原因在 `configError`。
+    @discardableResult
+    private func changeConfigs(_ work: @escaping @Sendable (LockGate) throws -> Void) async -> Bool {
+        let previous = configChanges
         let task = Task { [weak self] () -> Bool in
             _ = await previous?.value
-            do {
-                try await ConfigurationFile.importFile(url)
-                self?.reloadConfig()
-                return true
-            } catch {
-                self?.configError = error.localizedDescription
-                return false
-            }
+            let result = await withBackgroundTime(work)
+            self?.configurationsChanged()
+            guard case .failure(let error) = result else { return true }
+            self?.configError = error.localizedDescription
+            return false
         }
-        imports = task
-        _ = await task.value
+        configChanges = task
+        return await task.value
     }
 
     // MARK: 刷新（docs/design/app-ipc.md 5.4）

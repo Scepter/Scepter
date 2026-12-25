@@ -240,7 +240,7 @@ DNS 规则里写分组的 tag 时报错，而不是：
 
 ## 7. 选中项的保存
 
-**由内核保存**：运行中经 `Control::select` 切换的，内核切换后写进 `selections.json`；隧道没运行时 App 的预选（7.1）经 `Inputs::preselect` 写。
+**由内核保存**：运行中经 `Control::select` 切换的，内核切换后写进这份配置的 `selections.json`；隧道没运行时 App 的预选（7.1）经 `Inputs::preselect` 写。
 启动时读出来，入站开始接流量之前就是恢复后的选择。只存用户显式切换过的分组。文件的位置、格式、坏了怎么办、并发和锁见
 [storage.md](storage.md) 第 4、5 节。
 

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -96,10 +96,13 @@ fn parse_mode(bytes: &[u8]) -> anyhow::Result<Mode> {
     serde_json::from_slice::<String>(bytes)?.parse()
 }
 
-/// 保存策略的目录。
-#[derive(Debug, Clone)]
+/// 保存策略的地方。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PolicyStore {
+    /// 出站模式和锁：几份配置共用。
     dir: PathBuf,
+    /// 分组选择：每份配置各自的。只有一份配置时和 `dir` 是同一个。
+    own: PathBuf,
 }
 
 /// 从磁盘读出来、还没解析的策略文件（锁里只读，解析放在锁外）。
@@ -109,25 +112,33 @@ pub(super) struct Raw {
 }
 
 impl PolicyStore {
-    pub fn new(dir: &Path) -> Self {
-        PolicyStore { dir: dir.into() }
+    pub fn new(dir: &Path, own: &Path) -> Self {
+        PolicyStore {
+            dir: dir.into(),
+            own: own.into(),
+        }
+    }
+
+    fn selections(&self) -> PathBuf {
+        self.own.join(SELECTIONS)
     }
 
     /// `path`（解析过符号链接的）是不是这里的文件：保存时会被整个换掉，不能拿来当规则集。
     pub(super) fn owns(&self, path: &Path) -> bool {
-        [SELECTIONS, MODE, LOCK]
+        [self.selections(), self.dir.join(MODE), self.dir.join(LOCK)]
             .iter()
-            .any(|name| self.dir.join(name).canonicalize().is_ok_and(|p| p == path))
+            .any(|own| own.canonicalize().is_ok_and(|p| p == path))
     }
 
-    /// 持锁读：`with` 在锁里跑（读主配置，和策略是同一刻的），之后读策略文件。`with` 返回 None 就不读了。
+    /// 持锁读：`with` 在锁里跑（读主配置，和策略是同一刻的），之后读它给的那一处的策略文件。
+    /// `with` 返回 None 就不读了。
     ///
     /// 状态目录还没有：从来没保存过，整个当作没选过，不再分别去读两个文件（这期间别人可能正好建好、写了一半的那几个）。
     /// 建不了锁文件（不能写这个目录）时只读地打开已有的；连锁文件都没有就是没有人经内核写过，直接读。
     pub(super) fn read_with<T>(
         &self,
         access: Access<'_>,
-        with: impl FnOnce() -> anyhow::Result<Option<T>>,
+        with: impl FnOnce() -> anyhow::Result<Option<(T, PolicyStore)>>,
     ) -> anyhow::Result<Option<(T, Raw)>> {
         use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied, ReadOnlyFilesystem};
         if access.cancel.is_some_and(|c| c.is_cancelled()) {
@@ -137,7 +148,7 @@ impl PolicyStore {
         let file = match fs::open_lock(&path) {
             Ok(file) => Some(file),
             Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {
-                return Ok(with()?.map(|value| (value, Raw::empty())));
+                return Ok(with()?.map(|(value, _)| (value, Raw::empty())));
             }
             Err(e) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => {
                 fs::open_lock_read_only(&path).ok()
@@ -147,7 +158,7 @@ impl PolicyStore {
         let _lock = file
             .map(|file| FileLock::acquire(file, LOCK_WHAT, access))
             .transpose()?;
-        Ok(with()?.map(|value| (value, self.read())))
+        Ok(with()?.map(|(value, store)| (value, store.read())))
     }
 
     pub(super) fn lock_for_write<'a>(&self, access: Access<'a>) -> anyhow::Result<FileLock<'a>> {
@@ -160,7 +171,7 @@ impl PolicyStore {
 
     fn read(&self) -> Raw {
         Raw {
-            selections: fs::read_strict(&self.dir.join(SELECTIONS), SELECTIONS_LIMIT),
+            selections: fs::read_strict(&self.selections(), SELECTIONS_LIMIT),
             mode: fs::read_strict(&self.dir.join(MODE), MODE_LIMIT),
         }
     }
@@ -174,7 +185,7 @@ impl PolicyStore {
                 &[&serde_json::to_vec(&mode.to_string())?],
             ),
             Choice::Member { group, member } => {
-                let path = self.dir.join(SELECTIONS);
+                let path = self.selections();
                 let old = fs::read_strict(&path, SELECTIONS_LIMIT)
                     .context("读不出保存的分组选择，没有覆盖它")?;
                 let mut selections = old
@@ -197,10 +208,10 @@ impl PolicyStore {
 
     /// 清掉写到一半被杀掉留下的临时文件。持着锁，这时没有别人在写；只认这两个文件的。
     fn sweep(&self) {
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
+        let entries = [&self.dir, &self.own]
+            .into_iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok());
+        for entry in entries.flatten().flatten() {
             let name = entry.file_name();
             let target = name.to_str().and_then(fs::temp_name);
             if matches!(target, Some(SELECTIONS | MODE)) {
@@ -255,13 +266,29 @@ impl Raw {
 ///
 /// `serial` 盖住"改内存 → 写盘"整段：不然两次切换可能在内存里是 A、B，在磁盘上是 B、A。
 pub(crate) struct PolicyWriter {
-    store: Option<PolicyStore>,
     serial: Mutex<()>,
-    /// 这次运行里切换过的，不管保存成功没有：重载时在新的配置上再做一遍。锁住它的时候只改内存、不写盘，
-    /// 而且换配置也在这把锁里（[`replay`](Self::replay)）：切换不会落在已经换下来的那一份上。
-    chosen: Mutex<SavedPolicy>,
+    /// 锁住它的时候只改内存、不写盘，而且换配置也在这把锁里（[`replay`](Self::replay)）：
+    /// 切换不会落在已经换下来的那一份上，也不会写进另一份配置的文件。
+    chosen: Mutex<Chosen>,
     /// 停止的一方异步地等，不占线程：宿主的阻塞线程可能只有一个，正被 `stop` 的调用方占着。
     state: watch::Sender<WriterState>,
+}
+
+struct Chosen {
+    /// 正在用的那份配置存在哪。
+    store: Option<PolicyStore>,
+    /// 这次运行里切换过的，不管保存成功没有：重载时在新的配置上再做一遍。
+    policy: SavedPolicy,
+}
+
+impl Chosen {
+    /// 换到了另一份配置：分组的名字可能一样，意思却不一样，选过的不带过去。出站模式是共用的。
+    fn move_to(&mut self, store: Option<PolicyStore>) {
+        if self.store != store {
+            self.policy.selections.clear();
+            self.store = store;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -283,9 +310,11 @@ impl Drop for Busy<'_> {
 impl PolicyWriter {
     pub fn new(store: Option<PolicyStore>) -> Self {
         PolicyWriter {
-            store,
             serial: Mutex::new(()),
-            chosen: Mutex::default(),
+            chosen: Mutex::new(Chosen {
+                store,
+                policy: SavedPolicy::default(),
+            }),
             state: watch::Sender::default(),
         }
     }
@@ -307,17 +336,19 @@ impl PolicyWriter {
             return Err(Stopped.into());
         }
         let _busy = Busy(&self.state);
-        {
-            let mut chosen = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
+        let store = {
+            let mut chosen = self.chosen();
             apply()?;
             match choice {
-                Choice::Mode(mode) => chosen.mode = Some(*mode),
+                Choice::Mode(mode) => chosen.policy.mode = Some(*mode),
                 Choice::Member { group, member } => {
-                    chosen.selections.insert(group.clone(), member.clone());
+                    let selections = &mut chosen.policy.selections;
+                    selections.insert(group.clone(), member.clone());
                 }
             }
-        }
-        let Some(store) = &self.store else {
+            chosen.store.clone()
+        };
+        let Some(store) = store else {
             return Ok(Persistence::Disabled);
         };
         let access = Access {
@@ -337,26 +368,35 @@ impl PolicyWriter {
         })
     }
 
-    /// 用这次运行里切换过的盖住磁盘上读到的 `saved`：没能保存的话磁盘上是更早的选择。
-    pub fn overlay(&self, saved: &mut SavedPolicy) {
-        self.chosen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .overlay(saved);
+    fn chosen(&self) -> MutexGuard<'_, Chosen> {
+        self.chosen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 用这次运行里切换过的盖住从 `store` 读到的 `saved`：没能保存的话磁盘上是更早的选择。
+    /// `store` 是另一份配置的时，分组选择不带过去。
+    pub fn overlay(&self, store: Option<&PolicyStore>, saved: &mut SavedPolicy) {
+        let chosen = self.chosen();
+        if chosen.store.as_ref() == store {
+            chosen.policy.overlay(saved);
+        } else {
+            saved.mode = chosen.policy.mode.or(saved.mode);
+        }
     }
 
     /// 重载：把用户的选择交给 `each`，再 `publish` 换上新的配置。中间不会有别的切换。
     ///
-    /// `saved` 是磁盘上读到的，这次运行里切换过的盖住它：没能保存的话磁盘上是更早的选择，
-    /// 切换到的成员没了时要用新配置的默认，不能退回到那个。
+    /// `saved` 是从 `store` 读到的，这次运行里切换过的盖住它：没能保存的话磁盘上是更早的选择，
+    /// 切换到的成员没了时要用新配置的默认，不能退回到那个。之后的切换存到 `store`。
     pub fn replay<T>(
         &self,
+        store: Option<PolicyStore>,
         mut saved: SavedPolicy,
         mut each: impl FnMut(Choice),
         publish: impl FnOnce() -> T,
     ) -> T {
-        let chosen = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
-        chosen.overlay(&mut saved);
+        let mut chosen = self.chosen();
+        chosen.move_to(store);
+        chosen.policy.overlay(&mut saved);
         if let Some(mode) = saved.mode {
             each(Choice::Mode(mode));
         }
