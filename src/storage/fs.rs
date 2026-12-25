@@ -111,33 +111,6 @@ impl<'a> FileLock<'a> {
     }
 }
 
-impl FileLock<'static> {
-    /// 在异步任务里等锁，不占着线程。
-    pub async fn acquire_async(
-        file: File,
-        what: &str,
-        wait: Duration,
-        cancel: &CancellationToken,
-    ) -> anyhow::Result<Self> {
-        let deadline = tokio::time::Instant::now() + wait;
-        loop {
-            if cancel.is_cancelled() {
-                bail!(CANCELLED);
-            }
-            if try_lock(&file)? {
-                return Ok(FileLock {
-                    file: Some(file),
-                    gate: None,
-                });
-            }
-            if tokio::time::Instant::now() >= deadline {
-                bail!("{what}被别的进程占着（等了 {} 秒）", wait.as_secs());
-            }
-            tokio::time::sleep(LOCK_RETRY).await;
-        }
-    }
-}
-
 /// 只读地打开已有的锁文件：不能写这个目录的进程（只读的文件系统、别的用户的目录）照样能和写的一方互斥。
 pub(crate) fn open_lock_read_only(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
@@ -184,9 +157,9 @@ pub(crate) fn read_strict(path: &Path, limit: usize) -> anyhow::Result<Option<Ve
     Ok(Some(bytes))
 }
 
-/// 原子替换 `path`：写同目录下独占创建、不跟随链接的临时文件（名字见 [`temp_name`]，权限 0600），
+/// 原子替换 `path`，内容是接起来的 `parts`：写同目录下独占创建、不跟随链接的临时文件（名字见 [`temp_name`]，权限 0600），
 /// fsync，rename，再 fsync 目录。失败时原来的文件不变。
-pub(crate) fn replace(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn replace(path: &Path, parts: &[&[u8]]) -> anyhow::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("x");
     let mut suffix = [0u8; TEMP_SUFFIX];
@@ -198,7 +171,9 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         options.write(true).create_new(true);
         private(&mut options);
         let mut file = options.open(&tmp)?;
-        file.write_all(bytes)?;
+        for part in parts {
+            file.write_all(part)?;
+        }
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)?;

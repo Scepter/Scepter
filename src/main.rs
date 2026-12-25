@@ -47,18 +47,19 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    // 远程规则集：先下载还没有的（启动本身不联网，docs/design/rule-set.md 7.5）
-    inputs.download_missing(Default::default()).await?;
+    let control_api = inputs.config().control_api.clone();
+    // 可能要先下载规则集：还没改系统设置，这时来的信号直接结束进程就行
+    let prepared = scepter::Prepared::new(inputs).await?;
 
     // Control API 先监听（地址被占用时和入站一样启动失败），内核启动好了再把这一次运行交给它
-    let api = match &inputs.config().control_api {
+    let api = match &control_api {
         Some(api) => Some(scepter::api::Server::bind(api, logs).await?),
         None => None,
     };
 
     // 改系统路由之前就接管信号：脚本看到「已启动」马上发来的不能把进程直接杀掉
     let mut signals = Signals::new()?;
-    let mut instance = scepter::Instance::start(scepter::Prepared::new(inputs)?).await?;
+    let mut instance = scepter::Instance::start(prepared).await?;
     if let Some(api) = &api {
         api.started(instance.control());
     }

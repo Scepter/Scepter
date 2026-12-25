@@ -23,6 +23,16 @@ pub struct DnsConfig {
     pub reverse_mapping: bool,
 }
 
+impl DnsConfig {
+    /// 分流表引用的所有规则集。
+    pub fn rule_sets(&self) -> std::collections::HashSet<&str> {
+        self.rules
+            .iter()
+            .flat_map(|r| r.matcher.rule_set.iter().map(String::as_str))
+            .collect()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct DnsServerConfig {
@@ -90,7 +100,7 @@ pub struct DnsMatchConfig {
     #[serde(default, deserialize_with = "one_or_more")]
     pub domain_regex: Vec<String>,
     /// 规则集的 tag：查询名在所列集合的域名部分里（网段不参与，DNS 选上游时还没有 IP）。
-    /// 和其他字段（包括四个域名字段）是"且"，见 docs/design/rule-set.md 4.2。
+    /// 和其他字段（包括四个域名字段）是"且"，见 docs/design/rule-set.md 4.2。写了它也不会命中 `node` 查询（同 `ssid`）：名单会在运行中更新。
     #[serde(default, deserialize_with = "one_or_more")]
     pub rule_set: Vec<String>,
     /// 是谁在问。

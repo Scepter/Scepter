@@ -16,7 +16,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(5);
 pub const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 pub async fn start(text: &str) -> Instance {
-    let prepared = Prepared::new(Config::parse(text).unwrap()).unwrap();
+    let prepared = Prepared::new(Config::parse(text).unwrap()).await.unwrap();
     Instance::start(prepared).await.unwrap()
 }
 

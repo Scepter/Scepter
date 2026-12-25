@@ -5,7 +5,7 @@ import type { Connection, Group, Member } from '../api/types'
 import { href, parseRoute, type Route } from '../shared/router'
 import { niceScale } from './chart'
 import { target } from './connection'
-import { bytes, duration } from './format'
+import { ago, bytes, duration, interval } from './format'
 import { byTag, memberProbe } from './policy'
 
 describe('FrameParser', () => {
@@ -28,6 +28,7 @@ describe('router', () => {
   it('写出去再读回来是同一个', () => {
     const routes: Route[] = [
       { page: 'groups', group: null },
+      { page: 'rule-sets' },
       { page: 'groups', group: 'a/b 中文?#%' },
       { page: 'connections', tab: 'active', connection: null, via: null },
       { page: 'connections', tab: 'closed', connection: 'run-17', via: 'a&b' },
@@ -122,5 +123,19 @@ describe('niceScale', () => {
     expect(top).toBeGreaterThanOrEqual(max)
     expect(Number.isInteger(top / step)).toBe(true)
     expect(top / step).toBeLessThanOrEqual(5)
+  })
+})
+
+describe('时间', () => {
+  it('多久以前、间隔', () => {
+    const minute = 60_000
+    expect([-5000, 59_000, minute, 61 * minute, 49 * 60 * minute].map(ago)).toEqual([
+      '刚刚',
+      '刚刚',
+      '1 分钟前',
+      '1 小时前',
+      '2 天前',
+    ])
+    expect([86400, 7200, 5400].map(interval)).toEqual(['1 天', '2 小时', '90 分钟'])
   })
 })

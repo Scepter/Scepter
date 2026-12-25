@@ -8,7 +8,7 @@ use anyhow::{Context, bail};
 use super::server::{Server, find};
 use crate::config::{DnsRuleConfig, PurposeConfig, QtypeConfig};
 use crate::rule::{Common, any_of};
-use crate::ruleset::{RuleSet, RuleSets};
+use crate::ruleset::{RuleSets, SetRefs, Table};
 use crate::ssid::{Ssid, Ssids};
 
 /// 指向 fake-ip 的规则能写的 qtype。HTTPS、SVCB 由 fake-ip 回答空结果：
@@ -60,7 +60,7 @@ pub struct Query<'a> {
 pub(super) struct Rule {
     pub(super) common: Common,
     /// `rule-set`：查询名在这些集合的域名部分里（docs/design/rule-set.md 4.2）。
-    sets: Vec<Arc<RuleSet>>,
+    sets: SetRefs,
     purpose: Vec<PurposeConfig>,
     pub(super) outbound: Vec<String>,
     qtype: Vec<u16>,
@@ -76,22 +76,18 @@ impl Rule {
     ) -> anyhow::Result<Self> {
         let m = &config.matcher;
         let server = find(servers, &config.server)?;
-        let sets = rule_sets.get(&m.rule_set).context("match.rule-set")?;
-        // 选上游时还没有回答，只能看集合的域名部分；一个域名条目都没有的集合永远不会命中
-        if let Some((i, set)) = sets.iter().enumerate().find(|(_, s)| !s.has_domain()) {
-            bail!(
-                "match.rule-set 第 {} 项：规则集 `{}` 只有网段，DNS 规则只看域名条目（选上游时还没有 IP）",
-                i + 1,
-                set.tag()
-            );
-        }
-        if !m.ssid.is_empty()
-            && !m.purpose.is_empty()
-            && m.purpose.iter().all(|&p| p == PurposeConfig::Node)
-        {
-            bail!(
-                "ssid 不能和 purpose: node 一起写：节点用哪台服务器在加载配置时就定下来了，不随 Wi-Fi 变"
-            );
+        let sets = rule_sets.refs(&m.rule_set).context("match.rule-set")?;
+        if !m.purpose.is_empty() && m.purpose.iter().all(|&p| p == PurposeConfig::Node) {
+            for (field, written) in [
+                ("ssid", !m.ssid.is_empty()),
+                ("rule-set", !m.rule_set.is_empty()),
+            ] {
+                if written {
+                    bail!(
+                        "{field} 不能和 purpose: node 一起写：节点用哪台服务器在加载配置时就定下来了，不随它变"
+                    );
+                }
+            }
         }
         let client_only = m.purpose == [PurposeConfig::Client];
         if !m.qtype.is_empty() && !client_only {
@@ -116,9 +112,11 @@ impl Rule {
         })
     }
 
-    pub(super) fn matches(&self, query: &Query, ssid: Ssid) -> bool {
-        // 节点用哪台服务器在加载配置时就定下来，还要按它检查拨号依赖：不能随 Wi-Fi 变
-        if self.common.has_ssid() && matches!(query.purpose, Purpose::Node(_)) {
+    pub(super) fn matches(&self, query: &Query, ssid: Ssid, table: &Table) -> bool {
+        // 节点用哪台服务器在加载配置时就定下来，还要按它检查拨号依赖：不能随 Wi-Fi、规则集的更新变
+        if matches!(query.purpose, Purpose::Node(_))
+            && (self.common.has_ssid() || !self.sets.is_empty())
+        {
             return false;
         }
         // 只有拨号、节点解析自己时才有"哪个出站在问"
@@ -132,7 +130,7 @@ impl Rule {
             && any_of(&self.qtype, |&t| Some(t) == query.qtype)
             && (self.outbound.is_empty()
                 || outbound.is_some_and(|o| self.outbound.iter().any(|t| t == o)))
-            && (self.sets.is_empty() || self.sets.iter().any(|s| s.matches_domain(query.domain)))
+            && (self.sets.is_empty() || self.sets.matches_domain(table, query.domain))
     }
 }
 

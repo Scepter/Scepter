@@ -83,7 +83,7 @@ control-api:
             .await
             .unwrap();
         let addr = api.local_addr().unwrap();
-        let instance = Instance::start(Prepared::new(config).unwrap())
+        let instance = Instance::start(Prepared::new(config).await.unwrap())
             .await
             .unwrap();
         api.started(instance.control());
@@ -418,8 +418,8 @@ async fn runtime_mode_and_errors() {
     let setup = Setup::new().await;
     let mut client = setup.client().await;
     let runtime = client.get("/v1/runtime").await;
-    assert_eq!(runtime["api_version"], "1.2");
-    assert_eq!(runtime["features"], json!(["logs"]));
+    assert_eq!(runtime["api_version"], "1.3");
+    assert_eq!(runtime["features"], json!(["rule-sets", "logs"]));
     let run = runtime["run_id"].as_str().unwrap().to_string();
     assert!(runtime["uptime_ms"].is_u64() && runtime["started_at"].is_u64());
 
@@ -843,6 +843,85 @@ async fn traffic_stats_and_logs() {
     setup.stop().await;
 }
 
+/// 规则集：状态、更新一份和全部、事件流。
+#[tokio::test]
+async fn rule_sets() {
+    let dir = std::env::temp_dir().join(format!("scepter-api-lists-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let url = "https://127.0.0.1:1/a?token=secret";
+    // 缓存里先放一份：启动不等下载
+    std::fs::create_dir_all(dir.join(".scepter-cache/rule-sets")).unwrap();
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("a\n{url}"));
+    let key: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(
+        dir.join(format!(".scepter-cache/rule-sets/{key}.cache")),
+        "\"1\"\nrule-set-version: 1\nentries:\n  domain: [a.test, b.test]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("config.yaml"),
+        format!(
+            "dns: {{ servers: [{{ tag: d, address: 'udp://127.0.0.1:1' }}], final: d }}
+inbounds: [{{ tag: in, type: socks, listen: '127.0.0.1:0' }}]
+outbounds: [{{ tag: direct, type: direct }}]
+rule-sets: [{{ tag: a, url: '{url}', interval: 2h, detour: direct }}, {{ tag: local, inline: {{ domain: x.test }} }}]
+route: {{ final: direct }}
+control-api: {{ listen: 127.0.0.1:0, secret: {SECRET} }}"
+        ),
+    )
+    .unwrap();
+    let files = scepter::FileSource::at(dir.join("config.yaml")).unwrap();
+    let inputs = files.load(&Default::default()).unwrap();
+    let api = Server::bind(inputs.config().control_api.as_ref().unwrap(), None)
+        .await
+        .unwrap();
+    let instance = Instance::start(Prepared::new(inputs).await.unwrap())
+        .await
+        .unwrap();
+    api.started(instance.control());
+    let mut client = Client::connect(api.local_addr().unwrap()).await;
+
+    let body = client.get("/v1/rule-sets").await;
+    let lists = body["rule_sets"].as_array().unwrap();
+    assert_eq!(lists.len(), 1, "只有远程的");
+    let a = &lists[0];
+    assert_eq!((&a["id"], &a["entries"]), (&json!("a"), &json!(2)));
+    assert_eq!(a["url"], "https://127.0.0.1:1/a");
+    assert_eq!(
+        (&a["interval_seconds"], &a["detour"]),
+        (&json!(7200), &json!("direct"))
+    );
+    assert!(a["next_update_at"].as_u64() > a["checked_at"].as_u64());
+
+    let mut events = Client::connect(api.local_addr().unwrap()).await;
+    assert_eq!(events.subscribe("topics=rule-sets", None).await, 200);
+    let first = events.until("rule-sets", |_| true).await;
+    assert_eq!(first.data["rule_sets"][0]["error"], Value::Null);
+
+    let path = "/v1/rule-sets/update";
+    let missing = client.call("POST", path, r#"{"id":"local"}"#).await;
+    assert_eq!((missing.status, missing.code()), (404, "not_found"));
+    for body in [r#"{"id":"a"}"#, ""] {
+        let reply = client.call("POST", path, body).await;
+        assert_eq!(reply.status, 202);
+        assert_eq!(reply.body["rule_sets"][0]["id"], "a");
+        let done = |page: &Value| {
+            let a = &page["rule_sets"][0];
+            a["updating"] == false && a["error"].is_string()
+        };
+        let done = events.until("rule-sets", done).await;
+        assert_eq!(
+            done.data["rule_sets"][0]["entries"], 2,
+            "失败了照样用原来的"
+        );
+        assert!(!done.data.to_string().contains("secret"));
+    }
+    api.stopped();
+    instance.stop().await;
+    api.shutdown().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// 事件流：各主题的第一份；之后变了才来；带着续传标记重连，能接着读的接着读。
 #[tokio::test]
 async fn event_stream() {
@@ -1122,7 +1201,7 @@ control-api: {{ listen: 'unix:{}' }}",
     stream.read_to_string(&mut reply).await.unwrap();
     assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
     assert!(
-        reply.contains(r#""run_id":null"#) && reply.contains(r#""features":[]"#),
+        reply.contains(r#""run_id":null"#) && reply.contains(r#""features":["rule-sets"]"#),
         "{reply}"
     );
     api.shutdown().await;
@@ -1167,7 +1246,7 @@ control-api: {{ listen: '127.0.0.1:0', secret: {SECRET} }}"
         let api = Server::bind(inputs.config().control_api.as_ref().unwrap(), None)
             .await
             .unwrap();
-        let instance = Instance::start(Prepared::new(inputs).unwrap())
+        let instance = Instance::start(Prepared::new(inputs).await.unwrap())
             .await
             .unwrap();
         api.started(instance.control());

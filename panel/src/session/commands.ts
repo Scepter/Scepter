@@ -33,6 +33,8 @@ export class Commands {
   readonly selecting = new Store<ReadonlyMap<string, string>>(new Map())
   /** 要了测速、还没在 `probe` 里看到的，见 {@link probeKey}。 */
   readonly probing = new Store<ReadonlySet<string>>(new Set())
+  /** 要求更新、还没在事件流里看到的规则集。 */
+  readonly updatingRuleSets = new Store<ReadonlySet<string>>(new Set())
   /** 请求关闭、还没看到关了的连接。 */
   readonly closing = new Store<ReadonlySet<string>>(new Set())
 
@@ -53,6 +55,7 @@ export class Commands {
     this.settingMode.set(null)
     this.selecting.set(new Map())
     this.probing.set(new Set())
+    this.updatingRuleSets.set(new Set())
     this.closing.set(new Set())
   }
 
@@ -112,6 +115,23 @@ export class Commands {
     }
   }
 
+  /** 更新规则集，给出的 `ids` 是要更新的那些；`all` 时一次要求全部。受理就算完，进度和结果看 `ruleSets`。 */
+  async updateRuleSets(run: string, ids: string[], all: boolean): Promise<void> {
+    this.check(run)
+    const { epoch } = this
+    const { ruleSets, client, signal } = this.session
+    const before = ruleSets.value
+    this.updatingRuleSets.set(new Set([...this.updatingRuleSets.value, ...ids]))
+    try {
+      await client.updateRuleSets(run, all ? null : ids[0], signal)
+      await this.settled(epoch, () => ruleSets.value !== before, ruleSets)
+    } finally {
+      if (epoch === this.epoch) {
+        this.updatingRuleSets.set(without(this.updatingRuleSets.value, ids))
+      }
+    }
+  }
+
   async closeAll(run: string): Promise<number> {
     this.check(run)
     return (await this.session.client.closeAll(run, this.session.signal)).accepted_count
@@ -166,8 +186,12 @@ export class Commands {
    * 等事件流里看到结果：先收起转圈、再过一会才变，会闪一下旧的。等不到也算完，状态以事件流为准。
    * 退出了、换了运行就抛 `AbortError`：结果已经没有人要了，不能再弹提示。
    */
-  private settled(epoch: number, seen: () => boolean): Promise<void> {
-    const { signal, policy } = this.session
+  private settled(
+    epoch: number,
+    seen: () => boolean,
+    store: Pick<Store<unknown>, 'subscribe'> = this.session.policy,
+  ): Promise<void> {
+    const { signal } = this.session
     return new Promise((resolve, reject) => {
       const finish = () => {
         clearTimeout(timer)
@@ -180,7 +204,7 @@ export class Commands {
         if (signal.aborted || epoch !== this.epoch || seen()) finish()
       }
       const timer = setTimeout(finish, SETTLE)
-      const unsubscribe = policy.subscribe(check)
+      const unsubscribe = store.subscribe(check)
       signal.addEventListener('abort', check)
       check()
     })

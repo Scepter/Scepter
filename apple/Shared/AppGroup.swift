@@ -22,7 +22,7 @@ enum AppGroup {
         return folder
     }
 
-    /// 内核的缓存目录：远程规则集下载到这里（docs/design/rule-set.md 7.4）。系统空间紧张时可能清掉，
+    /// 内核的缓存目录：远程规则集下载到这里（docs/design/rule-set.md 7.2）。系统空间紧张时可能清掉，
     /// 清掉了下次启动隧道时重新下载。和资源目录分开，不进 devicectl 推送的那部分。
     static func cacheDirectory() throws -> URL {
         guard let directory = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: id) else {

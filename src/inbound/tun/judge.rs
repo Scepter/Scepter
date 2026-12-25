@@ -38,7 +38,7 @@ use crate::dns::Lease;
 use crate::mode::Mode;
 use crate::outbound::WireGuard;
 use crate::packet::{self, Packet};
-use crate::route::RejectMethod;
+use crate::route::{Basis, RejectMethod};
 use crate::session::{Address, Metadata, Network};
 use crate::tunnel::{CONNECT_TIMEOUT, Live, Reason, Registration, Reject, Target, Tunnel};
 
@@ -116,7 +116,7 @@ struct Pending {
     /// 最新的那个 SYN（重传的换掉旧的）。
     syn: Vec<u8>,
     isn: u32,
-    mode: Mode,
+    basis: Basis,
     /// 路由开始时定的期限。
     deadline: Instant,
     task: AbortHandle,
@@ -128,8 +128,8 @@ struct Rejected {
     /// 被拒绝的那次握手的初始序号：一样的是重传，不一样的是新连接（重新判、重新记）。
     isn: u32,
     until: Instant,
-    /// 判决用的模式：模式变了就不算数（全局、直连下规则里的拒绝不生效）。
-    mode: Mode,
+    /// 判决的依据，变了就不算数，见 [`Basis`]。
+    basis: Basis,
     lease: Option<Lease>,
     last_rst: Option<Instant>,
 }
@@ -254,7 +254,7 @@ impl Judge {
         if let Some(entry) = self.rejected.get_mut(&flow) {
             let stale = now >= entry.until
                 || entry.isn != isn
-                || entry.mode != self.tunnel.router().current_mode()
+                || entry.basis != self.tunnel.router().basis()
                 || entry.lease.as_ref().is_some_and(|l| !l.valid());
             if !stale {
                 if entry.method == RejectMethod::Drop
@@ -282,19 +282,19 @@ impl Judge {
         );
         let conn = self.tunnel.shared().open_record(&meta);
         let handle = conn.handle().clone();
-        let mode = self.tunnel.router().current_mode();
+        let basis = self.tunnel.router().basis();
         let deadline = now + CONNECT_TIMEOUT;
         let tunnel = self.tunnel.clone();
         let v6 = p.dst.is_ipv6();
         let mut routing: Routing = Box::pin(async move {
-            let decision = decide(&tunnel, &mut meta, &handle, mode, deadline, v6).await;
+            let decision = decide(&tunnel, &mut meta, &handle, basis.mode, deadline, v6).await;
             (meta, decision)
         });
         // 同步快路径：先就地 poll 一次
         let mut cx = Context::from_waker(Waker::noop());
         if let Poll::Ready((meta, target)) = routing.as_mut().poll(&mut cx) {
             return self.apply(
-                stack, side, flow, conn, meta, target, mode, deadline, isn, buf,
+                stack, side, flow, conn, meta, target, basis, deadline, isn, buf,
             );
         }
         // 要暂存了才看暂存的上限：当场判完的不受它影响
@@ -324,7 +324,7 @@ impl Judge {
                 conn,
                 syn: buf[..p.len].to_vec(),
                 isn,
-                mode,
+                basis,
                 deadline,
                 task,
             },
@@ -387,7 +387,7 @@ impl Judge {
                     let Some(side) = stack.side_for(flow.dst) else { continue };
                     let mut syn = pending.syn;
                     let out = self.apply(
-                        stack, side, flow, pending.conn, meta, target, pending.mode,
+                        stack, side, flow, pending.conn, meta, target, pending.basis,
                         pending.deadline, pending.isn, &mut syn,
                     );
                     match out {
@@ -415,7 +415,7 @@ impl Judge {
         mut conn: Registration,
         mut meta: Metadata,
         decision: io::Result<Decision>,
-        mode: Mode,
+        basis: Basis,
         deadline: Instant,
         isn: u32,
         syn: &mut [u8],
@@ -477,7 +477,7 @@ impl Judge {
                                 RejectMethod::Default => REJECT_TTL,
                                 RejectMethod::Drop => DROP_TTL,
                             },
-                        mode,
+                        basis,
                         lease: meta.fake.take(),
                         last_rst: (method == RejectMethod::Default).then_some(now),
                     },
@@ -689,9 +689,9 @@ route: { final: direct }",
         let tunnel = Arc::new(
             crate::build::build_with(
                 &config.into(),
+                Default::default(),
                 &Default::default(),
                 true,
-                &Default::default(),
                 None,
             )
             .unwrap(),

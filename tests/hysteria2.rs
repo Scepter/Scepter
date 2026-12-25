@@ -453,7 +453,8 @@ inbounds: []
 outbounds: [{{ tag: proxy, type: hysteria2, server: '127.0.0.1:443', {fields} }}]
 route: {{ final: proxy }}"
         );
-        let err = match scepter::Config::parse(&text).and_then(scepter::Prepared::new) {
+        let err = match async { scepter::Prepared::new(scepter::Config::parse(&text)?).await }.await
+        {
             Err(e) => format!("{e:#}"),
             Ok(_) => panic!("{fields} 应该报错"),
         };

@@ -22,6 +22,7 @@
 | 出站模式（`mode`） | 现在的模式、两个强制模式的目标 | 切换 |
 | 分组（`groups`） | 成员、健康状态、现在的选择、手动测试的进度 | selector 手动切换；立即测一轮 |
 | 连接（`connections`） | 按游标读变化；按 ID 问计数 | 关闭一条、关闭全部 |
+| 远程规则集（`rule-sets`） | 内容多大、什么时候更新的、上次失败的原因 | 更新一份或全部 |
 | 流量（`traffic`） | 按秒的流水账（最近 120 秒）、累计 | — |
 | 统计（`stats`） | 资源占用和各环节的计数 | — |
 | 日志（`logs`） | 按游标读最近的日志 | — |
@@ -30,7 +31,7 @@
 v1 不做（以后各自单独设计，不在 v1 里留半成品）：
 
 - 读写配置的内容；重启、停止内核。重载只让内核重读它自己的那份文件，不收内容。
-- 规则列表、DNS 查询、规则集刷新、清缓存。
+- 规则列表、DNS 查询、清缓存。
 - TLS。要经过不可信的网络时放在反向代理或隧道后面（第 3 节）。
 - 条件写（`If-Match`）。以后加可选的条件写是兼容的；现在带了条件的写请求明确拒绝，不当成没带（4.5）。
 - WebSocket、gRPC。命令是普通 HTTP 请求，高频数据只有服务端发向客户端一个方向，SSE 够用。
@@ -166,12 +167,12 @@ HTTP 层的拒绝（请求头太长 431、请求体太长 413、不支持的传�
 ### 5.1 `GET /v1/runtime`
 
 ```json
-{ "api_version": "1.2", "scepter_version": "0.1.0", "process_id": "9a3b89b844772d86",
-  "run_id": "0c695e43406c56b5", "started_at": 1797676530661, "uptime_ms": 1405, "features": ["logs"] }
+{ "api_version": "1.3", "scepter_version": "0.1.0", "process_id": "9a3b89b844772d86",
+  "run_id": "0c695e43406c56b5", "started_at": 1797676530661, "uptime_ms": 1405, "features": ["rule-sets", "logs"] }
 ```
 
 - `api_version`：`主.次`，次版本只随兼容的增加而增加。
-- `features`：这个进程上可选的能力（现在只有 `logs`：宿主装了日志缓冲）。
+- `features`：这个进程上可选的能力：`rule-sets`（1.3，能看、更新规则集，总是有），`logs`（宿主装了日志缓冲）。
 - 没有运行中的内核时 `run_id`、`started_at`、`uptime_ms` 是 `null`，这个端点仍然 200。
 
 #### `POST /v1/reload`
@@ -331,9 +332,27 @@ HTTP 层的拒绝（请求头太长 431、请求体太长 413、不支持的传�
 - `gap: true`：游标之后有日志已经被挤出缓冲。
 - 宿主没装日志缓冲（`features` 里没有 `logs`）时 `404 not_found`。
 
+### 5.7 远程规则集（1.3）
+
+`GET /v1/rule-sets`：配置里写了 `url` 的规则集，按书写顺序（[rule-set.md](rule-set.md) 第 7 节）。
+
+```json
+{ "run_id": "0c69…", "rule_sets": [
+  { "id": "geosite:cn", "tag": "geosite:cn", "url": "https://assets.oxio.uno/geosite/cn.list", "detour": null,
+    "interval_seconds": 86400, "size_bytes": 2495067, "entries": 110000,
+    "checked_at": 1796530000000, "next_update_at": 1796616400000, "updating": false, "error": null } ] }
+```
+
+- `url` 去掉了查询串（里面可能有 token）。`checked_at` 是上次确认内容是最新的时间，内容没变也算。
+- `error` 是上一次更新失败的原因，成功后变回 `null`；失败时原来的内容照样在用，`next_update_at` 是自动重试的时间。
+
+`POST /v1/rule-sets/update`，请求体 `{ "id": "<规则集的 id>" }`，没有请求体是全部。**马上回 `202`**，响应同上，进度和结果看事件流的 `rule-sets` 或者再读一次。
+更新好马上生效，只影响之后的连接，`run_id` 不变。正在更新的不重复做。没有这一份回 `404`。
+id 放在请求体里而不是路径里：tag 可以是 `.`、`..`，浏览器会把它们从路径里规整掉。
+
 ## 6. 事件流（SSE）
 
-`GET /v1/events?topics=mode,groups,traffic,connections,logs`（`topics` 必须写；日志的级别用 `log_level`）
+`GET /v1/events?topics=mode,groups,rule-sets,traffic,connections,logs`（`topics` 必须写；日志的级别用 `log_level`）
 
 一条流订阅若干个主题。浏览器对同一个来源的 HTTP/1.1 连接数有限（6 条），所以是一条流多个主题，不是每个资源一条流。
 
@@ -362,13 +381,14 @@ HTTP 层的拒绝（请求头太长 431、请求体太长 413、不支持的传�
 | `hello` | 流开始；运行换了（开始、结束） | `{ "api_version", "process_id", "run_id" \| null, "topics" }` |
 | `mode` | 每次 `hello` 之后一次；之后变了才发 | 同 `GET /v1/mode` |
 | `group` | 每次 `hello` 之后每个分组一帧；之后哪个分组变了发哪个 | `{ "run_id", "group": Group }` |
+| `rule-sets` | 每次 `hello` 之后一次；之后有哪份变了（开始更新、成功、失败）就发整份 | 同 `GET /v1/rule-sets` |
 | `traffic` | 每秒一帧，对准内核的整秒 | 同 `GET /v1/traffic` |
 | `connections` | 有变化时，最快每秒一次；`more` 时接着发 | 同 `GET /v1/connections` |
 | `logs` | 有新日志时，最快每 500 ms 一次 | 同 `GET /v1/logs` |
 | `stopped` | 这一次运行结束 | `{ "run_id" }`。之后是一个 `run_id` 为 `null` 的 `hello`，流保持着 |
 
 - **每个主题自己说明是不是接着上一帧**：`traffic`、`connections`、`logs` 的 `reset: true` 表示"丢掉这个主题此前的状态，从这一帧重建"。
-  `mode`、`group` 每一帧都是全量，直接覆盖。`hello` 本身不要求清空什么；`run_id` 变了时，随后的 `connections`、`traffic`
+  `mode`、`group`、`rule-sets` 每一帧都是全量，直接覆盖。`hello` 本身不要求清空什么；`run_id` 变了时，随后的 `connections`、`traffic`
   的第一帧自然是 `reset`。
 - `group` 的"变了"包括：选择、成员的状态和延迟、`probe` 的进度。一个分组一帧，帧的大小以单个分组为界。
   成员状态因为过期变成 `unknown` 这类没有通知的变化，最多晚 10 秒看到。
@@ -382,7 +402,7 @@ HTTP 层的拒绝（请求头太长 431、请求体太长 413、不支持的传�
 `id` 是这条流上各主题**已经写出去**的位置合起来的不透明字符串（带着它们属于哪个进程、哪次运行）。客户端完整处理了一帧之后记下它的 `id`，
 重连时放在 `Last-Event-ID` 里：
 
-- `mode`、`groups` 照样全量重发（它们是状态，不是流水）。
+- `mode`、`groups`、`rule-sets` 照样全量重发（它们是状态，不是流水）。
 - `connections`、`traffic`：标记里的运行还是现在这一次就接着读，否则从头（`reset`）。
 - `logs`：标记里的进程是现在这个、过滤的级别也没换就接着读，否则从头。
 - 标记最长 256 字节；解不开的当没有。
@@ -391,8 +411,8 @@ HTTP 层的拒绝（请求头太长 431、请求体太长 413、不支持的传�
 
 ### 6.4 变化从哪知道
 
-- `mode`、`group`：`Control::changes()` 是一个只发"变了"的通知（`tokio::sync::watch`），内核在三个地方发：手动切换分组、
-  切模式、调度器按新的测试结果重新算过选择并发布。都不在转发路径上。没有订阅者时只是换一次值。
+- `mode`、`group`、`rule-sets`：`Control::changes()` 是一个只发"变了"的通知（`tokio::sync::watch`），内核在四个地方发：手动切换分组、
+  切模式、调度器按新的测试结果重新算过选择并发布、规则集的更新有了进展。都不在转发路径上。没有订阅者时只是换一次值。
 - 分组的**共享快照**（`GroupsHub`）：所有看着分组的流共用一份。谁被叫醒谁来对一下——有通知，或者离上次超过 5 秒
   （状态过期不通知）——重读 `Control::groups()`，逐个分组和上一份比，不一样的版本加一。每条流只记"发到了哪个版本"。
 - `connections`、`logs`：**不逐条通知**（连接每开一条、关一条都去叫醒所有订阅者，开销落在转发路径上）。有订阅的流自己每秒

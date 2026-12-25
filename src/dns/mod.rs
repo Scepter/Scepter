@@ -66,7 +66,7 @@ use crate::config::{DnsConfig, LimitsConfig, POLICY};
 use crate::dial::{Dialer, Late};
 use crate::outbound::Outbound;
 use crate::protocol::vless;
-use crate::ruleset::RuleSets;
+use crate::ruleset::{RuleSets, Table};
 use crate::ssid::{Current, Ssids};
 
 /// 交给 UDP 客户端的应答最长多少字节：IPv4 的 UDP 最多 65507 字节，SOCKS 的 UDP 头还要占地方
@@ -111,6 +111,8 @@ pub struct Dns {
     /// 写了 detour 的服务器：（服务器 tag，detour 的 tag），按配置的顺序（检查环时报错的顺序稳定）。
     detours: Vec<(String, String)>,
     rules: Vec<Rule>,
+    /// `rules` 的 `rule-set` 条件引用的名单，内容会在运行中换。
+    rule_sets: Arc<RuleSets>,
     /// 现在的 Wi-Fi，`rules` 的 `ssid` 条件用。
     ssid: Current,
     final_server: Arc<Server>,
@@ -142,7 +144,7 @@ impl Dns {
             config,
             limits,
             dialer,
-            &RuleSets::default(),
+            &Arc::default(),
             &mut Ssids::default(),
             None,
         )
@@ -156,7 +158,7 @@ impl Dns {
         config: &DnsConfig,
         limits: &LimitsConfig,
         dialer: &Dialer,
-        rule_sets: &RuleSets,
+        rule_sets: &Arc<RuleSets>,
         ssids: &mut Ssids,
         old: Option<&Dns>,
     ) -> anyhow::Result<Self> {
@@ -199,6 +201,7 @@ impl Dns {
             final_server,
             servers,
             rules,
+            rule_sets: rule_sets.clone(),
             ssid: ssids.current(),
             upstream: Arc::new(Upstream {
                 cache: Cache::new(limits.dns_cache),
@@ -366,7 +369,7 @@ impl Dns {
     /// 查分流表：这个查询该问哪个服务器。只选，不解析。
     /// 直连出站要先知道"这次该问谁"，才能判断能不能复用路由时的结果。
     pub fn pick(&self, query: &Query) -> &Arc<Server> {
-        self.pick_at(query).1
+        self.pick_at(query, &self.rule_sets.table()).1
     }
 
     /// 域名能不能编码成 DNS 查询（加载配置时检查节点的 `server`）。
@@ -379,7 +382,7 @@ impl Dns {
     /// 域名不能编码成查询（空标签、太长）时报错，别等到第一次拨号。
     pub fn pick_why(&self, query: &Query) -> anyhow::Result<(Arc<Server>, String)> {
         message::check_name(query.domain)?;
-        let (rule, server) = self.pick_at(query);
+        let (rule, server) = self.pick_at(query, &self.rule_sets.table());
         let why = match rule {
             Some(i) => format!("dns.rules 第 {} 条", i + 1),
             None => "dns.final".to_owned(),
@@ -388,9 +391,13 @@ impl Dns {
     }
 
     /// 命中的规则（序号，没有命中时为 None）和它选的服务器。
-    fn pick_at(&self, query: &Query) -> (Option<usize>, &Arc<Server>) {
+    fn pick_at(&self, query: &Query, table: &Table) -> (Option<usize>, &Arc<Server>) {
         let ssid = self.ssid.get();
-        match self.rules.iter().position(|r| r.matches(query, ssid)) {
+        match self
+            .rules
+            .iter()
+            .position(|r| r.matches(query, ssid, table))
+        {
             Some(i) => (Some(i), &self.rules[i].server),
             None => (None, &self.final_server),
         }
@@ -550,10 +557,17 @@ impl Dns {
     /// 只要一种时另一种不查：IPv4 网段只可能被 A 记录的地址命中（AAAA 里的 IPv4 映射地址不要，见 [`is_mapped`]），
     /// 规则里只有 IPv4 网段时（常见的私网分流）新域名的连接只等 A，不必等 A、AAAA 里慢的那个。
     ///
+    /// `table`：这次路由在用的那份规则集。
+    ///
     /// 总是返回结果，记着问的是哪个服务器：查到的地址可能是空的（没有记录，或者查询失败了，失败记一条日志），
     /// 拨号复用时还要向这个服务器补查没查过的那种（[`Resolved::missing`]）。
-    pub async fn resolve(&self, query: &Query<'_>, rtypes: &[RecordType]) -> Resolved {
-        let server = self.pick(query).clone();
+    pub async fn resolve(
+        &self,
+        query: &Query<'_>,
+        rtypes: &[RecordType],
+        table: &Table,
+    ) -> Resolved {
+        let server = self.pick_at(query, table).1.clone();
         self.resolve_at(server, query, rtypes).await
     }
 

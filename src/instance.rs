@@ -27,7 +27,7 @@ pub struct Instance {
     takeovers: Vec<platform::Takeover>,
 }
 
-/// 准备好、还没运行的实例（桌面）：配置检查过，远程规则集换好，运行时对象建好（只建这一次）。
+/// 准备好、还没运行的实例（桌面）：配置检查过，缺的规则集下载好，运行时对象建好（只建这一次）。
 /// 不监听、不改系统、不起任务；用 [`Instance::start`] 启动，只能启动一次。
 #[cfg(desktop)]
 pub struct Prepared {
@@ -41,10 +41,10 @@ pub struct Prepared {
 
 #[cfg(desktop)]
 impl Prepared {
-    /// 不联网：远程规则集用已经下载好的（docs/design/rule-set.md 7.5，CLI 在这之前调
-    /// [`Inputs::update_resources`] 下载缺的）。必须在 tokio 运行时里调用（auto-route 时要监听网卡）。
-    pub fn new(inputs: impl Into<Inputs>) -> anyhow::Result<Self> {
-        let inputs = inputs.into();
+    /// 有远程规则集还没下载过就先下载，下载不了报错（docs/design/rule-set.md 7.4）；下载过的不等更新。
+    /// 必须在 tokio 运行时里调用。
+    pub async fn new(inputs: impl Into<Inputs>) -> anyhow::Result<Self> {
+        let inputs = Arc::new(inputs.into());
         inputs.log_problems();
         let config = &inputs.config;
         // 开了 auto-route，系统的默认路由会指向 TUN，内核自己的 socket 要绑定物理网卡才不会绕回来；
@@ -68,13 +68,13 @@ impl Prepared {
                 .chain(api),
         );
         let tunnel =
-            crate::prepare::prepare_local(&inputs, &dialer, false, &Default::default(), None)?;
+            crate::prepare::assemble(&inputs, &dialer, false, None, &Default::default()).await?;
         config.check_inbounds()?;
         Ok(Prepared {
             reload: Source::new(&inputs, dialer, None),
             tunnel,
             policy: writer(inputs.files.as_ref()),
-            inbounds: inputs.config.inbounds,
+            inbounds: inputs.config.inbounds.clone(),
             network,
         })
     }
@@ -86,7 +86,7 @@ fn accepts_peers(tunnel: &Tunnel) -> bool {
 
 /// 托管模式下准备好的实例，同 [`Prepared`]，另带 App 要给网卡做的设置（[`settings`](Self::settings)）。
 /// App 拿着它去设置网卡，设置好了用 [`Instance::start_hosted`] 启动：检查的就是启动的，中间配置、名单文件再变也不影响。
-/// 不需要 tokio 运行时，可以在别的线程上建好再交过去。
+/// 准备要在 tokio 运行时里做（可能要下载），但不用是之后启动它的那一个。
 pub struct HostedPrepared {
     // 托管启动（start_hosted）现在只有 Apple 有；别的平台只用它检查配置、给出网卡设置
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
@@ -101,15 +101,15 @@ pub struct HostedPrepared {
 }
 
 impl HostedPrepared {
-    /// 按托管模式检查（要正好一个 TUN 入站，见 `build_with`），不联网：远程规则集用已经下载好的，
-    /// 还没下载的报错（docs/design/rule-set.md 7.5）。
+    /// 按托管模式检查（要正好一个 TUN 入站，见 `build_with`）。有远程规则集还没下载过就先下载，下载不了报错
+    /// （docs/design/rule-set.md 7.4）；下载过的不等更新。
     ///
-    /// `cancel` 是这一轮启动的取消：触发后不再改远程规则集的缓存，返回错误。
-    pub fn new(
+    /// `cancel` 是这一轮启动的取消：触发后尽快返回错误。
+    pub async fn new(
         inputs: impl Into<Inputs>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Self> {
-        let inputs = inputs.into();
+        let inputs = Arc::new(inputs.into());
         inputs.log_problems();
         let dialer = Dialer::default().listening(
             inputs
@@ -118,14 +118,14 @@ impl HostedPrepared {
                 .iter()
                 .filter_map(InboundConfig::listen),
         );
-        let tunnel = crate::prepare::prepare_local(&inputs, &dialer, true, cancel, None)?;
+        let tunnel = crate::prepare::assemble(&inputs, &dialer, true, None, cancel).await?;
         let settings = inputs.config.hosted_tun();
         Ok(HostedPrepared {
             reload: Source::new(&inputs, dialer, Some(settings.clone())),
             settings,
             tunnel,
             policy: writer(inputs.files.as_ref()),
-            inbounds: inputs.config.inbounds,
+            inbounds: inputs.config.inbounds.clone(),
         })
     }
 
@@ -332,7 +332,9 @@ route:
   final: direct";
         std::fs::write(dir.join("config.yaml"), text).unwrap();
         let files = FileSource::at(dir.join("config.yaml")).unwrap();
-        let prepared = Prepared::new(files.load(&Default::default()).unwrap()).unwrap();
+        let prepared = Prepared::new(files.load(&Default::default()).unwrap())
+            .await
+            .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let instance = Instance::start(prepared).await.unwrap();

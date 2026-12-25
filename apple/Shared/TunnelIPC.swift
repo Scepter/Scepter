@@ -10,7 +10,8 @@ enum TunnelIPC {
     /// 4：流量图改成读内核按秒的流水账（`traffic`，替换了 `stats`），离开首页、App 在后台期间也连续。
     /// 5：测速可以只测一个成员。旧的扩展不认识 `member`，会当成测整组，所以要换版本。
     /// 6：加了重载配置（docs/design/reload.md）。
-    static let version = 6
+    /// 7：加了规则集的状态和更新（docs/design/rule-set.md 7.5）。
+    static let version = 7
 }
 
 /// 扩展每次成功启动内核、重载配置时生成，停止时丢掉。带状态的回复都带着它。
@@ -56,8 +57,12 @@ enum TunnelCommand: Codable, Sendable {
     case closeAllConnections
     /// 读扩展进程的日志缓冲 `since` 之后的日志。
     case logs(since: UInt64, limit: Int)
-    /// 重读配置文件并换上（docs/design/reload.md），换好了才回复新的运行的快照。规则集要先由 App 下好。
+    /// 重读配置文件并换上（docs/design/reload.md），换好了才回复新的运行的快照。新加的规则集换上以后再下载。
     case reload
+    /// 读远程规则集的状态。
+    case ruleSets
+    /// 更新一份远程规则集，nil 是全部。受理就回复，进度和结果再读 `ruleSets`。
+    case updateRuleSets(tag: String?)
     /// 读首页流量图的数据：内核按秒的流水账里 `since`（上一次的 `to`）之后已经结束的秒和现在的累计
     /// （docs/design/connections.md 第 7 节）。游标属于请求带的 `run`：和现在这次运行对不上时扩展当成第一次读。
     case traffic(since: UInt64?)
@@ -65,8 +70,8 @@ enum TunnelCommand: Codable, Sendable {
     /// 有副作用：必须带 run。
     var mutates: Bool {
         switch self {
-        case .groups, .connections, .logs, .traffic: false
-        case .select, .setMode, .probe, .closeConnection, .closeAllConnections, .reload: true
+        case .groups, .connections, .logs, .traffic, .ruleSets: false
+        case .select, .setMode, .probe, .closeConnection, .closeAllConnections, .reload, .updateRuleSets: true
         }
     }
 
@@ -82,6 +87,8 @@ enum TunnelCommand: Codable, Sendable {
         case .closeAllConnections: "closeAllConnections"
         case .logs: "logs"
         case .reload: "reload"
+        case .ruleSets: "ruleSets"
+        case .updateRuleSets: "updateRuleSets"
         case .traffic: "traffic"
         }
     }
@@ -106,6 +113,8 @@ enum TunnelResult: Codable, Sendable {
     case logs(process: UUID, page: LogPage)
     /// 流量图的一页，属于 `run` 这次运行（游标、秒号、字节数都从这次运行开始算）。
     case traffic(run: RunInfo, page: TrafficPage)
+    /// 远程规则集现在的状态，按配置里的顺序。
+    case ruleSets(run: RunInfo, items: [RuleSetState])
     case failure(TunnelFailure)
 }
 

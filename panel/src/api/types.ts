@@ -9,7 +9,7 @@ export type Decimal = string
 
 export type ModeName = 'rule' | 'global' | 'direct'
 export type LogLevel = 'error' | 'warn' | 'info' | 'debug' | 'trace'
-export type Topic = 'mode' | 'groups' | 'traffic' | 'connections' | 'logs'
+export type Topic = 'mode' | 'groups' | 'rule-sets' | 'traffic' | 'connections' | 'logs'
 
 export interface Problem {
   status: number
@@ -81,6 +81,25 @@ export interface GroupReply {
 
 export interface GroupChanged extends GroupReply {
   persistence: Persistence
+}
+
+/** 一份远程规则集。时间是 Unix 毫秒。 */
+export interface RuleSet {
+  id: string
+  tag: string
+  /** 去掉了查询串。 */
+  url: string
+  detour: string | null
+  interval_seconds: number
+  /** 还没下载过是 `null`。 */
+  size_bytes: number | null
+  entries: number | null
+  /** 上次确认内容是最新的时间。 */
+  checked_at: number | null
+  next_update_at: number | null
+  updating: boolean
+  /** 上一次更新失败的原因。失败时原来的内容照样在用。 */
+  error: string | null
 }
 
 export interface Connection {

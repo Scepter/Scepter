@@ -7,7 +7,7 @@ final class PreparedKernel {
     let handle: OpaquePointer
     let settings: TunnelSettings
 
-    /// 会阻塞一会儿：整份检查，配置里有远程规则集时先做本地准备（不联网，docs/design/rule-set.md 7.5），在后台队列上调用。
+    /// 会阻塞一会儿：整份检查，有远程规则集还没下载过时先下载（docs/design/rule-set.md 7.4），在后台队列上调用。
     /// `inputs` 被取走。
     init(_ inputs: KernelInputs, cancel: OpaquePointer?) throws {
         var error: UnsafeMutablePointer<CChar>?

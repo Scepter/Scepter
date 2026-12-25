@@ -138,16 +138,12 @@ final class TunnelController: ObservableObject {
     @Published private(set) var disconnectError: String?
     /// 导入的配置文件（所有窗口共用一份）。
     @Published private(set) var config: ConfigurationFile?
-    /// 远程规则集（docs/design/rule-set.md 7.5）：资源管理页和启动前补齐用。
-    let resources = ResourceStore()
-    /// 启动前正在下载缺的规则集（可以取消，见 `cancelPreparing`）。
-    @Published private(set) var preparingResources = false
+    /// 规则集页的状态。
+    private(set) lazy var ruleSets = RuleSetStore(vpn: self)
     /// 正在让运行中的隧道换上新配置。
     @Published private(set) var applying = false
     /// 上一次没换成的原因。
     @Published private(set) var applyError: String?
-    /// 这次启动前的下载被取消了。
-    private var preparingCancelled = false
     @Published private(set) var configError: String?
 
     // MARK: 策略
@@ -499,6 +495,7 @@ final class TunnelController: ObservableObject {
             return .failed("导入配置失败，这次没有启动；再按一次用现在的配置启动")
         }
         await commits?.value
+        await ruleSets.stopOfflineUpdate()
         var failed: [String] = []
         // 这一轮用的就是这一份配置，之后每一步都和它核对
         let digest: Data?
@@ -523,14 +520,6 @@ final class TunnelController: ObservableObject {
             default:
                 bind(profile)
                 return .alreadyRunning
-            }
-            // 远程规则集：确认隧道没在运行后，缺的先下载（启动本身不联网，docs/design/rule-set.md 7.5）。
-            // 用的就是这一份配置；下载期间换了配置（别的窗口导入）就不启动
-            if let digest {
-                if let problem = await prepareResources(digest) { return .failed(problem) }
-                guard try GroupPreview.currentDigest() == digest else {
-                    return .failed("下载规则集期间配置换了，这次没有启动；再按一次用新配置启动")
-                }
             }
             let proto = (profile.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
             proto.providerBundleIdentifier = AppGroup.providerID
@@ -591,49 +580,6 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    /// 启动前看有没有缺的规则集，有就先下载。返回没法启动的原因，能启动时是 nil。
-    /// 不缺时只读状态，不等网络；下载期间 `preparingResources`，可以取消。
-    /// `digest` 是启动要用的那份配置的。
-    private func prepareResources(_ digest: Data) async -> String? {
-        let read = await withBackgroundTime { gate -> (inputs: KernelInputs, items: [ResourceStatus])? in
-            guard let inputs = try KernelInputs.load(gate: gate) else { return nil }
-            return (inputs, try ResourceService.status(inputs))
-        }
-        let inputs: KernelInputs
-        let missing: [String]
-        switch read {
-        case .failure(let error): return "读取规则集状态失败：\(error.localizedDescription)"
-        case .success(nil): return "还没有导入配置"
-        case .success(let read?):
-            inputs = read.inputs
-            missing = read.items.filter(\.isMissing).map(\.tag)
-        }
-        guard inputs.digest == digest else {
-            return "配置换了，这次没有启动；再按一次用新配置启动"
-        }
-        guard !missing.isEmpty else { return nil }
-        preparingResources = true
-        preparingCancelled = false
-        defer { preparingResources = false }
-        let outcome = await resources.update(tags: missing, all: false, inputs: inputs)
-        // 按了取消：哪怕最后一份已经下完、检查也过了，这次也不启动
-        if preparingCancelled { return "已取消" }
-        switch outcome {
-        case nil:
-            return "规则集正在更新，等它完成后再启动"
-        case .failure(let error)?:
-            return "下载规则集失败，没有启动：\(error.localizedDescription)"
-        case .success(let report)?:
-            return report.ready ? nil : "规则集没准备好，没有启动：\n\(report.problem)"
-        }
-    }
-
-    /// 取消启动前的规则集下载（这次启动随之失败）。
-    func cancelPreparing() {
-        preparingCancelled = true
-        resources.cancelUpdate()
-    }
-
     func stop() {
         guard let connection = manager?.connection else { return }
         stoppedEpoch = offlineEpoch
@@ -658,15 +604,13 @@ final class TunnelController: ObservableObject {
     private func reload(_ run: UUID) async -> String? {
         if let imported = await imports?.value, !imported { return "导入配置失败" }
         do {
-            // 扩展不下载规则集：缺的在这里先下好
-            guard let digest = try GroupPreview.currentDigest() else { return "还没有导入配置" }
-            if let problem = await prepareResources(digest) { return problem }
+            guard try GroupPreview.currentDigest() != nil else { return "还没有导入配置" }
         } catch {
             return "读不出配置文件：\(error.localizedDescription)"
         }
         guard await ready(for: run) else { return "没和扩展同步上，下拉重试" }
         do {
-            _ = try await request(.reload, run: run, timeout: 60)
+            _ = try await request(.reload, run: run, timeout: 180)
         } catch let failure as TunnelFailure {
             switch failure.kind {
             case .restartRequired: return "\(failure.message)。重新连接后使用"

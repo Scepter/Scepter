@@ -76,8 +76,9 @@ impl Tunnel {
     /// 路由前先反查一次目标 IP（[`Dns::reverse`]）：假 IP 换回域名，之后和客户端直接给出域名一样处理
     /// （UDP 的 flow 仍按假 IP 记，回包换回假 IP，见 udp/mapping.rs）；查不到映射的假 IP 不能猜，拒绝。
     /// 真实 IP 的反查结果只记成提示。
+    #[cfg(test)]
     pub(super) async fn route(&self, meta: &mut Metadata, conn: &Handle) -> io::Result<Target> {
-        self.route_in(meta, conn, self.router.current_mode()).await
+        self.route_in(meta, conn, self.router.basis().mode).await
     }
 
     /// 同 [`route`](Self::route)，按调用方取好的模式。

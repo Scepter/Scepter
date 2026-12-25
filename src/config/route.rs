@@ -133,10 +133,10 @@ pub struct RuleSetConfig {
     /// 资源目录下的相对路径（文件格式见 docs/design/rule-set.md 第 3 节）。
     #[serde(default)]
     pub path: Option<String>,
-    /// 远程名单（https），下载到缓存目录，下载下来的新版本下次启动生效（docs/design/rule-set.md 7.4）。
+    /// 远程名单（https），下载到缓存目录，运行中更新好马上生效（docs/design/rule-set.md 第 7 节）。
     #[serde(default)]
     pub url: Option<Url>,
-    /// `url` 多久刷新一次，默认 24h，最少 1h。
+    /// `url` 多久更新一次，默认 24h，最少 1h。
     #[serde(default, deserialize_with = "opt_duration_ms")]
     pub interval: Option<Duration>,
     /// 下载 `url` 经哪个出站（节点或分组），不写用直连模式的目标。

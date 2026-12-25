@@ -526,6 +526,47 @@ pub unsafe extern "C" fn scepter_set_mode(
     unsafe { switched(result, save_error, err) }
 }
 
+/// 远程规则集现在的状态，格式同 [`scepter_inputs_rule_sets`](crate::scepter_inputs_rule_sets)。只读内存。
+///
+/// # Safety
+/// 同 [`scepter_groups`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scepter_rule_sets(
+    instance: *const Instance,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    let result = guard(|| {
+        // SAFETY: 调用方保证
+        let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
+        crate::rule_sets_json(&instance.control.rule_sets())
+    });
+    // SAFETY: 调用方保证
+    unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+}
+
+/// 更新一份远程规则集，`tag` 是 NULL 时更新全部。受理返回 0，不等做完；没有这一份返回 -1。
+///
+/// # Safety
+/// 同 [`scepter_groups`]；`tag` 为 NULL 或指向 NUL 结尾的字符串。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scepter_update_rule_sets(
+    instance: *const Instance,
+    tag: *const c_char,
+    err: *mut *mut c_char,
+) -> i32 {
+    let result = guard(|| {
+        // SAFETY: 调用方保证
+        let instance = unsafe { instance.as_ref() }.context("instance 是 NULL")?;
+        // SAFETY: 调用方保证
+        instance
+            .control
+            .update_rule_sets(unsafe { opt_str(tag) }?)?;
+        Ok(0)
+    });
+    // SAFETY: 调用方保证
+    unsafe { finish(result, err) }.unwrap_or(-1)
+}
+
 /// 切换的结果：没有切换写 `err`、返回 -1；切换了返回 0，没能保存的原因写进 `save_error`。
 ///
 /// # Safety

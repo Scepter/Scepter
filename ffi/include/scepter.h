@@ -1,6 +1,6 @@
 // scepter 内核的 C 接口，给 iOS / macOS 的 Network Extension 用（scepter_start / scepter_stop / scepter_tun_input /
-// scepter_groups / scepter_select / scepter_mode / scepter_set_mode / scepter_probe 只在 Apple 系统上有）。
-// App 本身只用输入（scepter_load、scepter_preview、scepter_preselect…）、规则集和 scepter_string_free。
+// scepter_groups / scepter_select / scepter_mode / scepter_set_mode / scepter_probe / scepter_rule_sets / scepter_update_rule_sets 只在 Apple 系统上有）。
+// App 本身只用输入（scepter_load、scepter_preview、scepter_preselect、scepter_inputs_rule_sets…）和 scepter_string_free。
 //
 // 约定：
 // - 传进来的字符串都是以 NUL 结尾的 UTF-8，只在调用期间有效（内核会自己复制）。
@@ -60,7 +60,7 @@ typedef struct scepter_cancel scepter_cancel;
 
 // ---------- 输入（docs/design/storage.md） ----------
 
-// 取消句柄，见 scepter_load、scepter_update_resources、scepter_prepare。触发后尽快返回（已经下完的照样保留），
+// 取消句柄，见 scepter_load、scepter_inputs_update_rule_sets、scepter_prepare。触发后尽快返回（已经下完的照样保留），
 // 触发在调用之前也算数。用 scepter_cancel_free 释放（不能还有调用在用它）。
 // scepter_cancel_fire 可以在任何线程上调用，可以重复调用。
 scepter_cancel *scepter_cancel_new(void);
@@ -127,7 +127,7 @@ int32_t scepter_preselect_mode(const scepter_inputs *inputs, const char *mode, c
 
 typedef struct scepter_prepared scepter_prepared;
 
-// 准备一次启动：检查配置、换上下载好的远程规则集、建好内核要用的一切，但不监听、不起线程、不碰网络。
+// 准备一次启动：检查配置、建好内核要用的一切，但不监听、不起线程。只在有远程规则集还没下载过时联网。
 // 返回的句柄交给 scepter_prepared_settings 拿网卡设置、交给 scepter_start 启动：启动的就是这里检查过的那一份，
 // 之间配置或名单文件再变也不影响它（下次准备才看到）。失败返回 NULL，错误写进 *err。
 // 不管启动没启动、成没成功，句柄都要用 scepter_prepared_free 释放一次。
@@ -135,12 +135,10 @@ typedef struct scepter_prepared scepter_prepared;
 // `inputs` 不管成败都被取走：之后不能再用，也不用释放。
 // 配置里必须正好有一个 tun 入站，而且不能开 strict-route。
 // 调用期间调用方要保证没有别人改本地的规则集文件（内核检查路径不越界和打开文件之间不加锁）。
-// 配置里有 url 的规则集时做启动前的本地准备（不联网，docs/design/rule-set.md 7.5）：把下载好的新版本和其余名单
-// 整份检查后换上；有名单还没下载就返回 NULL（错误是"规则集 x 还没下载"），下载用 scepter_update_resources。
+// 有远程规则集还没下载过（或者缓存里的用不了）就先下载，下载不了返回 NULL；下载过的不等更新（docs/design/rule-set.md 7.4）。
 // 保存的分组或成员已经不在配置里的忽略（成员不在时回到 default / 第一个），记一条警告。
-// `cancel` 可以是 NULL：这一轮启动被停止时触发它，等缓存目录的锁的准备拿到锁后不再换上或丢掉名单，返回错误"已取消"
-// （已经提交的不回滚）。调用期间不能释放它。
-// 要整份检查几次（每次几十毫秒），在 GCD 的后台队列上调用。不需要在 scepter_start 的线程上调用。
+// `cancel` 可以是 NULL：这一轮启动被停止时触发它，尽快返回错误"已取消"。调用期间不能释放它。
+// 会阻塞（检查要几十毫秒，下载可能更久），在 GCD 的后台队列上调用。不需要在 scepter_start 的线程上调用。
 scepter_prepared *scepter_prepare(scepter_inputs *inputs, const scepter_cancel *cancel, char **err);
 
 // 准备好的实例的网卡设置（JSON），启动前后都能读，可以读多次。用 scepter_string_free 释放；`prepared` 是 NULL 时返回 NULL。
@@ -159,26 +157,19 @@ char *scepter_prepared_settings(const scepter_prepared *prepared);
 // 释放准备好的实例。NULL 时什么都不做。不能和用着它的 scepter_start、scepter_prepared_settings 同时调用。
 void scepter_prepared_free(scepter_prepared *prepared);
 
-// 远程规则集（url）的状态，磁盘上的版本（不是隧道正在用的）。不联网、不需要实例，可以在任何线程上调用。
-// 失败返回 NULL，错误写进 *err。时间都是 Unix 秒，size 是字节：
+// 没有实例在运行时，远程规则集（url）的状态：磁盘上有什么。不联网，会读、解析所有名单，不要在主线程上调用。
+// 失败返回 NULL，错误写进 *err。按配置里的顺序，时间都是 Unix 秒：
 // [{"tag":"geosite:cn","url":"https://…/cn.yaml","interval":86400,"detour":null,
-//   "current":{"size":2495067,"fetched-at":1796530000,"validated-at":1796530000},
-//   "candidate":null,"checked-at":1796530000,"error":null,"due":1796616400}]
-// current / candidate：正文不在或对不上时是 null。error：上次下载失败的原因，成功时清掉。
-// due：预计下次检查（validated-at + interval），只是预计。
-char *scepter_resources(const scepter_inputs *inputs, char **err);
+//   "size":2495067,"entries":110000,"checked_at":1796530000,"next_at":null,"updating":false,"error":null}]
+// size（字节）、entries（能用的条目）：还没下载过、缓存里的用不了时是 null。checked_at：上次确认是最新的时间。
+// next_at：下次自动更新，只有实例在运行时才有。error：上一次更新失败的原因，失败时原来的内容照样能用。
+char *scepter_inputs_rule_sets(const scepter_inputs *inputs, char **err);
 
-// 更新远程规则集：联网下载，只写成候选版本，下次准备时（scepter_prepare）换上。不需要实例，不开隧道也行。
-// 会阻塞，在普通线程上调用；可以和运行中的扩展同时进行（缓存目录有跨进程锁）。
-// detour 是分组时按保存的选择选；`tags` 是 JSON 字符串数组，NULL 是全部；
-// `all` 为 0 时只下还没有可用版本的，非 0 时全部（有版本的带 If-None-Match）；`cancel` 可以是 NULL。
-// 配置不对、缓存目录打不开时返回 NULL；每份的下载失败写在报告里：
-// {"items":[{"tag":"geosite:cn","ok":true,"changed":true,"error":null}],
-//  "ready":true,"missing":[],"check-error":null,"rejected":[]}
-// ready：下次启动的本地准备会成功；missing：还没有可用版本的；check-error：没有能启动的组合的原因；
-// rejected：下载了、但和其余名单合起来检查不过的新版本（下次启动丢掉，照旧用当前版本）。
-char *scepter_update_resources(const scepter_inputs *inputs, const char *tags, int32_t all,
-                               const scepter_cancel *cancel, char **err);
+// 没有实例在运行时更新远程规则集，`tag` 是 NULL 时更新全部，返回更新之后的状态（格式同上），每份成没成功看它的 error。
+// 存在磁盘上，下次准备时用。实例在运行时用 scepter_update_rule_sets：这里更新的它看不到。
+// 会阻塞（联网），在普通线程上调用。`cancel` 可以是 NULL；触发后返回 NULL，已经下载完的照样留着。
+char *scepter_inputs_update_rule_sets(const scepter_inputs *inputs, const char *tag, const scepter_cancel *cancel,
+                                      char **err);
 
 typedef struct scepter_instance scepter_instance;
 
@@ -257,12 +248,12 @@ void scepter_tun_port_free(scepter_tun_port *port);
 // 找不到或者认不出唯一的一块时启动失败。
 // 返回时所有入站都已经监听好，入站任务已经开始运行，可以马上开始读包。失败返回 NULL，错误写进 *err，不会再调用任何回调。
 // `on_exit` 可以是 NULL。`flow->ctx`、`exit_ctx` 要一直有效，直到这个 instance 的 scepter_stop 返回（失败时到 scepter_start 返回）。
-// 远程规则集只用准备时换上的；运行中按 interval 在后台刷新，刷新下来的新版本下次准备时换上。
+// 远程规则集运行中按 interval 在后台更新，更新好马上生效。
 scepter_instance *scepter_start(scepter_prepared *prepared, const scepter_tun_flow *flow, scepter_exit_fn on_exit,
                                 void *exit_ctx, scepter_tun_port **port, char **err);
 
 // 同一个 instance 上的 scepter_groups、scepter_select、scepter_mode、scepter_set_mode、scepter_probe、scepter_path_updated、scepter_uses_ssid、scepter_set_ssid、scepter_stats、
-// scepter_traffic、scepter_connections、scepter_close_connection、scepter_close_all_connections、scepter_stop 必须由调用方串行
+// scepter_traffic、scepter_connections、scepter_close_connection、scepter_close_all_connections、scepter_rule_sets、scepter_update_rule_sets、scepter_stop 必须由调用方串行
 // （比如都放在同一个串行队列上），scepter_stop 之后 instance 失效。内核因为出错自己停下后（on_exit 之后），
 // 在 scepter_stop 之前仍然可以调用。除了要写盘的 scepter_select、scepter_set_mode，它们只读写内存，不等网络（耗时和分组的成员数成正比，还会写日志），
 // 可以在任何线程上调用（内核的回调里除外）。
@@ -305,6 +296,14 @@ typedef void (*scepter_probe_fn)(void *ctx, int32_t ok);
 int32_t scepter_probe(const scepter_instance *instance, const char *group, const char *member,
                       scepter_probe_fn done, void *ctx, char **err);
 
+// 远程规则集现在的状态，格式同 scepter_inputs_rule_sets。只读内存。失败返回 NULL，错误写进 *err。
+char *scepter_rule_sets(const scepter_instance *instance, char **err);
+
+// 更新一份远程规则集，`tag` 是 NULL 时更新全部。受理返回 0，不等做完（正在更新的不重复做），
+// 进度和结果用 scepter_rule_sets 看；没有这一份返回 -1，错误写进 *err。
+// 更新好的马上生效，只影响之后的连接（docs/design/rule-set.md 7.3）。
+int32_t scepter_update_rule_sets(const scepter_instance *instance, const char *tag, char **err);
+
 // 重载的结果。
 typedef enum {
     SCEPTER_RELOADED = 0,         // 换上了
@@ -318,7 +317,7 @@ typedef enum {
 typedef void (*scepter_reload_fn)(void *ctx, int32_t status, const uint8_t *digest, const char *msg);
 
 // 重载配置：重读启动时的那份配置文件，整份检查、建好以后一次换上（docs/design/reload.md）。已经在转发的 TCP 连接不断，
-// 其余的按新配置重来。不下载规则集：缺的要先用 scepter_update_resources 下好。
+// 其余的按新配置重来。可能要等下载新加的远程规则集。
 // 受理返回 0，之后 `done` 正好调一次，最晚在 scepter_stop 返回之前；失败返回 -1，错误写进 *err，`done` 不调。
 // `ctx` 要一直有效，直到 `done` 被调用。换上以后分组、scepter_uses_ssid 的结果都可能变了，要重新读。
 int32_t scepter_reload(const scepter_instance *instance, scepter_reload_fn done, void *ctx, char **err);

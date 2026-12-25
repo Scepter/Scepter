@@ -20,7 +20,7 @@ use crate::dns::{Dns, Purpose, Query, RecordType};
 use crate::mode::{Mode, ModeCell, ModeInfo};
 use crate::outbound::Outbound;
 use crate::rule::{Common, any_of};
-use crate::ruleset::RuleSet;
+use crate::ruleset::{RuleSets, SetRefs, Table};
 use crate::session::{Address, Metadata, Network};
 use crate::sniff::{self, Protocols};
 use crate::ssid::{Current, Ssid, Ssids};
@@ -78,6 +78,17 @@ pub struct Router {
     forced_scan: [usize; 2],
     /// 现在的 Wi-Fi。
     ssid: Current,
+    /// 规则里的 `rule-set` 引用的名单，内容会在运行中换。
+    rule_sets: Arc<RuleSets>,
+}
+
+/// 规则判决的依据，开始路由之前取。记着判决结果、之后直接用的（拒绝），再用时和 [`Router::basis`] 对不上就重新判。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Basis {
+    /// 全局、直连下规则里的拒绝不生效。
+    pub mode: Mode,
+    /// 规则集换过几次。
+    sets: u64,
 }
 
 /// 一次路由走到哪了。
@@ -97,12 +108,13 @@ pub struct Resume {
     pub protocols: Protocols,
 }
 
-/// 匹配到哪了，和整条连接只取一次的东西：嗅探前后两段用同一个模式、同一个 Wi-Fi。
+/// 匹配到哪了，和整条连接只取一次的东西：嗅探前后两段用同一个模式、同一个 Wi-Fi、同一份规则集。
 struct Progress {
     /// 从这条规则接着匹配。
     next: usize,
     mode: Mode,
     ssid: Ssid,
+    sets: Table,
     queried: Queried,
 }
 
@@ -141,9 +153,7 @@ pub struct Rule {
     /// `ip_cidr` 里出现过的地址族，加载时算好（目标是 IP 时不用每次扫一遍）。
     ip_families: (bool, bool),
     /// `rule-set` 引用的集合：一个独立的条件，任何一个集合的任何一个条目命中就算（docs/design/rule-set.md 4.1）。
-    sets: Vec<Arc<RuleSet>>,
-    /// 这些集合里有没有 IPv4、IPv6 网段：域名都没命中时，只为有的地址族解析。
-    set_families: (bool, bool),
+    sets: SetRefs,
     /// 命中时先把目标改成这个地址（配置里的 `override`）。
     override_dst: Option<Address>,
     /// 嗅探规则（配置里的 `sniff`）：命中时停下来要首包。和 `override`、`action` 不会同时有。
@@ -157,7 +167,13 @@ pub struct Rule {
 impl Router {
     /// 规则里的引用已经由 build 解析好，这里不再查 tag。
     /// `ssid` 读现在的 Wi-Fi，和 `rules` 登记在同一份 [`Ssids`] 里。
-    pub fn new(rules: Vec<Rule>, final_outbound: Outbound, modes: Modes, ssid: Current) -> Self {
+    pub fn new(
+        rules: Vec<Rule>,
+        final_outbound: Outbound,
+        modes: Modes,
+        ssid: Current,
+        rule_sets: Arc<RuleSets>,
+    ) -> Self {
         let scan = |network: Network| {
             rules
                 .iter()
@@ -178,6 +194,7 @@ impl Router {
             direct: Decision::forward(modes.direct, "mode=direct"),
             forced_scan,
             ssid,
+            rule_sets,
         }
     }
 
@@ -189,9 +206,12 @@ impl Router {
         }
     }
 
-    /// 现在的模式。UDP 记着的拒绝在全局、直连模式下不用（docs/design/reject.md 第 6 节）。
-    pub fn current_mode(&self) -> Mode {
-        self.mode.get()
+    /// 现在路由的话按什么判。
+    pub fn basis(&self) -> Basis {
+        Basis {
+            mode: self.mode.get(),
+            sets: self.rule_sets.revision(),
+        }
     }
 
     /// 之后路由的连接用新模式，已经路由过的不受影响。
@@ -222,6 +242,7 @@ impl Router {
             next: 0,
             mode,
             ssid: self.ssid.get(),
+            sets: self.rule_sets.table(),
             queried: Queried::default(),
         };
         self.run(meta, dns, progress, false).await
@@ -243,6 +264,7 @@ impl Router {
             next: start,
             mode,
             ssid,
+            sets,
             queried,
         } = progress;
         let forced = match mode {
@@ -274,7 +296,7 @@ impl Router {
                 if sniffed
                     || protocols.is_empty()
                     || !matches!(ctx.meta.dst, Address::Ip(_))
-                    || !rule.matches(&mut ctx).await
+                    || !rule.matches(&mut ctx, &sets).await
                 {
                     continue;
                 }
@@ -284,12 +306,13 @@ impl Router {
                         mode,
                         ssid,
                         queried: ctx.queried,
+                        sets,
                     },
                     rule: sniff.clone(),
                     protocols,
                 });
             }
-            if !rule.matches(&mut ctx).await {
+            if !rule.matches(&mut ctx, &sets).await {
                 continue;
             }
             if let Some(dst) = &rule.override_dst {
@@ -370,7 +393,7 @@ impl Context<'_> {
     /// 先用已有的地址判断：已经满足的条件不为它多查。还没满足的条件里，有一个出现过的地址族都查过了，
     /// 就确定不命中、不再查。其余的只查它们出现过、还没查过的地址族，合在一次里（A、AAAA 同时查）：
     /// 只有 IPv4 网段的规则只要 A 记录（见 [`Dns::resolve`]），后面的规则要另一种时再补查，和先查到的合在一起。
-    async fn ip_all(&mut self, conds: &[IpCond<'_>]) -> bool {
+    async fn ip_all(&mut self, conds: &[IpCond<'_>], table: &Table) -> bool {
         let domain = match &self.meta.dst {
             Address::Ip(addr) => {
                 let ip = addr.ip();
@@ -412,7 +435,7 @@ impl Context<'_> {
                 let server = first.server.clone();
                 self.dns.resolve_at(server, &query, need).await
             }
-            None => self.dns.resolve(&query, need).await,
+            None => self.dns.resolve(&query, need, table).await,
         };
         match &mut self.meta.resolved {
             // 问的是同一台服务器，合在一起；A 记录的还在前面
@@ -435,16 +458,12 @@ impl Rule {
     /// `sets` 是 `m.rule_set` 引用的集合，由 build 找好；`ssid` 条件登记到 `ssids`。
     pub fn new(
         m: &MatchConfig,
-        sets: Vec<Arc<RuleSet>>,
+        sets: SetRefs,
         ssids: &mut Ssids,
         override_dst: Option<Address>,
         action: Option<Action>,
         label: String,
     ) -> anyhow::Result<Self> {
-        let set_families = sets
-            .iter()
-            .map(|s| s.families())
-            .fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1));
         let common = Common::new(&m.inbound, ssids.add(&m.ssid)?, m.domains())?;
         for (i, net) in m.ip_cidr.iter().enumerate() {
             crate::ruleset::check_net(net)
@@ -457,7 +476,6 @@ impl Rule {
             ip_cidr: m.ip_cidr.clone(),
             ip_families: families(&m.ip_cidr),
             sets,
-            set_families,
             override_dst,
             sniff: None,
             action,
@@ -488,7 +506,7 @@ impl Rule {
             || matches!(self.action, Some(Action::HijackDns))
     }
 
-    async fn matches(&self, ctx: &mut Context<'_>) -> bool {
+    async fn matches(&self, ctx: &mut Context<'_>, table: &Table) -> bool {
         let meta = &*ctx.meta;
         // 先判不用解析的：网络类型，ICMP 跳过的规则
         if !any_of(&self.network, |&n| n == meta.network)
@@ -509,27 +527,32 @@ impl Rule {
             return false;
         }
         // 规则集先看所有集合的域名条目：有一个命中，集合条件就满足了，不为它解析
-        let sets_need_ip = !self.sets.is_empty()
-            && !domain.is_some_and(|d| self.sets.iter().any(|s| s.matches_domain(d)));
-        if sets_need_ip && self.set_families == (false, false) {
+        let sets_need_ip =
+            !self.sets.is_empty() && !domain.is_some_and(|d| self.sets.matches_domain(table, d));
+        // 内容会换，出现过的地址族每次现看
+        let set_families = match sets_need_ip {
+            true => self.sets.families(table),
+            false => (false, false),
+        };
+        if sets_need_ip && set_families == (false, false) {
             return false;
         }
         // 最后才判断 IP：只有前面的条件都满足，才值得为它解析
         let cidr = |ip: &IpAddr| self.ip_cidr.iter().any(|net| net.contains(ip));
-        let sets = |ip: &IpAddr| self.sets.iter().any(|s| s.contains_ip(*ip));
+        let sets = |ip: &IpAddr| self.sets.contains_ip(table, *ip);
         let cidr = (!self.ip_cidr.is_empty()).then_some(IpCond {
             families: self.ip_families,
             hit: &cidr,
         });
         let sets = sets_need_ip.then_some(IpCond {
-            families: self.set_families,
+            families: set_families,
             hit: &sets,
         });
         // 最多两个条件，不为它分配
         match (cidr, sets) {
             (None, None) => true,
-            (Some(c), None) | (None, Some(c)) => ctx.ip_all(&[c]).await,
-            (Some(a), Some(b)) => ctx.ip_all(&[a, b]).await,
+            (Some(c), None) | (None, Some(c)) => ctx.ip_all(&[c], table).await,
+            (Some(a), Some(b)) => ctx.ip_all(&[a, b], table).await,
         }
     }
 }

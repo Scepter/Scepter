@@ -87,6 +87,7 @@ TunnelResult = groups(GroupsSnapshot)
              | closing(accepted)
              | logs(process, page)
              | traffic(run, page)
+             | ruleSets(run, items)
              | failure(TunnelFailure { kind, message })
 ```
 
@@ -115,7 +116,9 @@ App 自己产生的失败也用同一个类型：
 | `select(group, member)` | 有，带 run | `selected` | 顺序：内核切换 → 持锁写选择文件（等锁最多 2 秒，写失败放进 `saveError`，切换仍然生效）→ 取一份快照 → 回复。切换生效之后不再回 `failure`：快照取不到时 `snapshot` 是空的，切换和保存的结果照样回。快照只是**当时的采样**：外层自动分组由内核异步重新算，可能还没跟上，App 过 0.5 秒再补读一次 |
 | `setMode(mode)` | 有，带 run | `selected` | 同 `select`：内核切换出站模式 → 持锁写 `mode.json` → 取一份快照（带着模式）→ 回复（[mode.md](mode.md)） |
 | `probe(group, member?)`（`member` 是 nil 时测整组） | 有，带 run | `groups` 或 `failure(interrupted)` | 受理后先不回复；内核测完时回调投递到扩展队列，在队列上**再核对还是不是这一次运行**，是就取一份快照回复，否则回 `interrupted` |
-| `reload` | 有，带 run | `groups` 或 `failure(restartRequired)` 等 | 重读配置文件并换上（[reload.md](reload.md)）。受理后先不回复，内核做完时回调投递到扩展队列。换上了就换一个 `RunInfo`（新的 `id` 和摘要，`started` 不变），回复新运行的快照，App 再校准一次。扩展不下载规则集，App 要先下好 |
+| `reload` | 有，带 run | `groups` 或 `failure(restartRequired)` 等 | 重读配置文件并换上（[reload.md](reload.md)）。受理后先不回复，内核做完时回调投递到扩展队列。换上了就换一个 `RunInfo`（新的 `id` 和摘要，`started` 不变），回复新运行的快照，App 再校准一次。可能要等下载新加的规则集，App 最多等 3 分钟 |
+| `ruleSets` | 无 | `ruleSets(run, items)` | 远程规则集的状态（`scepter_rule_sets`）。规则集页看得见时每秒读一次 |
+| `updateRuleSets(tag?)`（nil 是全部） | 有，带 run | `ruleSets(run, items)` | 受理就回复（`scepter_update_rule_sets`），不等下载；进度和结果由之后的 `ruleSets` 读到。没有这一份回 `failure(invalid)`（[rule-set.md](rule-set.md) 7.5） |
 | `connections(since, limit, active)` | 无 | `connections(run, page)` | 连接表的一页（`scepter_connections`，最多 64 条），游标属于 `run`。契约见 [connections.md](connections.md) 第 4 节 |
 | `closeConnection(id)` / `closeAllConnections` | 有，带 run | `closing(accepted)` | 请求关闭，受理了几条；受理不等于已经关闭，下一次读连接表才看到结果。结果未知时不重发 |
 | `traffic(since)` | 无，带 run | `traffic(run, page)` | 首页流量图的一页（`scepter_traffic`）：内核按秒的流水账里 `since` 之后已经结束的秒，加上现在的累计和连接数。游标属于请求带的 `run`，和现在这次运行对不上时扩展当第一次读、给全量。App 首页看得见时每秒读一次（对准内核的整秒，用回复的 `sampled_ms` 换算），离开期间的秒回来时补上。契约见 [connections.md](connections.md) 第 7 节 |

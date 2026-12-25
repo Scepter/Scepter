@@ -11,6 +11,7 @@ use crate::mode::{Mode, ModeInfo};
 pub use crate::outbound::{GroupInfo, MemberInfo};
 use crate::reload::Core;
 pub use crate::reload::{Reloaded, RestartRequired};
+use crate::resource::{RuleSetStatus, Wanted};
 pub use crate::stats::{Stats, TrafficPage};
 use crate::storage::{Choice, Persistence};
 pub use crate::tunnel::{ConnectionInfo, ConnectionPage};
@@ -39,8 +40,7 @@ impl Control {
     ///
     /// 返回错误时什么都没变。改动里有不能在运行中换的（入站、`limits`、`control-api`）是 [`RestartRequired`]
     /// （用 `downcast_ref` 取）；实例已经在停是 [`Stopped`](crate::Stopped)；只有配置文本的实例不能重载。
-    /// 已经受理的重载不会因为丢掉这个 future 而取消。可能要等下载新加的远程规则集；托管模式不下载，
-    /// 宿主先用 [`Inputs::update_resources`](crate::Inputs::update_resources) 下好，缺了就报错。
+    /// 已经受理的重载不会因为丢掉这个 future 而取消。可能要等下载新加的远程规则集。
     ///
     /// 已经在转发的 TCP 连接接着用原来的配置，到结束，或者到再下一次重载。其余的（UDP、ping、劫持的 DNS、
     /// 经过 WireGuard 的）马上改用新的，已有的断开。换上时 [`changes`](Self::changes) 通知一次，
@@ -145,6 +145,34 @@ impl Control {
         Ok(done)
     }
 
+    /// 远程规则集现在的状态，按配置里的书写顺序。只读内存。
+    pub fn rule_sets(&self) -> Vec<RuleSetStatus> {
+        self.tunnel()
+            .updater()
+            .map(|updater| updater.status())
+            .unwrap_or_default()
+    }
+
+    /// 更新一份远程规则集，`tag` 是 None 时更新全部（docs/design/rule-set.md 7.3）。受理就返回，
+    /// 正在更新的不重复做；进度和结果看 [`rule_sets`](Self::rule_sets)，变了有 [`changes`](Self::changes)。
+    /// 更新好的马上生效，只影响之后路由的连接。没有这一份时报错；
+    /// 实例已经在停是 [`Stopped`](crate::Stopped)。
+    pub fn update_rule_sets(&self, tag: Option<&str>) -> anyhow::Result<()> {
+        let wanted = tag.map_or(Wanted::All, Wanted::One);
+        self.core.update_rule_sets(None, wanted).map(drop)
+    }
+
+    /// 同 [`update_rule_sets`](Self::update_rule_sets)，只在还是第 `generation` 份配置时做，返回受理之后的状态；
+    /// 已经换了返回 None。
+    pub(crate) fn update_rule_sets_in(
+        &self,
+        generation: u64,
+        tag: Option<&str>,
+    ) -> anyhow::Result<Option<Vec<RuleSetStatus>>> {
+        let wanted = tag.map_or(Wanted::All, Wanted::One);
+        self.core.update_rule_sets(Some(generation), wanted)
+    }
+
     fn change(&self, choice: &Choice) -> anyhow::Result<Persistence> {
         self.core.policy.change(choice, || {
             self.tunnel().apply(choice)?;
@@ -153,8 +181,8 @@ impl Control {
         })
     }
 
-    /// 出站模式、分组的选择或成员的健康状态变了时收到一次通知（`changed().await`），之后自己重新读
-    /// [`mode`](Self::mode)、[`groups`](Self::groups)。通知会合并，不带内容；成员的状态还会随时间过期
+    /// 出站模式、分组的选择、成员的健康状态或规则集变了时收到一次通知（`changed().await`），之后自己重新读
+    /// [`mode`](Self::mode)、[`groups`](Self::groups)、[`rule_sets`](Self::rule_sets)。通知会合并，不带内容；成员的状态还会随时间过期
     /// （过了测试间隔没有新结果变成 `unknown`），那不通知，要看的宿主隔一阵自己再读。
     pub fn changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.shared().changes()

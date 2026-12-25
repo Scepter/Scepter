@@ -25,61 +25,70 @@ use crate::dial::Dialer;
 use crate::dns::Dns;
 use crate::health::{Checker, Condition};
 use crate::outbound::{Group, GroupSpec, Node, Outbound};
-use crate::resource::{RemoteSet, Remotes};
+use crate::resource::{Cache, Remote, Updater};
 use crate::route::{Modes, Router, Rule};
-use crate::ruleset::{Overrides, RuleSets, Sources};
+use crate::ruleset::RuleSets;
 use crate::ssid::Ssids;
-use crate::storage::{FileSource, Inputs, SavedPolicy};
+use crate::storage::{Inputs, SavedPolicy};
 use crate::tunnel::{Carry, Groups, Parts, Shared, Tunnel};
 
-/// 测试用：桌面、没有保存的选择、名单都从磁盘读。
+/// 测试用：桌面、没有保存的选择。
 #[cfg(test)]
 pub fn build(config: &Config, dialer: &Dialer) -> anyhow::Result<Tunnel> {
-    build_from(
-        config,
-        None,
-        &SavedPolicy::default(),
-        dialer,
-        false,
-        &Overrides::new(),
-        None,
-    )
+    build_from(config, &SavedPolicy::default(), dialer, false)
 }
+
+#[cfg(test)]
+fn build_from(
+    config: &Config,
+    saved: &SavedPolicy,
+    dialer: &Dialer,
+    hosted: bool,
+) -> anyhow::Result<Tunnel> {
+    let rule_sets = RuleSets::load(
+        &config.rule_sets,
+        &config.dns.rule_sets(),
+        &Default::default(),
+    )?;
+    build_tunnel(config, saved, None, rule_sets.into(), dialer, hosted, None)
+}
+
+/// 运行期间同时最多更新几份规则集。托管模式下一份一份来：iOS 的扩展内存很紧，每份都要正文、新旧两份索引同时在。
+const PARALLEL_HOSTED: usize = 1;
+const PARALLEL: usize = 4;
 
 /// 把配置建成运行时对象，同时做完所有检查。不监听、不起任务、不联网（[`Tunnel`] 建好后可以放着，启动时再用）。
 ///
 /// - `dialer` 是内核建向外 socket 的地方，交给 DNS 和出站；
 /// - 文件从哪读、保存的分组选择和出站模式都在 `inputs` 里；
+/// - `rule_sets` 是加载好的规则集（[`Inputs::rule_sets`]），还没下载的先空着，什么都不匹配；
 /// - `hosted`：托管模式（见 `Instance::start_hosted`），网卡、路由、DNS 都由 App 设置：要正好一个 TUN 入站，
 ///   而且不能开 `strict-route`；
-/// - `overrides`：远程名单换成候选版本或待下载（docs/design/rule-set.md 7.4），空的是都从缓存目录读当前版本；
 /// - `carry`：重载配置时从正在运行的那一份接过来的状态（docs/design/reload.md 第 4 节），第一次启动是 None。
+///   这时不看保存的选择：建的期间用户还可能切换，换上的那一刻再做（`Core::publish`）。
 pub(crate) fn build_with(
     inputs: &Inputs,
+    rule_sets: Arc<RuleSets>,
     dialer: &Dialer,
     hosted: bool,
-    overrides: &Overrides,
     carry: Option<&Carry>,
 ) -> anyhow::Result<Tunnel> {
-    let files = inputs.files.as_ref();
-    build_from(
-        &inputs.config,
-        files,
-        &inputs.saved,
-        dialer,
-        hosted,
-        overrides,
-        carry,
-    )
+    let defaults = SavedPolicy::default();
+    let saved = match carry {
+        Some(_) => &defaults,
+        None => &inputs.saved,
+    };
+    let (config, cache) = (&inputs.config, inputs.cache());
+    build_tunnel(config, saved, cache, rule_sets, dialer, hosted, carry)
 }
 
-fn build_from(
+fn build_tunnel(
     config: &Config,
-    files: Option<&FileSource>,
     saved: &SavedPolicy,
+    cache: Option<Cache>,
+    rule_sets: Arc<RuleSets>,
     dialer: &Dialer,
     hosted: bool,
-    overrides: &Overrides,
     carry: Option<&Carry>,
 ) -> anyhow::Result<Tunnel> {
     config.limits.check()?;
@@ -105,15 +114,6 @@ fn build_from(
         }
     }
 
-    // 规则集先加载：DNS 分流表和路由规则都引用它们（docs/design/rule-set.md）
-    let rule_sets = RuleSets::load(
-        &config.rule_sets,
-        Sources {
-            resource_dir: files.map(|f| f.resources.as_path()),
-            cache_dir: files.map(|f| f.cache.as_path()),
-            overrides: Some(overrides),
-        },
-    )?;
     let mut ssids = Ssids::default();
     let dns = Arc::new(Dns::with_rule_sets(
         &config.dns,
@@ -183,14 +183,26 @@ fn build_from(
             Outbound::Node(node)
         }
     };
-    let remotes = build_remotes(config, files, &outbounds, &direct)?;
+    let remotes = build_remotes(config, &outbounds, &direct)?;
+    let updater = cache.filter(|_| !remotes.is_empty()).map(|cache| {
+        let parallel = if hosted { PARALLEL_HOSTED } else { PARALLEL };
+        let (sets, dns) = (rule_sets.clone(), dns.clone());
+        Arc::new(Updater::new(
+            sets,
+            remotes,
+            cache,
+            dns,
+            parallel,
+            shared.notifier(),
+        ))
+    });
     let modes = Modes {
         // 入站开始接流量之前就是保存的模式
         initial: saved.mode.unwrap_or(config.route.default_mode),
         global: lookup_outbound(&outbounds, targets.global)?,
         direct,
     };
-    let router = Router::new(rules, final_outbound, modes, ssids.current());
+    let router = Router::new(rules, final_outbound, modes, ssids.current(), rule_sets);
 
     let nodes = || {
         outbounds.values().filter_map(|o| match o {
@@ -210,7 +222,7 @@ fn build_from(
         endpoints: nodes()
             .filter_map(|node| node.wireguard().cloned())
             .collect(),
-        remotes: remotes.map(Arc::new),
+        updater,
     };
     Ok(Tunnel::new(parts, &config.limits, shared))
 }
@@ -317,35 +329,25 @@ fn tun_rules(config: &Config, dns: &Dns, hosted: bool) -> anyhow::Result<Vec<Rul
     Ok(rules)
 }
 
+/// 远程规则集经哪个出站下载：`detour`，没写就是直连模式的目标（包括隐式的直连）。
 fn build_remotes(
     config: &Config,
-    files: Option<&FileSource>,
     outbounds: &Outbounds,
     direct: &Outbound,
-) -> anyhow::Result<Option<Remotes>> {
-    // 远程名单的下载出站：detour，没写就是直连模式的目标（包括隐式的直连）
-    let mut sets = Vec::new();
-    for c in &config.rule_sets {
-        let Some(url) = c.url.as_deref() else {
-            continue;
-        };
+) -> anyhow::Result<Vec<Remote>> {
+    let mut remotes = Vec::new();
+    for (index, c) in config.rule_sets.iter().enumerate() {
+        let Some(url) = &c.url else { continue };
         let via = match &c.detour {
             Some(tag) => lookup_outbound(outbounds, tag)
                 .with_context(|| format!("规则集 {} 的 detour", c.tag))?,
             None => direct.clone(),
         };
-        sets.push(RemoteSet::new(c, url, via).with_context(|| format!("规则集 {}", c.tag))?);
+        let remote =
+            Remote::new(index, c, url, via).with_context(|| format!("规则集 {}", c.tag))?;
+        remotes.push(remote);
     }
-    if !sets.is_empty()
-        && let Some(files) = files
-    {
-        return Ok(Some(Remotes {
-            sets,
-            cache_dir: files.cache.clone(),
-            lock: crate::resource::lock_path(files),
-        }));
-    }
-    Ok(None)
+    Ok(remotes)
 }
 
 /// 建出所有出站。分组的成员、顺序、初始选择和参数都来自 [`plan`]（和 App 的离线预览共用），

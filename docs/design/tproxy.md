@@ -119,11 +119,11 @@ IPv4。之后和 direct 入站一样交给 `relay_tcp`（路由、拒绝时零 l
 
 `$OWN` = `0x2022`，和 TUN 的自动路由同一个标记，**写在用户的规则里，不能随便改**。
 
-配了 tproxy 入站时创建 `platform::Network`，交给 `Dialer`：所有出站、DNS 上游、健康检查、WireGuard、规则集刷新的 socket 都打它。
+配了 tproxy 入站时创建 `platform::Network`，交给 `Dialer`：所有出站、DNS 上游、健康检查、WireGuard、规则集更新的 socket 都打它。
 监听、回包 socket 也打（第 2 节）。规则里 OUTPUT 和 PREROUTING 都要先放过这个标记，否则 Scepter 自己的连接会被接管回自己。
 `Network` 同时监控有没有换网，换了关掉已有的连接和 UDP 映射（[network-change.md](network-change.md)）。
 
-实例启动之前下载规则集（CLI 先下载缺的再启动）用的 socket 也打：规则一直在，不打标记的连接会被接管进还没有的监听，下载失败、实例启动不了。
+启动时下载还没有的规则集用的 socket 也打：规则一直在，不打标记的连接会被接管进还没有的监听，下载失败、实例启动不了。
 
 ### 3.2 规则的要点
 
@@ -152,7 +152,7 @@ IPv4。之后和 direct 入站一样交给 `relay_tcp`（路由、拒绝时零 l
 - `src/inbound/tproxy/`：`linux.rs` 是监听、TCP accept、UDP 收包和原目标、回包 socket 缓存；`orig.rs` 按字节解析控制消息（各个系统上都能测）。
 - `src/build/tun.rs`：`check_tproxy`（第 1 节的检查）。
 - `src/instance.rs`：有 tproxy 入站时创建 `Network`。
-- `src/platform/linux.rs`：`$OWN` 标记（`SOCKET_MARK`）、启动前下载用的 `Marker`。
+- `src/platform/linux.rs`：`$OWN` 标记（`SOCKET_MARK`）。
 
 ## 5. 测试
 

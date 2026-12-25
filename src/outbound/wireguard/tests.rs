@@ -280,7 +280,7 @@ async fn tcp_refused_through_stack() {
     let mut peer = fake::Peer::new().await;
     let (wg, tunnel) = endpoint(peer.addr()).await;
     let wg2 = wg.clone();
-    let dns = tunnel.dns_arc().clone();
+    let dns = tunnel.dns().clone();
     let connecting = tokio::spawn(async move {
         let dst = Address::parse("10.77.0.9:80").unwrap();
         let dial = Dial {
@@ -341,6 +341,7 @@ route: {{ final: direct }}"
             ))
             .unwrap(),
         )
+        .await
         .unwrap(),
     )
     .await

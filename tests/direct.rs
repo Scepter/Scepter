@@ -337,10 +337,14 @@ route: {{ {rules}final: direct }}"
         )
     };
     let prepare = |text: String| scepter::Prepared::new(scepter::Config::parse(&text).unwrap());
-    let e = prepare(config("")).err().expect("应该报错").to_string();
+    let e = prepare(config(""))
+        .await
+        .err()
+        .expect("应该报错")
+        .to_string();
     assert!(e.contains("连回它自己"), "{e}");
     let hijack = "rules: [{ match: { inbound: in }, action: { type: hijack-dns } }], ";
-    assert!(prepare(config(hijack)).is_ok(), "有规则接住就不报错");
+    assert!(prepare(config(hijack)).await.is_ok(), "有规则接住就不报错");
 }
 
 /// 远端发完回复马上 RST，客户端读得慢：已经转发的不丢，之后才看到 RST。

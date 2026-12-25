@@ -342,15 +342,7 @@ route: {{ final: direct }}"
         selections,
         mode: None,
     };
-    let built = build_from(
-        &config,
-        None,
-        &saved,
-        &Dialer::default(),
-        true,
-        &Overrides::new(),
-        None,
-    );
+    let built = build_from(&config, &saved, &Dialer::default(), true);
     // 离线预览和启动共用分组规则（docs/design/groups.md 第 8 节）：这些配置只有分组可能写错，
     // 两条路径要么都失败，要么得到相同的分组
     let preview = config.preview(&saved).map(|p| p.0);
@@ -923,7 +915,7 @@ fn detour_released() {
     )
     .unwrap();
     let server = Arc::downgrade(&tunnel.dns().server("r").unwrap());
-    let dns = Arc::downgrade(tunnel.dns_arc());
+    let dns = Arc::downgrade(tunnel.dns());
     assert!(server.upgrade().is_some());
     drop(tunnel);
     assert!(dns.upgrade().is_none());
@@ -1164,15 +1156,7 @@ outbounds: [{ tag: direct, type: direct }]
 route: { final: direct }";
     let config = Config::parse(text).unwrap();
     assert!(build(&config, &Dialer::default()).is_err());
-    let hosted = build_from(
-        &config,
-        None,
-        &SavedPolicy::default(),
-        &Dialer::default(),
-        true,
-        &Overrides::new(),
-        None,
-    );
+    let hosted = build_from(&config, &SavedPolicy::default(), &Dialer::default(), true);
     assert!(hosted.is_ok());
 }
 

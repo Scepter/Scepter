@@ -423,6 +423,13 @@ struct SetMode {
     mode: Mode,
 }
 
+/// `POST /v1/rule-sets/update` 的请求体。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateRuleSet {
+    id: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetSelection {
@@ -598,6 +605,10 @@ impl Shared {
                 self.probe(request, id, Some(member))
             }
             (["v1", "groups", _, "members", _, "probe"], _) => allow("POST"),
+            (["v1", "rule-sets"], Get) => self.rule_sets(request),
+            (["v1", "rule-sets"], _) => allow("GET, HEAD"),
+            (["v1", "rule-sets", "update"], Post) => self.update_rule_sets(request),
+            (["v1", "rule-sets", "update"], _) => allow("POST"),
             (["v1", "connections"], Get) => self.connections(request),
             (["v1", "connections"], _) => allow("GET, HEAD"),
             (["v1", "connections", "counters"], Get) => self.counters(request),
@@ -689,11 +700,10 @@ impl Shared {
                 uptime_ms: run
                     .as_ref()
                     .map(|run| run.control.connection_counters(&[]).0),
-                features: if self.logs.is_some() {
-                    vec!["logs"]
-                } else {
-                    Vec::new()
-                },
+                features: ["rule-sets"]
+                    .into_iter()
+                    .chain(self.logs.as_ref().map(|_| "logs"))
+                    .collect(),
             },
         ))
     }
@@ -831,6 +841,33 @@ impl Shared {
                 group,
             },
         ))
+    }
+
+    fn rule_sets(&self, request: &Request) -> Handled {
+        let (run, rule_sets) = self.read(request, |run| Ok(run.rule_sets()))?;
+        let run_id = &run.id;
+        Ok(json(200, &model::RuleSets { run_id, rule_sets }))
+    }
+
+    /// 更新一份，没有请求体就是全部。受理就回复现在的样子。
+    fn update_rule_sets(&self, request: &Request) -> Handled {
+        self.writing(request)?;
+        let id = match request.body.is_empty() {
+            true => None,
+            false => Some(Self::body::<UpdateRuleSet>(request)?.id),
+        };
+        let (run, rule_sets) = loop {
+            let run = self.running(request)?;
+            match run.update_rule_sets(id.as_deref()) {
+                Ok(Some(rule_sets)) => break (run, rule_sets),
+                // 刚好重载了，什么都没做：带了 `Scepter-Run` 的这时就对不上了，没带的在新的上再来
+                Ok(None) => {}
+                Err(e) if e.is::<Stopped>() => return Err(Problem::not_running()),
+                Err(e) => return Err(Problem::not_found(format!("{e:#}"))),
+            }
+        };
+        let run_id = &run.id;
+        Ok(json(202, &model::RuleSets { run_id, rule_sets }))
     }
 
     fn connections(&self, request: &Request) -> Handled {

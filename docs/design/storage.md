@@ -1,6 +1,6 @@
 # 内核的文件：来源、状态和持久化
 
-代码：[src/storage/](../../src/storage/)。规则集的缓存见 [rule-set.md](rule-set.md) 7.4，分组和模式本身见 [groups.md](groups.md)、[mode.md](mode.md)。
+代码：[src/storage/](../../src/storage/)。规则集的缓存见 [rule-set.md](rule-set.md) 7.2，分组和模式本身见 [groups.md](groups.md)、[mode.md](mode.md)。
 
 ## 1. 边界
 
@@ -40,8 +40,8 @@
 ## 3. 一次取定的输入：`Inputs`
 
 `FileSource::load` 在同一次持锁里读出主配置、`selections.json`、`mode.json`，解锁后解析，得到 `Inputs`：解析好的配置、保存的策略、
-配置原始字节的 SHA-256、读策略文件时的问题。之后的预览（`preview`）、预选（`preselect`）、下载规则集（`update_resources`）、
-启动（`Prepared::new`、`HostedPrepared::new`）都用它。这三个文件再变也不影响它；本地规则集的内容在建运行时对象时才读：
+配置原始字节的 SHA-256、读策略文件时的问题。之后的预览（`preview`）、预选（`preselect`）、没在运行时更新规则集（`update_rule_sets`）、
+启动（`Prepared::new`、`HostedPrepared::new`）都用它。这三个文件再变也不影响它；规则集的内容在建运行时对象时才读：
 
 - 下载规则集和启动用的是同一份选择。`detour` 是 selector 时，两边走同一个节点。
 - 预览和启动共用一份分组规则（[groups.md](groups.md) 第 8 节）。
@@ -99,7 +99,7 @@ App 和扩展共用 `root`。旧的 Swift 实现里的这些保证都要保住�
 3. **迟到的点击不写进新配置**：预选用的是生成这一行的那份 `Inputs`。内核按它检查目标，持锁后重新算一次配置文件的摘要，
    不一样就不写，返回"配置换了"。App 启动时也先取定配置的摘要，之后的每一步都和它核对。
 4. **等锁有上限**：扩展启动最多 10 秒，也随这一轮启动取消；运行中切换最多 2 秒；App 由 `LockGate` 决定。
-5. `shared.lock` 和规则集缓存的锁不嵌套。
+5. 规则集的缓存不用锁（[rule-set.md](rule-set.md) 7.2），下载期间 App 被挂起也没有持着的锁。
 
 点击的先后、多窗口、"保存失败的先拦一次启动"这些和界面有关的，仍在 `TunnelController` 里（[app-ipc.md](app-ipc.md)）。
 

@@ -44,7 +44,7 @@ pub use self::hosted::PacketFlowStats;
 #[cfg(any(target_vendor = "apple", test))]
 pub use self::hosted::{Packets, PortDevice, TunHost, TunInput, TunPort, TunStatus};
 #[cfg(target_os = "linux")]
-pub use self::linux::{Marker, Network, SOCKET_MARK, Takeover};
+pub use self::linux::{Network, SOCKET_MARK, Takeover};
 #[cfg(target_os = "macos")]
 pub use self::macos::Takeover;
 #[cfg(any(windows, target_os = "macos"))]

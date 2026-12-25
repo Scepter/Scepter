@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 
-use super::model::{Group, ProbeState};
+use super::model::{Group, ProbeState, RuleSet};
 use crate::control::Control;
 
 /// 分组快照多久重读一次（没有通知的变化：成员的状态过了测试间隔会变成 `unknown`）。
@@ -52,6 +52,18 @@ impl Run {
             started_at: self.started_at,
             ..Run::new(self.control.clone())
         }
+    }
+
+    /// 远程规则集现在的样子，按配置里的顺序。
+    pub fn rule_sets(&self) -> Vec<RuleSet> {
+        let status = self.control.rule_sets();
+        status.into_iter().map(RuleSet::from).collect()
+    }
+
+    /// 要求更新规则集，返回受理之后的样子。已经不是这一次运行的配置时什么都不做，返回 None。
+    pub fn update_rule_sets(&self, id: Option<&str>) -> anyhow::Result<Option<Vec<RuleSet>>> {
+        let accepted = self.control.update_rule_sets_in(self.generation, id)?;
+        Ok(accepted.map(|status| status.into_iter().map(RuleSet::from).collect()))
     }
 
     /// 所有分组现在的样子，按配置里的顺序。

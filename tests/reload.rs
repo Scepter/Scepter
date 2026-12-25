@@ -38,7 +38,7 @@ impl Setup {
             .unwrap()
             .load(&Default::default())
             .unwrap();
-        let instance = Instance::start(Prepared::new(inputs).unwrap())
+        let instance = Instance::start(Prepared::new(inputs).await.unwrap())
             .await
             .unwrap();
         Setup {
@@ -58,6 +58,15 @@ impl Setup {
         tokio::time::timeout(TIMEOUT, self.control.reload())
             .await
             .expect("重载没在期限内完成")
+    }
+
+    /// 占着读配置要的锁（docs/design/storage.md 第 4 节）：重载卡在读文件，直到丢掉它。
+    fn hold_files(&self) -> std::fs::File {
+        let state = self.dir.join(".scepter-state/config.yaml");
+        std::fs::create_dir_all(&state).unwrap();
+        let file = std::fs::File::create(state.join("shared.lock")).unwrap();
+        file.lock().unwrap();
+        file
     }
 
     /// 新连接连到了谁。
@@ -459,38 +468,28 @@ async fn repeated_reloads() {
     setup.stop().await;
 }
 
-/// 一个重载读完文件、还在下载时又改了文件再要求一次：后一个等前一个结束才读，最后用的是最新的。
+/// 一个重载还没做完时又改了文件再要求一次：一个接一个地做，最后用的是最新的。
 #[tokio::test]
 async fn reloads_take_turns() {
-    let (a, b, c) = (
-        name_server(b'A').await,
-        name_server(b'B').await,
-        name_server(b'C').await,
-    );
+    let (a, b) = (name_server(b'A').await, name_server(b'B').await);
     let setup = Setup::new("turns", &to(a, "")).await;
-    let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("https://{}/list.yaml", slow.local_addr().unwrap());
-    setup.write(&to(
-        b,
-        &format!("rule-sets: [{{ tag: list, url: '{url}' }}]"),
-    ));
     let start = || {
         let control = setup.control.clone();
         tokio::spawn(async move { control.reload().await })
     };
+    let held = setup.hold_files();
     let first = start();
-    let accepted = tokio::time::timeout(TIMEOUT, slow.accept()).await;
-    let (stream, _) = accepted.expect("没有开始下载").unwrap();
-    setup.write(&to(c, ""));
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let second = start();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!second.is_finished());
+    assert!(!first.is_finished() && !second.is_finished());
     assert_eq!(setup.control.generation(), 0);
-    // 下载失败：前一个放弃，后一个接着来
-    drop((stream, slow));
-    assert!(first.await.unwrap().is_err());
+    setup.write(&to(b, ""));
+    drop(held);
+    first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
-    assert_eq!(setup.name().await, b'C');
+    assert_eq!(setup.control.generation(), 2);
+    assert_eq!(setup.name().await, b'B');
     setup.stop().await;
 }
 

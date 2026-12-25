@@ -21,7 +21,9 @@ impl Setup {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.yaml"), text).unwrap();
         let files = FileSource::at(dir.join("config.yaml")).unwrap();
-        let prepared = Prepared::new(files.load(&Default::default()).unwrap()).unwrap();
+        let prepared = Prepared::new(files.load(&Default::default()).unwrap())
+            .await
+            .unwrap();
         let instance = Instance::start(prepared).await.unwrap();
         Setup {
             dir,
@@ -231,4 +233,36 @@ route: {{ final: direct }}"
     let wait = tokio::time::timeout(Duration::from_millis(100), instance.wait()).await;
     assert!(wait.is_err(), "只有端点时 wait 也一直等");
     instance.stop().await;
+}
+
+/// 有一份远程规则集 `a`（缓存里有，地址连不上）。`extra` 接着写别的。
+fn listed(extra: &str) -> String {
+    format!("{GROUPED}\nrule-sets: [{{ tag: a, url: 'https://127.0.0.1:1/a' }}{extra}]\n")
+}
+
+/// 重载没成，原来那份的规则集接着更新；重载成了，新的那份接着更新，状态从头算。
+#[tokio::test]
+async fn rule_sets_keep_updating() {
+    let mut setup = Setup::new("lists", GROUPED).await;
+    let cache = crate::resource::Cache::new(&setup.dir.join(".scepter-cache"));
+    let key = crate::resource::cache_key("a", "https://127.0.0.1:1/a");
+    let text = "rule-set-version: 1\nentries:\n  domain: a.test\n";
+    cache.store(&key, None, text).unwrap();
+    assert!(setup.control.rule_sets().is_empty());
+    assert!(setup.control.update_rule_sets(Some("a")).is_err());
+    setup.reload(&listed("")).await.unwrap();
+    let control = setup.control.clone();
+    let status = || control.rule_sets().remove(0);
+    assert_eq!((status().entries, status().error), (Some(1), None));
+    let missing = ", { tag: b, url: 'https://127.0.0.1:1/b' }";
+    let e = setup.reload(&listed(missing)).await.unwrap_err();
+    assert!(format!("{e:#}").contains("规则集没有下载成：b"), "{e:#}");
+    control.update_rule_sets(Some("a")).unwrap();
+    eventually("没有接着更新", || status().error.is_some()).await;
+    assert_eq!(status().entries, Some(1), "更新失败照样用原来的");
+    setup.reload(&listed("")).await.unwrap();
+    assert_eq!(status().error, None);
+    control.update_rule_sets(None).unwrap();
+    eventually("新的没有更新", || status().error.is_some()).await;
+    setup.instance.take().unwrap().stop().await;
 }

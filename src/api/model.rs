@@ -14,10 +14,11 @@ use serde_json::value::RawValue;
 use crate::control::{ConnectionInfo, GroupInfo, Stats, TrafficPage};
 use crate::logs::{LogLevel, LogRecord};
 use crate::mode::{Mode, ModeInfo};
+use crate::resource::RuleSetStatus;
 use crate::session::Network;
 use crate::tunnel::Reason;
 
-pub(super) const API_VERSION: &str = "1.2";
+pub(super) const API_VERSION: &str = "1.3";
 
 /// 错误（RFC 9457）。`code` 是稳定的；`detail` 给人看。
 #[derive(Debug, Serialize)]
@@ -208,6 +209,46 @@ pub(super) struct Groups<'a> {
 pub(super) struct OneGroup<'a, G: Serialize> {
     pub run_id: &'a str,
     pub group: G,
+}
+
+#[derive(Serialize)]
+pub(super) struct RuleSets<'a> {
+    pub run_id: &'a str,
+    pub rule_sets: Vec<RuleSet>,
+}
+
+/// 一份远程规则集。现在 id 就是 tag。
+#[derive(Serialize)]
+pub(super) struct RuleSet {
+    pub id: String,
+    pub tag: String,
+    pub url: String,
+    pub detour: Option<String>,
+    pub interval_seconds: u64,
+    pub size_bytes: Option<usize>,
+    pub entries: Option<usize>,
+    pub checked_at: Option<u64>,
+    pub next_update_at: Option<u64>,
+    pub updating: bool,
+    pub error: Option<String>,
+}
+
+impl From<RuleSetStatus> for RuleSet {
+    fn from(s: RuleSetStatus) -> Self {
+        RuleSet {
+            id: s.tag.clone(),
+            tag: s.tag,
+            url: s.url,
+            detour: s.detour,
+            interval_seconds: s.interval,
+            size_bytes: s.size,
+            entries: s.entries,
+            checked_at: s.checked_at.map(|at| at * 1000),
+            next_update_at: s.next_at.map(|at| at * 1000),
+            updating: s.updating,
+            error: s.error,
+        }
+    }
 }
 
 #[derive(Serialize)]

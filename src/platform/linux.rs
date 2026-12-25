@@ -72,16 +72,6 @@ const GROUPS: u32 = (libc::RTMGRP_LINK
 /// 用这个名字的抽象 unix socket 占位，进程退出（包括被强杀）时系统自己释放。
 const LOCK: &[u8] = b"scepter-auto-route";
 
-/// 只打标记的 [`Protect`]。实例启动之前下载规则集时用：用户给 tproxy 写的防火墙规则一直在，
-/// 不打标记的连接会被接管进还没有的监听，下载失败。
-pub struct Marker;
-
-impl Protect for Marker {
-    fn protect(&self, socket: SockRef<'_>, _dst: Option<SocketAddr>) -> io::Result<()> {
-        socket.set_mark(MARK)
-    }
-}
-
 /// 给内核自己的 socket 打标记，监控默认网卡。
 pub struct Network {
     /// 收变化通知的 netlink socket。

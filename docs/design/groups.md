@@ -301,7 +301,7 @@ Rust：`Instance::control()` 返回一个可以 clone 的 `Control`，在 `Insta
 
 用户主动切换（`Group::select`）的校验仍然是"只对 selector、只能选直接成员"；离线预选（`Inputs::preselect`）按预览的结果做同样的检查。
 
-**App 也链接 `libscepter_ffi.a`**，不拆 crate、不加 feature：App 只调用输入、预览、预选和规则集的入口（`scepter_load`、`scepter_preview`、`scepter_preselect`、`scepter_update_resources` 等），链接时（dead strip）去掉其余的。只有预览时（实测 Release 的 App 可执行文件从约 0.6 MB 到 2.1 MB，扩展不变）。验收看 Release 主 App 的 link map 里最终留下的代码：更新规则集要联网，会带上 BoringSSL 和 tokio 运行时；出现 TUN、入站就说明带进了不该带的东西，要先改调用链；改不动再考虑把配置类型和分组规划拆到单独的 crate。不能用 `-all_load` / `-force_load`。Xcode 里由一个 `RustBuild` aggregate target 调 `build-rust.sh`，App 和扩展都依赖它，一次构建只跑一次 cargo。
+**App 也链接 `libscepter_ffi.a`**，不拆 crate、不加 feature：App 只调用输入、预览、预选和规则集的入口（`scepter_load`、`scepter_preview`、`scepter_preselect`、`scepter_inputs_update_rule_sets` 等），链接时（dead strip）去掉其余的。只有预览时（实测 Release 的 App 可执行文件从约 0.6 MB 到 2.1 MB，扩展不变）。验收看 Release 主 App 的 link map 里最终留下的代码：更新规则集要联网，会带上 BoringSSL 和 tokio 运行时；出现 TUN、入站就说明带进了不该带的东西，要先改调用链；改不动再考虑把配置类型和分组规划拆到单独的 crate。不能用 `-all_load` / `-force_load`。Xcode 里由一个 `RustBuild` aggregate target 调 `build-rust.sh`，App 和扩展都依赖它，一次构建只跑一次 cargo。
 
 **句柄的生命周期。** C 的 `scepter_instance *` 是裸指针：同一个句柄上的 `scepter_groups` / `scepter_select` / `scepter_probe` 和 `scepter_stop` 必须由调用方串行，`scepter_stop` 之后指针失效。内核自己出错停下（`on_exit`）后，句柄在 `scepter_stop` 之前仍然可以调用，只是切换已经没有意义。
 

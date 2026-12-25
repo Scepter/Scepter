@@ -20,7 +20,7 @@ struct SettingsPage: View {
                     }
 
                     NavigationLink {
-                        ResourcesPage(vpn: vpn, store: vpn.resources)
+                        RuleSetsPage(vpn: vpn, store: vpn.ruleSets)
                     } label: {
                         Label("规则集", systemImage: "list.bullet.rectangle")
                     }

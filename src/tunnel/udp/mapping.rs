@@ -15,9 +15,8 @@ use super::{Replies, Reply, answer_dns, deliver, unreachable};
 use crate::budget::Held;
 use crate::dial::{self, Packet, PacketRecv, PacketSend};
 use crate::dns::Lease;
-use crate::mode::Mode;
 use crate::outbound::Picked;
-use crate::route::RejectMethod;
+use crate::route::{Basis, RejectMethod};
 use crate::session::{Address, Metadata, Network};
 use crate::sniff::{Found, Quic, Sniffed};
 use crate::tunnel::connections::{Handle, Reason, Registration};
@@ -100,6 +99,8 @@ struct Flow {
     /// 发往假 IP 的 flow 路由时反查到的映射（见 dns/fakeip.rs）。后面的包不再反查，
     /// 所以每个包检查映射还在不在：地址回收后可能发给了别的域名，这个 flow 要重新路由。
     lease: Option<Lease>,
+    /// 开始路由时的依据，被拒绝时一起记下。
+    basis: Basis,
     /// 上次给映射续期的时间，见 [`LEASE_KEEP_ALIVE`]。
     kept: Instant,
     /// `limits.udp-flows` 的名额，删掉 flow 时还回去。
@@ -118,6 +119,8 @@ struct Rejected {
     notified: Option<Instant>,
     /// 发往假 IP 时反查到的映射：地址被回收后可能给了别的域名，要重新路由。
     lease: Option<Lease>,
+    /// 判决的依据，变了就不算数，见 [`Basis`]。
+    basis: Basis,
 }
 
 impl Flow {
@@ -628,7 +631,7 @@ impl Mapping {
     }
 
     /// `dst` 最近被拒绝过、还记着：丢掉这个包（`default` 时按限频回 ICMP），返回 None。
-    /// 没记着，或者过期了、假 IP 的映射被回收了、现在是全局或直连模式（规则里的拒绝不生效）时，
+    /// 没记着，或者过期了、假 IP 的映射被回收了、判决的依据变了时，
     /// 把包还回去，交给路由。
     fn still_rejected(&mut self, dst: &Address, data: Held, now: Instant) -> Option<Held> {
         let Some(i) = self.rejected.iter().position(|r| r.dst == *dst) else {
@@ -637,7 +640,7 @@ impl Mapping {
         let entry = &mut self.rejected[i];
         let stale = now >= entry.until
             || entry.lease.as_ref().is_some_and(|lease| !lease.valid())
-            || self.tunnel.router().current_mode() != Mode::Rule;
+            || self.tunnel.router().basis() != entry.basis;
         if stale {
             self.rejected.remove(i);
             return Some(data);
@@ -666,6 +669,7 @@ impl Mapping {
             .route_denied
             .add(flow.pending.len());
 
+        let basis = flow.basis;
         // 重组的包可能没有原包头，找到第一个能引用并成功交给会话的包。
         let mut notified = None;
         if method == RejectMethod::Default {
@@ -688,6 +692,7 @@ impl Mapping {
             until: Instant::now() + REJECTED_TTL,
             notified,
             lease,
+            basis,
         });
     }
 
@@ -748,12 +753,14 @@ impl Mapping {
             .connections()
             .open(&meta, self.wake.clone());
         let handle = conn.handle().clone();
+        let basis = self.tunnel.router().basis();
         let flow = Flow {
             id,
             state: FlowState::Routing,
             pending: vec![data],
             last_used: now,
             lease: None,
+            basis,
             kept: now,
             _permit: permit,
             conn,
@@ -766,7 +773,7 @@ impl Mapping {
             // 路由、出站解析目标共用一个时限，和 TCP 一样，停在嗅探的续判也算在里面。建通道另算（见 connect）
             let deadline = Instant::now() + CONNECT_TIMEOUT;
             let route = async {
-                let target = tunnel.route(&mut meta, &handle).await?;
+                let target = tunnel.route_in(&mut meta, &handle, basis.mode).await?;
                 routed(&tunnel, meta, &key, target, deadline).await
             };
             let result = tokio::time::timeout_at(deadline, route)

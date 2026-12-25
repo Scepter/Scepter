@@ -4,6 +4,7 @@ import type { ModeName } from '../api/types'
 import { ConnectionsPage } from '../pages/connections/ConnectionsPage'
 import { GroupsPage } from '../pages/groups/GroupsPage'
 import { DiagnosticsPage } from '../pages/diagnostics/DiagnosticsPage'
+import { RuleSetsPage } from '../pages/rule-sets/RuleSetsPage'
 import { LogsPage } from '../pages/logs/LogsPage'
 import { UNKNOWN, clock, rate } from '../lib/format'
 import { cx } from '../lib/cx'
@@ -28,6 +29,7 @@ const NAV: { page: Page; label: string; icon: IconName; to: Route }[] = [
     icon: 'connections',
     to: { page: 'connections', tab: 'active', connection: null, via: null },
   },
+  { page: 'rule-sets', label: '规则集', icon: 'layers', to: { page: 'rule-sets' } },
   { page: 'logs', label: '日志', icon: 'logs', to: { page: 'logs' } },
   { page: 'diagnostics', label: '诊断', icon: 'gauge', to: { page: 'diagnostics' } },
 ]
@@ -61,6 +63,8 @@ function PageOf({ route }: { route: Route }) {
       return <GroupsPage route={route} />
     case 'connections':
       return <ConnectionsPage route={route} />
+    case 'rule-sets':
+      return <RuleSetsPage />
     case 'logs':
       return <LogsPage />
     case 'diagnostics':

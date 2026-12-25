@@ -593,7 +593,7 @@ async fn evicted_connection_answers_rst() {
     let (wg, tunnel) = endpoint_with(peer.addr(), &limits);
     let max = wg.tcp_closing();
     let connecting = tokio::spawn({
-        let (wg, dns) = (wg.clone(), tunnel.dns_arc().clone());
+        let (wg, dns) = (wg.clone(), tunnel.dns().clone());
         async move {
             let dst = Address::parse("10.77.0.9:80").unwrap();
             let dial = Dial {

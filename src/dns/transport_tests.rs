@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
+use super::tests::no_sets;
 use super::*;
 use crate::config::Config;
 
@@ -69,7 +70,9 @@ fn query<'a>(domain: &'a str) -> Query<'a> {
 }
 
 async fn resolve_a(dns: &Dns, domain: &str) -> Vec<IpAddr> {
-    dns.resolve(&query(domain), &[RecordType::A]).await.ips
+    dns.resolve(&query(domain), &[RecordType::A], &no_sets())
+        .await
+        .ips
 }
 
 fn ip(s: &str) -> Vec<IpAddr> {

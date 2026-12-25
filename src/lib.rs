@@ -59,8 +59,8 @@ mod udp_stats;
 pub use crate::build::{GroupPreview, MemberPreview, Preselected, Preview};
 pub use crate::config::{Config, Defaults, HostedTun};
 pub use crate::control::{
-    ConnectionInfo, ConnectionPage, Control, GroupInfo, MemberInfo, Reloaded, RestartRequired, Stats,
-    TrafficPage,
+    ConnectionInfo, ConnectionPage, Control, GroupInfo, MemberInfo, Reloaded, RestartRequired,
+    Stats, TrafficPage,
 };
 #[cfg(desktop)]
 pub use crate::instance::Prepared;
@@ -68,8 +68,7 @@ pub use crate::instance::{HostedPrepared, Instance};
 pub use crate::mode::{Mode, ModeInfo};
 #[cfg(target_vendor = "apple")]
 pub use crate::platform::{PacketFlowStats, Packets, TunHost, TunInput, TunPort, TunStatus};
-pub use crate::prepare::{SetStatus, UpdateReport, UpdateRequest, VersionStatus};
-pub use crate::resource::ItemResult;
+pub use crate::resource::RuleSetStatus;
 pub use crate::storage::{
     Access, Choice, FileSource, Inputs, LockGate, Persistence, PolicyProblems, Selections, Stopped,
 };

@@ -249,7 +249,7 @@ pub unsafe extern "C" fn scepter_prepare(
         let cancel = unsafe { cancel.as_ref() }
             .map(|c| c.0.clone())
             .unwrap_or_default();
-        let prepared = scepter::HostedPrepared::new(inputs, &cancel)?;
+        let prepared = block_on(scepter::HostedPrepared::new(inputs, &cancel))?;
         let settings = to_cstring(settings_json(prepared.settings()).into_bytes());
         Ok(Box::into_raw(Box::new(Prepared {
             inner: Mutex::new(Some(prepared)),
@@ -314,7 +314,7 @@ pub unsafe extern "C" fn scepter_prepared_free(prepared: *mut Prepared) {
     }
 }
 
-/// 取消句柄（[`scepter_cancel_new`]），给 [`scepter_update_resources`] 和 [`scepter_prepare`] 用：
+/// 取消句柄（[`scepter_cancel_new`]），给 [`scepter_load`]、[`scepter_prepare`] 和 [`scepter_inputs_update_rule_sets`] 用：
 /// 宿主在开始前建好，要取消时触发。触发在开始之前也算数。
 pub struct Cancel(tokio_util::sync::CancellationToken);
 
@@ -324,7 +324,7 @@ pub extern "C" fn scepter_cancel_new() -> *mut Cancel {
     Box::into_raw(Box::new(Cancel(tokio_util::sync::CancellationToken::new())))
 }
 
-/// 触发：正在用它的准备尽快返回错误，之后再用它的一开始就返回错误。可以在任何线程上调用，可以重复调用。
+/// 触发：正在用它的尽快返回错误，之后再用它的一开始就返回错误。可以在任何线程上调用，可以重复调用。
 ///
 /// # Safety
 /// `cancel` 是 [`scepter_cancel_new`] 返回的、还没释放的句柄，或者 NULL。
@@ -348,38 +348,35 @@ pub unsafe extern "C" fn scepter_cancel_free(cancel: *mut Cancel) {
     }
 }
 
-// ---------- 远程规则集（docs/design/rule-set.md 7.5） ----------
+// ---------- 没有实例时的远程规则集（docs/design/rule-set.md 7.5） ----------
 
-/// 远程规则集的状态（磁盘上的版本），JSON 数组，格式见 `include/scepter.h`。不联网，不需要实例。
+/// 远程规则集的状态，JSON 数组，格式见 `include/scepter.h`。看的是磁盘，不联网。
 ///
 /// # Safety
 /// `inputs` 是 [`scepter_load`] 返回的、调用期间不释放的句柄；`err` 为 NULL 或可写。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scepter_resources(
+pub unsafe extern "C" fn scepter_inputs_rule_sets(
     inputs: *const Inputs,
     err: *mut *mut c_char,
 ) -> *mut c_char {
     let result = guard(|| {
         // SAFETY: 调用方保证
         let inputs = unsafe { inputs_ref(inputs) }?;
-        let json = serde_json::to_string(&inputs.resource_status()?)?;
-        Ok(to_cstring(json.into_bytes()).into_raw())
+        rule_sets_json(&inputs.rule_set_status()?)
     });
     // SAFETY: 调用方保证
     unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
 }
 
-/// 更新远程规则集：下载、只写成候选版本，下次启动换上。会阻塞（联网），在普通线程上调用。不需要实例，不开隧道也行。
-/// 返回 JSON 报告，格式见 `include/scepter.h`。
+/// 没有实例在运行时更新远程规则集，返回之后的状态，格式同 [`scepter_inputs_rule_sets`]。会阻塞（联网）。
 ///
 /// # Safety
-/// `inputs` 是 [`scepter_load`] 返回的、调用期间不释放的句柄；`tags` 为 NULL 或指向 NUL 结尾的字符串；
+/// `inputs` 是 [`scepter_load`] 返回的、调用期间不释放的句柄；`tag` 为 NULL 或指向 NUL 结尾的字符串；
 /// `cancel` 为 NULL 或 [`scepter_cancel_new`] 返回的、调用期间不会释放的句柄；`err` 为 NULL 或可写。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scepter_update_resources(
+pub unsafe extern "C" fn scepter_inputs_update_rule_sets(
     inputs: *const Inputs,
-    tags: *const c_char,
-    all: i32,
+    tag: *const c_char,
     cancel: *const Cancel,
     err: *mut *mut c_char,
 ) -> *mut c_char {
@@ -387,29 +384,29 @@ pub unsafe extern "C" fn scepter_update_resources(
         // SAFETY: 调用方保证
         let inputs = unsafe { inputs_ref(inputs) }?;
         // SAFETY: 调用方保证
-        let tags: Option<Vec<String>> = match unsafe { opt_str(tags) }? {
-            Some(t) => Some(serde_json::from_str(t).context("tags 要是 JSON 字符串数组")?),
-            None => None,
-        };
+        let tag = unsafe { opt_str(tag) }?;
         // SAFETY: 调用方保证
         let cancel = unsafe { cancel.as_ref() }
             .map(|c| c.0.clone())
             .unwrap_or_default();
-        let report = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("创建 tokio 运行时失败")?
-            .block_on(inputs.update_resources(scepter::UpdateRequest {
-                tags: tags.as_deref(),
-                all: all != 0,
-                hosted: true,
-                verify: true,
-                cancel,
-            }))?;
-        Ok(to_cstring(serde_json::to_string(&report)?.into_bytes()).into_raw())
+        rule_sets_json(&block_on(inputs.update_rule_sets(tag, true, &cancel))?)
     });
     // SAFETY: 调用方保证
     unsafe { finish(result, err) }.unwrap_or(ptr::null_mut())
+}
+
+/// 有没有实例都用同一种格式。
+fn rule_sets_json(status: &[scepter::RuleSetStatus]) -> anyhow::Result<*mut c_char> {
+    Ok(to_cstring(serde_json::to_vec(status)?).into_raw())
+}
+
+/// 没有实例时要联网的，临时起一个运行时，在当前线程上跑完。
+fn block_on<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("创建 tokio 运行时失败")?
+        .block_on(work)
 }
 
 /// # Safety

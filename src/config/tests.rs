@@ -294,7 +294,10 @@ outbounds: [{ tag: d, type: direct }]"
 
 /// 按托管模式准备，返回网卡设置。
 fn hosted(config: Config) -> anyhow::Result<HostedTun> {
-    let prepared = crate::HostedPrepared::new(config, &Default::default())?;
+    let never = Default::default();
+    let prepared = tokio::runtime::Builder::new_current_thread()
+        .build()?
+        .block_on(crate::HostedPrepared::new(config, &never))?;
     Ok(prepared.settings().clone())
 }
 

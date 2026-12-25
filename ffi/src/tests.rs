@@ -13,7 +13,7 @@ fn ios_sample_config() {
     let text = include_str!("../../apple/config-ios.yaml");
     let config = scepter::Config::parse_with(text, &ne_defaults(true)).unwrap();
     assert_eq!(config.limits.udp_mappings, 512, "iOS 上是受限环境的 limits");
-    let prepared = scepter::HostedPrepared::new(config, &Default::default()).unwrap();
+    let prepared = block_on(scepter::HostedPrepared::new(config, &Default::default())).unwrap();
     let tun = prepared.settings();
     assert_eq!(tun.mtu, 4064);
     assert_eq!(tun.routes, vec!["0.0.0.0/0".parse().unwrap()]);
@@ -135,29 +135,30 @@ fn prepare_resources() {
         "url",
         &CONFIG.replace(
             "route: { final: direct }",
-            "rule-sets: [{ tag: r, url: 'https://lists.test/r.yaml' }]\nroute: { final: direct }",
+            "rule-sets: [{ tag: r, url: 'https://127.0.0.1:1/r.yaml' }]\nroute: { final: direct }",
         ),
     );
-    // 还没下载：准备不联网，直接报"还没下载"
+    // 缺的要下载，下载不了就不启动
     assert!(dir.settings(&mut err).is_null());
-    assert!(take(err).contains("还没下载"));
-    // 这一轮启动已经取消：拿到缓存的锁后不再读、不再改
+    assert!(take(err).contains("规则集没有下载成：r"));
+    // 这一轮启动已经取消
     let cancel = scepter_cancel_new();
     unsafe { scepter_cancel_fire(cancel) };
     assert!(unsafe { scepter_prepare(dir.inputs(), cancel, &mut err) }.is_null());
     assert!(take(err).contains("已取消"));
-    // 状态：一份，没有版本
     let inputs = dir.inputs();
-    let json = unsafe { scepter_resources(inputs, &mut err) };
+    let json = unsafe { scepter_inputs_rule_sets(inputs, &mut err) };
     let status: serde_json::Value = serde_json::from_str(&take(json)).unwrap();
     assert_eq!(status[0]["tag"], "r");
-    assert_eq!(status[0]["current"], serde_json::Value::Null);
-    // 先触发的取消：更新不会去下载，逐份报"已取消"
-    let json = unsafe { scepter_update_resources(inputs, ptr::null(), 0, cancel, &mut err) };
-    let report: serde_json::Value = serde_json::from_str(&take(json)).unwrap();
-    assert_eq!(report["ready"], false);
-    assert_eq!(report["missing"][0], "r");
-    assert_eq!(report["items"][0]["error"], "已取消");
+    assert_eq!(status[0]["size"], serde_json::Value::Null);
+    let update = |cancel, err| unsafe {
+        scepter_inputs_update_rule_sets(inputs, c"r".as_ptr(), cancel, err)
+    };
+    assert!(update(cancel, &mut err).is_null());
+    assert!(take(err).contains("已取消"));
+    let status: serde_json::Value =
+        serde_json::from_str(&take(update(ptr::null(), &mut err))).unwrap();
+    assert!(status[0]["error"].is_string());
     unsafe {
         scepter_cancel_free(cancel);
         scepter_inputs_free(inputs);

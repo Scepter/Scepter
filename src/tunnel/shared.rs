@@ -50,7 +50,7 @@ pub struct Shared {
     pub(super) network: NetworkEpoch,
     /// 上次的出口、Wi-Fi 的名字，见 [`Live::path_updated`](super::Live::path_updated)。
     pub(super) around: Mutex<Surroundings>,
-    /// 宿主看得到的策略状态变了（出站模式、分组的选择、成员的健康状态）时发一次，见 [`touch`](Self::touch)。
+    /// 宿主看得到的策略状态变了（出站模式、分组的选择、成员的健康状态、规则集）时发一次，见 [`touch`](Self::touch)。
     changes: watch::Sender<()>,
 }
 
@@ -151,10 +151,15 @@ impl Shared {
         self.network.subscribe()
     }
 
-    /// 出站模式、分组的选择或成员的健康状态变了：叫醒在等的宿主（[`Control::changes`](crate::Control::changes)）。
+    /// 出站模式、分组的选择、成员的健康状态或规则集变了：叫醒在等的宿主（[`Control::changes`](crate::Control::changes)）。
     /// 只在手动切换、调度器发布结果时调用，不在转发路径上。没人在等时只是换一次值。
     pub fn touch(&self) {
         self.changes.send_replace(());
+    }
+
+    /// 同 [`touch`](Self::touch)，给不知道有 `Shared` 的下层。
+    pub fn notifier(&self) -> watch::Sender<()> {
+        self.changes.clone()
     }
 
     /// 等 [`touch`](Self::touch) 的一端。

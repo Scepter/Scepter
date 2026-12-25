@@ -2,7 +2,7 @@ use super::*;
 use crate::domain::{DomainFields, DomainMatcher};
 
 fn parse(text: &str) -> anyhow::Result<RuleSet> {
-    RuleSet::parse("t", text, &mut Budget::default())
+    RuleSet::parse("t", text, Budget::default())
 }
 
 /// 每项写成 `字段 值`，按字段归在一起写成文件（值都加单引号）。
@@ -64,13 +64,13 @@ fn format() {
 #[test]
 fn inline_entries() {
     let e = entries("{ domain: [+.a.test, b.test], ip-cidr: 10.0.0.0/8, domain-regex: '^r\\d$' }");
-    let s = RuleSet::from_entries("t", &e, &mut Budget::default()).unwrap();
+    let s = RuleSet::from_entries("t", &e, Budget::default()).unwrap();
     assert!(s.matches_domain("x.a.test") && s.matches_domain("b.test") && s.matches_domain("r7"));
     assert!(s.contains_ip("10.1.1.1".parse().unwrap()));
     let err = |yaml: &str| {
         format!(
             "{:#}",
-            RuleSet::from_entries("t", &entries(yaml), &mut Budget::default())
+            RuleSet::from_entries("t", &entries(yaml), Budget::default())
                 .err()
                 .unwrap()
         )
@@ -125,7 +125,7 @@ fn strict_cidr() {
         ("::ffff:10.0.0.1/128", "10.0.0.1/32"),
     ] {
         let inline = entries(&format!("{{ ip-cidr: '{mapped}' }}"));
-        let e = RuleSet::from_entries("t", &inline, &mut Budget::default())
+        let e = RuleSet::from_entries("t", &inline, Budget::default())
             .err()
             .expect("应该报错");
         let e = format!("{e:#}");
@@ -134,7 +134,7 @@ fn strict_cidr() {
             "{e}"
         );
         let s = set(&[&format!("ip-cidr {mapped}"), "ip-cidr 10.0.0.0/8"]);
-        assert_eq!((s.skipped, s.families()), (1, (true, false)), "{mapped}");
+        assert_eq!((s.entries, s.families()), (1, (true, false)), "{mapped}");
     }
     assert_eq!(set(&["ip-cidr ::/0"]).families(), (false, true));
     assert_eq!(set(&["ip-cidr ::ffff:0:0/95"]).families(), (false, true));
@@ -160,7 +160,7 @@ fn unmatchable_entries() {
     let all: Vec<&str> = good.iter().chain(&junk).copied().collect();
     let s = set(&all);
     let clean = set(&good);
-    assert_eq!(s.skipped, junk.len());
+    assert_eq!(s.entries, good.len());
     assert_eq!(
         s.families(),
         (true, false),
@@ -181,12 +181,10 @@ fn unmatchable_entries() {
         let ip: IpAddr = ip.parse().unwrap();
         assert_eq!(s.contains_ip(ip), clean.contains_ip(ip), "{ip}");
     }
-    // 下载下来只检查时，跳过的一样多
-    assert_eq!(RuleSet::check(&doc(&all)).unwrap(), junk.len());
 
     // inline 里的报错：哪个字段的第几项、为什么
     let err = |yaml: &str| {
-        let e = RuleSet::from_entries("t", &entries(yaml), &mut Budget::default());
+        let e = RuleSet::from_entries("t", &entries(yaml), Budget::default());
         format!("{:#}", e.err().expect("应该报错"))
     };
     let e = err("{ domain: [b.test, 'example.com:443'] }");
@@ -258,11 +256,11 @@ fn skipped_entries_are_reported() {
     };
     let subscriber = tracing_subscriber::registry().with(crate::logs::layer(None, hook));
     let set = tracing::subscriber::with_default(subscriber, || {
-        load_one(&config, sources, &mut Budget::default())
+        load_one(&config, false, &sources, Budget::default())
     })
     .unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(set.skipped, 2);
+    assert_eq!(set.entries, 1);
     let seen = seen.lock().unwrap();
     assert!(
         seen.iter().any(|(level, line)| *level == LogLevel::Warn
@@ -374,85 +372,17 @@ fn errors() {
     assert!(error(&comment).contains("第 4 行"));
 }
 
-/// 只检查（下载下来的原文，不建索引）和整份解析的结果一样：写对的都通过，写错的报一样的错，
-/// 永远不会命中的跳过一样多。
-#[test]
-fn check_reports_like_parse() {
-    let numbered = |field: &str, n: usize| -> String {
-        let items: Vec<String> = (0..n).map(|i| format!("{field} x{i}y")).collect();
-        doc(&items.iter().map(String::as_str).collect::<Vec<_>>())
-    };
-    let mut texts = vec![
-        String::new(),
-        "# 只有注释\n".into(),
-        HEAD.into(),
-        "rule-set-version: 1\n".into(),
-        "rule-set-version: 2\nentries:\n  domain: a".into(),
-        "spectra-rule-set 1\ndomain a.test".into(),
-        "payload:\n  - DOMAIN,a.test".into(),
-        doc(&[
-            "domain a.test",
-            "domain +.b.test",
-            "domain .",
-            "domain-keyword cdn",
-            "domain-wildcard *.w.test",
-            "domain-regex ^r\\d$",
-            "domain-regex ^r\\d$",
-            "ip-cidr 10.0.0.0/8",
-            "ip-cidr 2001:db8::/32",
-        ]),
-        doc(&["domain ok.test", "domain *.a.test"]),
-        doc(&["domain a..test"]),
-        doc(&["domain-wildcard [ab].com"]),
-        doc(&["domain-regex ("]),
-        doc(&[&format!(
-            "domain-regex {}",
-            "a".repeat(domain::REGEX_SOURCE_LIMIT + 1)
-        )]),
-        doc(&["ip-cidr 1.2.3.4/33"]),
-        doc(&["ip-cidr 010.0.0.0/8"]),
-        doc(&[
-            "domain a.test",
-            "domain example.com:443",
-            "domain +.1.2.3.4",
-            "ip-cidr ::ffff:10.0.0.0/104",
-            "ip-cidr 10.0.0.0/8",
-        ]),
-        doc(&["domain 1.1.1.1", "ip-cidr ::ffff:0:0/96"]),
-        doc(&["domain a..b:443"]),
-        format!("{HEAD}  domain:\n  ip-cidr: 10.0.0.0/8"),
-        format!("{HEAD}  domain: {}", "a".repeat(LINE_LIMIT)),
-        format!("{HEAD}  domain: [a.test, b.test"),
-        format!("{HEAD}  domain-keyword: 123"),
-        format!("{HEAD}  port: 443"),
-        numbered("domain-regex", REGEX_LIMIT + 1),
-        numbered("domain-wildcard", WILDCARD_LIMIT + 1),
-        numbered("domain-keyword", KEYWORD_LIMIT + 1),
-        "#".repeat(SOURCE_LIMIT + 1),
-    ];
-    texts.push(numbered("domain", 3000));
-    for text in &texts {
-        let parsed = parse_text("t", text, &mut Budget::default()).map(|s| s.skipped);
-        let checked = RuleSet::check(text);
-        assert_eq!(
-            checked.map_err(|e| format!("{e:#}")),
-            parsed.map_err(|e| format!("{e:#}")),
-            "{}",
-            domain::preview(text)
-        );
-    }
-}
-
 #[test]
 fn budgets() {
-    let mut budget = Budget::default();
     let wild: Vec<String> = (0..WILDCARD_LIMIT)
         .map(|i| format!("domain-wildcard w{i}*"))
         .collect();
     let wild: Vec<&str> = wild.iter().map(String::as_str).collect();
-    RuleSet::parse("a", &doc(&wild), &mut budget).unwrap();
+    let used = RuleSet::parse("a", &doc(&wild), Budget::default())
+        .unwrap()
+        .usage;
     // 上限是所有名单合计，inline 也算
-    let e = RuleSet::from_entries("b", &entries("{ domain-wildcard: 'x*' }"), &mut budget)
+    let e = RuleSet::from_entries("b", &entries("{ domain-wildcard: 'x*' }"), used)
         .err()
         .unwrap();
     assert!(format!("{e:#}").contains("通配个数合计超出上限"));
@@ -460,17 +390,18 @@ fn budgets() {
         .map(|i| format!("domain-regex ^r{i}$"))
         .collect();
     let regex: Vec<&str> = regex.iter().map(String::as_str).collect();
-    let e = RuleSet::parse("a", &doc(&regex), &mut Budget::default())
+    let e = RuleSet::parse("a", &doc(&regex), Budget::default())
         .err()
         .unwrap();
     assert!(format!("{e:#}").contains("正则个数合计超出上限"));
     // 条目上限的边界
-    let mut budget = Budget {
+    let nearly = Budget {
         entries: ENTRY_LIMIT - 1,
         ..Default::default()
     };
-    RuleSet::parse("a", &doc(&["domain a.test"]), &mut budget).unwrap();
-    let e = RuleSet::parse("b", &doc(&["domain b.test"]), &mut budget)
+    let last = RuleSet::parse("a", &doc(&["domain a.test"]), nearly).unwrap();
+    let full = nearly.add(last.usage);
+    let e = RuleSet::parse("b", &doc(&["domain b.test"]), full)
         .err()
         .unwrap();
     assert!(
@@ -513,14 +444,14 @@ fn keyword_budget() {
         .map(|i| format!("domain-keyword k{i}"))
         .collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
-    let e = RuleSet::parse("a", &doc(&many), &mut Budget::default())
+    let e = RuleSet::parse("a", &doc(&many), Budget::default())
         .err()
         .unwrap();
     assert!(format!("{e:#}").contains("关键字个数合计超出上限"));
     let long = format!("domain-keyword {}", "k".repeat(4000));
     let bytes: Vec<&str> =
         std::iter::repeat_n(long.as_str(), KEYWORD_BYTES_LIMIT / 4000 + 1).collect();
-    let e = RuleSet::parse("a", &doc(&bytes), &mut Budget::default())
+    let e = RuleSet::parse("a", &doc(&bytes), Budget::default())
         .err()
         .unwrap();
     assert!(format!("{e:#}").contains("关键字字节数合计超出上限"));
@@ -546,12 +477,12 @@ fn source_budget_and_origin() {
         resource_dir: Some(&dir),
         ..Default::default()
     };
-    let mut budget = Budget {
+    let used = Budget {
         source: TOTAL_SOURCE_LIMIT - big.len() - 10,
         ..Default::default()
     };
-    load_one(&config("a", "a.yaml"), root, &mut budget).unwrap();
-    let e = load_one(&config("b", "a.yaml"), root, &mut budget)
+    let a = load_one(&config("a", "a.yaml"), false, &root, used).unwrap();
+    let e = load_one(&config("b", "a.yaml"), false, &root, used.add(a.usage))
         .err()
         .unwrap();
     let e = format!("{e:#}");
@@ -559,7 +490,7 @@ fn source_budget_and_origin() {
         e.contains("原文合计最多") && e.contains("最多还能有 10 字节"),
         "{e}"
     );
-    let e = load_one(&config("c", "bad.yaml"), root, &mut Budget::default())
+    let e = load_one(&config("c", "bad.yaml"), false, &root, Budget::default())
         .err()
         .unwrap();
     let e = format!("{e:#}");
@@ -736,7 +667,7 @@ fn ip_ranges() {
     assert!(s.contains_ip(ip("255.255.255.255")));
     assert!(s.contains_ip(ip("::1")));
     assert_eq!(s.families(), (true, true));
-    assert!(!s.has_domain());
+    assert!(s.check(true).is_err());
     let only = set(&["ip-cidr 0.0.0.0/0"]);
     assert!(only.contains_ip(ip("1.2.3.4")) && !only.contains_ip(ip("::1")));
     assert_eq!(only.families(), (true, false));
@@ -785,14 +716,21 @@ fn catalog() {
         detour: None,
     };
     let ok = "{ domain: a.test }";
-    let sets = RuleSets::load(&[config("a", Some(ok), None)], Sources::default()).unwrap();
-    assert_eq!(sets.get(&["a".into()]).unwrap()[0].tag(), "a");
-    let e = sets.get(&["b".into()]).err().unwrap();
+    let sets = RuleSets::load(
+        &[config("a", Some(ok), None)],
+        &HashSet::new(),
+        &Sources::default(),
+    )
+    .unwrap();
+    assert!(sets.refs(&["a".into()]).is_ok());
+    let e = sets.refs(&["b".into()]).err().unwrap();
     assert!(e.to_string().contains("规则集 `b` 不存在"));
     let err = |configs: &[RuleSetConfig]| {
         format!(
             "{:#}",
-            RuleSets::load(configs, Sources::default()).err().unwrap()
+            RuleSets::load(configs, &HashSet::new(), &Sources::default())
+                .err()
+                .unwrap()
         )
     };
     assert!(err(&[config("a", Some(ok), None), config("a", Some(ok), None)]).contains("重复"));
@@ -812,39 +750,37 @@ fn catalog() {
         }])
         .contains("只能和 url 一起写")
     );
-    // 准备阶段：待下载的名单永远不匹配；候选版本从缓存读，和当前版本一样核对
-    let mut overrides = Overrides::new();
-    overrides.insert("r".into(), Override::Pending);
-    let sources = Sources {
-        overrides: Some(&overrides),
-        ..Default::default()
-    };
-    let sets = RuleSets::load(&[remote("https://a.test/x.yaml")], sources).unwrap();
-    let r = &sets.get(&["r".into()]).unwrap()[0];
-    assert!(r.has_domain() && !r.matches_domain("a.test") && r.families() == (false, false));
+    // 没下载过的先空着，什么都不匹配；缓存里有能用的就用
     let dir = std::env::temp_dir().join(format!("scepter-catalog-{}", std::process::id()));
-    let cache = resource::Cache::open(&dir).unwrap();
-    let body = "rule-set-version: 1\nentries:\n  domain: a.test\n";
-    let candidate = cache
-        .write_body("r", "https://a.test/x.yaml", body.as_bytes())
-        .unwrap();
-    overrides.insert("r".into(), Override::Candidate(candidate.clone()));
     let sources = Sources {
-        cache_dir: Some(&dir),
-        overrides: Some(&overrides),
+        cache: Some(Cache::new(&dir)),
         ..Default::default()
     };
-    let sets = RuleSets::load(&[remote("https://a.test/x.yaml")], sources).unwrap();
-    assert!(sets.get(&["r".into()]).unwrap()[0].matches_domain("a.test"));
-    // 候选的正文被改过：报错，不悄悄用
-    std::fs::write(dir.join("rule-sets").join(&candidate.file), b"tampered").unwrap();
-    let e = RuleSets::load(&[remote("https://a.test/x.yaml")], sources)
-        .err()
-        .unwrap();
-    assert!(
-        format!("{e:#}").contains("的候选版本：缓存的正文没了或坏了"),
-        "{e:#}"
-    );
+    let url = "https://a.test/x.yaml";
+    let load = |needs: &[&str]| {
+        let needs = needs.iter().copied().collect();
+        RuleSets::load(&[remote(url)], &needs, &sources).unwrap()
+    };
+    let sets = load(&["r"]);
+    assert_eq!(sets.missing(), [0]);
+    assert!(sets.get(0).is_none());
+    let refs = sets.refs(&["r".into()]).unwrap();
+    let table = sets.table();
+    assert!(!refs.matches_domain(&table, "a.test") && refs.families(&table) == (false, false));
+    let cache = sources.cache.as_ref().unwrap();
+    let store = |text: &str| {
+        let key = resource::cache_key("r", url);
+        cache.store(&key, Some("\"1\""), text).unwrap();
+    };
+    store(&doc(&["domain a.test"]));
+    let sets = load(&["r"]);
+    assert!(sets.missing().is_empty());
+    assert_eq!(sets.get(0).unwrap().etag(), Some("\"1\""));
+    assert!(refs.matches_domain(&sets.table(), "a.test"));
+    // 只有网段：DNS 规则引用了就不能用，当作没下载；没引用的照常
+    store(&doc(&["ip-cidr 10.0.0.0/8"]));
+    assert!(load(&[]).missing().is_empty());
+    assert_eq!(load(&["r"]).missing(), [0]);
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(err(&[config("a", None, Some("x.yaml"))]).contains("只能用 inline"));
     let e = err(&[config("b", Some("{ domain-regex: '(' }"), None)]);
@@ -873,10 +809,7 @@ fn large() {
         ));
     }
     let start = Instant::now();
-    RuleSet::check(&text).unwrap();
-    let check = start.elapsed();
-    let start = Instant::now();
-    let set = RuleSet::parse("large", &text, &mut Budget::default()).unwrap();
+    let set = RuleSet::parse("large", &text, Budget::default()).unwrap();
     let parse = start.elapsed();
     let bytes = set.domains.name_bytes();
     let names: Vec<String> = (0..1000u32)
@@ -903,7 +836,7 @@ fn large() {
     }
     let per_ip = start.elapsed() / 1_000_000;
     println!(
-        "原文 {} KiB，只检查 {check:?}，解析+建索引 {parse:?}，名字索引 {} KiB，IPv4 区间 {}；域名一次 {per_domain:?}，IP 一次 {per_ip:?}（{hits}）",
+        "原文 {} KiB，解析+建索引 {parse:?}，名字索引 {} KiB，IPv4 区间 {}；域名一次 {per_domain:?}，IP 一次 {per_ip:?}（{hits}）",
         text.len() / 1024,
         bytes / 1024,
         set.v4.len(),

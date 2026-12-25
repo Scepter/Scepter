@@ -1,6 +1,6 @@
 //! 外部资源的来源：规则集（以后还有代理订阅）的内容从哪来（docs/design/rule-set.md 第 6、7 节）。
 //!
-//! 本地文件在这里；远程的（`url`）见 [`remote`]：下载到宿主给的缓存目录（[`cache`]），启动前准备、运行中刷新。
+//! 本地文件在这里；远程的（`url`）由 [`updater`] 下载（[`fetch`]）、换上、存进宿主给的缓存目录（[`cache`]）。
 //! 内联的内容由各自的消费者在配置里解析，比如规则集的 `inline` 是一个映射。本地文件相对宿主给的资源目录（CLI 是主配置所在的目录，iOS 是 App Group 里的
 //! `Library/Scepter/`），配置里不能写资源目录本身，也不能跑出它。
 //!
@@ -13,14 +13,15 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, bail};
 
-pub(crate) mod cache;
-pub(crate) mod fetch;
-pub(crate) mod http;
+mod cache;
+mod fetch;
+mod http;
 mod remote;
+mod updater;
 
-pub use cache::{Cache, Version};
-pub use fetch::ItemResult;
-pub use remote::{RemoteSet, RemoteUrl, Remotes, check_interval, lock_path, refresh};
+pub use cache::{Cache, cache_key};
+pub use remote::{Remote, RemoteUrl, check_interval};
+pub use updater::{RuleSetStatus, Updater, Wanted, offline_status};
 
 /// 本地的资源来源（`url` 的见 [`remote`]）。
 pub enum ResourceSource<'a> {

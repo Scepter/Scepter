@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Scepter Control API
-  version: "1.2"
+  version: "1.3"
   summary: 运行中的 Scepter 内核的管理接口。
   description: |
     HTTP/1.1 + JSON，实时数据用 SSE（`GET /v1/events`）。设计和约定见 docs/design/control-api.md。
@@ -22,6 +22,7 @@ tags:
   - name: mode
   - name: groups
   - name: connections
+  - name: rule-sets
   - name: metrics
   - name: logs
   - name: events
@@ -188,6 +189,42 @@ paths:
         "202": { $ref: "#/components/responses/Group" }
         default: { $ref: "#/components/responses/Problem" }
 
+  /v1/rule-sets:
+    get:
+      tags: [rule-sets]
+      operationId: listRuleSets
+      summary: 远程规则集的状态，按配置里的顺序（1.3）
+      parameters: [{ $ref: "#/components/parameters/Run" }]
+      responses:
+        "200": { $ref: "#/components/responses/RuleSets" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/rule-sets/update:
+    post:
+      tags: [rule-sets]
+      operationId: updateRuleSets
+      summary: 更新一份远程规则集，或者全部（1.3）
+      description: |
+        马上回 202，进度和结果看事件流的 `rule-sets`，或者再读一次。更新好马上生效，只影响之后的连接。
+        正在更新的不重复做。没有这一份回 `404 not_found`。
+      parameters: [{ $ref: "#/components/parameters/Run" }]
+      requestBody:
+        required: false
+        description: 没有请求体是更新全部
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id]
+              properties:
+                id:
+                  type: string
+                  description: 规则集的 `id`
+      responses:
+        "202": { $ref: "#/components/responses/RuleSets" }
+        default: { $ref: "#/components/responses/Problem" }
+
   /v1/connections:
     get:
       tags: [connections]
@@ -344,6 +381,7 @@ paths:
         | `hello` | `Hello`。流开始、运行换了时 |
         | `mode` | `Mode`。每次 hello 之后一次，之后变了才发 |
         | `group` | `{ run_id, group: Group }`。每次 hello 之后每个分组一帧，之后哪个变了发哪个 |
+        | `rule-sets` | 同 `GET /v1/rule-sets`。每次 hello 之后一次，之后有哪份变了就发整份 |
         | `traffic` | `Traffic`。每秒一帧 |
         | `connections` | `ConnectionPage`。有变化时 |
         | `logs` | `LogPage`。有新日志时 |
@@ -356,7 +394,7 @@ paths:
         - name: topics
           in: query
           required: true
-          description: 用逗号分开：`mode`、`groups`、`traffic`、`connections`、`logs`
+          description: 用逗号分开：`mode`、`groups`、`rule-sets`、`traffic`、`connections`、`logs`
           schema: { type: string }
         - name: log_level
           in: query
@@ -409,6 +447,18 @@ components:
             properties:
               run_id: { $ref: "#/components/schemas/RunId" }
               group: { $ref: "#/components/schemas/Group" }
+    RuleSets:
+      description: 远程规则集
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [run_id, rule_sets]
+            properties:
+              run_id: { $ref: "#/components/schemas/RunId" }
+              rule_sets:
+                type: array
+                items: { $ref: "#/components/schemas/RuleSet" }
     GroupChanged:
       description: 切换后的分组，和这一次保存了没有
       content:
@@ -441,6 +491,22 @@ components:
       pattern: "^[0-9]+$"
       description: 十进制的无符号 64 位整数
 
+    RuleSet:
+      type: object
+      required: [id, tag, url, detour, interval_seconds, size_bytes, entries, checked_at, next_update_at, updating, error]
+      properties:
+        id: { type: string }
+        tag: { type: string }
+        url: { type: string, description: 去掉了查询串 }
+        detour: { type: [string, "null"], description: 下载经过的节点或分组，`null` 是直连 }
+        interval_seconds: { type: integer }
+        size_bytes: { type: [integer, "null"] }
+        entries: { type: [integer, "null"], description: 能用的条目数 }
+        checked_at: { type: [integer, "null"], description: 上次确认内容是最新的时间，Unix 毫秒 }
+        next_update_at: { type: [integer, "null"], description: 下次自动更新（失败后是重试）的时间，Unix 毫秒 }
+        updating: { type: boolean, description: 正在更新，或者排着队 }
+        error: { type: [string, "null"], description: 上一次更新失败的原因。失败时原来的内容照样在用 }
+
     Problem:
       type: object
       required: [type, title, status, code, detail]
@@ -471,7 +537,7 @@ components:
       type: object
       required: [api_version, scepter_version, process_id, run_id, started_at, uptime_ms, features]
       properties:
-        api_version: { type: string, examples: ["1.2"] }
+        api_version: { type: string, examples: ["1.3"] }
         scepter_version: { type: string }
         process_id: { type: string }
         run_id: { type: [string, "null"] }

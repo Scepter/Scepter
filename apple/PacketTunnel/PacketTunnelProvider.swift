@@ -5,7 +5,7 @@ private final class TunnelRun {
     /// 这一轮已经结束（启动失败、被停止）：后台队列上还没开始的准备就不做了（它会换上下载好的规则集，有写盘的副作用）。
     private let lock = NSLock()
     private var ended = false
-    /// 结束时触发：已经在等缓存目录的锁的准备拿到锁后也不再改名单（docs/design/rule-set.md 7.5）。
+    /// 结束时触发：正在等锁、下载规则集的准备尽快退出。
     /// 准备的闭包强持有这一轮，句柄在准备返回之前不会被释放。
     let cancel = scepter_cancel_new()
     /// 准备好的内核只由这一轮持有：启动时取走，结束时放掉。系统迟迟不回调网卡设置时，也不会让它留在系统的闭包里。
@@ -98,6 +98,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var state = State.idle
     /// 这次运行里取过的快照数（docs/design/app-ipc.md 3.2）。只在队列上改。
     private var revision: UInt64 = 0
+    /// 受理了一次重载、还没有结果。内核可能已经换上了，`RunInfo` 还是旧的。只在队列上改。
+    private var reloading = false
     /// 内核运行期间监控默认网卡，每次更新都告诉内核。
     private var network: DefaultNetworkMonitor?
     /// 配置里有 `ssid` 规则时，读 Wi-Fi 的名字告诉内核。
@@ -124,8 +126,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             #endif
             // 读输入：配置、分组选择和出站模式在同一次持锁里取定，之后不再读盘（docs/design/storage.md 第 5 节）：
             // App 在这之前提交的选择这一轮就生效，之后提交的留给下一轮。
-            // 准备：整份检查、建好内核，有远程规则集时先做本地准备（检查下载好的新版本、换上，docs/design/rule-set.md 7.5）。
-            // 要等锁、整份检查几次：不占生命周期队列。结果回到队列上，这一轮还在启动才接着走；
+            // 准备：整份检查、建好内核，有远程规则集还没下载过时先下载（docs/design/rule-set.md 7.4）。
+            // 要等锁、可能要等下载：不占生命周期队列。结果回到队列上，这一轮还在启动才接着走；
             // 设置好网卡后启动的就是这一份
             DispatchQueue.global(qos: .userInitiated).async { [weak self, weak run] in
                 guard let run, !run.isEnded else { return }
@@ -194,6 +196,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             pump.start(port: link.port)
             state = .running(context, instance, RunInfo(id: UUID(), started: Date(), configDigest: digest))
             revision = 0
+            reloading = false
             log.write(SCEPTER_LOG_INFO, "隧道已启动")
             watchNetwork(run, instance: instance)
             #if BENCH
@@ -406,6 +409,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             replySwitched(instance, run, unsaved, reply)
         case .reload:
+            guard !reloading else { throw TunnelFailure(.kernel, "正在换上新的配置，稍后再试") }
             let reload = ReloadReply { [weak self] result in
                 guard let self else { return reply(.failure(TunnelFailure(.interrupted, "重载中断"))) }
                 self.queue.async { self.reloaded(result, run: run, reply: reply) }
@@ -416,6 +420,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 context.release()
                 throw TunnelFailure(.kernel, rustFailure("重载配置", detail).localizedDescription)
             }
+            reloading = true
             // 受理了：换好或者没换成时由 rustReloadDone 回复
         case .connections(let since, let limit, let active):
             let limit = UInt32(clamping: min(limit, Self.connectionPage))
@@ -436,6 +441,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let since = request.run == run.id ? since : nil
             let page: TrafficPage = try rustJSON("读流量") { scepter_traffic(instance, since != nil, since ?? 0, &$0) }
             reply(.traffic(run: run, page: page))
+        case .ruleSets:
+            reply(.ruleSets(run: run, items: try ruleSets(instance)))
+        case .updateRuleSets(let tag):
+            // 现在受理的话可能落在新的配置上，App 看到的还是旧的
+            guard !reloading else { throw TunnelFailure(.kernel, "正在换上新的配置，稍后再试") }
+            guard tag?.utf8.contains(0) != true else { throw TunnelFailure(.invalid, "规则集的名字里有 NUL") }
+            var detail: UnsafeMutablePointer<CChar>?
+            guard scepter_update_rule_sets(instance, tag, &detail) == 0 else {
+                throw TunnelFailure(.invalid, rustFailure("更新规则集", detail).localizedDescription)
+            }
+            reply(.ruleSets(run: run, items: try ruleSets(instance)))
         case .logs:
             break // 上面已经回复
         }
@@ -446,6 +462,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard case .running(let context, let instance, let current) = state, current.id == run.id else {
             return reply(.failure(TunnelFailure(.interrupted, "重载期间隧道停了")))
         }
+        reloading = false
         do {
             let digest = try result.get()
             let next = RunInfo(id: UUID(), started: run.started, configDigest: digest)
@@ -470,6 +487,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         defer { scepter_string_free(json) }
         return try JSONDecoder().decode(T.self, from: Data(bytes: json, count: strlen(json)))
+    }
+
+    private func ruleSets(_ instance: OpaquePointer) throws -> [RuleSetState] {
+        var detail: UnsafeMutablePointer<CChar>?
+        guard let json = scepter_rule_sets(instance, &detail) else {
+            throw TunnelFailure(.kernel, rustFailure("读规则集", detail).localizedDescription)
+        }
+        defer { scepter_string_free(json) }
+        return try RuleSetState.decode(json)
     }
 
     /// 切换（分组或者出站模式）已经生效、内核保存过之后：回复保存的结果（`unsaved` 是没能保存的原因，这里释放）

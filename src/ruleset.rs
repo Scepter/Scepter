@@ -1,18 +1,19 @@
 //! 规则集：具名的目标地址名单（域名、IP 网段），路由规则和 DNS 分流表用 `rule-set` 引用。
 //! 格式（写法同配置的 YAML，文件按子集逐行读）、语义、索引见 docs/design/rule-set.md。
 //!
-//! 加载时整份解析、检查、建好索引，之后只读；路由和 DNS 的所有引用共用一份（`Arc`）。
+//! 加载时整份解析、检查、建好索引，之后只读。所有名单放在一张表里（[`RuleSets`]），路由和 DNS 按下标引用；
+//! 更新一份就换一张新表（[`RuleSets::prepare`]），正在用旧表的（一次路由从头到尾用同一张）不受影响。
 //! 写错就整份报错（文件说第几行，`inline` 说哪个字段的第几项）。写法没错、但永远不会命中的条目
 //! （`domain` 写成了 URL、`host:port`、IP，`ip-cidr` 整个是 IPv4 映射地址）只有文件里的跳过、计数，
 //! `inline` 里的照样报错：见 [`Builder::unmatchable`]。
 //! 匹配时只有正则会分配（搜索缓存，同 [`crate::domain`]）。
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use anyhow::{Context, bail};
 use ipnet::{IpNet, Ipv4Net};
@@ -20,7 +21,7 @@ use regex::bytes::RegexSet;
 
 use crate::config::{RuleSetConfig, RuleSetEntries};
 use crate::domain::{self, DomainPattern, DomainSet, DomainSetBuilder, Wildcard};
-use crate::resource::{self, ResourceSource};
+use crate::resource::{self, Cache, ResourceSource};
 
 /// 文件的第一个键：格式的版本。
 const VERSION_KEY: &str = "rule-set-version";
@@ -46,8 +47,8 @@ const KEYWORD_BYTES_LIMIT: usize = 256 * 1024;
 /// 文件里跳过的条目是哪几种（[`Builder::unmatchable`]），日志、报错里说明用。
 const UNMATCHABLE: &str = "domain 写成了 URL、host:port 或 IP，ip-cidr 整个落在 ::ffff:0:0/96 里";
 
-/// 一次加载里所有名单共用的上限计数。
-#[derive(Default)]
+/// 用了多少额度：一份名单自己的（[`RuleSet::usage`]），或者几份合计。去重、跳过之前计。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Budget {
     source: usize,
     entries: usize,
@@ -57,68 +58,276 @@ struct Budget {
     keyword_bytes: usize,
 }
 
+/// 单看这一份也许没问题，和别的合起来放不下。
+#[derive(Debug)]
+struct OverLimit(String);
+
+impl fmt::Display for OverLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverLimit {}
+
 impl Budget {
     fn charge(used: &mut usize, limit: usize, n: usize, what: &str) -> anyhow::Result<()> {
         *used += n;
         if *used > limit {
-            bail!("所有规则集的{what}合计超出上限 {limit}");
+            return Err(OverLimit(format!("所有规则集的{what}合计超出上限 {limit}")).into());
         }
         Ok(())
     }
-}
 
-/// 准备阶段（docs/design/rule-set.md 7.4）对远程名单的替换：用候选版本，或者当作"待下载"。
-pub enum Override {
-    /// 用缓存里的这个候选版本，不用当前版本。正文和当前版本一样，加载到这份名单时才读、按 SHA-256 核对，
-    /// 解析完就放掉：准备时几份候选、几次检查都不在内存里留着原文（合计可以到 16 MiB）。
-    Candidate(resource::Version),
-    Pending,
-}
+    fn add(self, other: Budget) -> Budget {
+        self.zip(other, |a, b| a + b)
+    }
 
-/// tag → 替换。
-pub type Overrides = HashMap<String, Override>;
+    fn sub(self, other: Budget) -> Budget {
+        self.zip(other, |a, b| a - b)
+    }
+
+    fn zip(self, other: Budget, f: impl Fn(usize, usize) -> usize) -> Budget {
+        Budget {
+            source: f(self.source, other.source),
+            entries: f(self.entries, other.entries),
+            regexes: f(self.regexes, other.regexes),
+            wildcards: f(self.wildcards, other.wildcards),
+            keywords: f(self.keywords, other.keywords),
+            keyword_bytes: f(self.keyword_bytes, other.keyword_bytes),
+        }
+    }
+}
 
 /// 名单从哪读。
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub struct Sources<'a> {
     /// 宿主给的资源目录，`path` 相对它。
     pub resource_dir: Option<&'a Path>,
-    /// 宿主给的缓存目录，`url` 的名单从这里读当前版本。
-    pub cache_dir: Option<&'a Path>,
-    /// 准备阶段的替换，平时是 None。
-    pub overrides: Option<&'a Overrides>,
+    /// 下载下来的 `url` 名单。
+    pub cache: Option<Cache>,
 }
 
-/// 加载好的所有规则集，按 tag 找。
+/// 一份配置声明的所有名单。有哪些、按什么顺序在加载时定下来；内容可以在运行中一份一份地换。
+pub struct RuleSets {
+    slots: Vec<Slot>,
+    current: RwLock<Table>,
+    /// 一次只换一份：合计的上限按别的名单现在的用量算。只有更新的一方拿它，匹配不等。
+    writer: Mutex<()>,
+}
+
+struct Slot {
+    tag: String,
+    /// 被 DNS 规则引用：一定要有域名条目（选上游时还没有 IP）。
+    needs_domain: bool,
+}
+
+/// 某一刻的所有名单，按下标取。复制只加一次引用计数。
+#[derive(Clone)]
+pub struct Table {
+    sets: Arc<[Arc<RuleSet>]>,
+    /// 换过几次。
+    revision: u64,
+}
+
+/// 规则里 `rule-set` 引用的几份名单，之间是"或"。
 #[derive(Default)]
-pub struct RuleSets(HashMap<String, Arc<RuleSet>>);
+pub struct SetRefs(Vec<usize>);
+
+impl SetRefs {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn sets<'t>(&self, table: &'t Table) -> impl Iterator<Item = &'t RuleSet> {
+        self.0.iter().map(|&i| &*table.sets[i])
+    }
+
+    /// `domain` 要先经过 [`domain::normalize`]。
+    pub fn matches_domain(&self, table: &Table, domain: &str) -> bool {
+        self.sets(table).any(|s| s.matches_domain(domain))
+    }
+
+    pub fn contains_ip(&self, table: &Table, ip: IpAddr) -> bool {
+        self.sets(table).any(|s| s.contains_ip(ip))
+    }
+
+    /// 有没有 IPv4、IPv6 网段：惰性解析时只查出现过的地址族。
+    pub fn families(&self, table: &Table) -> (bool, bool) {
+        self.sets(table)
+            .map(RuleSet::families)
+            .fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1))
+    }
+}
+
+/// 检查过、还没换上的新内容（[`RuleSets::prepare`]）。拿着它时别的更新等着；直接丢掉就什么都没变。
+pub struct Replacement<'a> {
+    sets: &'a RuleSets,
+    index: usize,
+    set: Arc<RuleSet>,
+    _writer: MutexGuard<'a, ()>,
+}
+
+impl Replacement<'_> {
+    /// 换上：之后开始的匹配都用新的。不会失败。
+    pub fn publish(self) {
+        let mut current = write(&self.sets.current);
+        let mut sets = current.sets.to_vec();
+        sets[self.index] = self.set;
+        let next = Table {
+            sets: sets.into(),
+            revision: current.revision + 1,
+        };
+        let old = std::mem::replace(&mut *current, next);
+        // 大的索引在锁外释放
+        drop(current);
+        drop(old);
+    }
+}
+
+fn write(table: &RwLock<Table>) -> std::sync::RwLockWriteGuard<'_, Table> {
+    table.write().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Default for RuleSets {
+    /// 一份都没有。
+    fn default() -> Self {
+        RuleSets {
+            slots: Vec::new(),
+            current: RwLock::new(Table {
+                sets: Arc::default(),
+                revision: 0,
+            }),
+            writer: Mutex::default(),
+        }
+    }
+}
 
 impl RuleSets {
-    /// 读取、解析所有声明的规则集（没被引用的也检查）。
-    pub fn load(configs: &[RuleSetConfig], sources: Sources<'_>) -> anyhow::Result<Self> {
-        let mut budget = Budget::default();
-        let mut sets = HashMap::new();
+    /// 读取、解析所有声明的规则集（没被引用的也检查）。`needs_domain` 是 DNS 规则引用的 tag。
+    ///
+    /// 只有配置写错、`inline` 和 `path` 的内容不对才报错。`url` 的没下载过、缓存里的用不了，
+    /// 先空着（见 [`missing`](Self::missing)），等下载。
+    pub fn load(
+        configs: &[RuleSetConfig],
+        needs_domain: &HashSet<&str>,
+        sources: &Sources<'_>,
+    ) -> anyhow::Result<Self> {
+        let mut slots: Vec<Slot> = Vec::with_capacity(configs.len());
         for c in configs {
-            let set =
-                load_one(c, sources, &mut budget).with_context(|| format!("规则集 {}", c.tag))?;
-            if sets.insert(c.tag.clone(), Arc::new(set)).is_some() {
+            if slots.iter().any(|s| s.tag == c.tag) {
                 bail!("规则集 tag `{}` 重复", c.tag);
             }
+            slots.push(Slot {
+                tag: c.tag.clone(),
+                needs_domain: needs_domain.contains(c.tag.as_str()),
+            });
         }
-        Ok(RuleSets(sets))
+        let mut used = Budget::default();
+        let mut sets = vec![Arc::default(); configs.len()];
+        // 先读配置和本地文件的，它们用多少就是多少；额度不够时让出来的是能重新下载的
+        for remote in [false, true] {
+            for (i, c) in configs.iter().enumerate() {
+                if c.url.is_some() != remote {
+                    continue;
+                }
+                let set = match load_one(c, slots[i].needs_domain, sources, used) {
+                    // 占着额度的可能是前面哪份远程的旧内容，它现在也许已经变小了：都重新下载
+                    Err(e) if remote && e.is::<OverLimit>() => {
+                        tracing::warn!("规则集 {}：缓存放不下，都重新下载: {e:#}", c.tag);
+                        for (set, c) in sets.iter_mut().zip(configs) {
+                            if c.url.is_some() {
+                                *set = Arc::default();
+                            }
+                        }
+                        break;
+                    }
+                    set => set.with_context(|| format!("规则集 {}", c.tag))?,
+                };
+                used = used.add(set.usage);
+                sets[i] = Arc::new(set);
+            }
+        }
+        Ok(RuleSets {
+            slots,
+            current: RwLock::new(Table {
+                sets: sets.into(),
+                revision: 0,
+            }),
+            writer: Mutex::default(),
+        })
+    }
+
+    /// 现在的内容。一次匹配只取一次，从头到尾用它。
+    pub fn table(&self) -> Table {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 内容换过几次。记着判决结果的，在开始判之前取一次，之后对不上就重新判。
+    pub fn revision(&self) -> u64 {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision
     }
 
     /// 规则里 `rule-set` 引用的集合。出错时说明是第几项（从 1 开始）。
-    pub fn get(&self, tags: &[String]) -> anyhow::Result<Vec<Arc<RuleSet>>> {
+    pub fn refs(&self, tags: &[String]) -> anyhow::Result<SetRefs> {
         tags.iter()
             .enumerate()
             .map(|(i, tag)| {
-                self.0
-                    .get(tag)
-                    .cloned()
+                self.index(tag)
                     .with_context(|| format!("第 {} 项：规则集 `{tag}` 不存在", i + 1))
             })
+            .collect::<anyhow::Result<_>>()
+            .map(SetRefs)
+    }
+
+    /// `tag` 是第几份。
+    pub fn index(&self, tag: &str) -> Option<usize> {
+        self.slots.iter().position(|s| s.tag == tag)
+    }
+
+    /// 第 `index` 份现在的内容；还空着是 None。
+    pub fn get(&self, index: usize) -> Option<Arc<RuleSet>> {
+        let set = self.table().sets[index].clone();
+        (!set.is_missing()).then_some(set)
+    }
+
+    /// 还空着的那些的下标。
+    pub fn missing(&self) -> Vec<usize> {
+        let table = self.table();
+        (0..self.slots.len())
+            .filter(|&i| table.sets[i].is_missing())
             .collect()
+    }
+
+    /// 解析第 `index` 份的新内容，和别的名单合起来检查，用不了就报错。会算一阵（大名单几十毫秒），在阻塞线程上调。
+    pub fn prepare(
+        &self,
+        index: usize,
+        text: &str,
+        etag: Option<String>,
+    ) -> anyhow::Result<Replacement<'_>> {
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let others = self
+            .table()
+            .sets
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .fold(Budget::default(), |sum, (_, s)| sum.add(s.usage));
+        let slot = &self.slots[index];
+        let set = RuleSet::remote(&slot.tag, text, etag, slot.needs_domain, others)?;
+        Ok(Replacement {
+            sets: self,
+            index,
+            set: Arc::new(set),
+            _writer: writer,
+        })
     }
 }
 
@@ -133,26 +342,12 @@ fn source_limit(budget: &Budget) -> (usize, String) {
     (SOURCE_LIMIT.min(remaining), note)
 }
 
-/// 计入原文额度后解析。
-fn parse_text(tag: &str, text: &str, budget: &mut Budget) -> anyhow::Result<RuleSet> {
-    charge_source(text, budget)?;
-    RuleSet::parse(tag, text, budget)
-}
-
-/// 原文计入额度，超出时报错。
-fn charge_source(text: &str, budget: &mut Budget) -> anyhow::Result<()> {
-    let (limit, note) = source_limit(budget);
-    if text.len() > limit {
-        bail!("太大：{note}（这次最多还能有 {limit} 字节）");
-    }
-    budget.source += text.len();
-    Ok(())
-}
-
+/// `used`：前面的名单一共用了多少。
 fn load_one(
     c: &RuleSetConfig,
-    sources: Sources<'_>,
-    budget: &mut Budget,
+    needs_domain: bool,
+    sources: &Sources<'_>,
+    used: Budget,
 ) -> anyhow::Result<RuleSet> {
     check_tag(&c.tag)?;
     if c.url.is_none() && (c.interval.is_some() || c.detour.is_some()) {
@@ -160,87 +355,54 @@ fn load_one(
     }
     let set = match (&c.inline, &c.path, &c.url) {
         (Some(entries), None, None) => {
-            RuleSet::from_entries(&c.tag, entries, budget).context("inline")?
+            RuleSet::from_entries(&c.tag, entries, used).context("inline")?
         }
         (None, Some(path), None) => {
             let source = ResourceSource::Path(path);
             // 按剩下的合计额度读：读到超出就停，不先整份读进来再算
-            let (limit, note) = source_limit(budget);
+            let (limit, note) = source_limit(&used);
             source
                 .read(sources.resource_dir, limit, &note)
-                .and_then(|text| {
-                    budget.source += text.len();
-                    RuleSet::parse(&c.tag, &text, budget)
-                })
+                .and_then(|text| RuleSet::parse(&c.tag, &text, used))
                 .with_context(|| source.origin())?
         }
-        (None, None, Some(url)) => load_remote(c, url, sources, budget)?,
+        (None, None, Some(url)) => return load_remote(c, url, needs_domain, sources, used),
         (None, None, None) => bail!("要写 inline、path 或 url"),
         _ => bail!("inline、path、url 只能写一个"),
     };
-    let (names, keywords, wildcards, regexes) = set.domains.counts();
-    tracing::debug!(
-        "规则集 {}: 域名 {names}，关键字 {keywords}，通配 {wildcards}，正则 {regexes}，IPv4 区间 {}，IPv6 区间 {}，跳过 {}",
-        c.tag,
-        set.v4.len(),
-        set.v6.len(),
-        set.skipped,
-    );
-    if set.skipped > 0 {
-        tracing::warn!(
-            "规则集 {}：跳过 {} 个永远不会命中的条目（{UNMATCHABLE}）",
-            c.tag,
-            set.skipped,
-        );
-    }
+    set.check(needs_domain)?;
     Ok(set)
 }
 
-/// `url` 的名单：准备阶段的替换（候选版本、待下载），或者缓存里的当前版本。
+/// `url` 的名单：缓存里的。没有、用不了都先空着，等下载。
 fn load_remote(
     c: &RuleSetConfig,
     url: &str,
-    sources: Sources<'_>,
-    budget: &mut Budget,
+    needs_domain: bool,
+    sources: &Sources<'_>,
+    used: Budget,
 ) -> anyhow::Result<RuleSet> {
-    let remote = resource::RemoteUrl::parse(url).context("url")?;
+    resource::RemoteUrl::parse(url).context("url")?;
     resource::check_interval(c.interval).context("interval")?;
-    let candidate = match sources.overrides.and_then(|o| o.get(&c.tag)) {
-        Some(Override::Pending) => return Ok(RuleSet::pending(&c.tag)),
-        Some(Override::Candidate(version)) => Some(version),
-        None => None,
+    let Some(cache) = &sources.cache else {
+        bail!("没有缓存目录（只给了配置文本），不能用 url");
     };
-    let Some(dir) = sources.cache_dir else {
-        bail!("没有缓存目录（宿主没给），不能用 url");
-    };
-    let cache = resource::Cache::open(dir)?;
-    let manifest;
-    let (version, origin) = match candidate {
-        Some(version) => (version, format!("{} 的候选版本", remote.display())),
-        None => {
-            manifest = cache.manifest(&c.tag, url)?;
-            let Some(version) = manifest.current.as_ref() else {
-                bail!(
-                    "{} 还没下载（先更新：App 在「规则集」里，CLI 重新启动时会补下，见 rule-set.md 7.5）",
-                    remote.display()
-                );
-            };
-            (version, remote.display())
+    let cached = cache
+        .load(&resource::cache_key(&c.tag, url))
+        .and_then(|cached| {
+            cached
+                .map(|found| RuleSet::remote(&c.tag, &found.text, found.etag, needs_domain, used))
+                .transpose()
+        });
+    Ok(match cached {
+        Ok(Some(set)) => set,
+        Ok(None) => RuleSet::missing(),
+        Err(e) if e.is::<OverLimit>() => return Err(e),
+        Err(e) => {
+            tracing::warn!("规则集 {}：缓存用不了，要重新下载: {e:#}", c.tag);
+            RuleSet::missing()
         }
-    };
-    let (limit, note) = source_limit(budget);
-    let text = match cache.read(version, limit)? {
-        Some(text) => text,
-        // 读不到：是比剩下的额度大，还是没了、坏了
-        None if limit < SOURCE_LIMIT && cache.intact(version, SOURCE_LIMIT) => {
-            bail!("{origin}：太大：{note}（这次最多还能有 {limit} 字节）")
-        }
-        None => bail!(
-            "{origin}：缓存的正文没了或坏了（重新更新：App 在「规则集」里，CLI 重新启动时会补下，见 rule-set.md 7.5）"
-        ),
-    };
-    let text = String::from_utf8(text).context("缓存的原文不是 UTF-8")?;
-    parse_text(&c.tag, &text, budget).with_context(|| origin)
+    })
 }
 
 /// tag 不能是空的，不能有空白、控制字符和 `/`（`/` 留给以后的 id，同 providers.md 5.2）。
@@ -258,58 +420,83 @@ fn check_tag(tag: &str) -> anyhow::Result<()> {
 }
 
 /// 一份编译好的名单。
+#[derive(Default)]
 pub struct RuleSet {
-    tag: String,
     /// 域名条目，和手写规则共用一套索引（[`DomainSet`]）。
     domains: DomainSet,
     /// 合并过、按起点排序的闭区间。
     v4: Vec<(u32, u32)>,
     v6: Vec<(u128, u128)>,
-    /// 准备阶段临时构建里还没下载的远程名单：永远不匹配（docs/design/rule-set.md 7.4）。
-    pending: bool,
-    /// 加载时跳过的永远不会命中的条目数（[`Builder::unmatchable`]），记日志用。
-    skipped: usize,
+    /// 能用的条目数。编译好的至少有一个，0 是还没下载的：什么都不匹配。
+    entries: usize,
+    usage: Budget,
+    /// 下载来的带着的 ETag。
+    etag: Option<String>,
 }
 
 impl RuleSet {
-    /// "待下载"：没有条目、永远不匹配，但不按"零条""DNS 规则引用的名单要有域名"检查。
-    fn pending(tag: &str) -> Self {
-        RuleSet {
-            tag: tag.to_string(),
-            domains: DomainSet::default(),
-            v4: Vec::new(),
-            v6: Vec::new(),
-            pending: true,
-            skipped: 0,
+    /// 还没下载的。
+    fn missing() -> Self {
+        RuleSet::default()
+    }
+
+    fn is_missing(&self) -> bool {
+        self.entries == 0
+    }
+
+    /// 能用的条目数。
+    pub fn entries(&self) -> usize {
+        self.entries
+    }
+
+    /// 原文多少字节（`inline` 的是 0）。
+    pub fn size(&self) -> usize {
+        self.usage.source
+    }
+
+    pub fn etag(&self) -> Option<&str> {
+        self.etag.as_deref()
+    }
+
+    /// 解析下载来的原文。
+    fn remote(
+        tag: &str,
+        text: &str,
+        etag: Option<String>,
+        needs_domain: bool,
+        used: Budget,
+    ) -> anyhow::Result<Self> {
+        let mut set = RuleSet::parse(tag, text, used)?;
+        set.check(needs_domain)?;
+        set.etag = etag;
+        Ok(set)
+    }
+
+    /// 选上游时还没有 IP：被 DNS 规则引用的一个域名条目都没有，就永远不会命中。
+    fn check(&self, needs_domain: bool) -> anyhow::Result<()> {
+        if needs_domain && self.domains.is_empty() {
+            bail!("只有网段，但有 DNS 规则引用它，那里只看域名条目（选上游时还没有 IP）");
         }
+        Ok(())
     }
 
-    /// 只检查格式（下载下来的原文），单独计上限：报的错、跳过的条目和加载时一样，但不建索引。返回跳过了几个条目。
-    /// 检查完就丢掉的索引不值得建：大名单的有几 MiB，运行中刷新时会叠在正在用的那份和正文上。
-    pub(crate) fn check(text: &str) -> anyhow::Result<usize> {
-        let mut budget = Budget::default();
-        charge_source(text, &mut budget)?;
-        let mut builder = Builder {
-            check_only: true,
-            ..Builder::file()
-        };
-        read(text, &mut builder, &mut budget)?;
-        builder.check()
-    }
-
-    /// 解析一个文件的原文。出错时说明是第几行。
-    fn parse(tag: &str, text: &str, budget: &mut Budget) -> anyhow::Result<Self> {
+    /// 解析一个文件的原文，原文计入额度。`used` 是别的名单一共用了多少。出错时说明是第几行。
+    fn parse(tag: &str, text: &str, used: Budget) -> anyhow::Result<Self> {
+        let (limit, note) = source_limit(&used);
+        if text.len() > limit {
+            let why = format!("太大：{note}（这次最多还能有 {limit} 字节）");
+            return Err(OverLimit(why).into());
+        }
+        let mut budget = used;
+        budget.source += text.len();
         let mut builder = Builder::file();
-        read(text, &mut builder, budget)?;
-        builder.finish(tag)
+        read(text, &mut builder, &mut budget)?;
+        builder.finish(tag, budget.sub(used))
     }
 
     /// 配置里写的 `inline`（已经由配置解析成映射）。出错时说明是哪个字段的第几项。
-    fn from_entries(
-        tag: &str,
-        entries: &RuleSetEntries,
-        budget: &mut Budget,
-    ) -> anyhow::Result<Self> {
+    fn from_entries(tag: &str, entries: &RuleSetEntries, used: Budget) -> anyhow::Result<Self> {
+        let mut budget = used;
         let mut builder = Builder::default();
         let fields = [
             (Field::Domain, &entries.domain),
@@ -323,7 +510,7 @@ impl RuleSet {
                 let checked = if value.len() > LINE_LIMIT {
                     Err(anyhow::anyhow!("太长：一项最多 {LINE_LIMIT} 字节"))
                 } else {
-                    builder.value(field, value, budget)
+                    builder.value(field, value, &mut budget)
                 };
                 checked.with_context(|| {
                     format!(
@@ -335,29 +522,18 @@ impl RuleSet {
                 })?;
             }
         }
-        builder.finish(tag)
+        builder.finish(tag, budget.sub(used))
     }
 
-    pub fn tag(&self) -> &str {
-        &self.tag
-    }
-
-    /// 有没有域名条目（DNS 规则只看这部分）。"待下载"的名单算有（不让检查拦住临时构建）。
-    pub fn has_domain(&self) -> bool {
-        self.pending || !self.domains.is_empty()
-    }
-
-    /// 有没有 IPv4、IPv6 网段：惰性解析时只查出现过的地址族。
-    pub fn families(&self) -> (bool, bool) {
+    fn families(&self) -> (bool, bool) {
         (!self.v4.is_empty(), !self.v6.is_empty())
     }
 
-    /// `domain` 要先经过 [`domain::normalize`]。
-    pub fn matches_domain(&self, domain: &str) -> bool {
+    fn matches_domain(&self, domain: &str) -> bool {
         self.domains.matches(domain)
     }
 
-    pub fn contains_ip(&self, ip: IpAddr) -> bool {
+    fn contains_ip(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(ip) => in_ranges(&self.v4, u32::from(ip)),
             IpAddr::V6(ip) => in_ranges(&self.v6, u128::from(ip)),
@@ -443,9 +619,6 @@ impl Field {
 /// 检查、收集条目，最后建索引。文件和 `inline` 共用。
 #[derive(Default)]
 struct Builder {
-    /// 只检查（[`RuleSet::check`]）：每个值照样检查、计上限，但名字、网段、关键字、通配都不留，
-    /// 只留合成一组时还要检查的正则（个数有上限）。
-    check_only: bool,
     /// 永远不会命中的条目跳过而不报错（[`unmatchable`](Self::unmatchable)）：读文件时是（[`file`](Self::file)），`inline` 不是。
     skip_unmatchable: bool,
     domains: DomainSetBuilder,
@@ -470,16 +643,13 @@ impl Builder {
     fn value(&mut self, field: Field, value: &str, budget: &mut Budget) -> anyhow::Result<()> {
         Budget::charge(&mut budget.entries, ENTRY_LIMIT, 1, "条目数")?;
         domain::check_text(value)?;
-        let keep = !self.check_only;
         match field {
             Field::Domain => {
                 let pattern = DomainPattern::parse(value)?;
                 if let Some(why) = pattern.unmatchable() {
                     return self.unmatchable(why);
                 }
-                if keep {
-                    self.domains.pattern(pattern)?;
-                }
+                self.domains.pattern(pattern)?;
             }
             Field::Keyword => {
                 Budget::charge(&mut budget.keywords, KEYWORD_LIMIT, 1, "关键字个数")?;
@@ -490,16 +660,11 @@ impl Builder {
                     keyword.len(),
                     "关键字字节数",
                 )?;
-                if keep {
-                    self.domains.keyword(keyword);
-                }
+                self.domains.keyword(keyword);
             }
             Field::Wildcard => {
                 Budget::charge(&mut budget.wildcards, WILDCARD_LIMIT, 1, "通配个数")?;
-                let wildcard = Wildcard::parse(value)?;
-                if keep {
-                    self.domains.wildcard(wildcard);
-                }
+                self.domains.wildcard(Wildcard::parse(value)?);
             }
             Field::Regex => {
                 Budget::charge(&mut budget.regexes, REGEX_LIMIT, 1, "正则个数")?;
@@ -513,13 +678,12 @@ impl Builder {
                     return self.unmatchable(why);
                 }
                 match net {
-                    IpNet::V4(net) if keep => self
+                    IpNet::V4(net) => self
                         .v4
                         .push((u32::from(net.network()), u32::from(net.broadcast()))),
-                    IpNet::V6(net) if keep => self
+                    IpNet::V6(net) => self
                         .v6
                         .push((u128::from(net.network()), u128::from(net.broadcast()))),
-                    _ => {}
                 }
             }
         }
@@ -539,28 +703,36 @@ impl Builder {
         Ok(())
     }
 
-    fn finish(mut self, tag: &str) -> anyhow::Result<RuleSet> {
+    /// `usage` 是这一份用了多少额度。
+    fn finish(mut self, tag: &str, usage: Budget) -> anyhow::Result<RuleSet> {
         let regexes = self.regex_set()?;
         merge(&mut self.v4, |x: u32| x.checked_add(1));
         merge(&mut self.v6, |x: u128| x.checked_add(1));
-        Ok(RuleSet {
-            tag: tag.to_string(),
+        let set = RuleSet {
             domains: self.domains.finish(regexes)?,
             v4: self.v4,
             v6: self.v6,
-            pending: false,
-            skipped: self.skipped,
-        })
+            entries: self.entries,
+            usage,
+            etag: None,
+        };
+        let (names, keywords, wildcards, regexes) = set.domains.counts();
+        tracing::debug!(
+            "规则集 {tag}: 域名 {names}，关键字 {keywords}，通配 {wildcards}，正则 {regexes}，IPv4 区间 {}，IPv6 区间 {}，跳过 {}",
+            set.v4.len(),
+            set.v6.len(),
+            self.skipped,
+        );
+        if self.skipped > 0 {
+            tracing::warn!(
+                "规则集 {tag}：跳过 {} 个永远不会命中的条目（{UNMATCHABLE}）",
+                self.skipped,
+            );
+        }
+        Ok(set)
     }
 
-    /// 只检查时的收尾：报的错和 [`finish`](Self::finish) 一样，返回跳过的条目数。不建的那几样在上限之内建不出错
-    /// （名字索引只是排序、去重；关键字自动机在 [`KEYWORD_BYTES_LIMIT`] 之内远到不了它的状态数上限）。
-    fn check(mut self) -> anyhow::Result<usize> {
-        self.regex_set()?;
-        Ok(self.skipped)
-    }
-
-    /// 收尾的公共部分：空名单报错（条目全都跳过了也算空：一条能用的都没有）；正则去重后合成一组（超出编译上限报错）。
+    /// 空名单报错（条目全都跳过了也算空：一条能用的都没有）；正则去重后合成一组（超出编译上限报错）。
     fn regex_set(&mut self) -> anyhow::Result<Option<RegexSet>> {
         if self.entries == 0 && self.skipped > 0 {
             bail!(

@@ -63,7 +63,7 @@ route: {{ final: x }}"
         );
         let config = Config::parse(&text).unwrap();
         let mut ssids = Ssids::default();
-        let sets = RuleSets::default();
+        let sets = Arc::default();
         let dialer = Dialer::default();
         Dns::with_rule_sets(
             &config.dns,
@@ -150,10 +150,20 @@ dns:
     );
 }
 
+/// 没有规则集时的那张空表。
+pub(super) fn no_sets() -> Table {
+    RuleSets::default().table()
+}
+
 fn try_dns(yaml: &str) -> anyhow::Result<Dns> {
     let text = format!("{yaml}\ninbounds: []\noutbounds: []\nroute: {{ final: x }}");
     let config = Config::parse(&text).unwrap();
-    let sets = RuleSets::load(&config.rule_sets, crate::ruleset::Sources::default())?;
+    let sets = RuleSets::load(
+        &config.rule_sets,
+        &config.dns.rule_sets(),
+        &Default::default(),
+    )?
+    .into();
     Dns::with_rule_sets(
         &config.dns,
         &config.limits,
@@ -208,6 +218,18 @@ dns:
     );
     assert_eq!(pick("other.test", Purpose::Route), "local", "两个集合是或");
     assert_eq!(pick("10.1.2.3", Purpose::Client), "remote", "网段不参与");
+    // 名单会在运行中更新，节点用哪台服务器不能跟着变
+    assert_eq!(pick("other.test", Purpose::Node("n")), "remote");
+    let e = try_dns(
+        "rule-sets: [{ tag: a, inline: { domain: a.test } }]
+dns:
+  servers: [{ tag: up, address: 'udp://1.1.1.1' }]
+  rules: [{ match: { rule-set: a, purpose: node }, server: up }]
+  final: up",
+    )
+    .err()
+    .expect("永远不会命中的规则要报错");
+    assert!(format!("{e:#}").contains("rule-set 不能和 purpose: node"));
 
     let e = try_dns(
             "rule-sets: [{ tag: ips, inline: { ip-cidr: 10.0.0.0/8 } }]\ndns:\n  servers: [{ tag: up, address: 'udp://1.1.1.1' }]\n  rules: [{ match: { rule-set: ips }, server: up }]\n  final: up",
@@ -215,10 +237,7 @@ dns:
         .err()
         .expect("只有网段的集合要报错");
     let e = format!("{e:#}");
-    assert!(
-        e.contains("第 1 条 DNS 规则") && e.contains("第 1 项：规则集 `ips` 只有网段"),
-        "{e}"
-    );
+    assert!(e.contains("规则集 ips") && e.contains("只有网段"), "{e}");
     let e = try_dns(
             "dns:\n  servers: [{ tag: up, address: 'udp://1.1.1.1' }]\n  rules: [{ match: { rule-set: nope }, server: up }]\n  final: up",
         )
@@ -469,7 +488,7 @@ async fn stale_answer_does_not_overwrite_cache() {
             purpose: Purpose::Route,
             qtype: None,
         };
-        dns.resolve(&query, &[RecordType::A]).await.ips
+        dns.resolve(&query, &[RecordType::A], &no_sets()).await.ips
     };
     let old = tokio::spawn(resolve(dns.clone()));
     tokio::time::sleep(Duration::from_millis(50)).await;

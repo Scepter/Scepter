@@ -26,6 +26,8 @@ const CONNECTIONS_INTERVAL: Duration = Duration::from_secs(1);
 const LOGS_INTERVAL: Duration = Duration::from_millis(500);
 /// 分组变了之后，离上一轮至少这么久再发下一轮（一轮测试里结果是一批一批出来的）。
 const GROUPS_INTERVAL: Duration = Duration::from_millis(500);
+/// 规则集变了之后等这么久再看。
+const RULE_SETS_DELAY: Duration = Duration::from_millis(200);
 /// 流量对准内核的整秒之后再晚这么一点读：那一秒已经结束。
 const TRAFFIC_MARGIN_MS: u64 = 20;
 /// 事件里连接的一页、日志的一页最多几行（另有字节上限，见 [`pages::PAGE_BYTES`]）。
@@ -38,6 +40,7 @@ const RESUME_LIMIT: usize = 256;
 pub(super) struct Subscription {
     mode: bool,
     groups: bool,
+    rule_sets: bool,
     traffic: bool,
     connections: bool,
     logs: bool,
@@ -88,11 +91,14 @@ impl Resume {
 impl Subscription {
     pub fn parse(request: &Request, shared: &Shared) -> Result<Self, Problem> {
         let topics = request.param("topics").ok_or_else(|| {
-            Problem::invalid("要带 topics：mode、groups、traffic、connections、logs，用逗号分开")
+            Problem::invalid(
+                "要带 topics：mode、groups、rule-sets、traffic、connections、logs，用逗号分开",
+            )
         })?;
         let mut subscription = Subscription {
             mode: false,
             groups: false,
+            rule_sets: false,
             traffic: false,
             connections: false,
             logs: false,
@@ -106,6 +112,7 @@ impl Subscription {
             match topic {
                 "mode" => subscription.mode = true,
                 "groups" => subscription.groups = true,
+                "rule-sets" => subscription.rule_sets = true,
                 "traffic" => subscription.traffic = true,
                 "connections" => subscription.connections = true,
                 "logs" => subscription.logs = true,
@@ -124,6 +131,7 @@ impl Subscription {
         [
             (self.mode, "mode"),
             (self.groups, "groups"),
+            (self.rule_sets, "rule-sets"),
             (self.traffic, "traffic"),
             (self.connections, "connections"),
             (self.logs, "logs"),
@@ -161,6 +169,7 @@ struct Stream<'a> {
 struct Due {
     mode: Option<Instant>,
     groups: Option<Instant>,
+    rule_sets: Option<Instant>,
     traffic: Option<Instant>,
     connections: Option<Instant>,
     logs: Option<Instant>,
@@ -171,6 +180,7 @@ impl Due {
         [
             self.mode,
             self.groups,
+            self.rule_sets,
             self.traffic,
             self.connections,
             self.logs,
@@ -282,17 +292,22 @@ impl Stream<'_> {
         let mut due = Due {
             mode: on(self.subscription.mode),
             groups: on(self.subscription.groups),
+            rule_sets: on(self.subscription.rule_sets),
             traffic: on(self.subscription.traffic),
             connections: on(self.subscription.connections),
             // 日志属于进程，没有运行中的内核也发
             logs: self.subscription.logs.then_some(now),
         };
-        let policy = self.subscription.mode || self.subscription.groups;
-        let mut kernel = run.filter(|_| policy).map(|run| run.control.changes());
+        let notified_by_kernel =
+            self.subscription.mode || self.subscription.groups || self.subscription.rule_sets;
+        let mut kernel = run
+            .filter(|_| notified_by_kernel)
+            .map(|run| run.control.changes());
         let mut probes = run
             .filter(|_| self.subscription.groups)
             .map(|run| run.probes.changes());
         let mut mode_sent = None;
+        let mut rule_sets_sent = None;
         let mut pass = GroupsPass::default();
         loop {
             // 到点的主题各发一帧（有没发完的下一圈接着发）：一个主题的积压不会饿着别的
@@ -310,6 +325,10 @@ impl Stream<'_> {
                 }
                 if ready(due.groups) {
                     due.groups = Some(self.groups(run, &mut pass).await?);
+                }
+                if ready(due.rule_sets) {
+                    due.rule_sets = None;
+                    self.rule_sets(run, &mut rule_sets_sent).await?;
                 }
                 if ready(due.traffic) {
                     due.traffic = Some(self.traffic(run).await?);
@@ -340,6 +359,10 @@ impl Stream<'_> {
                     if self.subscription.mode {
                         due.mode = Some(now);
                     }
+                    if self.subscription.rule_sets {
+                        // 全部更新时一份接一份地变：攒一下再看
+                        due.rule_sets.get_or_insert(now + RULE_SETS_DELAY);
+                    }
                     if self.subscription.groups {
                         // 一轮正在发就不用管：发完会再对一次
                         let gate = pass.started.map_or(now, |at| at + GROUPS_INTERVAL).max(now);
@@ -365,6 +388,20 @@ impl Stream<'_> {
         *sent = Some(info.mode);
         self.send("mode", &model::ModeState::new(&run.id, info))
             .await
+    }
+
+    /// 有哪份变了就发整份列表（第一次一定发）：一共就几十份。
+    async fn rule_sets(&mut self, run: &Run, sent: &mut Option<String>) -> std::io::Result<()> {
+        let data = serde_json::to_string(&model::RuleSets {
+            run_id: &run.id,
+            rule_sets: run.rule_sets(),
+        })?;
+        if sent.as_ref() == Some(&data) || !run.is_current() {
+            return Ok(());
+        }
+        self.send_json("rule-sets", &data).await?;
+        *sent = Some(data);
+        Ok(())
     }
 
     /// 发一个变了的分组，返回下一次什么时候再看。

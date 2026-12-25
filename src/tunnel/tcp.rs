@@ -72,7 +72,7 @@ impl Tunnel {
         let mut conn = self.shared.open_record(meta);
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         let handle = conn.handle().clone();
-        let mode = self.router.current_mode();
+        let mode = self.router.basis().mode;
         let target = tokio::select! {
             target = self.route_until(meta, &handle, mode, deadline) => target,
             () = handle.closed() => Err(closed()),

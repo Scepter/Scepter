@@ -70,7 +70,7 @@ src/
 │   ── 生命周期和控制 ──
 ├── instance.rs       启动、等待、停止
 ├── reload.rs         重载配置，和跟着配置走的后台任务（docs/design/reload.md）
-├── prepare.rs        启动前的准备和更新：要把内核整个建一遍才能检查的（远程规则集换上候选版本）
+├── prepare.rs        从输入到建好的运行时对象，启动、重载共用；缺的远程规则集在这里先下载
 ├── control.rs        运行中的控制接口：分组、出站模式、连接、流量、网络环境（默认网卡、Wi-Fi 名字）
 ├── api/              Control API：HTTP + SSE，只通过 Control 和日志缓冲读写内核
 ├── blocking.rs       同步的重活放到阻塞线程上，能取消
@@ -115,7 +115,7 @@ src/
 │
 │   ── 资源 ──
 ├── storage/          文件来源、一次取定的输入、保存的选择和模式、原子写和跨进程锁（docs/design/storage.md）
-├── resource/         外部资源：本地文件、远程名单的下载（fetch、http）、缓存（cache）、运行中的刷新（remote）
+├── resource/         外部资源：本地文件、远程名单的下载（fetch、http）、缓存（cache）、更新（updater）
 ├── ruleset.rs        规则集：具名的域名、网段名单，解析、索引（docs/design/rule-set.md）
 │
 │   ── 协议和系统 ──
@@ -263,7 +263,6 @@ DNS 和出站互相依赖（解析节点要 DNS，DNS 走 detour 要出站），
 | 问题 | 设计 |
 |---|---|
 | provider | 新配置 = 手写的 + 各 provider 的片段，走同一条重载的路 |
-| 远程规则集 | 运行中下载的候选版本现在等下一次重载或启动才换上（`prepare.rs`）；以后下载成功就自己触发一次 |
 | WireGuard 端点 | 现在每次重载都换一个设备，经过它的连接断开。要不断，先把"设备"和"这份配置里的绑定"（DNS 服务器、detour）拆开 |
 | 入站 | 不随配置变化，变了要重启（[providers.md](design/providers.md) 第 3 节） |
 

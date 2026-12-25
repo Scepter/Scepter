@@ -13,6 +13,7 @@ export type Route =
       /** 只看经过这个分组或节点的。 */
       via: string | null
     }
+  | { page: 'rule-sets' }
   | { page: 'logs' }
   | { page: 'diagnostics' }
 
@@ -32,6 +33,7 @@ export function parseRoute(hash: string): Route {
         via: params.get('via') || null,
       }
     }
+    case 'rule-sets':
     case 'logs':
     case 'diagnostics':
       return { page }

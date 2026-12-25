@@ -46,7 +46,7 @@ use crate::config::LimitsConfig;
 use crate::dns::Dns;
 use crate::health::Checker;
 use crate::outbound::{Group, Outbound, Runtime, WireGuard};
-use crate::resource::{RemoteSet, Remotes};
+use crate::resource::Updater;
 use crate::route::Router;
 use crate::ssid::Ssids;
 use crate::storage::Choice;
@@ -78,8 +78,8 @@ pub struct Parts {
     pub runtimes: Vec<Arc<dyn Runtime>>,
     /// 所有 WireGuard 端点（要接受对端主动访问的，实例启动时起它们的接受任务）。
     pub endpoints: Vec<Arc<WireGuard>>,
-    /// 远程规则集的下载绑定，运行中的刷新用（docs/design/rule-set.md 7.4）。
-    pub remotes: Option<Arc<Remotes>>,
+    /// 更新远程规则集（docs/design/rule-set.md 7.3），配置里没有的话是 None。
+    pub updater: Option<Arc<Updater>>,
 }
 
 /// 一份配置。重载时另建一份换上，见 [`live`]。
@@ -95,7 +95,7 @@ pub struct Tunnel {
     checker: Arc<Checker>,
     runtimes: Vec<Arc<dyn Runtime>>,
     endpoints: Vec<Arc<WireGuard>>,
-    remotes: Option<Arc<Remotes>>,
+    updater: Option<Arc<Updater>>,
     /// 同时最多几个健康检查（`limits.probes`）。
     probe_limit: usize,
     udp_timeout: Duration,
@@ -121,7 +121,7 @@ impl Tunnel {
             checker,
             runtimes,
             endpoints,
-            remotes,
+            updater,
         } = parts;
         // DNS 经 detour 用报文通道问上游时，发的包也用 udp-buffer 的预算（docs/design/dns-detour.md 第 5 节）
         dns.bind_budget(shared.budget().clone());
@@ -136,7 +136,7 @@ impl Tunnel {
             checker,
             runtimes,
             endpoints,
-            remotes,
+            updater,
             probe_limit: limits.probes,
             udp_timeout: limits.udp_timeout,
             system_dns_concurrency: limits.dns_inflight.saturating_mul(2),
@@ -213,12 +213,8 @@ impl Tunnel {
         &self.endpoints
     }
 
-    pub(crate) fn remotes(&self) -> Option<&Arc<Remotes>> {
-        self.remotes.as_ref()
-    }
-
-    pub(crate) fn remote_sets(&self) -> &[RemoteSet] {
-        self.remotes.as_ref().map_or(&[], |r| &r.sets)
+    pub(crate) fn updater(&self) -> Option<&Arc<Updater>> {
+        self.updater.as_ref()
     }
 
     /// 所有分组，依赖顺序（内层在前）。
@@ -239,11 +235,7 @@ impl Tunnel {
         &self.checker
     }
 
-    pub fn dns(&self) -> &Dns {
-        &self.dns
-    }
-
-    pub(crate) fn dns_arc(&self) -> &Arc<Dns> {
+    pub fn dns(&self) -> &Arc<Dns> {
         &self.dns
     }
 

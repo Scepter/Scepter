@@ -17,8 +17,9 @@ use crate::blocking::blocking;
 use crate::config::{Config, ControlApiConfig, Defaults, HostedTun, InboundConfig, LimitsConfig};
 use crate::dial::Dialer;
 use crate::inbound;
+use crate::resource::{RuleSetStatus, Wanted};
 use crate::storage::{Access, FileSource, Inputs, PolicyWriter, SavedPolicy, Stopped};
-use crate::tunnel::{Carry, Live, Retiree, Tunnel};
+use crate::tunnel::{Live, Retiree, Tunnel};
 
 /// 改动里有不能在运行中换的，每一项说明是什么。现在的配置没动。
 #[derive(Debug)]
@@ -133,14 +134,41 @@ pub(crate) struct Core {
 struct Tasks {
     /// 现在这份配置的：健康检查、WireGuard 端点的主动访问。
     current: JoinSet<()>,
-    /// 规则集的刷新，换下来的那份的可能还在收尾：不直接取消，它可能正在写缓存。
-    refreshes: JoinSet<()>,
-    /// 让现在这份的刷新退出。
-    refresh: CancellationToken,
+    /// 现在这份配置的规则集更新，见 [`Updating`]。
+    updating: Updating,
     /// 等着回收换下来的配置。不登记进 `Shared::track`：停止时先等连接结束，再催它们。
     retirees: JoinSet<()>,
     /// 催它们不要再等。
     force: CancellationToken,
+}
+
+/// 规则集的更新任务。不直接取消，它可能正在存盘：触发 `cancel`，等它自己退出。
+#[derive(Default)]
+struct Updating {
+    task: JoinSet<()>,
+    cancel: CancellationToken,
+}
+
+impl Updating {
+    fn start(tunnel: &Arc<Tunnel>) -> Self {
+        let mut updating = Updating::default();
+        if let Some(updater) = tunnel.updater().cloned() {
+            let (shared, cancel) = (tunnel.shared(), updating.cancel.clone());
+            let resets = shared.reset_receiver();
+            // 它用着这份配置的出站：退出之前不能回收
+            let using = tunnel.clone();
+            updating.task.spawn(shared.track(async move {
+                updater.run(resets, &cancel).await;
+                drop(using);
+            }));
+        }
+        updating
+    }
+
+    async fn stop(mut self) {
+        self.cancel.cancel();
+        while self.task.join_next().await.is_some() {}
+    }
 }
 
 impl Core {
@@ -183,25 +211,55 @@ impl Core {
     }
 
     async fn replace(&self, source: &Source) -> anyhow::Result<Reloaded> {
-        let result: anyhow::Result<_> = async {
-            let inputs = self.load(source).await?;
-            // 托管模式不在这里下载：App 先下好再要求重载，扩展的内存留给检查。缺的在准备时报错
-            if source.hosted.is_none() {
-                inputs
-                    .download_missing_via(&source.dialer, self.stopping.clone())
-                    .await?;
-            }
-            let digest = inputs.digest();
-            Ok((self.build(source, inputs).await?, digest))
-        }
-        .await;
+        let result = self.next(source).await;
         // 停止时各步报的是取消，说成"已经停止"
         if self.stopping.is_cancelled() {
             return Err(Stopped.into());
         }
-        let ((next, saved), digest) = result?;
-        self.publish(next, saved)?;
-        Ok(Reloaded { digest })
+        let reloaded = match result {
+            Ok((next, inputs)) => {
+                let digest = inputs.digest();
+                self.publish(next, inputs.saved.clone())
+                    .map(|()| Reloaded { digest })
+            }
+            Err(e) => Err(e),
+        };
+        if reloaded.is_err() {
+            self.resume_updates();
+        }
+        reloaded
+    }
+
+    /// 建好下一份。从读规则集到换上，正在运行的那份停止更新：两边写的是同一份缓存，
+    /// 而且它这时换上的内容，建好的那份里没有。
+    async fn next(&self, source: &Source) -> anyhow::Result<(Tunnel, Arc<Inputs>)> {
+        let inputs = Arc::new(self.load(source).await?);
+        let updating = self
+            .tasks()
+            .as_mut()
+            .map(|t| std::mem::take(&mut t.updating));
+        if let Some(updating) = updating {
+            updating.stop().await;
+        }
+        inputs.log_problems();
+        let next = crate::prepare::assemble(
+            &inputs,
+            &source.dialer,
+            source.hosted.is_some(),
+            Some(self.live.current().carry()),
+            &self.stopping,
+        )
+        .await?;
+        Ok((next, inputs))
+    }
+
+    /// 没换成：原来的接着更新，被打断的重新做。
+    fn resume_updates(&self) {
+        if let Some(tasks) = self.tasks().as_mut()
+            && tasks.updating.task.is_empty()
+        {
+            tasks.updating = Updating::start(&self.live.current());
+        }
     }
 
     async fn load(&self, source: &Source) -> anyhow::Result<Inputs> {
@@ -228,26 +286,6 @@ impl Core {
         Ok(inputs)
     }
 
-    async fn build(
-        &self,
-        source: &Source,
-        inputs: Inputs,
-    ) -> anyhow::Result<(Tunnel, SavedPolicy)> {
-        let (dialer, cancel) = (source.dialer.clone(), self.stopping.clone());
-        let carry: Carry = self.live.current().carry();
-        let mut inputs = inputs;
-        let hosted = source.hosted.is_some();
-        blocking(&self.stopping, move || {
-            inputs.log_problems();
-            // 先按新配置的默认建，选择都在换上的那一刻做：建的期间用户还可能切换
-            let saved = std::mem::take(&mut inputs.saved);
-            let tunnel =
-                crate::prepare::prepare_local(&inputs, &dialer, hosted, &cancel, Some(&carry))?;
-            Ok((tunnel, saved))
-        })
-        .await
-    }
-
     /// 换上 `next`。从这里开始不会失败，也不等待。
     fn publish(&self, next: Tunnel, saved: SavedPolicy) -> anyhow::Result<()> {
         let mut tasks = self.tasks();
@@ -266,7 +304,11 @@ impl Core {
                 }
             },
             || {
-                next.inherit_choices(&self.live.current());
+                let old = self.live.current();
+                next.inherit_choices(&old);
+                if let (Some(next), Some(old)) = (next.updater(), old.updater()) {
+                    next.inherit(old);
+                }
                 self.live.publish(next.clone())
             },
         );
@@ -278,6 +320,31 @@ impl Core {
         Ok(())
     }
 
+    /// 要求更新规则集，返回受理之后的状态，见 [`Control::update_rule_sets`](crate::Control::update_rule_sets)。
+    /// `generation` 是 Some 时现在要还是那一份配置，不是就什么都不做，返回 None。
+    /// 和换配置在同一把锁里：登记在旧的那份上的要求，换的时候都接得过去。
+    pub fn update_rule_sets(
+        &self,
+        generation: Option<u64>,
+        wanted: Wanted<'_>,
+    ) -> anyhow::Result<Option<Vec<RuleSetStatus>>> {
+        let tasks = self.tasks();
+        if tasks.is_none() {
+            return Err(Stopped.into());
+        }
+        if generation.is_some_and(|g| g != self.live.generation()) {
+            return Ok(None);
+        }
+        match (self.live.current().updater(), wanted) {
+            (Some(updater), _) => {
+                updater.request(wanted)?;
+                Ok(Some(updater.status()))
+            }
+            (None, Wanted::One(tag)) => bail!("没有远程规则集 `{tag}`"),
+            (None, _) => Ok(Some(Vec::new())),
+        }
+    }
+
     /// 停止：之后不能再重载，取消跟着配置的后台任务。等正在进行的重载退出。
     /// 返回的在所有连接都结束之后再 [`finish`](Stopping::finish)。
     pub async fn stop(&self) -> Stopping {
@@ -285,9 +352,8 @@ impl Core {
         let tasks = self.tasks().take();
         let _serial = self.serial.lock().await;
         let mut tasks = tasks.unwrap_or_default();
-        tasks.refresh.cancel();
         tasks.current.shutdown().await;
-        while tasks.refreshes.join_next().await.is_some() {}
+        std::mem::take(&mut tasks.updating).stop().await;
         Stopping(tasks)
     }
 
@@ -337,23 +403,8 @@ impl Tasks {
             let serve = inbound::endpoint::serve(wg.clone(), tunnel.clone());
             self.current.spawn(shared.track(serve));
         }
-        self.refresh.cancel();
-        self.refresh = CancellationToken::new();
-        while self.refreshes.try_join_next().is_some() {}
-        if let Some(remotes) = tunnel.remotes() {
-            let refresh = crate::resource::refresh(
-                remotes.clone(),
-                tunnel.dns_arc().clone(),
-                shared.reset_receiver(),
-                self.refresh.clone(),
-            );
-            // 它用着这份配置的出站：退出之前不能回收
-            let using = tunnel.clone();
-            self.refreshes.spawn(shared.track(async move {
-                refresh.await;
-                drop(using);
-            }));
-        }
+        // 上一份的在建这一份之前就停了
+        self.updating = Updating::start(tunnel);
     }
 }
 

@@ -1,5 +1,5 @@
 import { ApiError } from '../api/client'
-import type { Group, Member, ModeName, Persistence } from '../api/types'
+import type { Group, Member, ModeName, Persistence, RuleSet } from '../api/types'
 import type { ProbeTarget } from '../lib/policy'
 import { NotRunning, staleAfterSelect, type CloseResult } from '../session/commands'
 import type { Session } from '../session/session'
@@ -79,6 +79,24 @@ export async function probe(
     await session.commands.probe(run, group.id, member?.id ?? null)
   } catch (error) {
     failed(error, '测试延迟')
+  }
+}
+
+/** 更新这些规则集：一份，或者全部。 */
+export async function updateRuleSets(
+  session: Session,
+  run: string,
+  sets: RuleSet[],
+): Promise<void> {
+  const all = sets.length === session.ruleSets.value?.length
+  try {
+    await session.commands.updateRuleSets(
+      run,
+      sets.map((s) => s.id),
+      all,
+    )
+  } catch (error) {
+    failed(error, '更新规则集')
   }
 }
 

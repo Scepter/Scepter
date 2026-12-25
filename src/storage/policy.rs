@@ -171,7 +171,7 @@ impl PolicyStore {
         match choice {
             Choice::Mode(mode) => fs::replace(
                 &self.dir.join(MODE),
-                &serde_json::to_vec(&mode.to_string())?,
+                &[&serde_json::to_vec(&mode.to_string())?],
             ),
             Choice::Member { group, member } => {
                 let path = self.dir.join(SELECTIONS);
@@ -190,7 +190,7 @@ impl PolicyStore {
                 if bytes.len() > SELECTIONS_LIMIT {
                     anyhow::bail!("保存的分组选择超过 {SELECTIONS_LIMIT} 字节");
                 }
-                fs::replace(&path, &bytes)
+                fs::replace(&path, &[&bytes])
             }
         }
     }

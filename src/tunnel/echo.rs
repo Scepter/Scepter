@@ -28,11 +28,10 @@ use super::udp::{UNREACHABLE_PAYLOAD, UnreachableLimit};
 use super::{CONNECT_TIMEOUT, Live, Target, Tunnel};
 use crate::budget::Held;
 use crate::dns::Lease;
-use crate::mode::Mode;
 use crate::outbound::EchoBackend;
 use crate::outbound::ping::{ECHO_TIMEOUT, EchoBackendReply, EchoReplyTo};
 use crate::packet::unreachable_allowed;
-use crate::route::RejectMethod;
+use crate::route::{Basis, RejectMethod};
 use crate::session::{Address, Metadata, Network};
 
 /// 每个会话最多几个 ping flow，满了丢掉新 flow 的请求。
@@ -124,8 +123,8 @@ struct Refused {
     /// None 是选中的节点不能 ping（回不可达）；Some 是规则拒绝。
     method: Option<RejectMethod>,
     until: Instant,
-    /// 判决用的模式：模式变了就不算数（全局、直连下规则里的拒绝不生效）。
-    mode: Mode,
+    /// 判决的依据，变了就不算数，见 [`Basis`]。
+    basis: Basis,
     lease: Option<Lease>,
     notified: Option<Instant>,
 }
@@ -161,7 +160,7 @@ pub struct EchoSession {
     next_flow: u64,
     next_request: u64,
     /// 路由子任务，结果是（flow 编号，判决用的模式，判决）。
-    routing: JoinSet<(u64, Mode, io::Result<Verdict>)>,
+    routing: JoinSet<(u64, Basis, io::Result<Verdict>)>,
     replies_tx: mpsc::Sender<EchoBackendReply>,
     replies_rx: mpsc::Receiver<EchoBackendReply>,
     /// 要交给 TUN 的事件，和产生它的 flow 编号（不可达的没有）：交出去之前再核对一次 flow 还在、没被关闭。
@@ -317,8 +316,8 @@ impl EchoSession {
                     // 同时换了网的话先清掉旧 flow（select 不保证先处理换网）：旧的判决不再生效、不发积压的请求
                     self.check_reset();
                     // 被取消的（flow 删掉了）不管
-                    if let Ok((id, mode, verdict)) = joined {
-                        self.routed(id, mode, verdict);
+                    if let Ok((id, basis, verdict)) = joined {
+                        self.routed(id, basis, verdict);
                     }
                 }
                 Some(reply) = self.replies_rx.recv() => {
@@ -363,7 +362,7 @@ impl EchoSession {
         };
         let stale = now >= entry.until
             || entry.lease.as_ref().is_some_and(|lease| !lease.valid())
-            || self.tunnel.router().current_mode() != entry.mode;
+            || self.tunnel.router().basis() != entry.basis;
         if stale {
             self.refused.remove(&key);
             return Some(data);
@@ -399,12 +398,12 @@ impl EchoSession {
             .open(&meta, self.wake.clone());
         let handle = conn.handle().clone();
         // 模式在首包这里只读一次：路由和记着的结果用同一个
-        let mode = self.tunnel.router().current_mode();
+        let basis = self.tunnel.router().basis();
         let tunnel = self.tunnel.clone();
         let v6 = key.dst.is_ipv6();
         let task = self.routing.spawn(self.tunnel.shared.track(async move {
             let decide = async {
-                let target = tunnel.route_in(&mut meta, &handle, mode).await?;
+                let target = tunnel.route_in(&mut meta, &handle, basis.mode).await?;
                 let lease = meta.fake.take();
                 match target {
                     Target::Reject(method) => Ok(Verdict::Reject { method, lease }),
@@ -432,7 +431,7 @@ impl EchoSession {
             let verdict = tokio::time::timeout(CONNECT_TIMEOUT, decide)
                 .await
                 .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "路由超时")));
-            (id, mode, verdict)
+            (id, basis, verdict)
         }));
         self.flows.insert(
             key,
@@ -451,7 +450,7 @@ impl EchoSession {
     }
 
     /// 路由结果回来了。flow 期间可能被删掉（关闭、换网、空闲），或者删掉又建了新的：按编号认。
-    fn routed(&mut self, id: u64, mode: Mode, verdict: io::Result<Verdict>) {
+    fn routed(&mut self, id: u64, basis: Basis, verdict: io::Result<Verdict>) {
         let Some(&key) = self.ids.get(&id) else {
             return;
         };
@@ -515,13 +514,13 @@ impl EchoSession {
                 flow.conn.handle().rejected();
                 flow.conn.end(Reason::Rejected);
                 drop(flow);
-                self.refuse(key, Some(method), lease, mode, pending);
+                self.refuse(key, Some(method), lease, basis, pending);
             }
             Ok(Verdict::Unsupported { why, lease }) => {
                 let mut flow = self.remove(key).expect("刚找到");
                 flow.conn.fail(&why);
                 drop(flow);
-                self.refuse(key, None, lease, mode, pending);
+                self.refuse(key, None, lease, basis, pending);
             }
             // 路由失败（没有映射的假 IP、解析不到同族地址、超时……）：回不可达，不记着，下一个请求重新路由
             Err(e) => {
@@ -544,7 +543,7 @@ impl EchoSession {
         key: Key,
         method: Option<RejectMethod>,
         lease: Option<Lease>,
-        mode: Mode,
+        basis: Basis,
         pending: Vec<(u16, Held)>,
     ) {
         let mut notified = None;
@@ -574,7 +573,7 @@ impl EchoSession {
             Refused {
                 method,
                 until: Instant::now() + REFUSED_TTL,
-                mode,
+                basis,
                 lease,
                 notified,
             },

@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use sha2::{Digest, Sha256};
@@ -9,6 +10,8 @@ use sha2::{Digest, Sha256};
 use super::fs::Access;
 use super::policy::{Choice, PolicyProblems, PolicyStore, SavedPolicy};
 use crate::config::{Config, Defaults};
+use crate::resource::{self, Cache, RuleSetStatus};
+use crate::ruleset::{RuleSets, Sources};
 
 /// 内核的文件在哪。只能由宿主给，配置里不能写。路径在构造时定下来，之后换工作目录不影响。
 #[derive(Debug, Clone)]
@@ -176,7 +179,7 @@ impl FileSource {
     }
 }
 
-/// 一次取定的输入：解析好的配置和同一刻保存的策略。预览、下载规则集、启动都用它，之后文件再变也不影响。
+/// 一次取定的输入：解析好的配置和同一刻保存的策略。预览、更新规则集、启动都用它，之后文件再变也不影响。
 ///
 /// 从 [`FileSource::load`] 来；也可以从只有文本的 [`Config`] 转换：没有文件来源，规则集只能用 `inline`，
 /// 切换只在这次运行有效。
@@ -212,6 +215,30 @@ impl Inputs {
     /// 配置文件原始字节的 SHA-256。没有文件来源时是 None。
     pub fn digest(&self) -> Option<[u8; 32]> {
         self.digest
+    }
+
+    /// 下载下来的规则集放在哪。没有文件来源时是 None。
+    pub(crate) fn cache(&self) -> Option<Cache> {
+        self.files.as_ref().map(|f| Cache::new(&f.cache))
+    }
+
+    fn sources(&self) -> Sources<'_> {
+        Sources {
+            resource_dir: self.files.as_ref().map(|f| f.resources.as_path()),
+            cache: self.cache(),
+        }
+    }
+
+    /// 读取、解析所有规则集。远程的用下载好的，还没下载的先空着。
+    pub(crate) fn rule_sets(&self) -> anyhow::Result<Arc<RuleSets>> {
+        let config = &self.config;
+        RuleSets::load(&config.rule_sets, &config.dns.rule_sets(), &self.sources()).map(Arc::new)
+    }
+
+    /// 内核没在运行时，远程规则集的状态：磁盘上有什么。不联网。会读、解析所有名单，要一会儿。
+    /// 在运行时问 [`Control::rule_sets`](crate::Control::rule_sets)。
+    pub fn rule_set_status(&self) -> anyhow::Result<Vec<RuleSetStatus>> {
+        resource::offline_status(&self.config, &self.sources())
     }
 
     /// 启动时把读策略文件遇到的问题记进日志：读的时候宿主可能还没装上日志。

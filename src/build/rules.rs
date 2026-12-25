@@ -28,7 +28,7 @@ pub(super) fn system_dns_rule(tag: &str, address: &[IpNet]) -> anyhow::Result<Ru
     };
     Rule::new(
         &matcher,
-        Vec::new(),
+        Default::default(),
         &mut Ssids::default(),
         None,
         Some(Action::HijackDns),
@@ -48,7 +48,7 @@ pub(super) fn build_rule(
         check_inbound(inbounds, tag)?;
     }
     let sets = rule_sets
-        .get(&c.matcher.rule_set)
+        .refs(&c.matcher.rule_set)
         .context("match.rule-set")?;
     let target = |dst: &str| Address::parse(dst).context("override");
     let (override_dst, action, sniff) = match &c.action {

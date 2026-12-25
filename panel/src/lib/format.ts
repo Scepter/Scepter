@@ -45,6 +45,23 @@ export function duration(ms: number): string {
   return `${minutes}:${seconds}`
 }
 
+/** 多久以前：`刚刚`、`5 分钟前`、`3 小时前`、`2 天前`。 */
+export function ago(ms: number): string {
+  const minutes = Math.floor(ms / 60_000)
+  if (minutes < 1) return '刚刚'
+  if (minutes < 60) return `${minutes} 分钟前`
+  const hours = Math.floor(minutes / 60)
+  return hours < 24 ? `${hours} 小时前` : `${Math.floor(hours / 24)} 天前`
+}
+
+/** 间隔：整天、整小时的写短，别的写到分钟。 */
+export function interval(seconds: number): string {
+  const minutes = Math.round(seconds / 60)
+  if (minutes % 1440 === 0) return `${minutes / 1440} 天`
+  if (minutes % 60 === 0) return `${minutes / 60} 小时`
+  return `${minutes} 分钟`
+}
+
 function two(n: number): string {
   return String(n).padStart(2, '0')
 }

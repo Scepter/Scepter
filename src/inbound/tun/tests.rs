@@ -184,9 +184,9 @@ limits: {limits}"
         let tunnel = Arc::new(
             crate::build::build_with(
                 &inputs,
+                inputs.rule_sets().unwrap(),
                 &Default::default(),
                 true,
-                &Default::default(),
                 None,
             )
             .unwrap(),
@@ -1839,9 +1839,9 @@ route: {{ rules: [{rules}], final: direct }}"
     let next = Arc::new(
         crate::build::build_with(
             &inputs,
+            inputs.rule_sets().unwrap(),
             &Default::default(),
             true,
-            &Default::default(),
             Some(&host.tunnel.carry()),
         )
         .unwrap(),

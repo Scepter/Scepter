@@ -1,4 +1,4 @@
-//! 下载远程资源用的 HTTP/1.1 GET（docs/design/rule-set.md 7.4）：一次请求、`Connection: close`。
+//! 下载远程资源用的 HTTP/1.1 GET（docs/design/rule-set.md 7.3）：一次请求、`Connection: close`。
 //! 边界检查照 DoH（`src/dns/https.rs`）：头部用 `httparse` 解析，正文支持 `Content-Length`、`chunked`、
 //! 读到 EOF 三种边界；额度按资源下载另设（正文最多几 MiB，chunk 的长度行另算额度）。
 //! 读到 EOF 时，TLS 没有 close_notify 的截断由 `TlsStream` 报成错误，这里照样往上传。
@@ -56,7 +56,7 @@ impl BodyBudget {
     }
 
     /// 扣 `n` 字节；不够时不扣（退回），报错。
-    fn take(&self, n: usize) -> io::Result<()> {
+    pub(super) fn take(&self, n: usize) -> io::Result<()> {
         use std::sync::atomic::Ordering;
         let before = self.used.fetch_add(n, Ordering::Relaxed);
         if before.saturating_add(n) > self.limit {

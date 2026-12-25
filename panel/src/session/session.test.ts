@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, NetworkError, type Client } from '../api/client'
-import type { LogLevel, Runtime, Topic } from '../api/types'
+import type { LogLevel, RuleSet, Runtime, Topic } from '../api/types'
 import { probeKey } from './commands'
 import { isProbing } from './policy'
 import { Session } from './session'
@@ -217,6 +217,23 @@ describe('Session', () => {
     expect(live()[0].topics).not.toContain('logs')
   })
 
+  it('能管理规则集的内核才订阅规则集，换成不能的就去掉再试', async () => {
+    const session = make()
+    session.runtime.set({ ...RUNTIME, features: ['rule-sets'] })
+    session.start()
+    await flush()
+    expect(live()[0].topics).toContain('rule-sets')
+    await streams[0].drop()
+    refuse = new ApiError({ status: 400, code: 'invalid_request', title: '', detail: '' })
+    vi.mocked(client.runtime).mockImplementation(async () => {
+      refuse = null
+      return RUNTIME
+    })
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(live()).toHaveLength(1)
+    expect(live()[0].topics).not.toContain('rule-sets')
+  })
+
   it('坏帧之后从头读，不带续传标记', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {})
     const session = make()
@@ -394,5 +411,27 @@ describe('Commands', () => {
     await done
     expect(probing.value.size).toBe(0)
     expect(isProbing(session.policy.value.groups[0].members[0])).toBe(true)
+  })
+
+  it('更新规则集：等事件流说了才算完，换了运行就清掉', async () => {
+    const set = { id: 'a', updating: false } as RuleSet
+    const reply = vi.fn(async () => ({ rule_sets: [{ ...set, updating: true }] }))
+    client.updateRuleSets = reply
+    const session = make()
+    session.start()
+    await flush()
+    await streams[0].hello('r')
+    await streams[0].send('rule-sets', { run_id: 'r', rule_sets: [set] }, '1')
+    const done = session.commands.updateRuleSets('r', ['a'], false)
+    await flush()
+    expect(reply).toHaveBeenCalledWith('r', 'a', expect.anything())
+    expect(session.commands.updatingRuleSets.value).toEqual(new Set(['a']))
+    expect(session.ruleSets.value).toEqual([set])
+    await streams[0].send('rule-sets', { run_id: 'r', rule_sets: [{ ...set, updating: true }] }, '2')
+    await done
+    expect(session.commands.updatingRuleSets.value.size).toBe(0)
+    expect(session.ruleSets.value?.[0].updating).toBe(true)
+    await streams[0].hello('r2')
+    expect(session.ruleSets.value).toBeNull()
   })
 })

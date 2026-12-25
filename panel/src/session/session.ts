@@ -7,6 +7,7 @@ import type {
   LogLevel,
   LogPage,
   Mode,
+  RuleSet,
   Runtime,
   Topic,
   Traffic,
@@ -15,6 +16,7 @@ import { Commands } from './commands'
 import { ConnectionsStore } from './connections'
 import { LogsStore } from './logs'
 import { PolicyStore } from './policy'
+import { RuleSetsStore } from './rule-sets'
 import { Store } from './store'
 import { TrafficStore } from './traffic'
 
@@ -55,6 +57,7 @@ const HIDDEN_GRACE = 60_000
 export class Session {
   readonly client: Client
   readonly policy = new PolicyStore()
+  readonly ruleSets = new RuleSetsStore()
   readonly traffic = new TrafficStore()
   readonly connections = new ConnectionsStore()
   readonly logs = new LogsStore()
@@ -209,10 +212,10 @@ export class Session {
         } else if (error.status >= 500) {
           this.patch({ state: 'waiting', error: 'offline' })
         } else {
-          const lost = await this.lostLogs(signal)
+          const changed = await this.topicsChanged(signal)
           if (signal.aborted) return
-          if (lost === true) continue
-          if (lost === false) {
+          if (changed === true) continue
+          if (changed === false) {
             this.patch({ state: 'failed', error: 'incompatible' })
             return
           }
@@ -232,22 +235,26 @@ export class Session {
   }
 
   /**
-   * 换了一个没有日志缓冲的进程：带着 `logs` 订阅，整条流都会被 400 拒绝。
+   * 换了一个没有日志缓冲、不能管理规则集的进程：带着它不认识的主题订阅，整条流都会被 400 拒绝。
    * 重读一次能力，确实变了就再试。null 是没读到，还不知道。
    */
-  private async lostLogs(signal: AbortSignal): Promise<boolean | null> {
-    if (!this.topics().includes('logs')) return false
+  private async topicsChanged(signal: AbortSignal): Promise<boolean | null> {
+    const before = this.topics().join()
+    if (before === TOPICS.join()) return false
     try {
       this.runtime.set(await this.client.runtime(signal))
     } catch {
       return null
     }
-    return !this.topics().includes('logs')
+    return this.topics().join() !== before
   }
 
   private topics(): Topic[] {
-    const logs = this.wantsLogs && this.runtime.value.features.includes('logs')
-    return logs ? [...TOPICS, 'logs'] : TOPICS
+    const { features } = this.runtime.value
+    const topics = [...TOPICS]
+    if (features.includes('rule-sets')) topics.push('rule-sets')
+    if (this.wantsLogs && features.includes('logs')) topics.push('logs')
+    return topics
   }
 
   private async read(signal: AbortSignal): Promise<void> {
@@ -291,6 +298,9 @@ export class Session {
       case 'group':
         this.policy.applyGroup((data as { group: Group }).group)
         break
+      case 'rule-sets':
+        this.ruleSets.apply(data as { rule_sets: RuleSet[] })
+        break
       case 'traffic':
         this.traffic.apply(data as Traffic)
         break
@@ -325,7 +335,7 @@ export class Session {
       if (signal.aborted || !current(runtime)) return
       this.runtime.set(runtime)
       // 能力变了：现在这条流订的主题不对
-      if (this.streamTopics.length !== this.topics().length) this.reopen()
+      if (this.streamTopics.join() !== this.topics().join()) this.reopen()
     })
     if (run === null) return
     void this.load('groups', target, () => !this.policy.value.loaded, async (signal) => {
@@ -340,6 +350,7 @@ export class Session {
     // 先作废命令：下面清状态时会叫醒还在等结果的
     this.commands.reset()
     this.policy.clear()
+    this.ruleSets.clear()
     this.traffic.clear()
     this.connections.clear()
   }

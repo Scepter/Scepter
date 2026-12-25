@@ -1,6 +1,6 @@
 /target
 .DS_Store
-# 远程规则集的缓存（CLI 放在配置文件旁边，docs/design/rule-set.md 7.4）
+# 远程规则集的缓存（CLI 放在配置文件旁边，docs/design/rule-set.md 7.2）
 .scepter-cache/
 # 保存的分组选择和出站模式（docs/design/storage.md）
 .scepter-state/

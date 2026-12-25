@@ -441,12 +441,12 @@ route: {{ final: direct }}
     let (status, digest, msg) = wait(3);
     assert_eq!((status, digest), (RELOAD_FAILED, false));
     assert!(msg.is_some());
-    // 扩展不下载：缺的规则集直接报错
+    // 新加的规则集下载不了：不换
     reload(&config(
-        "rule-sets: [{ tag: list, url: 'https://192.0.2.1/list.yaml' }]",
+        "rule-sets: [{ tag: list, url: 'https://127.0.0.1:1/list.yaml' }]",
         1500,
     ));
-    assert!(wait(4).2.unwrap().contains("还没下载"));
+    assert!(wait(4).2.unwrap().contains("规则集没有下载成：list"));
 
     reload(&config("", 1500));
     unsafe { scepter_stop(instance) };

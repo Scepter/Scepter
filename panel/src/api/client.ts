@@ -7,6 +7,7 @@ import type {
   ModeChanged,
   ModeName,
   Problem,
+  RuleSet,
   Runtime,
   Stats,
   Topic,
@@ -77,6 +78,12 @@ export class Client {
   probe(run: string, group: string, member: string | null, signal?: AbortSignal): Promise<GroupReply> {
     const path = member === null ? '' : `/members/${encodeURIComponent(member)}`
     return this.json('POST', `/v1/groups/${encodeURIComponent(group)}${path}/probe`, { run, signal })
+  }
+
+  /** `id` 是 `null` 时更新全部。受理就返回。 */
+  updateRuleSets(run: string, id: string | null, signal?: AbortSignal): Promise<{ rule_sets: RuleSet[] }> {
+    const body = id === null ? undefined : { id }
+    return this.json('POST', '/v1/rule-sets/update', { run, body, signal })
   }
 
   closeConnection(run: string, id: string, signal?: AbortSignal): Promise<{ accepted: boolean }> {
